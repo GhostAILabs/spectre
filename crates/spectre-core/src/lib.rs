@@ -1,9 +1,8 @@
-#![no_std]
-
-extern crate alloc;
-
 mod machine;
-mod outcome;
+mod proof;
 
 pub use machine::Machine;
-pub use outcome::Outcome;
+pub use proof::{
+    Invariant, InvariantFn, PostCondition, PostConditionFn, PreCondition, PreConditionFn,
+    ProofReport, ProofSuite, StepOutput, Violation, ViolationKind,
+};

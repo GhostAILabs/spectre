@@ -1,11 +1,8 @@
 use core::hash::Hash;
 
-use crate::Outcome;
-
 /// Pure, deterministic state machine definition.
 ///
-/// Transitions take `(&State, &Event, &Ctx)` and return an [`Outcome`]
-/// describing the next state and any side effects to emit as data.
+/// Transitions take `(&State, &Event, &Ctx)` and return `(NextState, Vec<Effect>)`.
 pub trait Machine {
     /// Complete state representation (may carry domain data).
     type State: Clone + PartialEq + Eq;
@@ -18,12 +15,12 @@ pub trait Machine {
     /// Coarse, hashable phase projection of [`Self::State`].
     type Phase: Clone + PartialEq + Eq + Hash;
 
-    /// Pure transition function mapping `(state, event, ctx)` to an [`Outcome`].
+    /// Pure transition function mapping `(state, event, ctx)` to `(next_state, effects)`.
     fn transition(
         state: &Self::State,
         event: &Self::Event,
         ctx: &Self::Ctx,
-    ) -> Outcome<Self::State, Self::Effect>;
+    ) -> (Self::State, Vec<Self::Effect>);
 
     /// Projects a full state onto its coarse [`Self::Phase`].
     fn phase(state: &Self::State) -> Self::Phase;
