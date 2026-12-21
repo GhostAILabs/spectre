@@ -1,7 +1,9 @@
 [package]
 name = "spectre-core"
-version = "0.1.0"
-edition = "2024"
-description = "Minimal, zero-dependency, no_std core for the Spectre state-machine framework."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core state-machine primitive for Spectre."
 
 [dependencies]
