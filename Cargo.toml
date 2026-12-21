@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/spectre-core"]
+resolver = "2"

@@ -1,0 +1,7 @@
+[package]
+name = "spectre-core"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal, zero-dependency, no_std core for the Spectre state-machine framework."
+
+[dependencies]
