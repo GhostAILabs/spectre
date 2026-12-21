@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/spectre-core"]
+members = ["crates/spectre-core", "examples/http-parser"]
 resolver = "2"
 
 [workspace.package]

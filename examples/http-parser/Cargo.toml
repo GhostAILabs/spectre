@@ -1,0 +1,10 @@
+[package]
+name = "http-parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+spectre-core = { path = "../../crates/spectre-core" }

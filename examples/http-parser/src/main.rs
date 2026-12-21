@@ -1,6 +1,4 @@
-mod parser;
-
-use parser::{HttpCtx, HttpEffect, HttpStreamParser, verify_parser_proofs};
+use http_parser::{HttpCtx, HttpEffect, HttpStreamParser, verify_parser_proofs};
 
 fn parse_and_print(label: &str, raw: &[u8], chunk_size: usize) {
     let ctx = HttpCtx {

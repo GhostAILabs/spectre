@@ -1,7 +1,4 @@
-#[path = "../examples/http_parser/parser.rs"]
-mod parser;
-
-use parser::{
+use http_parser::{
     HttpCtx, HttpEffect, HttpEvent, HttpParser, HttpPhase, HttpState, HttpStreamParser,
     proof_suite, verify_parser_proofs,
 };
