@@ -1,7 +1,7 @@
 # Spectre — Backend Core Specification (v0.1)
 
-Spectre is a deterministic, zero-dependency state-machine framework in stable Rust (`#![no_std]` + `alloc`).
-`spectre-core` defines the minimal pure transition model that all higher-level crates build upon.
+Spectre is a deterministic state-machine framework for verifiable programs.
+`spectre-core` defines the minimal pure transition model that verification engines, rules, and language frontends build on top of.
 
 ## Design Principles
 
