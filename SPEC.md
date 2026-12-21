@@ -1,18 +1,22 @@
-# Spectre — Backend Core Specification (v0.1)
+# Spectre Core Spec (v0.1)
 
-Spectre is a deterministic state-machine framework for verifiable programs.
-`spectre-core` defines the minimal pure transition model that verification engines, rules, and language frontends build on top of.
+`spectre-core` defines the minimal state-machine primitive that rules, verification engines, and language frontends build on top of.
 
-## Design Principles
+## Model
 
-1. **Pure Transitions**: `Machine::transition` is a pure function of `(&State, &Event, &Ctx) -> Outcome<State, Effect>`. Side effects are never executed inside transitions; they are returned as data.
-2. **Explicit In-Flight States**: There is no hidden rollback magic. Waiting on an external effect and handling its outcome are modeled as explicit states (e.g., `Charging`, `Failed`, `Refunding`) driven by normal events (e.g., `ChargeOk`, `ChargeFailed`).
-3. **Explicit Three-Way Outcomes**: Every transition either moves to a new state (`To`), remains in the current state (`Stay`, e.g., idempotent duplicates), or rejects the event (`Reject`) with a reason and zero effects.
-4. **Coarse Phases**: `Machine::phase` projects rich data-carrying states onto a hashable `Phase` token for indexing, metrics, and downstream graph/reachability analysis.
+A machine is a pure, deterministic transition function:
 
-## Core Types
+```text
+(&State, &Event, &Ctx) -> Outcome<State, Effect>
+```
 
-### `Outcome<S, Fx = ()>`
+- **States** hold the current mode and domain data.
+- **Events** represent inputs to the machine.
+- **Effects** are data returned by transitions describing external work to perform. Transitions never execute I/O directly.
+- **Context (`Ctx`)** provides read-only inputs to a transition (e.g. configuration, timestamps).
+- **Phase** is a coarse, hashable projection of `State` (e.g. the enum discriminant) used for graph analysis, coverage, and trace formatting.
+
+## `Outcome<S, Fx = ()>`
 
 ```rust
 pub enum Outcome<S, Fx = ()> {
@@ -22,11 +26,12 @@ pub enum Outcome<S, Fx = ()> {
 }
 ```
 
-- **Constructors**: `Outcome::to(state)`, `Outcome::stay()`, `Outcome::reject(reason)`.
-- **Effect Builders**: `.emit(effect)` and `.emit_all(effects)` append effects on `To` and `Stay`. Calling either on `Reject` triggers a `debug_assert!` in debug builds and is a no-op in release builds so a rejected transition can never carry effects.
-- **Accessors**: `is_to()`, `is_stay()`, `is_reject()`, `state() -> Option<&S>`, `effects() -> &[Fx]`, `rejection_reason() -> Option<&str>`, `into_next_state(prev: S) -> S`.
+- `Outcome::to(state)` — move to a new state.
+- `Outcome::stay()` — remain in the current state (e.g. idempotent duplicate event).
+- `Outcome::reject(reason)` — refuse the event; state is unchanged and no effects are emitted.
+- `.emit(effect)` / `.emit_all(effects)` — attach effects to `To` or `Stay` outcomes.
 
-### `Machine` Trait
+## `Machine`
 
 ```rust
 pub trait Machine {
@@ -50,6 +55,6 @@ pub trait Machine {
 }
 ```
 
-## Out of Scope for v0.1
+## Out of Scope (v0.1)
 
-Rule engines, property/reachability verifiers, persistence/effect runners, and declarative DSL frontends are intentionally deferred to separate crates layered on top of `spectre-core`.
+Rules/constraints, verification engines, effect runners, and language frontends live in separate crates built on top of `spectre-core`.

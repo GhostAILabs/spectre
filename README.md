@@ -25,7 +25,7 @@ Outcome::to(OrderState::Charging { amount_cents, attempt: 1 })
     .emit(OrderEffect::ChargePayment { amount_cents, attempt: 1 })
 ```
 
-See [`crates/spectre-core/tests/order_machine.rs`](crates/spectre-core/tests/order_machine.rs) for a full example with explicit in-flight states, effect failure handling, retries, and idempotent duplicates.
+See [`crates/spectre-core/tests/order_machine.rs`](crates/spectre-core/tests/order_machine.rs) for a full example (`OrderMachine`).
 
 ## Development
 

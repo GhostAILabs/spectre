@@ -4,9 +4,8 @@ use crate::Outcome;
 
 /// Pure, deterministic state machine definition.
 ///
-/// Side effects are modeled as data returned inside [`Outcome`]; awaiting
-/// external work and handling failures are modeled as explicit states and
-/// normal events rather than implicit rollback.
+/// Transitions take `(&State, &Event, &Ctx)` and return an [`Outcome`]
+/// describing the next state and any side effects to emit as data.
 pub trait Machine {
     /// Complete state representation (may carry domain data).
     type State: Clone + PartialEq + Eq;
