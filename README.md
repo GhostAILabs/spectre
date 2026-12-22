@@ -20,16 +20,69 @@ Use Spectre when a rule must hold without exception. As agents write more code, 
 - "Map these JSON fields to a table." — a stateless mapping needs no transitions.
 - "Smooth out the physics curve." — you can’t enumerate every point on a continuous curve.
 
-## Quickstart
+## Writing a proof
 
-In `Cargo.toml`, name the `spectre-fsm` dependency `spectre` and enable `verify`:
+See the [full walkthrough in Rust, Python, and TypeScript](docs/guide.md).
+
+### 1. Define states and transitions
+
+Derive `Phase` for the job states and write a pure `transition` function that returns the next state and any effects.
+
+```rust
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Phase)]
+enum Job { Running(u8), #[terminal] Done }
+
+// Inside Machine::transition:
+match (*s, e) {
+    (Job::Running(attempts), Event::Retry) if attempts < 2 =>
+        (Job::Running(attempts + 1), vec![]),
+    (_, Event::Finish) => (Job::Done, vec![]),
+    _ => (*s, vec![]),
+}
+```
+
+### 2. State the rules
+
+A job can retry at most twice, and once it finishes, it must stay done.
+
+```rust
+let rules = RuleSet::<Job>::new()
+    .invariant("retry_limit", |s| {
+        if matches!(s, Job::Running(3..)) { Err("too many retries") } else { Ok(()) }
+    })
+    .terminal_immutable();
+```
+
+### 3. Exhaustively verify (and inspect counterexamples)
+
+Check both events from every reachable state and fail the test if the search stops early.
+
+```rust
+let model = Model::new((), |_| vec![Event::Retry, Event::Finish], rules);
+assert_verified!(model.verify(&Job::Running(0), VerifyConfig::exhaustive(100)), exhaustive);
+```
+
+Changing the guard to `attempts <= 2` lets a third retry through:
+
+```text
+FAIL [invariant] retry_limit: too many retries
+  trace (3 steps):
+    1. Retry
+    2. Retry
+    3. Retry
+  state: Running(3)
+```
+
+<details><summary>Full runnable example</summary>
+
+Add this dependency to `Cargo.toml`:
 
 ```toml
 [dependencies]
-spectre = { package = "spectre-fsm", version = "=0.0.1-alpha.1", features = ["verify"] }
+spectre = { package = "spectre-fsm", git = "https://github.com/GhostAILabs/spectre.git", rev = "231d502", features = ["verify"] }
 ```
 
-A job can retry twice. Once it finishes, it stays done. Add `tests/job.rs`:
+Create `tests/job.rs`:
 
 ```rust
 use spectre::{HasPhase, Machine, Phase};
@@ -45,7 +98,8 @@ impl Machine for Job {
     fn is_terminal(s: &Self) -> bool { s.is_terminal() }
     fn transition(s: &Self, e: &Event, _: &()) -> (Self, Vec<()>) {
         match (*s, e) {
-            (Job::Running(n), Event::Retry) if n < 2 => (Job::Running(n + 1), vec![]),
+            (Job::Running(attempts), Event::Retry) if attempts < 2 =>
+                (Job::Running(attempts + 1), vec![]),
             (_, Event::Finish) => (Job::Done, vec![]),
             _ => (*s, vec![]),
         }
@@ -64,18 +118,9 @@ fn check_retries() {
 }
 ```
 
-Change `n < 2` to `n <= 2` and Spectre finds a third retry:
+Run `cargo test --test job`.
 
-```text
-FAIL [invariant] retry_limit: too many retries
-  trace (3 steps):
-    1. Retry
-    2. Retry
-    3. Retry
-  state: Running(3)
-```
-
-An exhaustive pass covers every reachable state and generated event in the model; a bounded or fuzzing pass means no violation was found within the search budget.
+</details>
 
 ### Capabilities
 
