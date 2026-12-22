@@ -18,7 +18,7 @@ fn parses_valid_get_request_incrementally() {
     }
     stream.finish();
 
-    assert_eq!(stream.state().phase, HttpPhase::Complete);
+    assert_eq!(stream.state().phase(), HttpPhase::Complete);
     assert!(HttpParser::is_terminal(stream.state()));
     assert_eq!(stream.state().bytes_consumed, raw.len());
     assert_eq!(stream.effects().len(), 1);
@@ -50,7 +50,7 @@ fn parses_valid_post_request_with_body() {
     }
     stream.finish();
 
-    assert_eq!(stream.state().phase, HttpPhase::Complete);
+    assert_eq!(stream.state().phase(), HttpPhase::Complete);
     assert_eq!(stream.effects().len(), 1);
     let HttpEffect::RequestReady(req) = &stream.effects()[0];
     assert_eq!(req.method, "POST");
@@ -68,13 +68,13 @@ fn rejects_cl_and_te_smuggling_in_both_orders() {
     let cl_then_te = b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nworld";
     let mut s1 = HttpStreamParser::new(ctx.clone());
     s1.feed(cl_then_te);
-    assert_eq!(s1.state().phase, HttpPhase::Error);
+    assert_eq!(s1.state().phase(), HttpPhase::Error);
     assert!(s1.effects().is_empty());
 
     let te_then_cl = b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nworld";
     let mut s2 = HttpStreamParser::new(ctx);
     s2.feed(te_then_cl);
-    assert_eq!(s2.state().phase, HttpPhase::Error);
+    assert_eq!(s2.state().phase(), HttpPhase::Error);
     assert!(s2.effects().is_empty());
 }
 
@@ -100,7 +100,7 @@ fn enforces_header_and_body_limits() {
     let (state, fx) = rules
         .check_step(&state, &HttpEvent::Line("X-Two: 2".into()), &ctx)
         .unwrap();
-    assert_eq!(state.phase, HttpPhase::Error);
+    assert_eq!(state.phase(), HttpPhase::Error);
     assert!(fx.is_empty());
 
     // Exceed max_body_bytes via Content-Length
@@ -111,7 +111,7 @@ fn enforces_header_and_body_limits() {
     let (state, fx) = rules
         .check_step(&state, &HttpEvent::Line("Content-Length: 5".into()), &ctx)
         .unwrap();
-    assert_eq!(state.phase, HttpPhase::Error);
+    assert_eq!(state.phase(), HttpPhase::Error);
     assert!(fx.is_empty());
 }
 
@@ -149,7 +149,7 @@ fn catches_violated_invariant_and_returns_shrunk_counterexample() {
 
     // Deliberately add an invariant that rejects completed requests with a non-empty body
     let broken_rules = rule_set().invariant("no_completed_body_bug", |state| {
-        if state.phase == HttpPhase::Complete && !state.body.is_empty() {
+        if state.phase() == HttpPhase::Complete && !state.request.body.is_empty() {
             return Err("completed request unexpectedly has a body");
         }
         Ok(())

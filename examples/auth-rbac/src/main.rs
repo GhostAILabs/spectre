@@ -1,21 +1,43 @@
 use auth_rbac::{AuthCtx, AuthEvent, AuthMachine, AuthState, verify_auth_bfs, verify_auth_hybrid};
 use spectre_core::Machine;
+use spectre_verify::{VerifyReport, Violation};
 
-fn run_scenario(label: &str, ctx: &AuthCtx, events: &[AuthEvent]) {
+fn run(label: &str, ctx: &AuthCtx, user: &str, action: &str) {
+    use AuthEvent::{Login, Logout, RequestAdmin, RunAdminAction, VerifyMfa};
     println!("=== {label} ===");
-    let mut state = AuthState::new(ctx);
-    for event in events {
-        let (next, effects) = AuthMachine::transition(&state, event, ctx);
+    let evs = [
+        Login { user: user.into() },
+        VerifyMfa,
+        RequestAdmin,
+        RunAdminAction {
+            action: action.into(),
+        },
+        Logout,
+    ];
+    let mut s = AuthState::new(ctx);
+    for ev in &evs {
+        let (n, fx) = AuthMachine::transition(&s, ev, ctx);
         println!(
-            "  {event:?} -> phase={:?} role={:?} mfa={}",
-            next.phase, next.role, next.mfa_verified
+            "  {ev:?} -> {:?} {:?} mfa={}",
+            n.phase(),
+            n.role,
+            n.mfa_verified()
         );
-        for effect in effects {
-            println!("    effect: {effect:?}");
-        }
-        state = next;
+        fx.iter().for_each(|e| println!("    effect: {e:?}"));
+        s = n;
     }
     println!();
+}
+
+fn show(label: &str, res: Result<VerifyReport, Violation<AuthMachine>>) {
+    let r = res.unwrap_or_else(|v| {
+        eprintln!("FAIL: {v}");
+        std::process::exit(1);
+    });
+    println!(
+        "=== {label} ===\nPASS: {} states, {} transitions, {} phases, exhaustive={}",
+        r.states_explored, r.transitions_checked, r.phases_covered, r.exhaustive
+    );
 }
 
 fn main() {
@@ -23,68 +45,21 @@ fn main() {
         max_failed_attempts: 3,
         admin_allowlist: vec!["alice".into()],
     };
-
-    run_scenario(
-        "Member login + rejected escalation attempt (bob)",
+    run(
+        "Member login + rejected escalation (bob)",
         &ctx,
-        &[
-            AuthEvent::Login { user: "bob".into() },
-            AuthEvent::VerifyMfa,
-            AuthEvent::RequestAdmin,
-            AuthEvent::RunAdminAction {
-                action: "drop-db".into(),
-            },
-            AuthEvent::Logout,
-        ],
+        "bob",
+        "drop-db",
     );
-
-    run_scenario(
+    run(
         "Valid admin MFA elevation (alice)",
         &ctx,
-        &[
-            AuthEvent::Login {
-                user: "alice".into(),
-            },
-            AuthEvent::VerifyMfa,
-            AuthEvent::RequestAdmin,
-            AuthEvent::RunAdminAction {
-                action: "rotate-keys".into(),
-            },
-            AuthEvent::Logout,
-        ],
+        "alice",
+        "rotate-keys",
     );
-
-    println!("=== Exhaustive BFS Verification ===");
-    match verify_auth_bfs() {
-        Ok(report) => {
-            println!(
-                "PASS: {} states, {} transitions, {} phases, exhaustive={}",
-                report.states_explored,
-                report.transitions_checked,
-                report.phases_covered,
-                report.exhaustive
-            );
-        }
-        Err(violation) => {
-            eprintln!("FAIL: {violation}");
-            std::process::exit(1);
-        }
-    }
-
-    println!("=== Hybrid Verification (BFS + Seeded Fuzz) ===");
-    match verify_auth_hybrid(0x5EED_0002) {
-        Ok(report) => {
-            println!(
-                "PASS: {} states, {} transitions, {} phases, exhaustive={}",
-                report.states_explored,
-                report.transitions_checked,
-                report.phases_covered,
-                report.exhaustive
-            );
-        }
-        Err(violation) => {
-            eprintln!("FAIL: {violation}");
-            std::process::exit(1);
-        }
-    }
+    show("Exhaustive BFS Verification", verify_auth_bfs());
+    show(
+        "Hybrid Verification (BFS + Fuzz)",
+        verify_auth_hybrid(0x5EED_0002),
+    );
 }

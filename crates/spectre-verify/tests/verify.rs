@@ -1,6 +1,6 @@
 use spectre_core::Machine;
 use spectre_verify::{
-    BfsConfig, FuzzConfig, HybridConfig, RuleSet, ViolationKind, shrink_trace, verify_bfs,
+    BfsConfig, FuzzConfig, HybridConfig, RuleSet, ViolationKind, ensure, shrink_trace, verify_bfs,
     verify_fuzz, verify_hybrid,
 };
 
@@ -93,17 +93,17 @@ impl Machine for VaultMachine {
 
 fn vault_rules() -> RuleSet<VaultMachine> {
     RuleSet::<VaultMachine>::new()
-        .invariant("balance_bounded", |state| {
-            if state.balance > 10 {
-                return Err("balance exceeded 10");
-            }
-            Ok(())
+        .invariant("balance_bounded", |s| {
+            ensure(s.balance <= 10, "balance exceeded 10")
         })
-        .post_condition("alarm_is_terminal", |old, _ev, next, effects| {
-            if VaultMachine::is_terminal(old) && (next != old || !effects.is_empty()) {
-                return Err("terminal alarm state changed");
-            }
-            Ok(())
+        .pre("positive_max_balance", |_s, _ev, ctx| {
+            ensure(ctx.max_balance > 0, "max_balance must be positive")
+        })
+        .post("alarm_is_terminal", |old, _ev, next, effects| {
+            ensure(
+                !VaultMachine::is_terminal(old) || (next == old && effects.is_empty()),
+                "terminal alarm state changed",
+            )
         })
 }
 

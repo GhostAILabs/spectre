@@ -1,6 +1,6 @@
-use spectre_core::Machine;
+use spectre_core::{HasPhase, Machine};
 
-use crate::types::{HttpCtx, HttpEffect, HttpEvent, HttpPhase, HttpState};
+use crate::types::{HttpCtx, HttpEffect, HttpEvent, HttpPhase, HttpStage, HttpState};
 
 pub struct HttpParser;
 
@@ -11,188 +11,151 @@ impl Machine for HttpParser {
     type Ctx = HttpCtx;
     type Phase = HttpPhase;
 
-    fn transition(
-        state: &Self::State,
-        event: &Self::Event,
-        ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
-        if Self::is_terminal(state) {
-            return (state.clone(), Vec::new());
+    fn transition(s: &HttpState, ev: &HttpEvent, ctx: &HttpCtx) -> (HttpState, Vec<HttpEffect>) {
+        if s.stage.is_terminal() {
+            return (s.clone(), Vec::new());
         }
-
-        let mut next = state.clone();
-        match event {
-            HttpEvent::Line(line) => next.bytes_consumed += line.len() + 2,
-            HttpEvent::EndHeaders => next.bytes_consumed += 2,
-            HttpEvent::BodyChunk(chunk) => next.bytes_consumed += chunk.len(),
-            HttpEvent::Eof => {}
-        }
-
-        match (state.phase, event) {
-            (HttpPhase::RequestLine, HttpEvent::Line(line)) => parse_request_line(next, line),
-            (HttpPhase::RequestLine, HttpEvent::Eof) => {
-                next.into_error("unexpected EOF before request line")
+        let mut next = s.clone();
+        next.bytes_consumed += match ev {
+            HttpEvent::Line(l) => l.len() + 2,
+            HttpEvent::EndHeaders => 2,
+            HttpEvent::BodyChunk(c) => c.len(),
+            HttpEvent::Eof => 0,
+        };
+        match step(&mut next, ev, ctx) {
+            Ok(fx) => (next, fx),
+            Err(r) => {
+                next.stage = HttpStage::Error(r);
+                (next, Vec::new())
             }
-            (HttpPhase::RequestLine, _) => next.into_error("expected HTTP request line"),
-
-            (HttpPhase::Headers, HttpEvent::Line(line)) => parse_header_line(next, line, ctx),
-            (HttpPhase::Headers, HttpEvent::EndHeaders) => finish_headers(next),
-            (HttpPhase::Headers, HttpEvent::Eof) => {
-                next.into_error("unexpected EOF while reading headers")
-            }
-            (HttpPhase::Headers, HttpEvent::BodyChunk(_)) => {
-                next.into_error("unexpected body chunk before end of headers")
-            }
-
-            (HttpPhase::Body, HttpEvent::BodyChunk(chunk)) => consume_body_chunk(next, chunk, ctx),
-            (HttpPhase::Body, HttpEvent::Eof) => {
-                next.into_error("unexpected EOF before body complete")
-            }
-            (HttpPhase::Body, _) => next.into_error("expected body chunk"),
-
-            (HttpPhase::Complete | HttpPhase::Error, _) => (state.clone(), Vec::new()),
         }
     }
 
-    fn phase(state: &Self::State) -> Self::Phase {
-        state.phase
+    fn phase(s: &HttpState) -> HttpPhase {
+        s.stage.phase()
     }
-
-    fn is_terminal(state: &Self::State) -> bool {
-        matches!(state.phase, HttpPhase::Complete | HttpPhase::Error)
+    fn is_terminal(s: &HttpState) -> bool {
+        s.stage.is_terminal()
     }
 }
 
-fn parse_request_line(mut state: HttpState, line: &str) -> (HttpState, Vec<HttpEffect>) {
-    let mut parts = line.split(' ');
-    let (Some(method), Some(target), Some(version), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return state.into_error("malformed request line");
-    };
-
-    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
-        return state.into_error("invalid HTTP method");
-    }
-    if target.is_empty()
-        || (!target.starts_with('/') && target != "*")
-        || target.bytes().any(|b| b.is_ascii_control() || b == b' ')
-    {
-        return state.into_error("invalid request target");
-    }
-    if version != "HTTP/1.1" {
-        return state.into_error("unsupported HTTP version");
-    }
-
-    state.method = Some(method.to_string());
-    state.target = Some(target.to_string());
-    state.version = Some(version.to_string());
-    state.phase = HttpPhase::Headers;
-    (state, Vec::new())
+fn req(ok: bool, msg: &'static str) -> Result<(), &'static str> {
+    if ok { Ok(()) } else { Err(msg) }
 }
 
-fn parse_header_line(
-    mut state: HttpState,
+fn step(s: &mut HttpState, ev: &HttpEvent, ctx: &HttpCtx) -> Result<Vec<HttpEffect>, &'static str> {
+    use HttpEvent::{BodyChunk, EndHeaders, Eof, Line};
+    use HttpPhase::{Body, Complete, Error, Headers, RequestLine};
+    match (s.phase(), ev) {
+        (RequestLine, Line(line)) => {
+            let mut p = line.split(' ');
+            let (Some(m), Some(t), Some(v), None) = (p.next(), p.next(), p.next(), p.next()) else {
+                return Err("malformed request line");
+            };
+            req(
+                !m.is_empty() && m.bytes().all(|b| b.is_ascii_uppercase()),
+                "invalid method",
+            )?;
+            let ok_t = !t.is_empty()
+                && (t.starts_with('/') || t == "*")
+                && !t.bytes().any(|b| b.is_ascii_control() || b == b' ');
+            req(ok_t, "invalid request target")?;
+            req(v == "HTTP/1.1", "unsupported HTTP version")?;
+            (s.request.method, s.request.target, s.request.version) =
+                (m.into(), t.into(), v.into());
+            s.stage = HttpStage::Headers;
+            Ok(Vec::new())
+        }
+        (Headers, Line(line)) => parse_header(s, line, ctx),
+        (Headers, EndHeaders) => {
+            req(!s.has_transfer_encoding, "Transfer-Encoding not supported")?;
+            req(
+                s.request.headers.iter().any(|(k, _)| k == "host"),
+                "missing Host header",
+            )?;
+            if s.content_length.unwrap_or(0) == 0 {
+                s.stage = HttpStage::Complete;
+                Ok(vec![HttpEffect::RequestReady(s.request.clone())])
+            } else {
+                s.stage = HttpStage::Body;
+                Ok(Vec::new())
+            }
+        }
+        (Body, BodyChunk(chunk)) => {
+            let exp = s.content_length.unwrap_or(0);
+            let len = s
+                .request
+                .body
+                .len()
+                .checked_add(chunk.len())
+                .ok_or("body overflow")?;
+            let max = s.max_body_bytes.min(ctx.max_body_bytes);
+            req(len <= exp && len <= max, "body exceeds Content-Length")?;
+            s.request.body.extend_from_slice(chunk);
+            if s.request.body.len() == exp {
+                s.stage = HttpStage::Complete;
+                Ok(vec![HttpEffect::RequestReady(s.request.clone())])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        (RequestLine, Eof) => Err("unexpected EOF before request line"),
+        (RequestLine, _) => Err("expected HTTP request line"),
+        (Headers, Eof) => Err("unexpected EOF while reading headers"),
+        (Headers, BodyChunk(_)) => Err("body chunk before end of headers"),
+        (Body, Eof) => Err("unexpected EOF before body complete"),
+        (Body, _) => Err("expected body chunk"),
+        (Complete | Error, _) => Ok(Vec::new()),
+    }
+}
+
+fn parse_header(
+    s: &mut HttpState,
     line: &str,
     ctx: &HttpCtx,
-) -> (HttpState, Vec<HttpEffect>) {
-    let max_headers = state.max_headers.min(ctx.max_headers);
-    if state.headers.len() >= max_headers {
-        return state.into_error("header count exceeds max_headers");
-    }
-
-    let Some((raw_name, raw_value)) = line.split_once(':') else {
-        return state.into_error("malformed header line");
-    };
-
-    if raw_name.is_empty()
-        || !raw_name
+) -> Result<Vec<HttpEffect>, &'static str> {
+    let max_h = s.max_headers.min(ctx.max_headers);
+    req(
+        s.request.headers.len() < max_h,
+        "header count exceeds max_headers",
+    )?;
+    let (raw_n, raw_v) = line.split_once(':').ok_or("malformed header line")?;
+    let ok_n = !raw_n.is_empty()
+        && raw_n
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return state.into_error("invalid header name");
-    }
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    req(ok_n, "invalid header name")?;
+    let name = raw_n.to_ascii_lowercase();
+    let val = raw_v.trim_matches(|c| c == ' ' || c == '\t');
+    req(
+        !val.bytes().any(|b| b.is_ascii_control() && b != b'\t'),
+        "invalid header value",
+    )?;
 
-    let name = raw_name.to_ascii_lowercase();
-    let value = raw_value.trim_matches(|c| c == ' ' || c == '\t');
-    if value.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
-        return state.into_error("invalid header value");
-    }
-
-    let max_body = state.max_body_bytes.min(ctx.max_body_bytes);
     match name.as_str() {
         "content-length" => {
-            if state.has_transfer_encoding {
-                return state.into_error("conflicting Content-Length and Transfer-Encoding");
-            }
-            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                return state.into_error("invalid Content-Length");
-            }
-            let Ok(cl) = value.parse::<usize>() else {
-                return state.into_error("Content-Length overflow");
-            };
-            if cl > max_body {
-                return state.into_error("Content-Length exceeds max_body_bytes");
-            }
-            if let Some(prev) = state.content_length
-                && prev != cl
-            {
-                return state.into_error("conflicting duplicate Content-Length");
-            }
-            state.content_length = Some(cl);
+            req(!s.has_transfer_encoding, "conflicting CL and TE")?;
+            req(
+                !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()),
+                "invalid CL",
+            )?;
+            let cl = val
+                .parse::<usize>()
+                .map_err(|_| "Content-Length overflow")?;
+            let max_b = s.max_body_bytes.min(ctx.max_body_bytes);
+            req(cl <= max_b, "Content-Length exceeds max_body_bytes")?;
+            req(
+                s.content_length.is_none_or(|p| p == cl),
+                "conflicting duplicate CL",
+            )?;
+            s.content_length = Some(cl);
         }
         "transfer-encoding" => {
-            if state.content_length.is_some() {
-                return state.into_error("conflicting Content-Length and Transfer-Encoding");
-            }
-            state.has_transfer_encoding = true;
+            req(s.content_length.is_none(), "conflicting CL and TE")?;
+            s.has_transfer_encoding = true;
         }
         _ => {}
     }
-
-    state.headers.push((name, value.to_string()));
-    (state, Vec::new())
-}
-
-fn finish_headers(mut state: HttpState) -> (HttpState, Vec<HttpEffect>) {
-    if state.has_transfer_encoding {
-        return state.into_error("Transfer-Encoding is not supported");
-    }
-    if !state.headers.iter().any(|(k, _)| k == "host") {
-        return state.into_error("missing required Host header");
-    }
-
-    let expected_body = state.content_length.unwrap_or(0);
-    if expected_body == 0 {
-        state.phase = HttpPhase::Complete;
-        let req = state.build_request();
-        (state, vec![HttpEffect::RequestReady(req)])
-    } else {
-        state.phase = HttpPhase::Body;
-        (state, Vec::new())
-    }
-}
-
-fn consume_body_chunk(
-    mut state: HttpState,
-    chunk: &[u8],
-    ctx: &HttpCtx,
-) -> (HttpState, Vec<HttpEffect>) {
-    let expected = state.content_length.unwrap_or(0);
-    let max_body = state.max_body_bytes.min(ctx.max_body_bytes);
-    let Some(new_len) = state.body.len().checked_add(chunk.len()) else {
-        return state.into_error("body length overflow");
-    };
-    if new_len > expected || new_len > max_body {
-        return state.into_error("body exceeds Content-Length");
-    }
-
-    state.body.extend_from_slice(chunk);
-    if state.body.len() == expected {
-        state.phase = HttpPhase::Complete;
-        let req = state.build_request();
-        (state, vec![HttpEffect::RequestReady(req)])
-    } else {
-        (state, Vec::new())
-    }
+    s.request.headers.push((name, val.into()));
+    Ok(Vec::new())
 }

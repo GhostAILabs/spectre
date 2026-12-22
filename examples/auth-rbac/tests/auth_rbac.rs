@@ -18,11 +18,11 @@ fn normal_member_and_admin_flows() {
     let (state, _) = rules
         .check_step(&state, &AuthEvent::Login { user: "bob".into() }, &ctx)
         .unwrap();
-    assert_eq!(state.phase, AuthPhase::Authenticated);
+    assert_eq!(state.phase(), AuthPhase::Authenticated);
     assert_eq!(state.role, Role::Member);
 
     let (state, _) = rules.check_step(&state, &AuthEvent::Logout, &ctx).unwrap();
-    assert_eq!(state.phase, AuthPhase::Anonymous);
+    assert_eq!(state.phase(), AuthPhase::Anonymous);
     assert_eq!(state.role, Role::Guest);
 
     // Authorized admin login -> MFA -> AdminSession -> ExecuteAdminAction
@@ -41,7 +41,7 @@ fn normal_member_and_admin_flows() {
     let (state, _) = rules
         .check_step(&state, &AuthEvent::RequestAdmin, &ctx)
         .unwrap();
-    assert_eq!(state.phase, AuthPhase::AdminSession);
+    assert_eq!(state.phase(), AuthPhase::AdminSession);
     assert_eq!(state.role, Role::Admin);
 
     let (state, fx) = rules
@@ -53,7 +53,7 @@ fn normal_member_and_admin_flows() {
             &ctx,
         )
         .unwrap();
-    assert_eq!(state.phase, AuthPhase::AdminSession);
+    assert_eq!(state.phase(), AuthPhase::AdminSession);
     assert!(fx.iter().any(|e| matches!(
         e,
         AuthEffect::ExecuteAdminAction { user, action }
@@ -80,7 +80,7 @@ fn rejects_escalation_and_locks_after_max_failures() {
     let (state, _) = rules
         .check_step(&state, &AuthEvent::RequestAdmin, &ctx)
         .unwrap();
-    assert_eq!(state.phase, AuthPhase::Authenticated);
+    assert_eq!(state.phase(), AuthPhase::Authenticated);
     assert_eq!(state.role, Role::Member);
 
     let (state, fx) = rules
@@ -92,7 +92,7 @@ fn rejects_escalation_and_locks_after_max_failures() {
             &ctx,
         )
         .unwrap();
-    assert_eq!(state.phase, AuthPhase::Authenticated);
+    assert_eq!(state.phase(), AuthPhase::Authenticated);
     assert!(
         !fx.iter()
             .any(|e| matches!(e, AuthEffect::ExecuteAdminAction { .. }))
@@ -112,7 +112,7 @@ fn rejects_escalation_and_locks_after_max_failures() {
     let (state, _) = rules
         .check_step(&state, &AuthEvent::RequestAdmin, &ctx)
         .unwrap();
-    assert_eq!(state.phase, AuthPhase::Authenticated);
+    assert_eq!(state.phase(), AuthPhase::Authenticated);
     assert_eq!(state.role, Role::Member);
 
     // Repeated failures lock the session permanently
@@ -122,7 +122,7 @@ fn rejects_escalation_and_locks_after_max_failures() {
     let (state, _) = rules
         .check_step(&state, &AuthEvent::FailedAuth, &ctx)
         .unwrap();
-    assert_eq!(state.phase, AuthPhase::Locked);
+    assert_eq!(state.phase(), AuthPhase::Locked);
     assert!(AuthMachine::is_terminal(&state));
 
     let (after_login, fx) = rules

@@ -1,14 +1,21 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AuthPhase {
+use spectre_core::{HasPhase, Phase};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Phase)]
+#[phase(name = AuthPhase)]
+pub enum AuthStatus {
+    #[default]
     Anonymous,
-    Authenticated,
-    AdminSession,
+    Authenticated(String, bool),
+    AdminSession(String, bool),
+    #[terminal]
     Locked,
+    #[terminal]
     Revoked,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Role {
+    #[default]
     Guest,
     Member,
     Admin,
@@ -21,41 +28,42 @@ pub struct AuthCtx {
 }
 
 impl AuthCtx {
-    #[must_use]
     pub fn is_admin_allowed(&self, user: &str) -> bool {
-        self.admin_allowlist.iter().any(|allowed| allowed == user)
+        self.admin_allowlist.iter().any(|u| u == user)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct AuthState {
-    pub phase: AuthPhase,
-    pub user: Option<String>,
+    pub status: AuthStatus,
     pub role: Role,
-    pub mfa_verified: bool,
     pub failed_attempts: u8,
     pub max_failed_attempts: u8,
     pub admin_allowlist: Vec<String>,
 }
 
 impl AuthState {
-    #[must_use]
     pub fn new(ctx: &AuthCtx) -> Self {
         Self {
-            phase: AuthPhase::Anonymous,
-            user: None,
-            role: Role::Guest,
-            mfa_verified: false,
-            failed_attempts: 0,
             max_failed_attempts: ctx.max_failed_attempts,
             admin_allowlist: ctx.admin_allowlist.clone(),
+            ..Self::default()
         }
     }
-
-    pub(crate) fn clear_session(&mut self) {
-        self.user = None;
-        self.role = Role::Guest;
-        self.mfa_verified = false;
+    pub fn phase(&self) -> AuthPhase {
+        self.status.phase()
+    }
+    pub fn user(&self) -> Option<&str> {
+        match &self.status {
+            AuthStatus::Authenticated(u, _) | AuthStatus::AdminSession(u, _) => Some(u),
+            _ => None,
+        }
+    }
+    pub fn mfa_verified(&self) -> bool {
+        matches!(
+            self.status,
+            AuthStatus::Authenticated(_, true) | AuthStatus::AdminSession(_, true)
+        )
     }
 }
 

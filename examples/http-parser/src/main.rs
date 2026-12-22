@@ -1,80 +1,60 @@
-use http_parser::{HttpCtx, HttpEffect, HttpStreamParser, verify_parser_bfs, verify_parser_hybrid};
+use http_parser::{
+    HttpCtx, HttpEffect, HttpParser, HttpStreamParser, verify_parser_bfs, verify_parser_hybrid,
+};
+use spectre_verify::{VerifyReport, Violation};
 
-fn parse_and_print(label: &str, raw: &[u8], chunk_size: usize) {
-    let ctx = HttpCtx {
+fn parse_and_print(label: &str, raw: &[u8], chunk: usize) {
+    let mut stream = HttpStreamParser::new(HttpCtx {
         max_headers: 16,
         max_body_bytes: 1024,
-    };
-    let mut stream = HttpStreamParser::new(ctx);
-    for chunk in raw.chunks(chunk_size) {
-        stream.feed(chunk);
-    }
+    });
+    raw.chunks(chunk).for_each(|c| stream.feed(c));
     stream.finish();
-
-    println!("=== {label} ===");
+    let s = stream.state();
     println!(
-        "phase: {:?}, bytes_consumed: {}",
-        stream.state().phase,
-        stream.state().bytes_consumed
+        "=== {label} ===\nphase: {:?}, bytes_consumed: {}",
+        s.phase(),
+        s.bytes_consumed
     );
-    if let Some(err) = stream.state().error {
+    if let Some(err) = s.error() {
         println!("rejected: {err}");
     }
-    for effect in stream.effects() {
-        let HttpEffect::RequestReady(req) = effect;
+    for HttpEffect::RequestReady(r) in stream.effects() {
+        let b = String::from_utf8_lossy(&r.body);
         println!(
-            "ready: {} {} {} ({} headers, body={:?})",
-            req.method,
-            req.target,
-            req.version,
-            req.headers.len(),
-            String::from_utf8_lossy(&req.body)
+            "ready: {} {} {} ({} hdrs, body={b:?})",
+            r.method,
+            r.target,
+            r.version,
+            r.headers.len()
         );
     }
     println!();
 }
 
+fn show(label: &str, res: Result<VerifyReport, Violation<HttpParser>>) {
+    let r = res.unwrap_or_else(|v| {
+        eprintln!("FAIL: {v}");
+        std::process::exit(1);
+    });
+    println!(
+        "=== {label} ===\nPASS: {} states, {} transitions, {} phases, exhaustive={}",
+        r.states_explored, r.transitions_checked, r.phases_covered, r.exhaustive
+    );
+}
+
 fn main() {
-    let get_req = b"GET /hello HTTP/1.1\r\nHost: example.com\r\nAccept: text/plain\r\n\r\n";
-    parse_and_print("Valid GET (7-byte chunks)", get_req, 7);
-
-    let post_req = b"POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nworld";
-    parse_and_print("Valid POST with body (3-byte chunks)", post_req, 3);
-
-    let smuggling_req = b"POST /admin HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nworld";
-    parse_and_print("CL+TE smuggling attempt", smuggling_req, 16);
-
-    println!("=== Exhaustive BFS Verification ===");
-    match verify_parser_bfs() {
-        Ok(report) => {
-            println!(
-                "PASS: {} states, {} transitions, {} phases, exhaustive={}",
-                report.states_explored,
-                report.transitions_checked,
-                report.phases_covered,
-                report.exhaustive
-            );
-        }
-        Err(violation) => {
-            eprintln!("FAIL: {violation}");
-            std::process::exit(1);
-        }
-    }
-
-    println!("=== Hybrid Verification (BFS + Seeded Fuzz) ===");
-    match verify_parser_hybrid(0x5EED_0001) {
-        Ok(report) => {
-            println!(
-                "PASS: {} states, {} transitions, {} phases, exhaustive={}",
-                report.states_explored,
-                report.transitions_checked,
-                report.phases_covered,
-                report.exhaustive
-            );
-        }
-        Err(violation) => {
-            eprintln!("FAIL: {violation}");
-            std::process::exit(1);
-        }
-    }
+    let cases: [(&str, &[u8], usize); 3] = [
+        ("Valid GET (7-byte chunks)", b"GET /hello HTTP/1.1\r\nHost: example.com\r\nAccept: text/plain\r\n\r\n", 7),
+        ("Valid POST with body (3-byte chunks)", b"POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nworld", 3),
+        ("CL+TE smuggling attempt", b"POST /admin HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nworld", 16),
+    ];
+    cases
+        .into_iter()
+        .for_each(|(l, r, c)| parse_and_print(l, r, c));
+    show("Exhaustive BFS Verification", verify_parser_bfs());
+    show(
+        "Hybrid Verification (BFS + Fuzz)",
+        verify_parser_hybrid(0x5EED_0001),
+    );
 }

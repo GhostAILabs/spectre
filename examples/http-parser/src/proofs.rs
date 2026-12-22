@@ -1,242 +1,149 @@
 use spectre_core::Machine;
 use spectre_verify::{
-    BfsConfig, FuzzConfig, HybridConfig, RuleSet, VerifyReport, Violation, verify_bfs, verify_fuzz,
-    verify_hybrid,
+    BfsConfig, FuzzConfig, HybridConfig, RuleSet, VerifyReport, Violation, ensure, verify_bfs,
+    verify_fuzz, verify_hybrid,
 };
 
 use crate::machine::HttpParser;
 use crate::types::{HttpCtx, HttpEffect, HttpEvent, HttpPhase, HttpState};
 
-/// Build the full [`RuleSet`] for [`HttpParser`].
-#[must_use]
 pub fn rule_set() -> RuleSet<HttpParser> {
+    use HttpPhase::{Body, Complete, Error};
     RuleSet::<HttpParser>::new()
-        // Invariants
-        .invariant("body_within_content_length", |state| {
-            if state.body.len() > state.max_body_bytes {
-                return Err("body exceeds max_body_bytes");
-            }
-            match state.content_length {
-                Some(cl) if state.body.len() > cl => Err("body exceeds Content-Length"),
-                None if !state.body.is_empty() => Err("body present without Content-Length"),
-                _ => Ok(()),
+        .invariant("body_within_content_length", |s| {
+            let n = s.request.body.len();
+            ensure(n <= s.max_body_bytes, "body exceeds max_body_bytes")?;
+            match s.content_length {
+                Some(cl) => ensure(n <= cl, "body exceeds Content-Length"),
+                None => ensure(n == 0, "body without Content-Length"),
             }
         })
-        .invariant("no_cl_and_te_smuggling", |state| {
-            if state.phase != HttpPhase::Error
-                && state.content_length.is_some()
-                && state.has_transfer_encoding
-            {
-                return Err("both Content-Length and Transfer-Encoding accepted");
-            }
-            Ok(())
+        .invariant("no_cl_and_te_smuggling", |s| {
+            let bad = s.content_length.is_some() && s.has_transfer_encoding;
+            ensure(s.phase() == Error || !bad, "CL and TE accepted")
         })
-        .invariant("header_count_bounded", |state| {
-            if state.headers.len() > state.max_headers {
-                return Err("header count exceeds max_headers");
-            }
-            Ok(())
+        .invariant("header_count_bounded", |s| {
+            ensure(s.request.headers.len() <= s.max_headers, "too many headers")
         })
-        .invariant("complete_has_exact_body", |state| {
-            if state.phase == HttpPhase::Complete {
-                let has_req_line = state.method.as_deref().is_some_and(|m| !m.is_empty())
-                    && state.target.as_deref().is_some_and(|t| !t.is_empty())
-                    && state.version.as_deref() == Some("HTTP/1.1");
-                if !has_req_line {
-                    return Err("Complete state missing request line fields");
-                }
-                let expected = state.content_length.unwrap_or(0);
-                if state.body.len() != expected {
-                    return Err("Complete state body length does not match Content-Length");
-                }
-            }
-            Ok(())
+        .invariant("complete_has_exact_body", |s| {
+            let r = &s.request;
+            let ok = !r.method.is_empty() && !r.target.is_empty() && r.version == "HTTP/1.1";
+            ensure(s.phase() != Complete || ok, "Complete missing req line")?;
+            let exact = r.body.len() == s.content_length.unwrap_or(0);
+            ensure(s.phase() != Complete || exact, "Complete body mismatch")
         })
-        // Pre-condition
-        .pre_condition("ctx_bounds_consistent", |state, _event, ctx| {
-            if state.max_headers != ctx.max_headers || state.max_body_bytes != ctx.max_body_bytes {
-                return Err("state limits diverge from context limits");
-            }
-            Ok(())
+        .pre("ctx_bounds_consistent", |s, _, c| {
+            let ok = s.max_headers == c.max_headers && s.max_body_bytes == c.max_body_bytes;
+            ensure(ok, "state limits diverge from ctx")
         })
-        // Post-conditions
-        .post_condition("terminal_states_immutable", |old, _event, next, effects| {
-            if HttpParser::is_terminal(old) && (next != old || !effects.is_empty()) {
-                return Err("terminal state mutated or emitted effects");
-            }
-            Ok(())
+        .post("terminal_states_immutable", |old, _, next, fx| {
+            let ok = !HttpParser::is_terminal(old) || (next == old && fx.is_empty());
+            ensure(ok, "terminal state mutated")
         })
-        .post_condition("bytes_consumed_monotonic", |old, _event, next, _effects| {
-            if next.bytes_consumed < old.bytes_consumed {
-                return Err("bytes_consumed decreased");
-            }
-            Ok(())
+        .post("bytes_consumed_monotonic", |old, _, next, _| {
+            ensure(next.bytes_consumed >= old.bytes_consumed, "bytes decreased")
         })
-        .post_condition(
-            "body_only_grows_in_body_phase",
-            |old, _event, next, _effects| {
-                if next.body.len() > old.body.len() && old.phase != HttpPhase::Body {
-                    return Err("body grew outside Body phase");
-                }
-                Ok(())
-            },
-        )
-        .post_condition(
+        .post("body_only_grows_in_body_phase", |old, _, next, _| {
+            let ok = next.request.body.len() <= old.request.body.len() || old.phase() == Body;
+            ensure(ok, "body grew outside Body")
+        })
+        .post(
             "request_ready_emitted_iff_entering_complete",
-            |old, _event, next, effects| {
-                let ready_count = effects
+            |old, _, next, fx| {
+                let n = fx
                     .iter()
                     .filter(|e| matches!(e, HttpEffect::RequestReady(_)))
                     .count();
-                let entered_complete =
-                    old.phase != HttpPhase::Complete && next.phase == HttpPhase::Complete;
-                if entered_complete {
-                    if ready_count != 1 {
-                        return Err("entering Complete must emit exactly one RequestReady");
-                    }
-                } else if ready_count != 0 {
-                    return Err("RequestReady emitted without entering Complete");
-                }
-                Ok(())
+                let ent = old.phase() != Complete && next.phase() == Complete;
+                ensure(n == usize::from(ent), "RequestReady iff Complete")
             },
         )
 }
 
-/// Bounded HTTP parser event grammar for exhaustive BFS verification.
-#[must_use]
-pub fn bfs_events(state: &HttpState) -> Vec<HttpEvent> {
-    match state.phase {
-        HttpPhase::RequestLine => vec![
-            HttpEvent::Line("GET /hello HTTP/1.1".into()),
-            HttpEvent::Line("POST /submit HTTP/1.1".into()),
-            HttpEvent::Line("BAD REQUEST".into()),
-            HttpEvent::EndHeaders,
-            HttpEvent::BodyChunk(b"ab".to_vec()),
-            HttpEvent::Eof,
-        ],
-        HttpPhase::Headers => vec![
-            HttpEvent::Line("Host: example.com".into()),
-            HttpEvent::Line("Content-Length: 2".into()),
-            HttpEvent::Line("Content-Length: 4".into()),
-            HttpEvent::Line("Content-Length: 99".into()),
-            HttpEvent::Line("Transfer-Encoding: chunked".into()),
-            HttpEvent::Line("MalformedHeader".into()),
-            HttpEvent::EndHeaders,
-            HttpEvent::BodyChunk(b"ab".to_vec()),
-            HttpEvent::Eof,
-        ],
-        HttpPhase::Body => vec![
-            HttpEvent::BodyChunk(b"ab".to_vec()),
-            HttpEvent::BodyChunk(b"cd".to_vec()),
-            HttpEvent::BodyChunk(b"toolong".to_vec()),
-            HttpEvent::Line("Extra: header".into()),
-            HttpEvent::EndHeaders,
-            HttpEvent::Eof,
-        ],
-        HttpPhase::Complete | HttpPhase::Error => vec![
-            HttpEvent::Line("GET /again HTTP/1.1".into()),
-            HttpEvent::EndHeaders,
-            HttpEvent::BodyChunk(b"x".to_vec()),
-            HttpEvent::Eof,
-        ],
+fn evs(lines: &str, chunks: &[&[u8]]) -> Vec<HttpEvent> {
+    let mut v: Vec<_> = lines
+        .split('\n')
+        .map(|s| HttpEvent::Line(s.into()))
+        .collect();
+    v.extend([HttpEvent::EndHeaders, HttpEvent::Eof]);
+    v.extend(chunks.iter().map(|b| HttpEvent::BodyChunk(b.to_vec())));
+    v
+}
+
+pub fn bfs_events(s: &HttpState) -> Vec<HttpEvent> {
+    match s.phase() {
+        HttpPhase::RequestLine => evs(
+            "GET /hello HTTP/1.1\nPOST /submit HTTP/1.1\nBAD REQUEST",
+            &[b"ab"],
+        ),
+        HttpPhase::Headers => evs(
+            "Host: example.com\nContent-Length: 2\nContent-Length: 4\nContent-Length: 99\nTransfer-Encoding: chunked\nMalformedHeader",
+            &[b"ab"],
+        ),
+        HttpPhase::Body => evs("Extra: header", &[b"ab", b"cd", b"toolong"]),
+        HttpPhase::Complete | HttpPhase::Error => evs("GET /again HTTP/1.1", &[b"x"]),
     }
 }
 
-/// Richer HTTP parser event grammar for seeded coverage-guided fuzzing.
-#[must_use]
-pub fn fuzz_events(state: &HttpState) -> Vec<HttpEvent> {
-    match state.phase {
-        HttpPhase::RequestLine => vec![
-            HttpEvent::Line("GET /hello HTTP/1.1".into()),
-            HttpEvent::Line("POST /api/v1/items HTTP/1.1".into()),
-            HttpEvent::Line("PUT /resource/42 HTTP/1.1".into()),
-            HttpEvent::Line("DELETE /tmp HTTP/1.1".into()),
-            HttpEvent::Line("GET /legacy HTTP/1.0".into()),
-            HttpEvent::Line("BAD REQUEST".into()),
-            HttpEvent::Line(String::new()),
-            HttpEvent::EndHeaders,
-            HttpEvent::BodyChunk(b"early".to_vec()),
-            HttpEvent::Eof,
-        ],
-        HttpPhase::Headers => vec![
-            HttpEvent::Line("Host: example.com".into()),
-            HttpEvent::Line("User-Agent: spectre-fuzz/0.1".into()),
-            HttpEvent::Line("Accept: application/json".into()),
-            HttpEvent::Line("X-Request-Id: abc-123".into()),
-            HttpEvent::Line("Content-Length: 0".into()),
-            HttpEvent::Line("Content-Length: 5".into()),
-            HttpEvent::Line("Content-Length: 12".into()),
-            HttpEvent::Line("Content-Length: 32".into()),
-            HttpEvent::Line("Content-Length: 999".into()),
-            HttpEvent::Line("Content-Length: not-a-number".into()),
-            HttpEvent::Line("Transfer-Encoding: chunked".into()),
-            HttpEvent::Line("MalformedHeader".into()),
-            HttpEvent::Line(": missing-name".into()),
-            HttpEvent::EndHeaders,
-            HttpEvent::BodyChunk(b"premature".to_vec()),
-            HttpEvent::Eof,
-        ],
-        HttpPhase::Body => vec![
-            HttpEvent::BodyChunk(b"a".to_vec()),
-            HttpEvent::BodyChunk(b"hello".to_vec()),
-            HttpEvent::BodyChunk(b"1234567".to_vec()),
-            HttpEvent::BodyChunk(b"0123456789abcdef".to_vec()),
-            HttpEvent::BodyChunk(b"oversized-body-chunk-exceeding-limit-32bytes".to_vec()),
-            HttpEvent::Line("Unexpected: line".into()),
-            HttpEvent::EndHeaders,
-            HttpEvent::Eof,
-        ],
-        HttpPhase::Complete | HttpPhase::Error => vec![
-            HttpEvent::Line("GET /again HTTP/1.1".into()),
-            HttpEvent::EndHeaders,
-            HttpEvent::BodyChunk(b"trailing".to_vec()),
-            HttpEvent::Eof,
-        ],
+pub fn fuzz_events(s: &HttpState) -> Vec<HttpEvent> {
+    match s.phase() {
+        HttpPhase::RequestLine => evs(
+            "GET /hello HTTP/1.1\nPOST /api/v1/items HTTP/1.1\nPUT /resource/42 HTTP/1.1\nDELETE /tmp HTTP/1.1\nGET /legacy HTTP/1.0\nBAD REQUEST\n",
+            &[b"early"],
+        ),
+        HttpPhase::Headers => evs(
+            "Host: example.com\nUser-Agent: spectre-fuzz/0.1\nAccept: application/json\nX-Request-Id: abc-123\nContent-Length: 0\nContent-Length: 5\nContent-Length: 12\nContent-Length: 32\nContent-Length: 999\nContent-Length: not-a-number\nTransfer-Encoding: chunked\nMalformedHeader\n: missing-name",
+            &[b"premature"],
+        ),
+        HttpPhase::Body => evs(
+            "Unexpected: line",
+            &[
+                b"a",
+                b"hello",
+                b"1234567",
+                b"0123456789abcdef",
+                b"oversized-body-chunk-exceeding-limit-32bytes",
+            ],
+        ),
+        HttpPhase::Complete | HttpPhase::Error => evs("GET /again HTTP/1.1", &[b"trailing"]),
     }
 }
 
-/// Run exhaustive bounded BFS verification over [`HttpParser`].
+fn setup(h: usize, b: usize) -> (RuleSet<HttpParser>, HttpState, HttpCtx) {
+    let ctx = HttpCtx {
+        max_headers: h,
+        max_body_bytes: b,
+    };
+    (rule_set(), HttpState::new(&ctx), ctx)
+}
 pub fn verify_parser_bfs() -> Result<VerifyReport, Violation<HttpParser>> {
-    let ctx = HttpCtx {
-        max_headers: 3,
-        max_body_bytes: 4,
-    };
-    let init = HttpState::new(&ctx);
-
-    verify_bfs(&rule_set(), init, bfs_events, &ctx, BfsConfig::new(10_000))
+    let (r, init, ctx) = setup(3, 4);
+    verify_bfs(&r, init, bfs_events, &ctx, BfsConfig::new(10_000))
 }
-
-/// Run deterministic seeded coverage-guided fuzzing over [`HttpParser`].
 pub fn verify_parser_fuzz(seed: u64) -> Result<VerifyReport, Violation<HttpParser>> {
-    let ctx = HttpCtx {
-        max_headers: 8,
-        max_body_bytes: 32,
-    };
-    let init = HttpState::new(&ctx);
-    let config = FuzzConfig {
+    let (r, init, ctx) = setup(8, 32);
+    let cfg = FuzzConfig {
         seed,
         iterations: 500,
         max_steps: 24,
     };
-
-    verify_fuzz(&rule_set(), init, fuzz_events, &ctx, config)
+    verify_fuzz(&r, init, fuzz_events, &ctx, cfg)
 }
-
-/// Run hybrid verification (bounded BFS + seeded coverage-guided fuzzing) over [`HttpParser`].
 pub fn verify_parser_hybrid(seed: u64) -> Result<VerifyReport, Violation<HttpParser>> {
-    let ctx = HttpCtx {
-        max_headers: 8,
-        max_body_bytes: 32,
+    let (r, init, ctx) = setup(8, 32);
+    let fuzz = FuzzConfig {
+        seed,
+        iterations: 500,
+        max_steps: 24,
     };
-    let init = HttpState::new(&ctx);
-    let config = HybridConfig {
-        bfs: BfsConfig::new(200),
-        fuzz: FuzzConfig {
-            seed,
-            iterations: 500,
-            max_steps: 24,
+    verify_hybrid(
+        &r,
+        init,
+        fuzz_events,
+        &ctx,
+        HybridConfig {
+            bfs: BfsConfig::new(200),
+            fuzz,
         },
-    };
-
-    verify_hybrid(&rule_set(), init, fuzz_events, &ctx, config)
+    )
 }

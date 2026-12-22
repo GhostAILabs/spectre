@@ -13,7 +13,7 @@ pub use fuzz::{FuzzConfig, verify_fuzz};
 pub use report::{VerifyReport, Violation, ViolationKind};
 pub use rules::{
     Invariant, InvariantFn, PostCondition, PostConditionFn, PreCondition, PreConditionFn, RuleSet,
-    StepOutput,
+    StepOutput, ensure,
 };
 pub use shrink::shrink_trace;
 

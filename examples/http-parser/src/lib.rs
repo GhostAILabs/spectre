@@ -8,4 +8,4 @@ pub use proofs::{
     bfs_events, fuzz_events, rule_set, verify_parser_bfs, verify_parser_fuzz, verify_parser_hybrid,
 };
 pub use stream::HttpStreamParser;
-pub use types::{HttpCtx, HttpEffect, HttpEvent, HttpPhase, HttpRequest, HttpState};
+pub use types::{HttpCtx, HttpEffect, HttpEvent, HttpPhase, HttpRequest, HttpStage, HttpState};

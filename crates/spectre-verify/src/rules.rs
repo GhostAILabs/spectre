@@ -2,6 +2,12 @@ use spectre_core::Machine;
 
 use crate::report::{Violation, ViolationKind};
 
+/// Returns `Ok(())` when `cond` is true, or `Err(msg)` otherwise.
+#[inline]
+pub const fn ensure(cond: bool, msg: &'static str) -> Result<(), &'static str> {
+    if cond { Ok(()) } else { Err(msg) }
+}
+
 /// Function type for a state invariant check.
 pub type InvariantFn<M> = fn(&<M as Machine>::State) -> Result<(), &'static str>;
 
@@ -74,16 +80,28 @@ impl<M: Machine> RuleSet<M> {
 
     /// Add a transition pre-condition.
     #[must_use]
-    pub fn pre_condition(mut self, name: &'static str, check: PreConditionFn<M>) -> Self {
+    pub fn pre(mut self, name: &'static str, check: PreConditionFn<M>) -> Self {
         self.pre_conditions.push(PreCondition { name, check });
         self
     }
 
+    /// Add a transition pre-condition (alias for [`Self::pre`]).
+    #[must_use]
+    pub fn pre_condition(self, name: &'static str, check: PreConditionFn<M>) -> Self {
+        self.pre(name, check)
+    }
+
     /// Add a transition post-condition.
     #[must_use]
-    pub fn post_condition(mut self, name: &'static str, check: PostConditionFn<M>) -> Self {
+    pub fn post(mut self, name: &'static str, check: PostConditionFn<M>) -> Self {
         self.post_conditions.push(PostCondition { name, check });
         self
+    }
+
+    /// Add a transition post-condition (alias for [`Self::post`]).
+    #[must_use]
+    pub fn post_condition(self, name: &'static str, check: PostConditionFn<M>) -> Self {
+        self.post(name, check)
     }
 
     /// Check all state invariants on `state`.

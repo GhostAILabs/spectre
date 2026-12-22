@@ -7,5 +7,5 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-spectre-core = { path = "../../crates/spectre-core" }
+spectre-core = { path = "../../crates/spectre-core", features = ["derive"] }
 spectre-verify = { path = "../../crates/spectre-verify" }
