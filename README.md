@@ -75,15 +75,13 @@ FAIL [invariant] retry_limit: too many retries
 
 See complete runnable examples in [Rust](examples/rust/payment_saga/), [Python](examples/python/payment_saga/), and [TypeScript](examples/typescript/payment_saga/) (or browse [all examples](examples/)).
 
-### Capabilities
+## Features
 
-- Run production machines with Rust’s `Driver`, or use Rust’s `TokioDriver` or Python’s `AsyncioDriver` for event loops with optional `on_tick` events.
-- Run exhaustive breadth-first search or coverage-guided fuzzing on one thread or with `verify_parallel`.
-- Automatically shrink failures by removing events until no single event can be dropped while reproducing the same violation.
-- Step through checked transitions with `Runner` or reproduce a counterexample with `replay()`.
-- Detect lock-order cycles with `check_lock_order` and see whether the search was truncated.
-- Export phase diagrams to Mermaid, Graphviz DOT, or LaTeX with `PhaseGraph`.
-- Leave the `verify` feature off to ship production builds with no verification code.
+- **Verification** — exhaustive BFS and coverage-guided fuzzing, single-threaded or parallel (`verify_parallel`), with automatic trace shrinking.
+- **Debugging** — step through checked transitions with `Runner` and reproduce counterexamples with `replay()`.
+- **Concurrency** — detect circular lock-order deadlocks with `check_lock_order` and check whether exploration was exhaustive.
+- **Production runtime** — zero-dependency `Driver` (plus optional `TokioDriver` and Python `AsyncioDriver`); leave the `verify` feature off in release builds.
+- **Diagrams** — export reachable phase graphs to Mermaid, Graphviz DOT, or LaTeX via `PhaseGraph`.
 
 ## Language Support
 
