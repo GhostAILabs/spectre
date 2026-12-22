@@ -11,6 +11,10 @@ spectre = { path = "../../crates/spectre", features = ["verify"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [[bin]]
+name = "bench"
+path = "bench.rs"
+
+[[bin]]
 name = "http-server"
 path = "http_server/main.rs"
 

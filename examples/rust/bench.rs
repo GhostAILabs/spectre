@@ -1,0 +1,196 @@
+//! Run with `cargo run --release -p spectre-examples --bin bench -- [--markdown]`.
+use std::time::{Duration, Instant};
+
+use spectre::Machine;
+use spectre::verify::{RuleSet, VerifyConfig, VerifyReport, verify};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Payment {
+    Pending,
+    Authorized,
+    Voided,
+    Captured { amount: u8, refunded: u8 },
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Authorize,
+    Void,
+    Capture(u8),
+    Refund,
+}
+
+impl Machine for Payment {
+    type State = Self;
+    type Event = Action;
+    type Effect = ();
+    type Ctx = ();
+    type Phase = Self;
+
+    fn transition(state: &Self, event: &Action, _: &()) -> (Self, Vec<()>) {
+        let next = match (*state, *event) {
+            (Self::Pending, Action::Authorize) => Self::Authorized,
+            (Self::Pending | Self::Authorized, Action::Void) => Self::Voided,
+            (Self::Authorized, Action::Capture(amount)) => Self::Captured {
+                amount,
+                refunded: 0,
+            },
+            (Self::Captured { amount, refunded }, Action::Refund) if refunded < amount => {
+                Self::Captured {
+                    amount,
+                    refunded: refunded + 1,
+                }
+            }
+            _ => *state,
+        };
+        (next, vec![])
+    }
+
+    fn phase(state: &Self) -> Self {
+        *state
+    }
+}
+
+fn small_saga() -> VerifyReport {
+    verify::<Payment, _>(
+        &Payment::Pending,
+        &(),
+        &RuleSet::new(),
+        |_| {
+            vec![
+                Action::Authorize,
+                Action::Void,
+                Action::Capture(1),
+                Action::Capture(2),
+                Action::Capture(3),
+                Action::Capture(4),
+                Action::Capture(5),
+                Action::Refund,
+            ]
+        },
+        VerifyConfig::exhaustive(50),
+    )
+    .unwrap_or_else(|_| panic!("payment verification failed"))
+}
+
+// Independent cyclic counters. Different interleavings converge on the same
+// coordinates; a third axis widens the frontier without making traces unbounded.
+struct Grid<const N: usize>;
+
+impl<const N: usize> Machine for Grid<N> {
+    type State = [u8; N];
+    type Event = usize;
+    type Effect = ();
+    type Ctx = u8;
+    type Phase = Self::State;
+
+    fn transition(state: &Self::State, axis: &usize, side: &u8) -> (Self::State, Vec<()>) {
+        let mut next = *state;
+        next[*axis] = (next[*axis] + 1) % side;
+        (next, vec![])
+    }
+
+    fn phase(state: &Self::State) -> Self::Phase {
+        *state
+    }
+}
+
+fn grid<const N: usize>(side: u8, config: VerifyConfig) -> VerifyReport {
+    verify::<Grid<N>, _>(
+        &[0; N],
+        &side,
+        &RuleSet::new(),
+        |_| (0..N).collect(),
+        config,
+    )
+    .unwrap_or_else(|_| panic!("grid verification failed"))
+}
+
+fn measure(
+    name: &str,
+    states: usize,
+    transitions: usize,
+    exhaustive: bool,
+    run: impl Fn() -> VerifyReport,
+) {
+    // Batch short searches to amortize clock noise; report a single search.
+    let batch = (10_000 / states).max(1);
+    let sample = || {
+        let start = Instant::now();
+        for _ in 0..batch {
+            let report = run();
+            assert_eq!(report.exhaustive, exhaustive, "{name}");
+            assert_eq!(report.states_explored, states, "{name}");
+            assert_eq!(report.transitions_checked, transitions, "{name}");
+        }
+        start.elapsed()
+    };
+    sample();
+    let mut samples: [Duration; 5] = std::array::from_fn(|_| sample());
+    samples.sort_unstable();
+    let seconds = samples[2].as_secs_f64() / batch as f64;
+    row(
+        name,
+        if exhaustive { "BFS" } else { "Fuzz" },
+        states,
+        transitions,
+        seconds,
+    );
+}
+
+fn row(name: &str, mode: &str, states: usize, transitions: usize, seconds: f64) {
+    println!(
+        "| {name:<20} | {mode:<4} | {states:>6} | {transitions:>11} | {:>12.3} | {:>10.0} | {:>10.0} |",
+        seconds * 1000.0,
+        states as f64 / seconds,
+        transitions as f64 / seconds
+    );
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1).peekable();
+    let markdown = args.next_if(|arg| arg == "--markdown").is_some();
+    // scripts/bench.sh supplies median seconds from the same 64 x 64 grid.
+    let bindings = args.next_if(|arg| arg == "--bindings").map(|_| {
+        std::array::from_fn::<_, 2, _>(|_| {
+            let seconds: f64 = args
+                .next()
+                .expect("missing binding time")
+                .parse()
+                .expect("invalid binding time");
+            assert!(seconds.is_finite() && seconds > 0.0);
+            seconds
+        })
+    });
+    if args.next().is_some() {
+        eprintln!("usage: bench [--markdown] [--bindings PYTHON_SECONDS BUN_SECONDS]");
+        std::process::exit(2);
+    }
+    println!(
+        "| Workload             | Mode | States | Transitions | Elapsed (ms) | States/sec |  Trans/sec |"
+    );
+    if markdown {
+        println!(
+            "|:---------------------|:-----|-------:|------------:|-------------:|-----------:|-----------:|"
+        );
+    } else {
+        println!(
+            "+----------------------+------+--------+-------------+--------------+------------+------------+"
+        );
+    }
+    measure("small_saga", 23, 184, true, small_saga);
+    measure("medium_grid", 4096, 8192, true, || {
+        grid::<2>(64, VerifyConfig::exhaustive(4096))
+    });
+    measure("large_bounded", 27000, 81000, true, || {
+        grid::<3>(30, VerifyConfig::exhaustive(27000))
+    });
+    // Fuzz counts visits (including the seed), not distinct coordinates.
+    measure("fuzz_stress", 64001, 64000, false, || {
+        grid::<2>(64, VerifyConfig::fuzz(1000, 64, 0x5EED))
+    });
+    if let Some([python, bun]) = bindings {
+        row("medium_grid (Python)", "BFS", 4096, 8192, python);
+        row("medium_grid (TS/Bun)", "BFS", 4096, 8192, bun);
+    }
+}
