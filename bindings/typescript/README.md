@@ -3,8 +3,10 @@
 Check a state machine with Spectre’s Rust verifier in the same process.
 
 ```sh
-npm install spectre-fsm
+npm install spectre-fsm@alpha
 ```
+
+Prebuilt binaries for `0.0.1-alpha.1` target Linux x64 only (`os: ["linux"]`, `cpu: ["x64"]`).
 
 ## Quickstart
 

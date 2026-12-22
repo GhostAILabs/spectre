@@ -3,7 +3,7 @@
 Check a Python state machine with Spectre’s Rust verifier in the same process.
 
 ```sh
-python -m pip install spectre-fsm
+pip install spectre-fsm==0.0.1a1
 ```
 
 ## Quickstart
@@ -34,5 +34,10 @@ report.assert_ok(exhaustive=True)
 ```
 
 The assertion fails if a rule breaks or the search stops before covering every reachable state. Change `< 2` to `<= 2` to see the three retries that break the limit.
+
+## Production and lock checks
+
+- `spectre.AsyncioDriver` runs your transition on events from an `asyncio.Queue`. Use `on_tick(interval_seconds, make_event)` for periodic events.
+- `spectre.check_lock_order` returns a `LockOrderReport` with `ok`, `cycle`, `states_explored` and `is_exhaustive`. Require both `ok` and `is_exhaustive` to rule out cycles in the model.
 
 [Repository](https://github.com/GhostAILabs/spectre) · [Writing proofs](https://github.com/GhostAILabs/spectre/blob/main/docs/guide.md)

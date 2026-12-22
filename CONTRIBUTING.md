@@ -11,7 +11,9 @@ The most useful contributions make Spectre easier to use or faster to run.
 
 We want Spectre to feel complete. A simpler implementation or a deletion is
 often more valuable than a new feature. With default features disabled, the
-core should contain just the `Machine` and `HasPhase` traits.
+zero-dependency core should contain only `Machine`, `HasPhase` and `Driver`.
+The optional `tokio` feature adds `TokioDriver`. The optional `verify` feature
+adds the `verify`, `graph` and `concurrency` modules.
 
 We generally decline heavy or runtime-specific dependencies, opinionated
 framework or database integrations, and configuration options without a

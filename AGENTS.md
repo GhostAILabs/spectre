@@ -1,7 +1,7 @@
 # AGENTS.md — Contributor Guardrails for `spectre`
 
 ## Architecture & Code Quality
-- **Keep the production core tiny:** `crates/spectre` compiled with `--no-default-features` must contain zero verifier, graph, concurrency, or macro code — only the `Machine` and `HasPhase` traits. Gate all verification modules behind `#[cfg(feature = "verify")]`.
+- **Keep the production core tiny:** With `--no-default-features`, `crates/spectre` must have no dependencies and expose only `Machine`, `HasPhase` and `Driver`. Gate `TokioDriver` behind `tokio` and the `verify`, `graph` and `concurrency` modules behind `verify`.
 - **Small, composable primitives:** Prefer small, orthogonal building blocks over one-off helper functions or bloated abstractions.
 - **Readable, safe code:** Keep Rust, Python, and TypeScript code idiomatic and maintainable. Avoid unnecessary or unreadable `unsafe` hacks.
 - **Bindings stay thin:** `bindings/python` (`spectre-py`) and `bindings/typescript` (`spectre-js`) should mirror `crates/spectre` cleanly without duplicating verifier logic.

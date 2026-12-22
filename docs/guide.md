@@ -11,7 +11,13 @@ Start with a promise you can check after a finite sequence of events. For exampl
 
 For a 100-cent capture, accepting a 40-cent request moves the payment to `Refunding`, reserves 40 cents and emits one `Refund(40)`. Only `RefundSucceeded` moves those 40 cents from pending to refunded. A definitive failure releases the reservation.
 
-Keep a thin driver around this function. It loads state, applies the transition, persists the decision and dispatches effects. It feeds provider responses back as events. Test the driver against real storage and provider interfaces; Spectre checks the decisions, not whether the driver delivers them correctly.
+## Run the machine in production
+
+Use the same transition in production and in the proof. Have your effect handler return provider responses as follow-up events. Your application still owns persistence and delivery; test both against real storage and provider interfaces.
+
+- **Rust:** `Driver` has no external dependencies. Use `dispatch` for one event, `run` for a synchronous effect handler or `run_async` to await the handler on any runtime. Both loops stop when the event queue drains or the machine reaches a terminal state. They handle effects from the final transition but skip any remaining events.
+- **Tokio:** Enable `features = ["tokio"]` for `TokioDriver`. Its `run` method reads from a Tokio channel until the channel closes or the machine reaches a terminal state. Use `on_tick(interval, make_event)` to generate periodic events.
+- **Python:** `await driver.run(queue, handle_effect)` on a `spectre.AsyncioDriver` reads an `asyncio.Queue` until it receives `None` or `is_terminal` returns true. Use `on_tick(interval_seconds, make_event)` for periodic events.
 
 ## Choose the rule that matches the promise
 
@@ -124,7 +130,12 @@ An acyclic order rules out circular waits only if the model covers every possibl
 assert!(graph.is_exhaustive(), "stopped after {} states", graph.states_explored());
 ```
 
-If the search stopped early, raise `max_states` or simplify the model. In Python and TypeScript, confirm the same states and events fit the cap with an exhaustive verification run.
+In Python and TypeScript, check completeness on the lock-order result itself:
+
+- Python’s `spectre.check_lock_order` returns a `LockOrderReport`. Require `ok` and `is_exhaustive`. Inspect `cycle` on failure and `states_explored` for the search size.
+- TypeScript’s `checkLockOrder` returns `{ ok, cycle, statesExplored, isExhaustive }` on failure and `edges` instead of `cycle` on success. Require both `ok` and `isExhaustive`.
+
+If the search stopped early, raise `max_states` (`maxStates` in TypeScript) or simplify the model.
 
 ## Where to use Spectre
 

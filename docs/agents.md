@@ -8,6 +8,14 @@ Use the same pure `transition` in production and in verification. Pass time, con
 
 Keep persistence, retries and effect delivery in a thin I/O shell. Integration-test that shell. If a retry changes what the application is allowed to do, put that decision in the machine and represent the retry as an event.
 
+Choose a production driver and test how it stops:
+
+- Rust’s zero-dependency `Driver` runs synchronously with `run` or awaits effects with `run_async`. Both stop when the queue drains or the state becomes terminal.
+- Enable `features = ["tokio"]` for `TokioDriver`. Its `run` loop stops on channel closure or a terminal state.
+- Python’s `spectre.AsyncioDriver.run` stops on a `None` queue sentinel or a terminal state. Supply `is_terminal` to detect terminal states.
+
+Both `TokioDriver` and `AsyncioDriver` support `on_tick` for periodic events. Include those events in the proof.
+
 ## Define one model for verification and regression tests
 
 - Rust: `Model::new(ctx, events, rules)`. Prefer `RuleSet` helpers over custom checks: `.terminal_immutable()` forbids changes and effects after termination, `.forbid_phase(name, phase)` excludes a phase, and `.allow_phase_transitions(name, allow)` checks each phase pair.
@@ -35,11 +43,11 @@ Start with a small finite model and breadth-first search. By default, fail the t
 
 Check that expected phases were reached; a generator that returns no events can finish immediately. In Rust, use `assert_verified!(result, &init, &ctx, exhaustive)` to include a replay on failure.
 
-For a larger model, use `VerifyConfig::default()` (`Mode::Auto`, which saturates BFS up to 10,000 states and falls back to seeded fuzzing automatically) or configure fuzzing explicitly. For example, use 500 iterations of up to 24 steps with seed 7:
+For a larger model, use `VerifyConfig::default()` (`Mode::Auto`, which saturates BFS up to 10,000 states and falls back to seeded fuzzing automatically) or configure fuzzing explicitly. To fuzz directly without running BFS first, set the BFS state cap to zero in Python and TypeScript. These examples use 500 iterations of up to 24 steps with seed 7:
 
 - Rust: `VerifyConfig::fuzz(500, 24, 7)`
-- Python: `fuzz={"iterations": 500, "max_steps": 24, "rng_seed": 7}`
-- TypeScript: `fuzz: { iterations: 500, maxSteps: 24, rngSeed: 7 }`
+- Python: `model.verify(init, max_states=0, fuzz={"iterations": 500, "max_steps": 24, "rng_seed": 7})`
+- TypeScript: `model.verify(init, { maxStates: 0, fuzz: { iterations: 500, maxSteps: 24, rngSeed: 7 } })`
 
 Keep fuzz tests separate and omit the exhaustive assertion there. Increase the step limit for longer sequences or the iteration count for more attempts. Record the random seed, starting states and options so the run is repeatable. A non-exhaustive pass means no violation was found within that search.
 
@@ -68,4 +76,7 @@ The balance looks valid after both steps. The second effect is the first sign of
 
 - Fix the cause and keep the trace as a regression test. Assert the expected effects, not just the final balance.
 - Rerun verification with the original settings and run the package tests. Report whether the search was exhaustive and which assumptions limit the result.
-- For Rust lock-order proofs, check `graph.is_exhaustive()` on the `LockOrderGraph` returned by `check_lock_order`. If false, report `graph.states_explored()` and raise the cap or simplify the model. An incomplete graph can miss a cycle.
+- For lock-order proofs, require both an acyclic result and an exhaustive search. If the search stopped early, report the state count and raise the cap or simplify the model.
+  - Rust: Check `graph.is_exhaustive()` and `graph.states_explored()` on the `LockOrderGraph` from `check_lock_order`.
+  - Python: `spectre.check_lock_order` returns a `LockOrderReport` with `ok`, `cycle`, `states_explored` and `is_exhaustive`.
+  - TypeScript: `checkLockOrder` returns `{ ok, cycle, statesExplored, isExhaustive }` on failure and `edges` instead of `cycle` on success.

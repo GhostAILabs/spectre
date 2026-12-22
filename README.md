@@ -15,9 +15,14 @@ As agents write more code, Spectre trades some flexibility for explicit control 
 
 ## Quickstart
 
-A job can retry twice. Once it finishes, it stays done.
+In `Cargo.toml`, name the `spectre-fsm` dependency `spectre` and enable `verify`:
 
-Enable `verify` and add `tests/job.rs`:
+```toml
+[dependencies]
+spectre = { package = "spectre-fsm", version = "=0.0.1-alpha.1", features = ["verify"] }
+```
+
+A job can retry twice. Once it finishes, it stays done. Add `tests/job.rs`:
 
 ```rust
 use spectre::{HasPhase, Machine, Phase};
@@ -63,8 +68,11 @@ FAIL [invariant] retry_limit: too many retries
   state: Running(3)
 ```
 
+An exhaustive pass covers every reachable state and generated event in the model; a bounded or fuzzing pass means no violation was found within the search budget.
+
 ### Capabilities
 
+- Run production machines with Rust’s `Driver`, or use Rust’s `TokioDriver` or Python’s `AsyncioDriver` for event loops with optional `on_tick` events.
 - Run exhaustive breadth-first search or coverage-guided fuzzing on one thread or with `verify_parallel`.
 - Automatically shrink failures by removing events until no single event can be dropped while reproducing the same violation.
 - Step through checked transitions with `Runner` or reproduce a counterexample with `replay()`.
