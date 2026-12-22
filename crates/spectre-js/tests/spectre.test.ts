@@ -1,10 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import {
-  canonicalize,
-  checkDeadlockFree,
-  verifyBfs,
-  verifyHybrid,
-} from "../index";
+import { canonicalize, checkDeadlockFree, verify } from "../index";
 
 // ---------------------------------------------------------------------------
 // Realistic Payment State Machine
@@ -112,8 +107,8 @@ describe("@ghostailabs/spectre", () => {
     expect(canonicalize(a)).toBe(canonicalize(b));
   });
 
-  test("verifyBfs exhaustively verifies a valid Payment state machine", () => {
-    const report = verifyBfs<PaymentState, PaymentEvent, PaymentEffect>({
+  test("verify exhaustively verifies a valid Payment state machine (fuzz: false)", () => {
+    const report = verify<PaymentState, PaymentEvent, PaymentEffect>({
       init: PAYMENT_INIT,
       transition: (s, e) => paymentTransition(s, e, false),
       events: () => PAYMENT_EVENTS,
@@ -144,6 +139,7 @@ describe("@ghostailabs/spectre", () => {
         },
       },
       maxStates: 1000,
+      fuzz: false,
     });
 
     expect(report.ok).toBe(true);
@@ -154,8 +150,8 @@ describe("@ghostailabs/spectre", () => {
     expect(report.violation).toBeUndefined();
   });
 
-  test("verifyHybrid verifies valid machine (both exhaustive and fuzz-assisted)", () => {
-    const report = verifyHybrid<PaymentState, PaymentEvent, PaymentEffect>({
+  test("verify seamlessly fuzzes when BFS cap is reached and is deterministic with rngSeed", () => {
+    const cappedBfs = verify<PaymentState, PaymentEvent, PaymentEffect>({
       init: PAYMENT_INIT,
       transition: (s, e) => paymentTransition(s, e, false),
       events: () => PAYMENT_EVENTS,
@@ -164,22 +160,84 @@ describe("@ghostailabs/spectre", () => {
       invariants: {
         refundedWithinCaptured: (s) => s.refunded <= s.captured,
       },
-      // Force BFS cap so coverage-guided fuzzing also executes
       maxStates: 3,
-      seed: 0x12345678,
-      iterations: 200,
-      maxSteps: 16,
+      fuzz: false,
     });
+    expect(cappedBfs.ok).toBe(true);
+    expect(cappedBfs.exhaustive).toBe(false);
+    expect(cappedBfs.statesExplored).toBe(3);
 
-    expect(report.ok).toBe(true);
-    expect(report.exhaustive).toBe(false);
-    expect(report.statesExplored).toBeGreaterThan(3);
-    expect(report.transitionsExplored).toBeGreaterThan(20);
-    expect(report.violation).toBeUndefined();
+    const opts = {
+      init: PAYMENT_INIT,
+      transition: (s: PaymentState, e: PaymentEvent) => paymentTransition(s, e, false),
+      events: () => PAYMENT_EVENTS,
+      phase: (s: PaymentState) => s.status,
+      isTerminal: (s: PaymentState) => s.status === "Refunded" || s.status === "Voided",
+      invariants: {
+        refundedWithinCaptured: (s: PaymentState) => s.refunded <= s.captured,
+      },
+      maxStates: 3,
+      fuzz: { iterations: 200, maxSteps: 16, rngSeed: 0x12345678 },
+    };
+    const r1 = verify<PaymentState, PaymentEvent, PaymentEffect>(opts);
+    const r2 = verify<PaymentState, PaymentEvent, PaymentEffect>(opts);
+
+    expect(r1.ok).toBe(true);
+    expect(r1.exhaustive).toBe(false);
+    expect(r1.statesExplored).toBeGreaterThan(3);
+    expect(r1.transitionsExplored).toBeGreaterThan(20);
+    expect(r1.statesExplored).toBe(r2.statesExplored);
+    expect(r1.transitionsExplored).toBe(r2.transitionsExplored);
+    expect(r1.violation).toBeUndefined();
+  });
+
+  test("verify supports multiple seeds and validates missing init/seeds", () => {
+    const midSeed: PaymentState = {
+      status: "Captured",
+      authorized: 20,
+      captured: 10,
+      refunded: 0,
+    };
+    const ok = verify<PaymentState, PaymentEvent, PaymentEffect>({
+      seeds: [PAYMENT_INIT, midSeed],
+      transition: (s, e) => paymentTransition(s, e, false),
+      events: () => PAYMENT_EVENTS,
+      phase: (s) => s.status,
+      invariants: {
+        refundedWithinCaptured: (s) => s.refunded <= s.captured,
+      },
+      fuzz: false,
+    });
+    expect(ok.ok).toBe(true);
+    expect(ok.exhaustive).toBe(true);
+
+    // Bug reachable in 1 step from midSeed
+    const buggy = verify<PaymentState, PaymentEvent, PaymentEffect>({
+      init: PAYMENT_INIT,
+      seeds: [midSeed],
+      transition: (s, e) => paymentTransition(s, e, true),
+      events: () => PAYMENT_EVENTS,
+      phase: (s) => s.status,
+      invariants: {
+        refundedWithinCaptured: (s) =>
+          s.refunded <= s.captured || `over-refunded: ${s.refunded} > ${s.captured}`,
+      },
+    });
+    expect(buggy.ok).toBe(false);
+    expect(buggy.violation!.rule).toBe("refundedWithinCaptured");
+    expect(buggy.violation!.trace).toEqual([{ type: "Refund", amount: 20 }]);
+
+    expect(() =>
+      verify({
+        transition: (s: PaymentState) => [s, []],
+        events: () => [],
+        phase: (s: PaymentState) => s.status,
+      })
+    ).toThrow();
   });
 
   test("buggy Payment machine fails with minimal native TS counterexample trace", () => {
-    const report = verifyBfs<PaymentState, PaymentEvent, PaymentEffect>({
+    const report = verify<PaymentState, PaymentEvent, PaymentEffect>({
       init: PAYMENT_INIT,
       transition: (s, e) => paymentTransition(s, e, true),
       events: () => PAYMENT_EVENTS,
@@ -190,6 +248,7 @@ describe("@ghostailabs/spectre", () => {
           `over-refunded: ${s.refunded} > ${s.captured}`,
       },
       maxStates: 1000,
+      fuzz: false,
     });
 
     expect(report.ok).toBe(false);
@@ -206,7 +265,7 @@ describe("@ghostailabs/spectre", () => {
     expect(trace[2]).toEqual({ type: "Refund", amount: 20 });
   });
 
-  test("verifyHybrid catches bug during fuzzing and shrinks counterexample trace", () => {
+  test("verify catches bug during fuzzing and shrinks counterexample trace", () => {
     // Machine with a bug only reachable after 3 steps; cap BFS at depth 1 so fuzzing finds it
     // and shrinks the fuzz trace down to the minimal 3-step sequence.
     interface CounterState {
@@ -215,7 +274,7 @@ describe("@ghostailabs/spectre", () => {
     }
     type CounterEvent = { kind: "Inc" } | { kind: "Noise" };
 
-    const report = verifyHybrid<CounterState, CounterEvent, never>({
+    const report = verify<CounterState, CounterEvent, never>({
       init: { count: 0, noise: 0 },
       transition: (s, e) => {
         if (e.kind === "Inc") {
@@ -229,9 +288,7 @@ describe("@ghostailabs/spectre", () => {
         belowThree: (s) => s.count < 3 || `count reached ${s.count}`,
       },
       maxDepth: 1,
-      seed: 42,
-      iterations: 200,
-      maxSteps: 12,
+      fuzz: { iterations: 200, maxSteps: 12, rngSeed: 42 },
     });
 
     expect(report.ok).toBe(false);
@@ -248,7 +305,7 @@ describe("@ghostailabs/spectre", () => {
   });
 
   test("pre-condition and post-condition failures report exact kind, rule, and trace", () => {
-    const preReport = verifyBfs<{ x: number }, { step: number }, string>({
+    const preReport = verify<{ x: number }, { step: number }, string>({
       init: { x: 0 },
       transition: (s, e) => [{ x: s.x + e.step }, ["stepped"]],
       events: () => [{ step: 1 }, { step: -1 }],
@@ -257,6 +314,7 @@ describe("@ghostailabs/spectre", () => {
         positiveStepOnly: (_s, e) => e.step > 0 || "negative step rejected",
       },
       maxStates: 10,
+      fuzz: false,
     });
 
     expect(preReport.ok).toBe(false);
@@ -265,7 +323,7 @@ describe("@ghostailabs/spectre", () => {
     expect(preReport.violation!.message).toBe("negative step rejected");
     expect(preReport.violation!.trace).toEqual([{ step: -1 }]);
 
-    const postReport = verifyBfs<{ x: number }, { step: number }, string>({
+    const postReport = verify<{ x: number }, { step: number }, string>({
       init: { x: 0 },
       transition: (s, e) => [{ x: s.x + e.step }, []],
       events: () => [{ step: 1 }],
@@ -277,6 +335,7 @@ describe("@ghostailabs/spectre", () => {
         },
       ],
       maxStates: 10,
+      fuzz: false,
     });
 
     expect(postReport.ok).toBe(false);
@@ -385,7 +444,7 @@ describe("@ghostailabs/spectre", () => {
 
   test("JS exceptions inside callbacks propagate cleanly without poisoning runtime", () => {
     expect(() =>
-      verifyBfs({
+      verify({
         init: { n: 0 },
         transition: () => {
           throw new Error("boom in transition");
@@ -396,7 +455,7 @@ describe("@ghostailabs/spectre", () => {
     ).toThrow("boom in transition");
 
     // Subsequent verification call must work cleanly
-    const ok = verifyBfs({
+    const ok = verify({
       init: { n: 0 },
       transition: (s) => [s, []],
       events: () => ["noop"],

@@ -69,6 +69,8 @@ jobs:
           cargo build --manifest-path crates/spectre-py/Cargo.toml
           cp crates/spectre-py/target/debug/libspectre_py.so crates/spectre-py/target/debug/spectre_py.so
           PYTHONPATH=crates/spectre-py/target/debug python3 -m unittest discover -s crates/spectre-py/tests -v
+          PYTHONPATH=crates/spectre-py/target/debug python3 examples/python/payment_saga.py
+          PYTHONPATH=crates/spectre-py/target/debug python3 examples/python/auth_rbac.py
 
   typescript:
     name: TypeScript / Node / Bun Bindings (spectre-js)
@@ -100,4 +102,6 @@ jobs:
           cargo build --manifest-path crates/spectre-js/Cargo.toml
           cp crates/spectre-js/target/debug/libspectre_js.so crates/spectre-js/spectre_js.node
           (cd crates/spectre-js && bun test)
-          node -e "const s = require('./crates/spectre-js'); const r = s.verifyBfs({ init: 0, transition: (st, ev) => [st + ev, []], events: (st) => st < 2 ? [1] : [], phase: (st) => String(st) }); if (!r.ok) process.exit(1);"
+          bun run examples/typescript/payment_saga.ts
+          bun run examples/typescript/auth_rbac.ts
+          node -e "const s = require('./crates/spectre-js'); const r = s.verify({ init: 0, transition: (st, ev) => [st + ev, []], events: (st) => st < 2 ? [1] : [], phase: (st) => String(st), fuzz: false }); if (!r.ok) process.exit(1);"

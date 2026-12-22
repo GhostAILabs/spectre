@@ -4,8 +4,7 @@
 //! and proves no double-charge, no over-refund, exact full refund, and terminal immutability.
 
 use spectre::verify::{
-    BfsConfig, FuzzConfig, HybridConfig, RuleSet, VerifyReport, Violation, ensure, verify_bfs,
-    verify_hybrid,
+    FuzzOptions, RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify,
 };
 use spectre::{HasPhase, Machine, Phase};
 
@@ -209,29 +208,28 @@ fn fuzz_events(_state: &PaymentState) -> Vec<PaymentEvent> {
 }
 
 fn verify_payment_bfs() -> Result<VerifyReport, Violation<PaymentMachine>> {
-    verify_bfs(
-        &rule_set(),
-        PaymentState::new(100),
-        bfs_events,
+    verify(
+        &PaymentState::new(100),
         &PaymentCtx,
-        BfsConfig::new(10_000),
+        &rule_set(),
+        bfs_events,
+        VerifyConfig::exhaustive(10_000),
     )
 }
 
 fn verify_payment_hybrid(seed: u64) -> Result<VerifyReport, Violation<PaymentMachine>> {
-    let cfg = HybridConfig {
-        bfs: BfsConfig::new(8),
-        fuzz: FuzzConfig {
-            seed,
+    let cfg = VerifyConfig::default()
+        .with_max_states(8)
+        .with_fuzz(FuzzOptions {
             iterations: 500,
             max_steps: 24,
-        },
-    };
-    verify_hybrid(
-        &rule_set(),
-        PaymentState::new(100),
-        fuzz_events,
+            rng_seed: seed,
+        });
+    verify(
+        &PaymentState::new(100),
         &PaymentCtx,
+        &rule_set(),
+        fuzz_events,
         cfg,
     )
 }
@@ -398,15 +396,14 @@ mod tests {
                 "unexpectedly reached Refunded",
             )
         });
-        let cfg = HybridConfig {
-            bfs: BfsConfig::new(5),
-            fuzz: FuzzConfig {
-                seed: 42,
+        let cfg = VerifyConfig::default()
+            .with_max_states(5)
+            .with_fuzz(FuzzOptions {
                 iterations: 2_000,
                 max_steps: 24,
-            },
-        };
-        let violation = verify_hybrid(&broken_rules, init, fuzz_events, &PaymentCtx, cfg)
+                rng_seed: 42,
+            });
+        let violation = verify(&init, &PaymentCtx, &broken_rules, fuzz_events, cfg)
             .expect_err("broken invariant must be caught");
         assert_eq!(violation.kind, ViolationKind::Invariant);
         assert_eq!(violation.rule, "forbid_refunded_bug");

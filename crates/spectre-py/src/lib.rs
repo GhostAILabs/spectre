@@ -2,15 +2,14 @@
 
 use std::cell::RefCell;
 
-use pyo3::exceptions::{PyRuntimeError, PyTypeError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
 use spectre::Machine;
 use spectre::verify::concurrency::check_deadlock_free as spectre_check_deadlock_free;
 use spectre::verify::{
-    BfsConfig, FuzzConfig, HybridConfig, InvariantFn, PostConditionFn, PreConditionFn, RuleSet,
-    Violation as SpectreViolation, ViolationKind, verify_bfs as spectre_verify_bfs,
-    verify_hybrid as spectre_verify_hybrid,
+    FuzzOptions, InvariantFn, PostConditionFn, PreConditionFn, RuleSet, VerifyConfig,
+    Violation as SpectreViolation, ViolationKind, verify_from_seeds as spectre_verify_from_seeds,
 };
 
 /// Canonical JSON string representing a deterministic, hashable Python value.
@@ -657,7 +656,7 @@ fn build_ruleset(inv_count: usize, pre_count: usize, post_count: usize) -> RuleS
 fn resolve_violation_details(
     py: Python<'_>,
     ctx: &PyVerifyContext,
-    init: &CanonicalJson,
+    seeds: &[CanonicalJson],
     violation: &SpectreViolation<PyMachine>,
 ) -> PyResult<(String, String)> {
     let slot_idx = violation.rule.parse::<usize>().ok();
@@ -680,22 +679,24 @@ fn resolve_violation_details(
             Ok((violation.rule.to_owned(), violation.message.to_owned()))
         }
         ViolationKind::PreCondition => {
-            let mut state = init.clone();
             if let Some((last_event, prefix)) = violation.trace.split_last() {
-                for ev in prefix {
-                    state = run_single_transition(py, ctx, &state, ev)?.0;
-                }
-                let py_state = ctx.load_py(py, &state)?;
-                let py_event = ctx.load_py(py, last_event)?;
-                let indices: Box<dyn Iterator<Item = usize>> = match slot_idx {
-                    Some(i) => Box::new(std::iter::once(i)),
-                    None => Box::new(MAX_STATIC_SLOTS..ctx.pre.len()),
-                };
-                for idx in indices {
-                    if let Some(rule) = ctx.pre.get(idx) {
-                        let out = rule.callback.bind(py).call1((&py_state, &py_event))?;
-                        if let Err(msg) = interpret_rule_result(&rule.name, &out)? {
-                            return Ok((rule.name.clone(), msg));
+                for seed in seeds {
+                    let mut state = seed.clone();
+                    for ev in prefix {
+                        state = run_single_transition(py, ctx, &state, ev)?.0;
+                    }
+                    let py_state = ctx.load_py(py, &state)?;
+                    let py_event = ctx.load_py(py, last_event)?;
+                    let indices: Box<dyn Iterator<Item = usize>> = match slot_idx {
+                        Some(i) => Box::new(std::iter::once(i)),
+                        None => Box::new(MAX_STATIC_SLOTS..ctx.pre.len()),
+                    };
+                    for idx in indices {
+                        if let Some(rule) = ctx.pre.get(idx) {
+                            let out = rule.callback.bind(py).call1((&py_state, &py_event))?;
+                            if let Err(msg) = interpret_rule_result(&rule.name, &out)? {
+                                return Ok((rule.name.clone(), msg));
+                            }
                         }
                     }
                 }
@@ -703,33 +704,35 @@ fn resolve_violation_details(
             Ok((violation.rule.to_owned(), violation.message.to_owned()))
         }
         ViolationKind::PostCondition => {
-            let mut state = init.clone();
             if let Some((last_event, prefix)) = violation.trace.split_last() {
-                for ev in prefix {
-                    state = run_single_transition(py, ctx, &state, ev)?.0;
-                }
-                let (next, effects) = run_single_transition(py, ctx, &state, last_event)?;
-                let py_prev = ctx.load_py(py, &state)?;
-                let py_event = ctx.load_py(py, last_event)?;
-                let py_next = ctx.load_py(py, &next)?;
-                let py_effects = PyList::empty(py);
-                for eff in &effects {
-                    py_effects.append(ctx.load_py(py, eff)?)?;
-                }
-                let indices: Box<dyn Iterator<Item = usize>> = match slot_idx {
-                    Some(i) => Box::new(std::iter::once(i)),
-                    None => Box::new(MAX_STATIC_SLOTS..ctx.post.len()),
-                };
-                for idx in indices {
-                    if let Some(rule) = ctx.post.get(idx) {
-                        let out = rule.callback.bind(py).call1((
-                            &py_prev,
-                            &py_event,
-                            &py_next,
-                            &py_effects,
-                        ))?;
-                        if let Err(msg) = interpret_rule_result(&rule.name, &out)? {
-                            return Ok((rule.name.clone(), msg));
+                for seed in seeds {
+                    let mut state = seed.clone();
+                    for ev in prefix {
+                        state = run_single_transition(py, ctx, &state, ev)?.0;
+                    }
+                    let (next, effects) = run_single_transition(py, ctx, &state, last_event)?;
+                    let py_prev = ctx.load_py(py, &state)?;
+                    let py_event = ctx.load_py(py, last_event)?;
+                    let py_next = ctx.load_py(py, &next)?;
+                    let py_effects = PyList::empty(py);
+                    for eff in &effects {
+                        py_effects.append(ctx.load_py(py, eff)?)?;
+                    }
+                    let indices: Box<dyn Iterator<Item = usize>> = match slot_idx {
+                        Some(i) => Box::new(std::iter::once(i)),
+                        None => Box::new(MAX_STATIC_SLOTS..ctx.post.len()),
+                    };
+                    for idx in indices {
+                        if let Some(rule) = ctx.post.get(idx) {
+                            let out = rule.callback.bind(py).call1((
+                                &py_prev,
+                                &py_event,
+                                &py_next,
+                                &py_effects,
+                            ))?;
+                            if let Err(msg) = interpret_rule_result(&rule.name, &out)? {
+                                return Ok((rule.name.clone(), msg));
+                            }
                         }
                     }
                 }
@@ -817,7 +820,84 @@ impl PyViolation {
     }
 }
 
-/// Summary returned by [`verify_bfs`] and [`verify_hybrid`].
+/// Configuration for deterministic coverage-guided fuzzing passed to [`verify`].
+#[pyclass(name = "FuzzOptions")]
+#[derive(Clone, Copy)]
+pub struct PyFuzzOptions {
+    #[pyo3(get, set)]
+    pub iterations: usize,
+    #[pyo3(get, set)]
+    pub max_steps: usize,
+    #[pyo3(get, set)]
+    pub rng_seed: u64,
+}
+
+#[pymethods]
+impl PyFuzzOptions {
+    #[new]
+    #[pyo3(signature = (*, iterations=200, max_steps=64, rng_seed=0x5EED_C0DE))]
+    fn new(iterations: usize, max_steps: usize, rng_seed: u64) -> Self {
+        Self {
+            iterations,
+            max_steps,
+            rng_seed,
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FuzzOptions(iterations={}, max_steps={}, rng_seed={})",
+            self.iterations, self.max_steps, self.rng_seed
+        )
+    }
+}
+
+fn parse_fuzz_option(fuzz: Option<Bound<'_, PyAny>>) -> PyResult<Option<FuzzOptions>> {
+    let Some(obj) = fuzz else {
+        return Ok(None);
+    };
+    if obj.is_none() {
+        return Ok(None);
+    }
+    if let Ok(b) = obj.cast::<PyBool>() {
+        return if b.is_true() {
+            Ok(Some(FuzzOptions::default()))
+        } else {
+            Ok(None)
+        };
+    }
+    if let Ok(opts) = obj.extract::<PyRef<'_, PyFuzzOptions>>() {
+        return Ok(Some(FuzzOptions {
+            iterations: opts.iterations,
+            max_steps: opts.max_steps,
+            rng_seed: opts.rng_seed,
+        }));
+    }
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        let mut opts = FuzzOptions::default();
+        for (k, v) in dict.iter() {
+            let key: String = k
+                .extract()
+                .map_err(|_| PyTypeError::new_err("fuzz dict keys must be strings"))?;
+            match key.as_str() {
+                "iterations" => opts.iterations = v.extract()?,
+                "max_steps" => opts.max_steps = v.extract()?,
+                "rng_seed" => opts.rng_seed = v.extract()?,
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "Unknown fuzz option key: {other:?} (expected 'iterations', 'max_steps', or 'rng_seed')"
+                    )));
+                }
+            }
+        }
+        return Ok(Some(opts));
+    }
+    Err(PyTypeError::new_err(
+        "fuzz must be bool, None, FuzzOptions, or a dict with keys 'iterations', 'max_steps', 'rng_seed'",
+    ))
+}
+
+/// Summary returned by [`verify`].
 #[pyclass(name = "VerifyReport")]
 pub struct PyVerifyReport {
     #[pyo3(get)]
@@ -856,7 +936,7 @@ impl PyVerifyReport {
 fn finalize_verify_result(
     py: Python<'_>,
     mut ctx: PyVerifyContext,
-    init: &CanonicalJson,
+    seeds: &[CanonicalJson],
     result: Result<spectre::verify::VerifyReport, SpectreViolation<PyMachine>>,
 ) -> PyResult<PyVerifyReport> {
     if let Some(err) = ctx.py_err.take() {
@@ -873,7 +953,7 @@ fn finalize_verify_result(
             violation: None,
         }),
         Err(violation) => {
-            let (rule, message) = resolve_violation_details(py, &ctx, init, &violation)?;
+            let (rule, message) = resolve_violation_details(py, &ctx, seeds, &violation)?;
             let py_trace = PyList::empty(py);
             for ev in &violation.trace {
                 py_trace.append(ctx.load_py(py, ev)?)?;
@@ -899,89 +979,34 @@ fn finalize_verify_result(
     }
 }
 
-/// Explore reachable states from `init` using bounded breadth-first search.
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (
-    init,
-    transition,
-    events,
-    phase,
-    *,
-    invariants=None,
-    pre=None,
-    post=None,
-    is_terminal=None,
-    max_states=10_000,
-    max_depth=None,
-))]
-fn verify_bfs(
-    py: Python<'_>,
-    init: Bound<'_, PyAny>,
-    transition: Bound<'_, PyAny>,
-    events: Bound<'_, PyAny>,
-    phase: Bound<'_, PyAny>,
-    invariants: Option<Bound<'_, PyAny>>,
-    pre: Option<Bound<'_, PyAny>>,
-    post: Option<Bound<'_, PyAny>>,
-    is_terminal: Option<Bound<'_, PyAny>>,
-    max_states: usize,
-    max_depth: Option<usize>,
-) -> PyResult<PyVerifyReport> {
-    ensure_callable(&events, "events")?;
-    let inv_rules = parse_rules(invariants, "invariants")?;
-    let pre_rules = parse_rules(pre, "pre")?;
-    let post_rules = parse_rules(post, "post")?;
-    let rules = build_ruleset(inv_rules.len(), pre_rules.len(), post_rules.len());
-
-    let ctx = PyVerifyContext::new(
-        py,
-        transition,
-        phase,
-        is_terminal,
-        inv_rules,
-        pre_rules,
-        post_rules,
-    )?;
-    let init_state = ctx.dump_py(py, &init)?;
-    let guard = ContextGuard::install(ctx)?;
-
-    let events_cb = make_events_callback(events.unbind());
-    let config = BfsConfig {
-        max_states,
-        max_depth,
-    };
-    let result = spectre_verify_bfs(&rules, init_state.clone(), events_cb, &(), config);
-
-    let ctx = guard
-        .take_ctx()
-        .ok_or_else(|| PyRuntimeError::new_err("Internal spectre_py context missing"))?;
-    finalize_verify_result(py, ctx, &init_state, result)
+fn default_fuzz_arg() -> Py<PyAny> {
+    Python::attach(|py| PyBool::new(py, true).to_owned().into_any().unbind())
 }
 
-/// Run hybrid verification: bounded BFS followed by seeded coverage-guided fuzzing
-/// and automatic counterexample trace shrinking.
+/// Verify a state machine from `init` and/or `seeds` using bounded BFS followed
+/// automatically by deterministic coverage-guided fuzzing (when `fuzz` is enabled
+/// and BFS hits its state/depth bound) and counterexample shrinking.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (
-    init,
+    init=None,
+    *,
+    seeds=None,
     transition,
     events,
     phase,
-    *,
     invariants=None,
     pre=None,
     post=None,
     is_terminal=None,
     max_states=5_000,
     max_depth=None,
-    seed=0x5EED,
-    iterations=200,
-    max_steps=64,
+    fuzz=default_fuzz_arg(),
 ))]
-fn verify_hybrid(
+fn verify(
     py: Python<'_>,
-    init: Bound<'_, PyAny>,
+    init: Option<Bound<'_, PyAny>>,
+    seeds: Option<Bound<'_, PyAny>>,
     transition: Bound<'_, PyAny>,
     events: Bound<'_, PyAny>,
     phase: Bound<'_, PyAny>,
@@ -991,11 +1016,10 @@ fn verify_hybrid(
     is_terminal: Option<Bound<'_, PyAny>>,
     max_states: usize,
     max_depth: Option<usize>,
-    seed: u64,
-    iterations: usize,
-    max_steps: usize,
+    fuzz: Py<PyAny>,
 ) -> PyResult<PyVerifyReport> {
     ensure_callable(&events, "events")?;
+    let fuzz_opts = parse_fuzz_option(Some(fuzz.into_bound(py)))?;
     let inv_rules = parse_rules(invariants, "invariants")?;
     let pre_rules = parse_rules(pre, "pre")?;
     let post_rules = parse_rules(post, "post")?;
@@ -1010,27 +1034,39 @@ fn verify_hybrid(
         pre_rules,
         post_rules,
     )?;
-    let init_state = ctx.dump_py(py, &init)?;
-    let guard = ContextGuard::install(ctx)?;
 
+    let mut seed_states = Vec::new();
+    if let Some(init_obj) = init
+        && !init_obj.is_none()
+    {
+        seed_states.push(ctx.dump_py(py, &init_obj)?);
+    }
+    if let Some(seeds_obj) = seeds
+        && !seeds_obj.is_none()
+    {
+        for item in seeds_obj.try_iter()? {
+            seed_states.push(ctx.dump_py(py, &item?)?);
+        }
+    }
+    if seed_states.is_empty() {
+        return Err(PyValueError::new_err(
+            "verify() requires `init`, non-empty `seeds`, or both",
+        ));
+    }
+
+    let guard = ContextGuard::install(ctx)?;
     let events_cb = make_events_callback(events.unbind());
-    let config = HybridConfig {
-        bfs: BfsConfig {
-            max_states,
-            max_depth,
-        },
-        fuzz: FuzzConfig {
-            seed,
-            iterations,
-            max_steps,
-        },
+    let config = VerifyConfig {
+        max_states,
+        max_depth,
+        fuzz: fuzz_opts,
     };
-    let result = spectre_verify_hybrid(&rules, init_state.clone(), events_cb, &(), config);
+    let result = spectre_verify_from_seeds(&seed_states, &(), &rules, events_cb, config);
 
     let ctx = guard
         .take_ctx()
         .ok_or_else(|| PyRuntimeError::new_err("Internal spectre_py context missing"))?;
-    finalize_verify_result(py, ctx, &init_state, result)
+    finalize_verify_result(py, ctx, &seed_states, result)
 }
 
 /// Check deadlock freedom by walking reachable transitions via bounded BFS,
@@ -1130,10 +1166,10 @@ fn check_deadlock_free(
 /// Native Python extension module exposing `spectre::verify` in-process.
 #[pymodule]
 fn spectre_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyFuzzOptions>()?;
     m.add_class::<PyVerifyReport>()?;
     m.add_class::<PyViolation>()?;
-    m.add_function(wrap_pyfunction!(verify_bfs, m)?)?;
-    m.add_function(wrap_pyfunction!(verify_hybrid, m)?)?;
+    m.add_function(wrap_pyfunction!(verify, m)?)?;
     m.add_function(wrap_pyfunction!(check_deadlock_free, m)?)?;
     Ok(())
 }

@@ -8,8 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use spectre::verify::concurrency::{Cycle, WaitGraph, check_deadlock_free};
 use spectre::verify::world::{Envelope, Faults, System, World, WorldCtx, WorldEvent, WorldState};
 use spectre::verify::{
-    BfsConfig, FuzzConfig, HybridConfig, RuleSet, VerifyReport, Violation, ensure, verify_bfs,
-    verify_hybrid,
+    FuzzOptions, RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify,
 };
 use spectre::{HasPhase, Phase};
 
@@ -243,23 +242,17 @@ fn verify_cluster(hybrid_seed: Option<u64>) -> Result<VerifyReport, Violation<Wo
         faults: f,
     };
     let ev = move |s: &ClusterState| World::<Cluster>::events(s, f, worker_inputs);
-    match hybrid_seed {
-        None => verify_bfs(&rules(), init_cluster(2), ev, &ctx, BfsConfig::new(4_000)),
-        Some(seed) => verify_hybrid(
-            &rules(),
-            init_cluster(2),
-            ev,
-            &ctx,
-            HybridConfig {
-                bfs: BfsConfig::new(2_000),
-                fuzz: FuzzConfig {
-                    seed,
-                    iterations: 400,
-                    max_steps: 40,
-                },
-            },
-        ),
-    }
+    let cfg = match hybrid_seed {
+        None => VerifyConfig::exhaustive(4_000),
+        Some(seed) => VerifyConfig::default()
+            .with_max_states(2_000)
+            .with_fuzz(FuzzOptions {
+                iterations: 400,
+                max_steps: 40,
+                rng_seed: seed,
+            }),
+    };
+    verify(&init_cluster(2), &ctx, &rules(), ev, cfg)
 }
 
 fn verify_deadlock(

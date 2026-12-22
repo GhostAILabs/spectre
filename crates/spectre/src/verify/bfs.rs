@@ -3,6 +3,7 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::Machine;
 
+use super::SeededRunResult;
 use super::report::{VerifyReport, Violation};
 use super::rules::RuleSet;
 
@@ -57,30 +58,76 @@ where
     M::State: Hash,
     F: Fn(&M::State) -> Vec<M::Event>,
 {
-    rules.check_invariants(&init)?;
+    verify_bfs_seeds(core::slice::from_ref(&init), ctx, rules, events, config)
+        .map(|(report, _)| report)
+        .map_err(|(_, violation)| violation)
+}
+
+/// Multi-seed bounded BFS helper returning the set of reached phases on success,
+/// or `(seed_index, violation)` on failure so callers can shrink against the exact seed.
+pub(crate) fn verify_bfs_seeds<M, F>(
+    seeds: &[M::State],
+    ctx: &M::Ctx,
+    rules: &RuleSet<M>,
+    events: F,
+    config: BfsConfig,
+) -> SeededRunResult<M>
+where
+    M: Machine,
+    M::State: Hash,
+    F: Fn(&M::State) -> Vec<M::Event>,
+{
+    if seeds.is_empty() {
+        return Ok((
+            VerifyReport {
+                states_explored: 0,
+                transitions_checked: 0,
+                phases_covered: 0,
+                exhaustive: true,
+            },
+            HashSet::new(),
+        ));
+    }
+
+    for (seed_idx, seed) in seeds.iter().enumerate() {
+        if let Err(violation) = rules.check_invariants(seed) {
+            return Err((seed_idx, violation));
+        }
+    }
 
     if config.max_states == 0 {
-        return Ok(VerifyReport {
-            states_explored: 0,
-            transitions_checked: 0,
-            phases_covered: 0,
-            exhaustive: false,
-        });
+        return Ok((
+            VerifyReport {
+                states_explored: 0,
+                transitions_checked: 0,
+                phases_covered: 0,
+                exhaustive: false,
+            },
+            HashSet::new(),
+        ));
     }
 
     let mut visited: HashSet<M::State> = HashSet::new();
     let mut phases: HashSet<M::Phase> = HashSet::new();
-    let mut queue: VecDeque<(M::State, Vec<M::Event>)> = VecDeque::new();
+    let mut queue: VecDeque<(usize, M::State, Vec<M::Event>)> = VecDeque::new();
+    let mut exhaustive = true;
 
-    visited.insert(init.clone());
-    phases.insert(M::phase(&init));
-    queue.push_back((init, Vec::new()));
+    for (seed_idx, seed) in seeds.iter().enumerate() {
+        if !visited.contains(seed) {
+            if visited.len() >= config.max_states {
+                exhaustive = false;
+            } else {
+                visited.insert(seed.clone());
+                phases.insert(M::phase(seed));
+                queue.push_back((seed_idx, seed.clone(), Vec::new()));
+            }
+        }
+    }
 
     let mut states_explored = 0usize;
     let mut transitions_checked = 0usize;
-    let mut exhaustive = true;
 
-    while let Some((state, trace)) = queue.pop_front() {
+    while let Some((seed_idx, state, trace)) = queue.pop_front() {
         states_explored += 1;
 
         if config.max_depth.is_some_and(|limit| trace.len() >= limit) {
@@ -97,7 +144,7 @@ where
                     let mut full_trace = trace.clone();
                     full_trace.push(event);
                     violation.trace = full_trace;
-                    return Err(violation);
+                    return Err((seed_idx, violation));
                 }
             };
             transitions_checked += 1;
@@ -110,16 +157,17 @@ where
                     visited.insert(next.clone());
                     let mut next_trace = trace.clone();
                     next_trace.push(event);
-                    queue.push_back((next, next_trace));
+                    queue.push_back((seed_idx, next, next_trace));
                 }
             }
         }
     }
 
-    Ok(VerifyReport {
+    let report = VerifyReport {
         states_explored,
         transitions_checked,
         phases_covered: phases.len(),
         exhaustive,
-    })
+    };
+    Ok((report, phases))
 }

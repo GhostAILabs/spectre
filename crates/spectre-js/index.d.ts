@@ -45,8 +45,15 @@ export interface VerifyReport<Event> {
   violation?: Violation<Event>;
 }
 
-export interface VerifyBfsOptions<State, Event, Effect = unknown> {
-  init: State;
+export interface FuzzOptions {
+  iterations?: number;
+  maxSteps?: number;
+  rngSeed?: number;
+}
+
+export interface VerifyOptions<State, Event, Effect = unknown> {
+  init?: State;
+  seeds?: State[];
   transition: (state: State, event: Event) => [State, Effect[]];
   events: (state: State) => Event[];
   phase: (state: State) => unknown;
@@ -56,13 +63,7 @@ export interface VerifyBfsOptions<State, Event, Effect = unknown> {
   isTerminal?: (state: State) => boolean;
   maxStates?: number;
   maxDepth?: number;
-}
-
-export interface VerifyHybridOptions<State, Event, Effect = unknown>
-  extends VerifyBfsOptions<State, Event, Effect> {
-  seed?: number;
-  iterations?: number;
-  maxSteps?: number;
+  fuzz?: boolean | FuzzOptions;
 }
 
 export interface CheckDeadlockFreeOptions<
@@ -84,12 +85,8 @@ export type DeadlockResult<Resource> =
   | { ok: true; edges: [Resource, Resource][] }
   | { ok: false; cycle: Resource[] };
 
-export function verifyBfs<State, Event, Effect = unknown>(
-  options: VerifyBfsOptions<State, Event, Effect>
-): VerifyReport<Event>;
-
-export function verifyHybrid<State, Event, Effect = unknown>(
-  options: VerifyHybridOptions<State, Event, Effect>
+export function verify<State, Event, Effect = unknown>(
+  options: VerifyOptions<State, Event, Effect>
 ): VerifyReport<Event>;
 
 export function checkDeadlockFree<

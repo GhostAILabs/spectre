@@ -7,8 +7,8 @@ use napi_derive::napi;
 use spectre::Machine;
 use spectre::verify::concurrency::check_deadlock_free as spectre_check_deadlock_free;
 use spectre::verify::{
-    BfsConfig, FuzzConfig, HybridConfig, InvariantFn, PostConditionFn, PreConditionFn, RuleSet,
-    ViolationKind, verify_bfs as spectre_verify_bfs, verify_hybrid as spectre_verify_hybrid,
+    FuzzOptions, InvariantFn, PostConditionFn, PreConditionFn, RuleSet, VerifyConfig,
+    ViolationKind, verify_from_seeds as spectre_verify_from_seeds,
 };
 
 const MAX_RULES_PER_KIND: usize = 64;
@@ -609,7 +609,7 @@ fn finalize_verify_result(
         spectre::verify::Violation<JsMachine>,
     >,
     rules: &RuleSet<JsMachine>,
-    init: &JsVal,
+    seeds: &[JsVal],
 ) -> Result<JsVerifyReport> {
     if let Some(err) = take_runtime_error() {
         return Err(err);
@@ -625,13 +625,23 @@ fn finalize_verify_result(
             violation: None,
         }),
         Err(violation) => {
-            // Replay the final (possibly shrunk) trace once to capture the exact rule name & message.
-            clear_last_failure();
-            let _ = rules.check_trace(init, &violation.trace, &());
-            if let Some(err) = take_runtime_error() {
-                return Err(err);
+            // Replay the final (possibly shrunk) trace against seeds to capture the exact rule name & message.
+            let mut detail = None;
+            for seed in seeds {
+                clear_last_failure();
+                if let Err(replayed) = rules.check_trace(seed, &violation.trace, &()) {
+                    if let Some(err) = take_runtime_error() {
+                        return Err(err);
+                    }
+                    if replayed.kind == violation.kind && replayed.rule == violation.rule {
+                        detail = take_last_failure();
+                        break;
+                    }
+                } else if let Some(err) = take_runtime_error() {
+                    return Err(err);
+                }
             }
-            let detail = take_last_failure().unwrap_or_else(|| FailureDetail {
+            let detail = detail.unwrap_or_else(|| FailureDetail {
                 rule: violation.rule.to_owned(),
                 message: violation.message.to_owned(),
             });
@@ -659,22 +669,15 @@ pub struct JsRuleEntry {
 }
 
 #[napi(object)]
-pub struct JsBfsOptions {
-    pub init: String,
-    pub transition: JsFunction,
-    pub events: JsFunction,
-    pub phase: JsFunction,
-    pub invariants: Option<Vec<JsRuleEntry>>,
-    pub pre: Option<Vec<JsRuleEntry>>,
-    pub post: Option<Vec<JsRuleEntry>>,
-    pub is_terminal: Option<JsFunction>,
-    pub max_states: Option<u32>,
-    pub max_depth: Option<u32>,
+pub struct JsFuzzOptions {
+    pub iterations: Option<u32>,
+    pub max_steps: Option<u32>,
+    pub rng_seed: Option<i64>,
 }
 
 #[napi(object)]
-pub struct JsHybridOptions {
-    pub init: String,
+pub struct JsVerifyOptions {
+    pub seeds: Vec<String>,
     pub transition: JsFunction,
     pub events: JsFunction,
     pub phase: JsFunction,
@@ -684,9 +687,7 @@ pub struct JsHybridOptions {
     pub is_terminal: Option<JsFunction>,
     pub max_states: Option<u32>,
     pub max_depth: Option<u32>,
-    pub seed: Option<i64>,
-    pub iterations: Option<u32>,
-    pub max_steps: Option<u32>,
+    pub fuzz: Option<JsFuzzOptions>,
 }
 
 #[napi(object)]
@@ -726,21 +727,41 @@ pub struct JsDeadlockResult {
 }
 
 #[napi]
-pub fn verify_bfs_raw(env: Env, opts: JsBfsOptions) -> Result<JsVerifyReport> {
+pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
+    if opts.seeds.is_empty() {
+        return Err(Error::new(
+            Status::InvalidArg,
+            "verify() requires `init`, non-empty `seeds`, or both",
+        ));
+    }
     let invariants = to_rule_callbacks(opts.invariants);
     let pre = to_rule_callbacks(opts.pre);
     let post = to_rule_callbacks(opts.post);
     let rules = build_ruleset(invariants.len(), pre.len(), post.len())?;
 
-    let mut cfg = BfsConfig::default();
+    let mut cfg = VerifyConfig::default();
     if let Some(max_states) = opts.max_states {
         cfg.max_states = max_states as usize;
     }
     if let Some(max_depth) = opts.max_depth {
         cfg.max_depth = Some(max_depth as usize);
     }
+    cfg.fuzz = opts.fuzz.map(|f| {
+        let defaults = FuzzOptions::default();
+        FuzzOptions {
+            iterations: f
+                .iterations
+                .map(|v| v as usize)
+                .unwrap_or(defaults.iterations),
+            max_steps: f
+                .max_steps
+                .map(|v| v as usize)
+                .unwrap_or(defaults.max_steps),
+            rng_seed: f.rng_seed.map(|v| v as u64).unwrap_or(defaults.rng_seed),
+        }
+    });
 
-    let init = JsVal(opts.init);
+    let seeds: Vec<JsVal> = opts.seeds.into_iter().map(JsVal).collect();
     let _guard = RuntimeGuard::install(Runtime {
         env,
         transition: opts.transition,
@@ -756,60 +777,8 @@ pub fn verify_bfs_raw(env: Env, opts: JsBfsOptions) -> Result<JsVerifyReport> {
         last_failure: None,
     })?;
 
-    let result = spectre_verify_bfs(&rules, init.clone(), call_events, &(), cfg);
-    finalize_verify_result(result, &rules, &init)
-}
-
-#[napi]
-pub fn verify_hybrid_raw(env: Env, opts: JsHybridOptions) -> Result<JsVerifyReport> {
-    let invariants = to_rule_callbacks(opts.invariants);
-    let pre = to_rule_callbacks(opts.pre);
-    let post = to_rule_callbacks(opts.post);
-    let rules = build_ruleset(invariants.len(), pre.len(), post.len())?;
-
-    let mut bfs = BfsConfig::default();
-    if let Some(max_states) = opts.max_states {
-        bfs.max_states = max_states as usize;
-    }
-    if let Some(max_depth) = opts.max_depth {
-        bfs.max_depth = Some(max_depth as usize);
-    }
-
-    let mut fuzz = FuzzConfig::default();
-    if let Some(seed) = opts.seed {
-        fuzz.seed = seed as u64;
-    }
-    if let Some(iterations) = opts.iterations {
-        fuzz.iterations = iterations as usize;
-    }
-    if let Some(max_steps) = opts.max_steps {
-        fuzz.max_steps = max_steps as usize;
-    }
-
-    let init = JsVal(opts.init);
-    let _guard = RuntimeGuard::install(Runtime {
-        env,
-        transition: opts.transition,
-        events: opts.events,
-        phase: opts.phase,
-        is_terminal: opts.is_terminal,
-        invariants,
-        pre,
-        post,
-        held: None,
-        requested: None,
-        error: None,
-        last_failure: None,
-    })?;
-
-    let result = spectre_verify_hybrid(
-        &rules,
-        init.clone(),
-        call_events,
-        &(),
-        HybridConfig { bfs, fuzz },
-    );
-    finalize_verify_result(result, &rules, &init)
+    let result = spectre_verify_from_seeds(&seeds, &(), &rules, call_events, cfg);
+    finalize_verify_result(result, &rules, &seeds)
 }
 
 #[napi]

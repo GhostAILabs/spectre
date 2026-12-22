@@ -130,7 +130,22 @@ function buildMachineBridge(opts) {
   const events = new Map();
   const effects = new Map();
 
-  const initKey = intern(states, opts.init);
+  const seedKeys = [];
+  if ("init" in opts && opts.init !== undefined) {
+    seedKeys.push(intern(states, opts.init));
+  }
+  if (opts.seeds !== undefined) {
+    if (!Array.isArray(opts.seeds)) {
+      throw new TypeError("seeds must be an array of initial states");
+    }
+    for (const s of opts.seeds) {
+      seedKeys.push(intern(states, s));
+    }
+  }
+  if (seedKeys.length === 0) {
+    throw new TypeError("verify() requires `init`, non-empty `seeds`, or both");
+  }
+  const initKey = seedKeys[0];
 
   const transition = (stateKey, eventKey) => {
     const state = states.get(stateKey);
@@ -196,6 +211,7 @@ function buildMachineBridge(opts) {
     events,
     effects,
     initKey,
+    seedKeys,
     transition,
     eventsFn,
     phaseFn,
@@ -225,27 +241,29 @@ function hydrateReport(raw, events) {
   return report;
 }
 
-function verifyBfs(opts) {
-  const bridge = buildMachineBridge(opts);
-  const raw = native.verifyBfsRaw({
-    init: bridge.initKey,
-    transition: bridge.transition,
-    events: bridge.eventsFn,
-    phase: bridge.phaseFn,
-    invariants: bridge.invariants,
-    pre: bridge.pre,
-    post: bridge.post,
-    isTerminal: bridge.isTerminalFn,
-    maxStates: opts.maxStates,
-    maxDepth: opts.maxDepth,
-  });
-  return hydrateReport(raw, bridge.events);
+function normalizeFuzzOption(fuzz) {
+  if (fuzz === undefined || fuzz === true) {
+    return {};
+  }
+  if (fuzz === false || fuzz === null) {
+    return undefined;
+  }
+  if (typeof fuzz === "object" && !Array.isArray(fuzz)) {
+    return {
+      iterations: fuzz.iterations,
+      maxSteps: fuzz.maxSteps,
+      rngSeed: fuzz.rngSeed,
+    };
+  }
+  throw new TypeError(
+    "fuzz option must be a boolean or an object { iterations?, maxSteps?, rngSeed? }"
+  );
 }
 
-function verifyHybrid(opts) {
+function verify(opts) {
   const bridge = buildMachineBridge(opts);
-  const raw = native.verifyHybridRaw({
-    init: bridge.initKey,
+  const raw = native.verifyRaw({
+    seeds: bridge.seedKeys,
     transition: bridge.transition,
     events: bridge.eventsFn,
     phase: bridge.phaseFn,
@@ -255,9 +273,7 @@ function verifyHybrid(opts) {
     isTerminal: bridge.isTerminalFn,
     maxStates: opts.maxStates,
     maxDepth: opts.maxDepth,
-    seed: opts.seed,
-    iterations: opts.iterations,
-    maxSteps: opts.maxSteps,
+    fuzz: normalizeFuzzOption(opts.fuzz),
   });
   return hydrateReport(raw, bridge.events);
 }
@@ -308,8 +324,7 @@ function checkDeadlockFree(opts) {
 }
 
 module.exports = {
-  verifyBfs,
-  verifyHybrid,
+  verify,
   checkDeadlockFree,
   canonicalize,
 };

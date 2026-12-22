@@ -4,8 +4,7 @@
 //! and proves mutual exclusion, strictly monotonic fencing tokens, and no stale writes.
 
 use spectre::verify::{
-    BfsConfig, FuzzConfig, HybridConfig, RuleSet, VerifyReport, Violation, ensure, verify_bfs,
-    verify_hybrid,
+    FuzzOptions, RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify,
 };
 use spectre::{HasPhase, Machine, Phase};
 
@@ -218,26 +217,25 @@ fn fuzz_events(state: &LockState) -> Vec<LockEvent> {
 
 fn verify_lock_bfs() -> Result<VerifyReport, Violation<LockMachine>> {
     let ctx = LockCtx { lease_ttl: 2 };
-    verify_bfs(
-        &rule_set(),
-        LockState::new(),
-        bfs_events,
+    verify(
+        &LockState::new(),
         &ctx,
-        BfsConfig::new(20_000),
+        &rule_set(),
+        bfs_events,
+        VerifyConfig::exhaustive(20_000),
     )
 }
 
 fn verify_lock_hybrid(seed: u64) -> Result<VerifyReport, Violation<LockMachine>> {
     let ctx = LockCtx { lease_ttl: 3 };
-    let cfg = HybridConfig {
-        bfs: BfsConfig::new(20),
-        fuzz: FuzzConfig {
-            seed,
+    let cfg = VerifyConfig::default()
+        .with_max_states(20)
+        .with_fuzz(FuzzOptions {
             iterations: 500,
             max_steps: 24,
-        },
-    };
-    verify_hybrid(&rule_set(), LockState::new(), fuzz_events, &ctx, cfg)
+            rng_seed: seed,
+        });
+    verify(&LockState::new(), &ctx, &rule_set(), fuzz_events, cfg)
 }
 
 // ---------------------------------------------------------------------------
@@ -383,15 +381,14 @@ mod tests {
                 "ApplyWrite unexpectedly emitted",
             )
         });
-        let cfg = HybridConfig {
-            bfs: BfsConfig::new(5),
-            fuzz: FuzzConfig {
-                seed: 42,
+        let cfg = VerifyConfig::default()
+            .with_max_states(5)
+            .with_fuzz(FuzzOptions {
                 iterations: 2_000,
                 max_steps: 24,
-            },
-        };
-        let violation = verify_hybrid(&broken_rules, init, fuzz_events, &ctx, cfg)
+                rng_seed: 42,
+            });
+        let violation = verify(&init, &ctx, &broken_rules, fuzz_events, cfg)
             .expect_err("broken post-condition must be caught");
         assert_eq!(violation.kind, ViolationKind::PostCondition);
         assert_eq!(violation.rule, "forbid_writes_bug");

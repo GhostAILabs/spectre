@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 RuleResult = bool | str | None
 InvariantFn = Callable[[Any], RuleResult]
@@ -15,6 +15,28 @@ RuleCollection = (
 )
 
 ViolationKind = Literal["invariant", "pre_condition", "post_condition"]
+
+
+class FuzzConfigDict(TypedDict, total=False):
+    iterations: int
+    max_steps: int
+    rng_seed: int
+
+
+class FuzzOptions:
+    """Configuration for deterministic coverage-guided fuzzing."""
+
+    iterations: int
+    max_steps: int
+    rng_seed: int
+
+    def __init__(
+        self,
+        *,
+        iterations: int = 200,
+        max_steps: int = 64,
+        rng_seed: int = 0x5EED_C0DE,
+    ) -> None: ...
 
 
 class Violation:
@@ -34,7 +56,7 @@ class Violation:
 
 
 class VerifyReport:
-    """Summary returned by verify_bfs and verify_hybrid."""
+    """Summary returned by verify."""
 
     @property
     def ok(self) -> bool: ...
@@ -55,38 +77,13 @@ class VerifyReport:
     def violation(self) -> Violation | None: ...
 
 
-def verify_bfs(
-    init: Any,
+def verify(
+    init: Any = None,
+    *,
+    seeds: Iterable[Any] | None = None,
     transition: Callable[[Any, Any], tuple[Any, Iterable[Any]]],
     events: Callable[[Any], Iterable[Any]],
     phase: Callable[[Any], Any],
-    *,
-    invariants: Mapping[str, InvariantFn]
-    | Sequence[tuple[str, InvariantFn] | InvariantFn]
-    | InvariantFn
-    | None = None,
-    pre: Mapping[str, PreConditionFn]
-    | Sequence[tuple[str, PreConditionFn] | PreConditionFn]
-    | PreConditionFn
-    | None = None,
-    post: Mapping[str, PostConditionFn]
-    | Sequence[tuple[str, PostConditionFn] | PostConditionFn]
-    | PostConditionFn
-    | None = None,
-    is_terminal: Callable[[Any], bool] | None = None,
-    max_states: int = 10_000,
-    max_depth: int | None = None,
-) -> VerifyReport:
-    """Explore reachable states via bounded breadth-first search."""
-    ...
-
-
-def verify_hybrid(
-    init: Any,
-    transition: Callable[[Any, Any], tuple[Any, Iterable[Any]]],
-    events: Callable[[Any], Iterable[Any]],
-    phase: Callable[[Any], Any],
-    *,
     invariants: Mapping[str, InvariantFn]
     | Sequence[tuple[str, InvariantFn] | InvariantFn]
     | InvariantFn
@@ -102,11 +99,14 @@ def verify_hybrid(
     is_terminal: Callable[[Any], bool] | None = None,
     max_states: int = 5_000,
     max_depth: int | None = None,
-    seed: int = 0x5EED,
-    iterations: int = 200,
-    max_steps: int = 64,
+    fuzz: bool | FuzzOptions | FuzzConfigDict | None = True,
 ) -> VerifyReport:
-    """Run bounded BFS followed by deterministic coverage-guided fuzzing and trace shrinking."""
+    """Verify a state machine from `init` and/or `seeds`.
+
+    Runs bounded BFS first; if BFS hits its state/depth bound and `fuzz` is enabled,
+    continues with deterministic coverage-guided fuzzing and automatic trace shrinking.
+    Pass `fuzz=False` or `fuzz=None` for exhaustive-only BFS.
+    """
     ...
 
 

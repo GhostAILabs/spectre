@@ -5,8 +5,7 @@
 //! and exact RequestReady emission.
 
 use spectre::verify::{
-    BfsConfig, FuzzConfig, HybridConfig, RuleSet, VerifyReport, Violation, ensure, verify_bfs,
-    verify_hybrid,
+    FuzzOptions, RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify,
 };
 use spectre::{HasPhase, Machine, Phase};
 
@@ -405,32 +404,33 @@ fn setup(h: usize, b: usize) -> (RuleSet<HttpParser>, HttpState, HttpCtx) {
     (rule_set(), HttpState::new(&ctx), ctx)
 }
 
-fn fuzz_cfg(seed: u64, iterations: usize) -> FuzzConfig {
-    FuzzConfig {
-        seed,
-        iterations,
-        max_steps: 24,
-    }
-}
-
 pub fn verify_parser_bfs() -> Result<VerifyReport, Violation<HttpParser>> {
     let (r, init, ctx) = setup(3, 4);
-    verify_bfs(&r, init, bfs_events, &ctx, BfsConfig::new(10_000))
+    verify(
+        &init,
+        &ctx,
+        &r,
+        bfs_events,
+        VerifyConfig::exhaustive(10_000),
+    )
 }
 
 pub fn verify_parser_hybrid(seed: u64) -> Result<VerifyReport, Violation<HttpParser>> {
     let (r, init, ctx) = setup(8, 32);
-    let cfg = HybridConfig {
-        bfs: BfsConfig::new(200),
-        fuzz: fuzz_cfg(seed, 500),
-    };
-    verify_hybrid(&r, init, fuzz_events, &ctx, cfg)
+    let cfg = VerifyConfig::default()
+        .with_max_states(200)
+        .with_fuzz(FuzzOptions {
+            iterations: 500,
+            max_steps: 24,
+            rng_seed: seed,
+        });
+    verify(&init, &ctx, &r, fuzz_events, cfg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spectre::verify::{ViolationKind, verify_fuzz};
+    use spectre::verify::ViolationKind;
 
     fn parse_stream(ctx: &HttpCtx, raw: &[u8], chunk: usize) -> (HttpState, Vec<HttpEffect>) {
         let mut parser = HttpStreamParser::new(ctx.clone());
@@ -491,7 +491,20 @@ mod tests {
         assert!(bfs.transitions_checked > 200);
 
         let (r, init, ctx) = setup(8, 32);
-        let fuzz = verify_fuzz(&r, init, fuzz_events, &ctx, fuzz_cfg(0x1234_5678, 500)).unwrap();
+        let fuzz = verify(
+            &init,
+            &ctx,
+            &r,
+            fuzz_events,
+            VerifyConfig::default()
+                .with_max_states(0)
+                .with_fuzz(FuzzOptions {
+                    iterations: 500,
+                    max_steps: 24,
+                    rng_seed: 0x1234_5678,
+                }),
+        )
+        .unwrap();
         assert!(!fuzz.exhaustive && fuzz.phases_covered == 5 && fuzz.transitions_checked > 500);
 
         let hyb = verify_parser_hybrid(0x1234_5678).unwrap();
@@ -506,11 +519,14 @@ mod tests {
             let bad = s.phase() == HttpPhase::Complete && !s.request.body.is_empty();
             ensure(!bad, "completed request unexpectedly has a body")
         });
-        let cfg = HybridConfig {
-            bfs: BfsConfig::new(5),
-            fuzz: fuzz_cfg(7, 2_000),
-        };
-        let v = verify_hybrid(&broken, init.clone(), fuzz_events, &ctx, cfg).unwrap_err();
+        let cfg = VerifyConfig::default()
+            .with_max_states(5)
+            .with_fuzz(FuzzOptions {
+                iterations: 2_000,
+                max_steps: 24,
+                rng_seed: 7,
+            });
+        let v = verify(&init, &ctx, &broken, fuzz_events, cfg).unwrap_err();
         assert!(v.kind == ViolationKind::Invariant && v.rule == "no_completed_body_bug");
         assert!(broken.check_trace(&init, &v.trace, &ctx).is_err());
         for i in 0..v.trace.len() {

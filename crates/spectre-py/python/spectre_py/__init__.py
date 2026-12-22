@@ -1,15 +1,15 @@
 from .spectre_py import (
+    FuzzOptions,
     VerifyReport,
     Violation,
     check_deadlock_free,
-    verify_bfs,
-    verify_hybrid,
+    verify,
 )
 
 __all__ = [
+    "FuzzOptions",
     "VerifyReport",
     "Violation",
     "check_deadlock_free",
-    "verify_bfs",
-    "verify_hybrid",
+    "verify",
 ]

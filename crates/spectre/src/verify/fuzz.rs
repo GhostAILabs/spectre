@@ -2,6 +2,7 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::Machine;
 
+use super::SeededRunResult;
 use super::report::{VerifyReport, Violation};
 use super::rules::RuleSet;
 
@@ -64,24 +65,61 @@ where
     M: Machine,
     F: Fn(&M::State) -> Vec<M::Event>,
 {
-    rules.check_invariants(&init)?;
+    verify_fuzz_seeds(core::slice::from_ref(&init), ctx, rules, events, config)
+        .map(|(report, _)| report)
+        .map_err(|(_, violation)| violation)
+}
+
+/// Multi-seed deterministic coverage-guided fuzzing helper returning reached phases
+/// on success, or `(seed_index, violation)` on failure.
+pub(crate) fn verify_fuzz_seeds<M, F>(
+    seeds: &[M::State],
+    ctx: &M::Ctx,
+    rules: &RuleSet<M>,
+    events: F,
+    config: FuzzConfig,
+) -> SeededRunResult<M>
+where
+    M: Machine,
+    F: Fn(&M::State) -> Vec<M::Event>,
+{
+    if seeds.is_empty() {
+        return Ok((
+            VerifyReport {
+                states_explored: 0,
+                transitions_checked: 0,
+                phases_covered: 0,
+                exhaustive: false,
+            },
+            HashSet::new(),
+        ));
+    }
+
+    for (seed_idx, seed) in seeds.iter().enumerate() {
+        if let Err(violation) = rules.check_invariants(seed) {
+            return Err((seed_idx, violation));
+        }
+    }
 
     let mut rng = SplitMix64::new(config.seed);
     let mut phases: HashSet<M::Phase> = HashSet::new();
     let mut edges: HashSet<(M::Phase, M::Phase)> = HashSet::new();
-    phases.insert(M::phase(&init));
-
-    let mut corpus: Vec<(M::State, Vec<M::Event>)> = vec![(init.clone(), Vec::new())];
+    let mut corpus: Vec<(usize, M::State, Vec<M::Event>)> = Vec::with_capacity(seeds.len());
+    for (seed_idx, seed) in seeds.iter().enumerate() {
+        phases.insert(M::phase(seed));
+        corpus.push((seed_idx, seed.clone(), Vec::new()));
+    }
     let mut priority: VecDeque<usize> = VecDeque::new();
 
-    let mut states_explored = 1usize;
+    let mut states_explored = seeds.len();
     let mut transitions_checked = 0usize;
 
     for _ in 0..config.iterations {
-        let (mut state, mut trace) = if let Some(idx) = priority.pop_front() {
+        let (seed_idx, mut state, mut trace) = if let Some(idx) = priority.pop_front() {
             corpus[idx].clone()
         } else if rng.gen_index(5) == 0 {
-            (init.clone(), Vec::new())
+            let s_idx = rng.gen_index(seeds.len());
+            (s_idx, seeds[s_idx].clone(), Vec::new())
         } else {
             let idx = rng.gen_index(corpus.len());
             corpus[idx].clone()
@@ -101,7 +139,7 @@ where
                 Err(mut violation) => {
                     trace.push(event);
                     violation.trace = trace;
-                    return Err(violation);
+                    return Err((seed_idx, violation));
                 }
             };
 
@@ -118,7 +156,7 @@ where
             if (new_phase || new_edge) && !M::is_terminal(&state) && corpus.len() < MAX_CORPUS_SIZE
             {
                 let idx = corpus.len();
-                corpus.push((state.clone(), trace.clone()));
+                corpus.push((seed_idx, state.clone(), trace.clone()));
                 for _ in 0..4 {
                     priority.push_back(idx);
                 }
@@ -130,10 +168,11 @@ where
         }
     }
 
-    Ok(VerifyReport {
+    let report = VerifyReport {
         states_explored,
         transitions_checked,
         phases_covered: phases.len(),
         exhaustive: false,
-    })
+    };
+    Ok((report, phases))
 }

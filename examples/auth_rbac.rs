@@ -4,8 +4,7 @@
 //! and session revocation, and proves no privilege escalation or unauthorized admin effects.
 
 use spectre::verify::{
-    BfsConfig, FuzzConfig, HybridConfig, RuleSet, VerifyReport, Violation, ensure, verify_bfs,
-    verify_hybrid,
+    FuzzOptions, RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify,
 };
 use spectre::{HasPhase, Machine, Phase};
 
@@ -248,26 +247,25 @@ fn setup(max_failed_attempts: u8, admins: &[&str]) -> (RuleSet<AuthMachine>, Aut
 
 fn verify_auth_bfs() -> Result<VerifyReport, Violation<AuthMachine>> {
     let (r, init, ctx) = setup(3, &["alice"]);
-    verify_bfs(&r, init, bfs_events, &ctx, BfsConfig::new(10_000))
+    verify(
+        &init,
+        &ctx,
+        &r,
+        bfs_events,
+        VerifyConfig::exhaustive(10_000),
+    )
 }
 
 fn verify_auth_hybrid(seed: u64) -> Result<VerifyReport, Violation<AuthMachine>> {
     let (r, init, ctx) = setup(5, &["alice", "carol"]);
-    let fuzz = FuzzConfig {
-        seed,
-        iterations: 500,
-        max_steps: 24,
-    };
-    verify_hybrid(
-        &r,
-        init,
-        fuzz_events,
-        &ctx,
-        HybridConfig {
-            bfs: BfsConfig::new(20),
-            fuzz,
-        },
-    )
+    let cfg = VerifyConfig::default()
+        .with_max_states(20)
+        .with_fuzz(FuzzOptions {
+            iterations: 500,
+            max_steps: 24,
+            rng_seed: seed,
+        });
+    verify(&init, &ctx, &r, fuzz_events, cfg)
 }
 
 fn run_demo(label: &str, ctx: &AuthCtx, user: &str, action: &str) {
@@ -330,7 +328,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spectre::verify::{ViolationKind, verify_fuzz};
+    use spectre::verify::ViolationKind;
 
     fn go(
         r: &RuleSet<AuthMachine>,
@@ -416,18 +414,30 @@ mod tests {
     #[test]
     fn auth_rbac_verified_with_seeded_fuzz_and_hybrid() {
         let (r, init, ctx) = setup(5, &["alice", "carol"]);
-        let cfg = FuzzConfig {
-            seed: 0x1234_5678,
-            iterations: 500,
-            max_steps: 24,
-        };
-        let fuzz = verify_fuzz(&r, init, fuzz_events, &ctx, cfg).expect("fuzz must pass");
-        assert!(!fuzz.exhaustive && fuzz.phases_covered == 5 && fuzz.transitions_checked > 500);
+        let fuzz_only = verify(
+            &init,
+            &ctx,
+            &r,
+            fuzz_events,
+            VerifyConfig::default()
+                .with_max_states(0)
+                .with_fuzz(FuzzOptions {
+                    iterations: 500,
+                    max_steps: 24,
+                    rng_seed: 0x1234_5678,
+                }),
+        )
+        .expect("fuzz must pass");
+        assert!(
+            !fuzz_only.exhaustive
+                && fuzz_only.phases_covered == 5
+                && fuzz_only.transitions_checked > 500
+        );
         let hybrid = verify_auth_hybrid(0x1234_5678).expect("hybrid must pass");
         assert!(
             !hybrid.exhaustive
                 && hybrid.phases_covered == 5
-                && hybrid.transitions_checked > fuzz.transitions_checked
+                && hybrid.transitions_checked > fuzz_only.transitions_checked
         );
     }
 
@@ -440,17 +450,14 @@ mod tests {
                 .any(|e| matches!(e, AuthEffect::ExecuteAdminAction { .. }));
             ensure(!has, "admin action unexpectedly executed")
         });
-        let fuzz = FuzzConfig {
-            seed: 42,
-            iterations: 2_000,
-            max_steps: 24,
-        };
-        let cfg = HybridConfig {
-            bfs: BfsConfig::new(5),
-            fuzz,
-        };
-        let v =
-            verify_hybrid(&broken, init.clone(), fuzz_events, &ctx, cfg).expect_err("must fail");
+        let cfg = VerifyConfig::default()
+            .with_max_states(5)
+            .with_fuzz(FuzzOptions {
+                iterations: 2_000,
+                max_steps: 24,
+                rng_seed: 42,
+            });
+        let v = verify(&init, &ctx, &broken, fuzz_events, cfg).expect_err("must fail");
         assert_eq!(
             (v.kind, v.rule, v.trace.len()),
             (

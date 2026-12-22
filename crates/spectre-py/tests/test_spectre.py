@@ -131,7 +131,7 @@ def make_lock_machine(reverse_w2: bool):
 
 
 class TestSpectrePy(unittest.TestCase):
-    def test_verify_bfs_passes_exhaustive_payment_machine(self):
+    def test_verify_exhaustive_payment_machine(self):
         def captured_within_amount(state: dict) -> bool:
             return 0 <= state["captured"] <= state["amount"]
 
@@ -146,11 +146,11 @@ class TestSpectrePy(unittest.TestCase):
                     return "missing settle_funds effect"
             return True
 
-        report = spectre_py.verify_bfs(
+        report = spectre_py.verify(
             make_payment_init(),
-            payment_transition,
-            payment_events,
-            payment_phase,
+            transition=payment_transition,
+            events=payment_events,
+            phase=payment_phase,
             invariants={
                 "captured_within_amount": captured_within_amount,
                 "refunded_within_captured": refunded_within_captured,
@@ -158,6 +158,7 @@ class TestSpectrePy(unittest.TestCase):
             post={"capture_emits_settle": post_capture_emits_settle},
             is_terminal=payment_is_terminal,
             max_states=1_000,
+            fuzz=False,
         )
 
         self.assertTrue(report.ok)
@@ -167,7 +168,7 @@ class TestSpectrePy(unittest.TestCase):
         self.assertEqual(report.phases_reached, 5)
         self.assertIsNone(report.violation)
 
-    def test_verify_hybrid_passes_valid_payment_machine(self):
+    def test_verify_fuzz_fallback_and_rng_seed_determinism(self):
         invariants = {
             "non_negative": lambda s: s["captured"] >= 0 and s["refunded"] >= 0,
             "refund_lte_captured": lambda s: None
@@ -175,41 +176,109 @@ class TestSpectrePy(unittest.TestCase):
             else f"refund {s['refunded']} exceeded capture {s['captured']}",
         }
 
-        # Case 1: Exhaustive BFS phase
-        report = spectre_py.verify_hybrid(
+        # Case 1: Exhaustive BFS stops immediately without fuzzing
+        report = spectre_py.verify(
             make_payment_init(),
-            payment_transition,
-            payment_events,
-            payment_phase,
+            transition=payment_transition,
+            events=payment_events,
+            phase=payment_phase,
             invariants=invariants,
             is_terminal=payment_is_terminal,
             max_states=500,
-            seed=0x5EED,
-            iterations=100,
-            max_steps=32,
+            fuzz={"iterations": 100, "max_steps": 32, "rng_seed": 0x5EED},
         )
         self.assertTrue(report.ok)
         self.assertTrue(report.exhaustive)
         self.assertIsNone(report.violation)
 
-        # Case 2: Small BFS budget forces Phase 2 coverage-guided fuzzing
-        fuzzed = spectre_py.verify_hybrid(
+        # Case 2: fuzz=False and fuzz=None with small BFS cap do NOT fuzz
+        for disabled in (False, None):
+            capped_bfs = spectre_py.verify(
+                make_payment_init(),
+                transition=payment_transition,
+                events=payment_events,
+                phase=payment_phase,
+                invariants=invariants,
+                is_terminal=payment_is_terminal,
+                max_states=2,
+                fuzz=disabled,
+            )
+            self.assertTrue(capped_bfs.ok)
+            self.assertFalse(capped_bfs.exhaustive)
+            self.assertEqual(capped_bfs.states_explored, 2)
+
+        # Case 3: Small BFS budget + dict or FuzzOptions seamlessly fuzzes deterministically
+        f1 = spectre_py.verify(
             make_payment_init(),
-            payment_transition,
-            payment_events,
-            payment_phase,
+            transition=payment_transition,
+            events=payment_events,
+            phase=payment_phase,
             invariants=invariants,
             is_terminal=payment_is_terminal,
             max_states=2,
-            seed=42,
-            iterations=150,
-            max_steps=16,
+            fuzz={"iterations": 150, "max_steps": 16, "rng_seed": 42},
         )
-        self.assertTrue(fuzzed.ok)
-        self.assertFalse(fuzzed.exhaustive)
-        self.assertGreater(fuzzed.states_explored, 2)
-        self.assertGreater(fuzzed.transitions_explored, 0)
-        self.assertIsNone(fuzzed.violation)
+        f2 = spectre_py.verify(
+            make_payment_init(),
+            transition=payment_transition,
+            events=payment_events,
+            phase=payment_phase,
+            invariants=invariants,
+            is_terminal=payment_is_terminal,
+            max_states=2,
+            fuzz=spectre_py.FuzzOptions(iterations=150, max_steps=16, rng_seed=42),
+        )
+        self.assertTrue(f1.ok)
+        self.assertFalse(f1.exhaustive)
+        self.assertGreater(f1.states_explored, 2)
+        self.assertEqual(f1.states_explored, f2.states_explored)
+        self.assertEqual(f1.transitions_explored, f2.transitions_explored)
+        self.assertIsNone(f1.violation)
+
+    def test_verify_multiple_seeds_and_validation(self):
+        # Multiple seeds: both 50-unit and 100-unit initial payments verified together
+        report = spectre_py.verify(
+            seeds=[make_payment_init(50), make_payment_init(100)],
+            transition=payment_transition,
+            events=payment_events,
+            phase=payment_phase,
+            invariants={
+                "refund_lte_captured": lambda s: s["refunded"] <= s["captured"],
+            },
+            is_terminal=payment_is_terminal,
+            max_states=1_000,
+            fuzz=False,
+        )
+        self.assertTrue(report.ok)
+        self.assertTrue(report.exhaustive)
+        self.assertEqual(report.phases_reached, 5)
+
+        # Bug reachable in 1 step from a mid-lifecycle seed
+        mid_seed = {"status": "captured", "amount": 100, "captured": 50, "refunded": 0}
+        buggy = spectre_py.verify(
+            init=make_payment_init(100),
+            seeds=[mid_seed],
+            transition=buggy_payment_transition,
+            events=payment_events,
+            phase=payment_phase,
+            invariants={
+                "refund_lte_captured": lambda s: None
+                if s["refunded"] <= s["captured"]
+                else f"refunded {s['refunded']} > captured {s['captured']}",
+            },
+        )
+        self.assertFalse(buggy.ok)
+        self.assertIsNotNone(buggy.violation)
+        self.assertEqual(buggy.violation.rule, "refund_lte_captured")
+        self.assertEqual(buggy.violation.trace, [{"type": "refund", "amount": 100}])
+
+        # Neither init nor seeds raises ValueError
+        with self.assertRaises(ValueError):
+            spectre_py.verify(
+                transition=payment_transition,
+                events=payment_events,
+                phase=payment_phase,
+            )
 
     def test_buggy_machine_returns_shrunk_native_python_trace(self):
         invariants = {
@@ -218,15 +287,16 @@ class TestSpectrePy(unittest.TestCase):
             else f"refunded {s['refunded']} > captured {s['captured']}",
         }
 
-        # BFS finds the exact shortest 3-step counterexample:
+        # Exhaustive BFS finds the exact shortest 3-step counterexample:
         # authorize -> capture(50) -> refund(100)
-        bfs_report = spectre_py.verify_bfs(
+        bfs_report = spectre_py.verify(
             make_payment_init(),
-            buggy_payment_transition,
-            payment_events,
-            payment_phase,
+            transition=buggy_payment_transition,
+            events=payment_events,
+            phase=payment_phase,
             invariants=invariants,
             is_terminal=payment_is_terminal,
+            fuzz=False,
         )
         self.assertFalse(bfs_report.ok)
         self.assertIsNotNone(bfs_report.violation)
@@ -243,19 +313,16 @@ class TestSpectrePy(unittest.TestCase):
             ],
         )
 
-        # Hybrid with max_states=2 (BFS misses the depth-3 bug, fuzzer finds a
-        # potentially longer trace, and shrink_trace minimizes it to 3 events!)
-        hybrid_report = spectre_py.verify_hybrid(
+        # Small max_states=2 forces fuzzing; shrink_trace minimizes to 3 events!
+        hybrid_report = spectre_py.verify(
             make_payment_init(),
-            buggy_payment_transition,
-            payment_events,
-            payment_phase,
+            transition=buggy_payment_transition,
+            events=payment_events,
+            phase=payment_phase,
             invariants=invariants,
             is_terminal=payment_is_terminal,
             max_states=2,
-            seed=0x5EED,
-            iterations=200,
-            max_steps=32,
+            fuzz={"iterations": 200, "max_steps": 32, "rng_seed": 0x5EED},
         )
         self.assertFalse(hybrid_report.ok)
         self.assertIsNotNone(hybrid_report.violation)
@@ -269,12 +336,13 @@ class TestSpectrePy(unittest.TestCase):
 
     def test_pre_and_post_condition_violations(self):
         # Pre-condition failure returning False
-        pre_report = spectre_py.verify_bfs(
+        pre_report = spectre_py.verify(
             make_payment_init(),
-            payment_transition,
-            payment_events,
-            payment_phase,
+            transition=payment_transition,
+            events=payment_events,
+            phase=payment_phase,
             pre={"no_cancel_allowed": lambda _s, ev: ev["type"] != "cancel"},
+            fuzz=False,
         )
         self.assertFalse(pre_report.ok)
         self.assertEqual(pre_report.violation.kind, "pre_condition")
@@ -282,11 +350,11 @@ class TestSpectrePy(unittest.TestCase):
         self.assertEqual(pre_report.violation.trace, [{"type": "cancel"}])
 
         # Post-condition failure returning string message
-        post_report = spectre_py.verify_bfs(
+        post_report = spectre_py.verify(
             make_payment_init(),
-            payment_transition,
-            payment_events,
-            payment_phase,
+            transition=payment_transition,
+            events=payment_events,
+            phase=payment_phase,
             post=[
                 (
                     "must_emit_audit",
@@ -295,6 +363,7 @@ class TestSpectrePy(unittest.TestCase):
                     else True,
                 )
             ],
+            fuzz=False,
         )
         self.assertFalse(post_report.ok)
         self.assertEqual(post_report.violation.kind, "post_condition")
@@ -334,12 +403,13 @@ class TestSpectrePy(unittest.TestCase):
         def transition(state: dict, _event: str) -> tuple[dict, list]:
             return {"b": state["b"], "a": state["a"]}, []
 
-        report = spectre_py.verify_bfs(
+        report = spectre_py.verify(
             {"a": 1, "b": 2},
-            transition,
-            lambda _s: ["noop"],
-            lambda _s: "same",
+            transition=transition,
+            events=lambda _s: ["noop"],
+            phase=lambda _s: "same",
             max_states=100,
+            fuzz=False,
         )
         self.assertTrue(report.ok)
         self.assertTrue(report.exhaustive)
@@ -350,29 +420,29 @@ class TestSpectrePy(unittest.TestCase):
             raise ValueError("boom from python")
 
         with self.assertRaisesRegex(ValueError, "boom from python"):
-            spectre_py.verify_bfs(
+            spectre_py.verify(
                 {"x": 0},
-                exploding_transition,
-                lambda _s: ["go"],
-                lambda _s: "p",
+                transition=exploding_transition,
+                events=lambda _s: ["go"],
+                phase=lambda _s: "p",
             )
 
         # Subsequent verification call must succeed (thread-local context cleaned up)
-        report = spectre_py.verify_bfs(
+        report = spectre_py.verify(
             {"x": 0},
-            lambda s, _e: (s, []),
-            lambda _s: ["noop"],
-            lambda _s: "p",
+            transition=lambda s, _e: (s, []),
+            events=lambda _s: ["noop"],
+            phase=lambda _s: "p",
         )
         self.assertTrue(report.ok)
 
         # Non-bool/str/None invariant return raises TypeError
         with self.assertRaises(TypeError):
-            spectre_py.verify_bfs(
+            spectre_py.verify(
                 {"x": 0},
-                lambda s, _e: (s, []),
-                lambda _s: [],
-                lambda _s: "p",
+                transition=lambda s, _e: (s, []),
+                events=lambda _s: [],
+                phase=lambda _s: "p",
                 invariants=[lambda _s: 12345],
             )
 
