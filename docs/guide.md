@@ -37,7 +37,7 @@ let report = verify(
     &PaymentCtx,
     &rule_set(),
     bfs_events,
-    VerifyConfig::bfs(10_000),
+    VerifyConfig::exhaustive(10_000),
 ).expect("payment rule failed");
 assert!(report.exhaustive);
 ```
@@ -82,11 +82,11 @@ Disabling fuzzing asks for breadth-first search only. It does **not** guarantee 
 
 ## Check lock acquisition order
 
-Use `check_lock_order` (`checkLockOrder` in TypeScript) to check for cycles in resource acquisition order. For each event, describe the resources the acting worker already holds with `held(state, event)` and those it may block on with `requested(state, event)`.
+Use `spectre::concurrency::check_lock_order` (`check_lock_order` in Python, `checkLockOrder` in TypeScript) to check for cycles in resource acquisition order. For each event, describe the resources the acting worker already holds with `held(state, event)` and those it may block on with `requested(state, event)`.
 
 If one worker can request `ledger` while holding `account`, the order includes `account → ledger`. A retry path that takes the locks in reverse adds `ledger → account`. The cycle flags a possible deadlock. Make both paths acquire `account` first and check again.
 
-An acyclic order rules out circular waits for **any number of workers** if every worker follows that order and the model covers every possible held-to-requested pair. The check is bounded by `max_states`. Confirm the same model and events fit that bound with an exhaustive `verify` run. If adding workers introduces new acquisition orders, include those too. See the [multi-worker lock example](../examples/rust/multi_worker_lock.rs).
+An acyclic order rules out circular waits for **any number of workers** if every worker follows that order and the model covers every possible held-to-requested pair. The check is bounded by `max_states`. Confirm the same model and events fit that bound with an exhaustive `verify` run. If adding workers introduces new acquisition orders, include those too.
 
 ## Where to use Spectre
 

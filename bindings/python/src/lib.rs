@@ -6,10 +6,11 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
 use spectre::Machine;
-use spectre::verify::lock_order::check_lock_order as spectre_check_lock_order;
+use spectre::concurrency::check_lock_order as spectre_check_lock_order;
 use spectre::verify::{
-    FuzzOptions, RuleSet, VerifyConfig, Violation as SpectreViolation, ViolationKind,
-    verify_from_seeds as spectre_verify_from_seeds,
+    DEFAULT_AUTO_MAX_STATES, DEFAULT_FUZZ_ITERATIONS, DEFAULT_FUZZ_MAX_STEPS, DEFAULT_FUZZ_SEED,
+    Mode, RuleSet, VerifyConfig, VerifyReport as SpectreVerifyReport,
+    Violation as SpectreViolation, ViolationKind, verify_from_seeds as spectre_verify_from_seeds,
 };
 
 /// Canonical JSON string representing a deterministic, hashable Python value.
@@ -611,7 +612,24 @@ impl PyFuzzOptions {
     }
 }
 
-fn parse_fuzz_option(fuzz: Option<Bound<'_, PyAny>>) -> PyResult<Option<FuzzOptions>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FuzzParams {
+    iterations: usize,
+    max_steps: usize,
+    rng_seed: u64,
+}
+
+impl Default for FuzzParams {
+    fn default() -> Self {
+        Self {
+            iterations: DEFAULT_FUZZ_ITERATIONS,
+            max_steps: DEFAULT_FUZZ_MAX_STEPS,
+            rng_seed: DEFAULT_FUZZ_SEED,
+        }
+    }
+}
+
+fn parse_fuzz_option(fuzz: Option<Bound<'_, PyAny>>) -> PyResult<Option<FuzzParams>> {
     let Some(obj) = fuzz else {
         return Ok(None);
     };
@@ -620,20 +638,20 @@ fn parse_fuzz_option(fuzz: Option<Bound<'_, PyAny>>) -> PyResult<Option<FuzzOpti
     }
     if let Ok(b) = obj.cast::<PyBool>() {
         return if b.is_true() {
-            Ok(Some(FuzzOptions::default()))
+            Ok(Some(FuzzParams::default()))
         } else {
             Ok(None)
         };
     }
     if let Ok(opts) = obj.extract::<PyRef<'_, PyFuzzOptions>>() {
-        return Ok(Some(FuzzOptions {
+        return Ok(Some(FuzzParams {
             iterations: opts.iterations,
             max_steps: opts.max_steps,
             rng_seed: opts.rng_seed,
         }));
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut opts = FuzzOptions::default();
+        let mut opts = FuzzParams::default();
         for (k, v) in dict.iter() {
             let key: String = k
                 .extract()
@@ -774,7 +792,7 @@ fn default_fuzz_arg() -> Py<PyAny> {
     pre=None,
     post=None,
     is_terminal=None,
-    max_states=5_000,
+    max_states=10_000,
     max_depth=None,
     fuzz=default_fuzz_arg(),
 ))]
@@ -823,12 +841,66 @@ fn verify(
 
     let guard = ContextGuard::install(ctx)?;
     let events_cb = make_events_callback(events.unbind());
-    let config = VerifyConfig {
-        max_states,
-        max_depth,
-        fuzz: fuzz_opts,
+    let result = match fuzz_opts {
+        None => spectre_verify_from_seeds(
+            &seed_states,
+            &(),
+            &rules,
+            &events_cb,
+            VerifyConfig {
+                mode: Mode::Exhaustive { max_states },
+                max_depth,
+            },
+        ),
+        Some(f) if max_states == 0 => spectre_verify_from_seeds(
+            &seed_states,
+            &(),
+            &rules,
+            &events_cb,
+            VerifyConfig::fuzz(f.iterations, f.max_steps, f.rng_seed),
+        ),
+        Some(f) if max_states == DEFAULT_AUTO_MAX_STATES && f == FuzzParams::default() => {
+            spectre_verify_from_seeds(
+                &seed_states,
+                &(),
+                &rules,
+                &events_cb,
+                VerifyConfig {
+                    mode: Mode::Auto,
+                    max_depth,
+                },
+            )
+        }
+        Some(f) => {
+            match spectre_verify_from_seeds(
+                &seed_states,
+                &(),
+                &rules,
+                &events_cb,
+                VerifyConfig {
+                    mode: Mode::Exhaustive { max_states },
+                    max_depth,
+                },
+            ) {
+                Ok(bfs_report) if bfs_report.exhaustive => Ok(bfs_report),
+                Ok(bfs_report) => spectre_verify_from_seeds(
+                    &seed_states,
+                    &(),
+                    &rules,
+                    &events_cb,
+                    VerifyConfig::fuzz(f.iterations, f.max_steps, f.rng_seed),
+                )
+                .map(|fuzz_report| SpectreVerifyReport {
+                    states_explored: bfs_report.states_explored + fuzz_report.states_explored,
+                    transitions_checked: bfs_report.transitions_checked
+                        + fuzz_report.transitions_checked,
+                    phases_covered: bfs_report.phases_covered.max(fuzz_report.phases_covered),
+                    exhaustive: false,
+                }),
+                Err(violation) => Err(violation),
+            }
+        }
     };
-    let result = spectre_verify_from_seeds(&seed_states, &(), &rules, events_cb, config);
 
     let ctx = guard
         .take_ctx()

@@ -5,9 +5,10 @@ use std::cell::RefCell;
 use napi::{Env, Error, JsFunction, JsObject, JsUnknown, Result, Status, ValueType};
 use napi_derive::napi;
 use spectre::Machine;
-use spectre::verify::lock_order::check_lock_order as spectre_check_lock_order;
+use spectre::concurrency::check_lock_order as spectre_check_lock_order;
 use spectre::verify::{
-    FuzzOptions, RuleSet, VerifyConfig, ViolationKind,
+    DEFAULT_AUTO_MAX_STATES, DEFAULT_FUZZ_ITERATIONS, DEFAULT_FUZZ_MAX_STEPS, DEFAULT_FUZZ_SEED,
+    Mode, RuleSet, VerifyConfig, VerifyReport as SpectreVerifyReport, ViolationKind,
     verify_from_seeds as spectre_verify_from_seeds,
 };
 
@@ -583,26 +584,20 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
     }
     let rules = build_ruleset(env, opts.invariants, opts.pre, opts.post);
 
-    let mut cfg = VerifyConfig::default();
-    if let Some(max_states) = opts.max_states {
-        cfg.max_states = max_states as usize;
-    }
-    if let Some(max_depth) = opts.max_depth {
-        cfg.max_depth = Some(max_depth as usize);
-    }
-    cfg.fuzz = opts.fuzz.map(|f| {
-        let defaults = FuzzOptions::default();
-        FuzzOptions {
-            iterations: f
-                .iterations
+    let max_states = opts.max_states.map(|v| v as usize);
+    let max_depth = opts.max_depth.map(|v| v as usize);
+    let fuzz_opts = opts.fuzz.map(|f| {
+        let is_default = f.iterations.is_none() && f.max_steps.is_none() && f.rng_seed.is_none();
+        (
+            f.iterations
                 .map(|v| v as usize)
-                .unwrap_or(defaults.iterations),
-            max_steps: f
-                .max_steps
+                .unwrap_or(DEFAULT_FUZZ_ITERATIONS),
+            f.max_steps
                 .map(|v| v as usize)
-                .unwrap_or(defaults.max_steps),
-            rng_seed: f.rng_seed.map(|v| v as u64).unwrap_or(defaults.rng_seed),
-        }
+                .unwrap_or(DEFAULT_FUZZ_MAX_STEPS),
+            f.rng_seed.map(|v| v as u64).unwrap_or(DEFAULT_FUZZ_SEED),
+            is_default,
+        )
     });
 
     let seeds: Vec<JsVal> = opts.seeds.into_iter().map(JsVal).collect();
@@ -617,7 +612,69 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         error: None,
     })?;
 
-    let result = spectre_verify_from_seeds(&seeds, &(), &rules, call_events, cfg);
+    let result = match fuzz_opts {
+        None => spectre_verify_from_seeds(
+            &seeds,
+            &(),
+            &rules,
+            call_events,
+            VerifyConfig {
+                mode: Mode::Exhaustive {
+                    max_states: max_states.unwrap_or(DEFAULT_AUTO_MAX_STATES),
+                },
+                max_depth,
+            },
+        ),
+        Some((iterations, max_steps, rng_seed, _)) if max_states == Some(0) => {
+            spectre_verify_from_seeds(
+                &seeds,
+                &(),
+                &rules,
+                call_events,
+                VerifyConfig::fuzz(iterations, max_steps, rng_seed),
+            )
+        }
+        Some((_, _, _, true)) if max_states.is_none() => spectre_verify_from_seeds(
+            &seeds,
+            &(),
+            &rules,
+            call_events,
+            VerifyConfig {
+                mode: Mode::Auto,
+                max_depth,
+            },
+        ),
+        Some((iterations, max_steps, rng_seed, _)) => {
+            let cap = max_states.unwrap_or(DEFAULT_AUTO_MAX_STATES);
+            match spectre_verify_from_seeds(
+                &seeds,
+                &(),
+                &rules,
+                call_events,
+                VerifyConfig {
+                    mode: Mode::Exhaustive { max_states: cap },
+                    max_depth,
+                },
+            ) {
+                Ok(bfs_report) if bfs_report.exhaustive => Ok(bfs_report),
+                Ok(bfs_report) => spectre_verify_from_seeds(
+                    &seeds,
+                    &(),
+                    &rules,
+                    call_events,
+                    VerifyConfig::fuzz(iterations, max_steps, rng_seed),
+                )
+                .map(|fuzz_report| SpectreVerifyReport {
+                    states_explored: bfs_report.states_explored + fuzz_report.states_explored,
+                    transitions_checked: bfs_report.transitions_checked
+                        + fuzz_report.transitions_checked,
+                    phases_covered: bfs_report.phases_covered.max(fuzz_report.phases_covered),
+                    exhaustive: false,
+                }),
+                Err(violation) => Err(violation),
+            }
+        }
+    };
     finalize_verify_result(result)
 }
 

@@ -8,43 +8,24 @@ use super::rules::RuleSet;
 
 const MAX_CORPUS_SIZE: usize = 1024;
 
-/// Configuration for deterministic coverage-guided fuzzing used by [`super::VerifyConfig`].
+/// Configuration for deterministic coverage-guided fuzzing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FuzzOptions {
+pub(crate) struct FuzzOptions {
     /// Number of coverage-guided fuzzing iterations.
-    pub iterations: usize,
+    pub(crate) iterations: usize,
     /// Maximum number of transition steps per fuzzing iteration.
-    pub max_steps: usize,
+    pub(crate) max_steps: usize,
     /// Deterministic PRNG seed for coverage-guided fuzzing.
-    pub rng_seed: u64,
+    pub(crate) rng_seed: u64,
 }
 
 impl Default for FuzzOptions {
     fn default() -> Self {
         Self {
-            iterations: 200,
-            max_steps: 64,
-            rng_seed: 0x5EED_C0DE,
+            iterations: super::DEFAULT_FUZZ_ITERATIONS,
+            max_steps: super::DEFAULT_FUZZ_MAX_STEPS,
+            rng_seed: super::DEFAULT_FUZZ_SEED,
         }
-    }
-}
-
-impl FuzzOptions {
-    /// Create fuzzing options with the given iteration count and max steps per iteration.
-    #[must_use]
-    pub const fn new(iterations: usize, max_steps: usize) -> Self {
-        Self {
-            iterations,
-            max_steps,
-            rng_seed: 0x5EED_C0DE,
-        }
-    }
-
-    /// Set the deterministic PRNG seed.
-    #[must_use]
-    pub const fn with_rng_seed(mut self, rng_seed: u64) -> Self {
-        self.rng_seed = rng_seed;
-        self
     }
 }
 

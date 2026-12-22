@@ -3,9 +3,7 @@
 //! Models payment submission, authorization, capture, partial/full refunds, and cancellation,
 //! and proves no double-charge, no over-refund, exact full refund, and terminal immutability.
 
-use spectre::verify::{
-    FuzzOptions, RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify,
-};
+use spectre::verify::{RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify};
 use spectre::{HasPhase, Machine, Phase};
 
 // ---------------------------------------------------------------------------
@@ -213,18 +211,12 @@ fn verify_payment_bfs() -> Result<VerifyReport, Violation<PaymentMachine>> {
         &PaymentCtx,
         &rule_set(),
         bfs_events,
-        VerifyConfig::bfs(10_000),
+        VerifyConfig::exhaustive(10_000),
     )
 }
 
 fn verify_payment_hybrid(seed: u64) -> Result<VerifyReport, Violation<PaymentMachine>> {
-    let cfg = VerifyConfig::default()
-        .with_max_states(8)
-        .with_fuzz(FuzzOptions {
-            iterations: 500,
-            max_steps: 24,
-            rng_seed: seed,
-        });
+    let cfg = VerifyConfig::fuzz(500, 24, seed);
     verify(
         &PaymentState::new(100),
         &PaymentCtx,
@@ -396,13 +388,7 @@ mod tests {
                 "unexpectedly reached Refunded",
             )
         });
-        let cfg = VerifyConfig::default()
-            .with_max_states(5)
-            .with_fuzz(FuzzOptions {
-                iterations: 2_000,
-                max_steps: 24,
-                rng_seed: 42,
-            });
+        let cfg = VerifyConfig::fuzz(2_000, 24, 42);
         let violation = verify(&init, &PaymentCtx, &broken_rules, fuzz_events, cfg)
             .expect_err("broken invariant must be caught");
         assert_eq!(violation.kind, ViolationKind::Invariant);

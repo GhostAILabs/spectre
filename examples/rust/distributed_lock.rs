@@ -3,9 +3,7 @@
 //! Models lock acquisition, renewal, lease expiry, and fenced writes across workers,
 //! and proves mutual exclusion, strictly monotonic fencing tokens, and no stale writes.
 
-use spectre::verify::{
-    FuzzOptions, RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify,
-};
+use spectre::verify::{RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify};
 use spectre::{HasPhase, Machine, Phase};
 
 // ---------------------------------------------------------------------------
@@ -222,19 +220,13 @@ fn verify_lock_bfs() -> Result<VerifyReport, Violation<LockMachine>> {
         &ctx,
         &rule_set(),
         bfs_events,
-        VerifyConfig::bfs(20_000),
+        VerifyConfig::exhaustive(20_000),
     )
 }
 
 fn verify_lock_hybrid(seed: u64) -> Result<VerifyReport, Violation<LockMachine>> {
     let ctx = LockCtx { lease_ttl: 3 };
-    let cfg = VerifyConfig::default()
-        .with_max_states(20)
-        .with_fuzz(FuzzOptions {
-            iterations: 500,
-            max_steps: 24,
-            rng_seed: seed,
-        });
+    let cfg = VerifyConfig::fuzz(500, 24, seed);
     verify(&LockState::new(), &ctx, &rule_set(), fuzz_events, cfg)
 }
 
@@ -381,13 +373,7 @@ mod tests {
                 "ApplyWrite unexpectedly emitted",
             )
         });
-        let cfg = VerifyConfig::default()
-            .with_max_states(5)
-            .with_fuzz(FuzzOptions {
-                iterations: 2_000,
-                max_steps: 24,
-                rng_seed: 42,
-            });
+        let cfg = VerifyConfig::fuzz(2_000, 24, 42);
         let violation = verify(&init, &ctx, &broken_rules, fuzz_events, cfg)
             .expect_err("broken post-condition must be caught");
         assert_eq!(violation.kind, ViolationKind::PostCondition);

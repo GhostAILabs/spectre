@@ -1,5 +1,3 @@
-pub mod lock_order;
-
 mod bfs;
 mod fuzz;
 mod report;
@@ -12,11 +10,11 @@ use std::collections::HashSet;
 use crate::Machine;
 
 use bfs::BfsConfig;
+use fuzz::FuzzOptions;
 
 pub(crate) type SeededRunResult<M> =
     Result<(VerifyReport, HashSet<<M as Machine>::Phase>), (usize, Violation<M>)>;
 
-pub use fuzz::FuzzOptions;
 pub use report::{VerifyReport, Violation, ViolationKind};
 pub use rules::{
     Invariant, InvariantFn, PostCondition, PostConditionFn, PreCondition, PreConditionFn, RuleSet,
@@ -24,47 +22,72 @@ pub use rules::{
 };
 pub use shrink::shrink_trace;
 
-/// Unified configuration for [`verify`] and [`verify_from_seeds`].
-///
-/// Runs bounded BFS first, and if BFS reaches its bound and `fuzz` is `Some(...)`,
-/// seamlessly continues with deterministic coverage-guided fuzzing and automatic
-/// counterexample shrinking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VerifyConfig {
-    /// Maximum number of unique states to visit during bounded BFS.
-    pub max_states: usize,
-    /// Optional maximum trace depth to explore during bounded BFS.
-    pub max_depth: Option<usize>,
-    /// Optional coverage-guided fuzzing configuration (`None` disables fuzzing).
-    pub fuzz: Option<FuzzOptions>,
+/// Default BFS state cap used by [`Mode::Auto`].
+pub const DEFAULT_AUTO_MAX_STATES: usize = 10_000;
+/// Default fuzzing iterations used by [`Mode::Auto`] fallback.
+pub const DEFAULT_FUZZ_ITERATIONS: usize = 200;
+/// Default max transition steps per fuzzing iteration used by [`Mode::Auto`] fallback.
+pub const DEFAULT_FUZZ_MAX_STEPS: usize = 64;
+/// Default deterministic PRNG seed used by [`Mode::Auto`] fallback.
+pub const DEFAULT_FUZZ_SEED: u64 = 0x5EED_C0DE;
+
+/// Search strategy for [`verify`] and [`verify_from_seeds`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// Saturate reachable states via BFS up to [`DEFAULT_AUTO_MAX_STATES`] (`10_000`),
+    /// automatically falling back to deterministic coverage-guided fuzzing if the
+    /// state space does not saturate.
+    #[default]
+    Auto,
+    /// Breadth-first search only up to `max_states` unique states (no fuzzing).
+    Exhaustive { max_states: usize },
+    /// Deterministic coverage-guided fuzzing only (skips BFS; for huge state spaces).
+    Fuzz {
+        iterations: usize,
+        max_steps: usize,
+        rng_seed: u64,
+    },
 }
 
-impl Default for VerifyConfig {
-    fn default() -> Self {
+/// Configuration for [`verify`] and [`verify_from_seeds`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VerifyConfig {
+    /// Search strategy (`Mode::Auto` by default).
+    pub mode: Mode,
+    /// Optional maximum BFS trace depth (applies to [`Mode::Auto`] and [`Mode::Exhaustive`]).
+    pub max_depth: Option<usize>,
+}
+
+impl From<Mode> for VerifyConfig {
+    fn from(mode: Mode) -> Self {
         Self {
-            max_states: 5_000,
+            mode,
             max_depth: None,
-            fuzz: Some(FuzzOptions::default()),
         }
     }
 }
 
 impl VerifyConfig {
-    /// Create a BFS-only configuration (`fuzz: None`) with the given state cap.
+    /// Create a BFS-only ([`Mode::Exhaustive`]) configuration with the given state cap.
     #[must_use]
-    pub const fn bfs(max_states: usize) -> Self {
+    pub const fn exhaustive(max_states: usize) -> Self {
         Self {
-            max_states,
+            mode: Mode::Exhaustive { max_states },
             max_depth: None,
-            fuzz: None,
         }
     }
 
-    /// Set the maximum number of unique states explored during BFS.
+    /// Create a fuzz-only ([`Mode::Fuzz`]) configuration.
     #[must_use]
-    pub const fn with_max_states(mut self, max_states: usize) -> Self {
-        self.max_states = max_states;
-        self
+    pub const fn fuzz(iterations: usize, max_steps: usize, rng_seed: u64) -> Self {
+        Self {
+            mode: Mode::Fuzz {
+                iterations,
+                max_steps,
+                rng_seed,
+            },
+            max_depth: None,
+        }
     }
 
     /// Set an optional maximum BFS search depth.
@@ -73,29 +96,17 @@ impl VerifyConfig {
         self.max_depth = Some(max_depth);
         self
     }
-
-    /// Enable coverage-guided fuzzing with the given [`FuzzOptions`].
-    #[must_use]
-    pub const fn with_fuzz(mut self, fuzz: FuzzOptions) -> Self {
-        self.fuzz = Some(fuzz);
-        self
-    }
-
-    /// Disable coverage-guided fuzzing (BFS-only).
-    #[must_use]
-    pub const fn without_fuzz(mut self) -> Self {
-        self.fuzz = None;
-        self
-    }
 }
 
 /// Verify a [`Machine`] starting from a single initial state `init`.
 ///
-/// 1. Runs bounded BFS up to `config.max_states` / `config.max_depth`.
-/// 2. If a violation is found, shrinks the counterexample and returns immediately.
-/// 3. If BFS exhausts the reachable state space or `config.fuzz` is `None`, returns immediately.
-/// 4. Otherwise runs deterministic coverage-guided fuzzing from `init`, shrinks any violation,
-///    and returns merged exploration counts and phase coverage.
+/// Behavior is governed by `config.mode`:
+/// - [`Mode::Auto`]: runs bounded BFS up to `10_000` states (and `config.max_depth` if set),
+///   falling back to deterministic coverage-guided fuzzing if BFS does not saturate.
+/// - [`Mode::Exhaustive`]: runs BFS only up to `max_states` (no fuzzing).
+/// - [`Mode::Fuzz`]: runs deterministic coverage-guided fuzzing only (skips BFS).
+///
+/// Any violation is automatically shrunk before being returned.
 pub fn verify<M, F>(
     init: &M::State,
     ctx: &M::Ctx,
@@ -113,11 +124,7 @@ where
 
 /// Verify a [`Machine`] starting from one or more initial `seeds`.
 ///
-/// 1. Runs bounded BFS starting from all `seeds` (up to `config.max_states` / `config.max_depth`).
-/// 2. If a violation is found, shrinks the counterexample against its originating seed and returns immediately.
-/// 3. If BFS exhausts the reachable state space or `config.fuzz` is `None`, returns immediately.
-/// 4. Otherwise runs deterministic coverage-guided fuzzing seeded from `seeds`, shrinks any violation,
-///    and returns merged exploration counts and phase coverage.
+/// Any violation is shrunk against its originating seed before being returned.
 pub fn verify_from_seeds<M, F>(
     seeds: &[M::State],
     ctx: &M::Ctx,
@@ -130,43 +137,77 @@ where
     M::State: Hash,
     F: Fn(&M::State) -> Vec<M::Event>,
 {
-    let bfs_cfg = BfsConfig {
-        max_states: config.max_states,
-        max_depth: config.max_depth,
-    };
-    let (bfs_report, bfs_phases) = match bfs::verify_bfs_seeds(seeds, ctx, rules, &events, bfs_cfg)
-    {
-        Ok(res) => res,
-        Err((seed_idx, violation)) => {
-            let shrunk =
-                shrink_trace(rules, &seeds[seed_idx], &violation.trace, ctx).unwrap_or(violation);
-            return Err(shrunk);
-        }
-    };
-
-    if bfs_report.exhaustive || seeds.is_empty() {
-        return Ok(bfs_report);
-    }
-
-    let Some(fuzz_opts) = config.fuzz else {
-        return Ok(bfs_report);
-    };
-
-    let (fuzz_report, fuzz_phases) =
-        match fuzz::verify_fuzz_seeds(seeds, ctx, rules, &events, fuzz_opts) {
-            Ok(res) => res,
-            Err((seed_idx, violation)) => {
-                let shrunk = shrink_trace(rules, &seeds[seed_idx], &violation.trace, ctx)
-                    .unwrap_or(violation);
-                return Err(shrunk);
+    match config.mode {
+        Mode::Exhaustive { max_states } => {
+            let bfs_cfg = BfsConfig {
+                max_states,
+                max_depth: config.max_depth,
+            };
+            match bfs::verify_bfs_seeds(seeds, ctx, rules, &events, bfs_cfg) {
+                Ok((report, _phases)) => Ok(report),
+                Err((seed_idx, violation)) => {
+                    let shrunk = shrink_trace(rules, &seeds[seed_idx], &violation.trace, ctx)
+                        .unwrap_or(violation);
+                    Err(shrunk)
+                }
             }
-        };
+        }
+        Mode::Fuzz {
+            iterations,
+            max_steps,
+            rng_seed,
+        } => {
+            let fuzz_opts = FuzzOptions {
+                iterations,
+                max_steps,
+                rng_seed,
+            };
+            match fuzz::verify_fuzz_seeds(seeds, ctx, rules, &events, fuzz_opts) {
+                Ok((report, _phases)) => Ok(report),
+                Err((seed_idx, violation)) => {
+                    let shrunk = shrink_trace(rules, &seeds[seed_idx], &violation.trace, ctx)
+                        .unwrap_or(violation);
+                    Err(shrunk)
+                }
+            }
+        }
+        Mode::Auto => {
+            let bfs_cfg = BfsConfig {
+                max_states: DEFAULT_AUTO_MAX_STATES,
+                max_depth: config.max_depth,
+            };
+            let (bfs_report, bfs_phases) =
+                match bfs::verify_bfs_seeds(seeds, ctx, rules, &events, bfs_cfg) {
+                    Ok(res) => res,
+                    Err((seed_idx, violation)) => {
+                        let shrunk = shrink_trace(rules, &seeds[seed_idx], &violation.trace, ctx)
+                            .unwrap_or(violation);
+                        return Err(shrunk);
+                    }
+                };
 
-    let phases_covered = bfs_phases.union(&fuzz_phases).count();
-    Ok(VerifyReport {
-        states_explored: bfs_report.states_explored + fuzz_report.states_explored,
-        transitions_checked: bfs_report.transitions_checked + fuzz_report.transitions_checked,
-        phases_covered,
-        exhaustive: false,
-    })
+            if bfs_report.exhaustive || seeds.is_empty() {
+                return Ok(bfs_report);
+            }
+
+            let (fuzz_report, fuzz_phases) =
+                match fuzz::verify_fuzz_seeds(seeds, ctx, rules, &events, FuzzOptions::default()) {
+                    Ok(res) => res,
+                    Err((seed_idx, violation)) => {
+                        let shrunk = shrink_trace(rules, &seeds[seed_idx], &violation.trace, ctx)
+                            .unwrap_or(violation);
+                        return Err(shrunk);
+                    }
+                };
+
+            let phases_covered = bfs_phases.union(&fuzz_phases).count();
+            Ok(VerifyReport {
+                states_explored: bfs_report.states_explored + fuzz_report.states_explored,
+                transitions_checked: bfs_report.transitions_checked
+                    + fuzz_report.transitions_checked,
+                phases_covered,
+                exhaustive: false,
+            })
+        }
+    }
 }

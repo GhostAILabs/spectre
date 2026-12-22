@@ -3,9 +3,7 @@
 //! Models login, failed-attempt lockout, MFA verification, allowlisted admin elevation,
 //! and session revocation, and proves no privilege escalation or unauthorized admin effects.
 
-use spectre::verify::{
-    FuzzOptions, RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify,
-};
+use spectre::verify::{RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify};
 use spectre::{HasPhase, Machine, Phase};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Phase)]
@@ -249,19 +247,24 @@ fn setup(max_failed_attempts: u8, admins: &[&str]) -> (RuleSet<AuthMachine>, Aut
 
 fn verify_auth_bfs() -> Result<VerifyReport, Violation<AuthMachine>> {
     let (r, init, ctx) = setup(3, &["alice"]);
-    verify(&init, &ctx, &r, bfs_events, VerifyConfig::bfs(10_000))
+    verify(
+        &init,
+        &ctx,
+        &r,
+        bfs_events,
+        VerifyConfig::exhaustive(10_000),
+    )
 }
 
 fn verify_auth_hybrid(seed: u64) -> Result<VerifyReport, Violation<AuthMachine>> {
     let (r, init, ctx) = setup(5, &["alice", "carol"]);
-    let cfg = VerifyConfig::default()
-        .with_max_states(20)
-        .with_fuzz(FuzzOptions {
-            iterations: 500,
-            max_steps: 24,
-            rng_seed: seed,
-        });
-    verify(&init, &ctx, &r, fuzz_events, cfg)
+    verify(
+        &init,
+        &ctx,
+        &r,
+        fuzz_events,
+        VerifyConfig::fuzz(500, 24, seed),
+    )
 }
 
 fn run_demo(label: &str, ctx: &AuthCtx, user: &str, action: &str) {
@@ -408,20 +411,14 @@ mod tests {
     }
 
     #[test]
-    fn auth_rbac_verified_with_seeded_fuzz_and_hybrid() {
+    fn auth_rbac_verified_with_seeded_fuzz_and_auto() {
         let (r, init, ctx) = setup(5, &["alice", "carol"]);
         let fuzz_only = verify(
             &init,
             &ctx,
             &r,
             fuzz_events,
-            VerifyConfig::default()
-                .with_max_states(0)
-                .with_fuzz(FuzzOptions {
-                    iterations: 500,
-                    max_steps: 24,
-                    rng_seed: 0x1234_5678,
-                }),
+            VerifyConfig::fuzz(500, 24, 0x1234_5678),
         )
         .expect("fuzz must pass");
         assert!(
@@ -429,12 +426,15 @@ mod tests {
                 && fuzz_only.phases_covered == 5
                 && fuzz_only.transitions_checked > 500
         );
-        let hybrid = verify_auth_hybrid(0x1234_5678).expect("hybrid must pass");
-        assert!(
-            !hybrid.exhaustive
-                && hybrid.phases_covered == 5
-                && hybrid.transitions_checked > fuzz_only.transitions_checked
-        );
+        let auto = verify(
+            &init,
+            &ctx,
+            &r,
+            fuzz_events,
+            VerifyConfig::default().with_max_depth(2),
+        )
+        .expect("auto fallback must pass");
+        assert!(!auto.exhaustive && auto.phases_covered == 5 && auto.transitions_checked > 500);
     }
 
     #[test]
@@ -446,13 +446,7 @@ mod tests {
                 .any(|e| matches!(e, AuthEffect::ExecuteAdminAction { .. }));
             ensure(!has, "admin action unexpectedly executed")
         });
-        let cfg = VerifyConfig::default()
-            .with_max_states(5)
-            .with_fuzz(FuzzOptions {
-                iterations: 2_000,
-                max_steps: 24,
-                rng_seed: 42,
-            });
+        let cfg = VerifyConfig::fuzz(2_000, 24, 42);
         let v = verify(&init, &ctx, &broken, fuzz_events, cfg).expect_err("must fail");
         assert_eq!(
             (v.kind, v.rule.as_str(), v.trace.len()),

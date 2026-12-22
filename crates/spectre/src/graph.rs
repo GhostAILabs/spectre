@@ -9,6 +9,9 @@ use crate::Machine;
 /// Maximum number of distinct event labels rendered on a single edge before summarizing.
 const MAX_EDGE_LABELS: usize = 4;
 
+/// Default maximum number of unique states explored by [`PhaseGraph::from_machine`].
+pub const DEFAULT_MAX_STATES: usize = 10_000;
+
 /// Directed graph of coarse machine phases extracted via bounded BFS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhaseGraph<P> {
@@ -22,83 +25,103 @@ pub struct PhaseGraph<P> {
     pub edges: BTreeMap<(P, P), BTreeSet<String>>,
 }
 
-/// Extract a [`PhaseGraph`] by exploring reachable states from `init` via bounded BFS
-/// up to `max_states` unique states.
-///
-/// Pure no-op transitions (`next == state && effects.is_empty()`) are omitted from `edges`
-/// so diagrams stay focused on meaningful state transitions.
-pub fn extract_graph<M, F>(
-    init: &M::State,
-    ctx: &M::Ctx,
-    events: F,
-    max_states: usize,
-) -> PhaseGraph<M::Phase>
-where
-    M: Machine,
-    M::State: Hash,
-    M::Phase: Eq + Ord + Hash + Clone + fmt::Debug,
-    M::Event: fmt::Debug,
-    F: Fn(&M::State) -> Vec<M::Event>,
-{
-    let initial = M::phase(init);
-    let mut phases = BTreeSet::new();
-    let mut terminals = BTreeSet::new();
-    let mut edges: BTreeMap<(M::Phase, M::Phase), BTreeSet<String>> = BTreeMap::new();
-
-    phases.insert(initial.clone());
-    if M::is_terminal(init) {
-        terminals.insert(initial.clone());
+impl<P> PhaseGraph<P> {
+    /// Extract a [`PhaseGraph`] by exploring reachable states from `init` via bounded BFS
+    /// up to [`DEFAULT_MAX_STATES`] (`10_000`) unique states.
+    ///
+    /// Pure no-op transitions (`next == state && effects.is_empty()`) are omitted from `edges`
+    /// so diagrams stay focused on meaningful state transitions.
+    #[must_use]
+    pub fn from_machine<M, F>(init: &M::State, ctx: &M::Ctx, events: F) -> Self
+    where
+        M: Machine<Phase = P>,
+        M::State: Hash,
+        P: Eq + Ord + Hash + Clone + fmt::Debug,
+        M::Event: fmt::Debug,
+        F: Fn(&M::State) -> Vec<M::Event>,
+    {
+        Self::from_machine_bounded::<M, F>(init, ctx, events, DEFAULT_MAX_STATES)
     }
 
-    if max_states == 0 {
-        return PhaseGraph {
+    /// Extract a [`PhaseGraph`] by exploring reachable states from `init` via bounded BFS
+    /// up to `max_states` unique states.
+    ///
+    /// Pure no-op transitions (`next == state && effects.is_empty()`) are omitted from `edges`
+    /// so diagrams stay focused on meaningful state transitions.
+    #[must_use]
+    pub fn from_machine_bounded<M, F>(
+        init: &M::State,
+        ctx: &M::Ctx,
+        events: F,
+        max_states: usize,
+    ) -> Self
+    where
+        M: Machine<Phase = P>,
+        M::State: Hash,
+        P: Eq + Ord + Hash + Clone + fmt::Debug,
+        M::Event: fmt::Debug,
+        F: Fn(&M::State) -> Vec<M::Event>,
+    {
+        let initial = M::phase(init);
+        let mut phases = BTreeSet::new();
+        let mut terminals = BTreeSet::new();
+        let mut edges: BTreeMap<(M::Phase, M::Phase), BTreeSet<String>> = BTreeMap::new();
+
+        phases.insert(initial.clone());
+        if M::is_terminal(init) {
+            terminals.insert(initial.clone());
+        }
+
+        if max_states == 0 {
+            return Self {
+                initial,
+                phases,
+                terminals,
+                edges,
+            };
+        }
+
+        let mut visited: HashSet<M::State> = HashSet::new();
+        let mut queue: VecDeque<M::State> = VecDeque::new();
+        visited.insert(init.clone());
+        queue.push_back(init.clone());
+
+        while let Some(state) = queue.pop_front() {
+            let from_phase = M::phase(&state);
+            phases.insert(from_phase.clone());
+            if M::is_terminal(&state) {
+                terminals.insert(from_phase.clone());
+            }
+
+            for event in events(&state) {
+                let (next, effects) = M::transition(&state, &event, ctx);
+                let to_phase = M::phase(&next);
+                phases.insert(to_phase.clone());
+                if M::is_terminal(&next) {
+                    terminals.insert(to_phase.clone());
+                }
+
+                if next != state || !effects.is_empty() {
+                    let label = format_event_label(&event);
+                    edges
+                        .entry((from_phase.clone(), to_phase))
+                        .or_default()
+                        .insert(label);
+                }
+
+                if !visited.contains(&next) && visited.len() < max_states {
+                    visited.insert(next.clone());
+                    queue.push_back(next);
+                }
+            }
+        }
+
+        Self {
             initial,
             phases,
             terminals,
             edges,
-        };
-    }
-
-    let mut visited: HashSet<M::State> = HashSet::new();
-    let mut queue: VecDeque<M::State> = VecDeque::new();
-    visited.insert(init.clone());
-    queue.push_back(init.clone());
-
-    while let Some(state) = queue.pop_front() {
-        let from_phase = M::phase(&state);
-        phases.insert(from_phase.clone());
-        if M::is_terminal(&state) {
-            terminals.insert(from_phase.clone());
         }
-
-        for event in events(&state) {
-            let (next, effects) = M::transition(&state, &event, ctx);
-            let to_phase = M::phase(&next);
-            phases.insert(to_phase.clone());
-            if M::is_terminal(&next) {
-                terminals.insert(to_phase.clone());
-            }
-
-            if next != state || !effects.is_empty() {
-                let label = format_event_label(&event);
-                edges
-                    .entry((from_phase.clone(), to_phase))
-                    .or_default()
-                    .insert(label);
-            }
-
-            if !visited.contains(&next) && visited.len() < max_states {
-                visited.insert(next.clone());
-                queue.push_back(next);
-            }
-        }
-    }
-
-    PhaseGraph {
-        initial,
-        phases,
-        terminals,
-        edges,
     }
 }
 

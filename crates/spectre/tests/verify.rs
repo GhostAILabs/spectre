@@ -1,9 +1,10 @@
 #![cfg(feature = "verify")]
 
 use spectre::Machine;
-use spectre::graph::extract_graph;
+use spectre::concurrency::{LockOrderGraph, check_lock_order};
+use spectre::graph::PhaseGraph;
 use spectre::verify::{
-    FuzzOptions, RuleSet, VerifyConfig, VerifyReport, ViolationKind, ensure, shrink_trace, verify,
+    Mode, RuleSet, VerifyConfig, VerifyReport, ViolationKind, ensure, shrink_trace, verify,
     verify_from_seeds,
 };
 
@@ -145,7 +146,7 @@ fn bfs_exhausts_valid_machine() {
         &ctx,
         &vault_rules(&ctx),
         vault_events,
-        VerifyConfig::bfs(5_000),
+        VerifyConfig::exhaustive(5_000),
     )
     .expect("valid vault must pass BFS");
 
@@ -166,7 +167,7 @@ fn bfs_finds_shortest_counterexample() {
         &ctx,
         &vault_rules(&ctx),
         vault_events,
-        VerifyConfig::bfs(5_000),
+        VerifyConfig::exhaustive(5_000),
     )
     .expect_err("buggy vault must fail BFS");
 
@@ -182,13 +183,11 @@ fn fuzz_is_deterministic_and_finds_bug() {
         max_balance: 10,
         allow_bug: false,
     };
-    let cfg = VerifyConfig::default()
-        .with_max_states(1)
-        .with_fuzz(FuzzOptions {
-            iterations: 300,
-            max_steps: 20,
-            rng_seed: 42,
-        });
+    let cfg = VerifyConfig::from(Mode::Fuzz {
+        iterations: 300,
+        max_steps: 20,
+        rng_seed: 42,
+    });
     let r1 = verify(
         &init_vault(),
         &valid_ctx,
@@ -269,33 +268,28 @@ fn shrink_trace_removes_redundant_events() {
 }
 
 #[test]
-fn verify_falls_back_to_fuzz_and_shrinks() {
+fn verify_auto_falls_back_to_fuzz_and_shrinks() {
     let ctx = VaultCtx {
         max_balance: 10,
         allow_bug: true,
     };
-    let cfg = VerifyConfig::default()
-        .with_max_states(2)
-        .with_fuzz(FuzzOptions {
-            iterations: 300,
-            max_steps: 20,
-            rng_seed: 99,
-        });
+    // Cap BFS depth to 1 so Mode::Auto cannot saturate and automatically falls back to fuzzing.
+    let cfg = VerifyConfig::default().with_max_depth(1);
     let violation = verify(&init_vault(), &ctx, &vault_rules(&ctx), vault_events, cfg)
-        .expect_err("verify should find bug in fuzz phase and shrink it");
+        .expect_err("verify should find bug in Auto fuzz fallback and shrink it");
 
     assert_eq!(violation.rule, "balance_bounded");
     assert_eq!(violation.trace.len(), 3);
 }
 
 #[test]
-fn unified_verify_bfs_and_fuzz_config() {
+fn unified_verify_mode_config() {
     let ctx = VaultCtx {
         max_balance: 10,
         allow_bug: false,
     };
 
-    // Default config exhausts bounded state space via BFS
+    // Default config (Mode::Auto) exhausts bounded state space via BFS
     let report = verify(
         &init_vault(),
         &ctx,
@@ -307,38 +301,32 @@ fn unified_verify_bfs_and_fuzz_config() {
     assert!(report.exhaustive);
     assert_eq!(report.phases_covered, 3);
 
-    // BFS-only config (`fuzz: None`) with tiny cap stops without fuzzing
+    // Mode::Exhaustive with tiny cap stops without fuzzing
     let capped_bfs = verify(
         &init_vault(),
         &ctx,
         &vault_rules(&ctx),
         vault_events,
-        VerifyConfig::bfs(2).with_max_depth(1),
+        VerifyConfig::exhaustive(2).with_max_depth(1),
     )
-    .expect("capped bfs config should return without fuzzing");
+    .expect("capped exhaustive config should return without fuzzing");
     assert!(!capped_bfs.exhaustive);
     assert_eq!(capped_bfs.states_explored, 2);
 
-    // `.without_fuzz()` also disables fuzzing cleanly
-    let without_fuzz = verify(
+    // Mode::Auto with max_depth=1 does not saturate BFS and seamlessly falls back to fuzzing
+    let auto_fallback = verify(
         &init_vault(),
         &ctx,
         &vault_rules(&ctx),
         vault_events,
-        VerifyConfig::default().with_max_states(2).without_fuzz(),
+        VerifyConfig::default().with_max_depth(1),
     )
-    .expect("without_fuzz config should return without fuzzing");
-    assert!(!without_fuzz.exhaustive);
-    assert_eq!(without_fuzz.states_explored, 2);
+    .expect("auto fallback should pass valid vault");
+    assert!(!auto_fallback.exhaustive);
+    assert!(auto_fallback.states_explored > 2);
 
-    // Small BFS cap with `Some(FuzzOptions { .. })` seamlessly runs seeded fuzzing deterministically
-    let cfg = VerifyConfig::default()
-        .with_max_states(2)
-        .with_fuzz(FuzzOptions {
-            iterations: 150,
-            max_steps: 20,
-            rng_seed: 0x1234_5678,
-        });
+    // Mode::Fuzz runs seeded fuzzing deterministically
+    let cfg = VerifyConfig::fuzz(150, 20, 0x1234_5678);
     let r1 = verify(&init_vault(), &ctx, &vault_rules(&ctx), vault_events, cfg).unwrap();
     let r2 = verify(&init_vault(), &ctx, &vault_rules(&ctx), vault_events, cfg).unwrap();
     assert_eq!(r1, r2);
@@ -476,7 +464,7 @@ fn export_phase_graph_mermaid_dot_and_latex() {
         max_balance: 10,
         allow_bug: false,
     };
-    let graph = extract_graph::<VaultMachine, _>(&init_vault(), &ctx, vault_events, 5_000);
+    let graph = PhaseGraph::from_machine::<VaultMachine, _>(&init_vault(), &ctx, vault_events);
 
     assert_eq!(graph.initial, VaultPhase::Locked);
     assert_eq!(graph.phases.len(), 3);
@@ -585,9 +573,37 @@ fn export_phase_graph_mermaid_dot_and_latex() {
     assert!(latex.ends_with("\\end{tikzpicture}\n"), "{latex}");
 
     // Edge case: max_states == 0 still captures initial phase
-    let empty_graph = extract_graph::<VaultMachine, _>(&init_vault(), &ctx, vault_events, 0);
+    let empty_graph =
+        PhaseGraph::from_machine_bounded::<VaultMachine, _>(&init_vault(), &ctx, vault_events, 0);
     assert_eq!(empty_graph.initial, VaultPhase::Locked);
     assert_eq!(empty_graph.phases.len(), 1);
     assert!(empty_graph.edges.is_empty());
     assert!(!empty_graph.to_latex().contains("\\path[->]"));
+}
+
+#[test]
+fn concurrency_check_lock_order_top_level() {
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: false,
+    };
+    let graph: LockOrderGraph<&str> = check_lock_order::<VaultMachine, _, _, _, _>(
+        &init_vault(),
+        &ctx,
+        vault_events,
+        |s, _ev| match s.phase {
+            VaultPhase::Unlocked => vec!["vault"],
+            _ => vec![],
+        },
+        |_s, ev| match ev {
+            VaultEvent::Deposit(_) | VaultEvent::Withdraw(_) => vec!["ledger"],
+            _ => vec![],
+        },
+        1_000,
+    )
+    .expect("vault -> ledger lock order must be acyclic");
+    assert_eq!(
+        graph.edges().collect::<Vec<_>>(),
+        vec![(&"vault", &"ledger")]
+    );
 }

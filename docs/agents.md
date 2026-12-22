@@ -19,11 +19,11 @@ For example, checking `next.refunded <= next.captured` alone lets a bug increase
 
 ### Choose the search budget
 
-Start with a small finite model and breadth-first search only: `VerifyConfig::bfs(10_000)` in Rust, `fuzz=False` in Python or `fuzz: false` in TypeScript. Require both success and `exhaustive` for a test that promises full coverage. Check that expected phases were reached; a generator that returns no events can finish immediately.
+Start with a small finite model and breadth-first search only: `VerifyConfig::exhaustive(10_000)` in Rust, `fuzz=False` in Python or `fuzz: false` in TypeScript. Require both success and `exhaustive` for a test that promises full coverage. Check that expected phases were reached; a generator that returns no events can finish immediately.
 
-For a larger model, enable fuzzing. If breadth-first search hits its state or depth limit, `verify()` then tries event sequences from the starting states. For example, use 500 iterations of up to 24 steps with seed 7:
+For a larger model, use `VerifyConfig::default()` (`Mode::Auto`, which saturates BFS up to 10,000 states and falls back to seeded fuzzing automatically) or configure fuzzing explicitly. For example, use 500 iterations of up to 24 steps with seed 7:
 
-- Rust: `VerifyConfig::default().with_fuzz(FuzzOptions::new(500, 24).with_rng_seed(7))`
+- Rust: `VerifyConfig::fuzz(500, 24, 7)`
 - Python: `fuzz={"iterations": 500, "max_steps": 24, "rng_seed": 7}`
 - TypeScript: `fuzz: { iterations: 500, maxSteps: 24, rngSeed: 7 }`
 

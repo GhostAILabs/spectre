@@ -25,7 +25,3 @@ path = "payment_saga.rs"
 [[bin]]
 name = "distributed-lock"
 path = "distributed_lock.rs"
-
-[[bin]]
-name = "multi-worker-lock"
-path = "multi_worker_lock.rs"
