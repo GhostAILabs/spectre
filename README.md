@@ -18,7 +18,7 @@ As agents write more code, proving strict rules keeps it tractable.
 
 - "Make this layout feel cleaner." — taste is subjective.
 - "Map these JSON fields to a table." — no state transitions to check.
-- "Smooth out the physics curve." — continuous math, not discrete states.
+- "Smooth out the physics curve." — intractable to prove exhaustively.
 
 ## Quickstart
 
