@@ -65,8 +65,24 @@ function canonicalize(value) {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
+    const len = value.length;
+    if (len === 0) return "[]";
+    if (len === 1) return `[${canonicalize(value[0])}]`;
+    if (len === 2) {
+      const a = value[0];
+      const b = value[1];
+      if (
+        typeof a === "number" &&
+        typeof b === "number" &&
+        Number.isFinite(a) &&
+        Number.isFinite(b)
+      ) {
+        return `[${a === 0 ? 0 : a},${b === 0 ? 0 : b}]`;
+      }
+      return `[${canonicalize(a)},${canonicalize(b)}]`;
+    }
     let out = "[";
-    for (let i = 0; i < value.length; i++) {
+    for (let i = 0; i < len; i++) {
       if (i > 0) out += ",";
       out += canonicalize(value[i]);
     }
@@ -107,15 +123,41 @@ const EMPTY_ARRAY = [];
 
 function createInterner() {
   const byKey = new Map();
+  const byStr = new Map();
+  const smallIntIds = new Int32Array(256).fill(-1);
   const byId = [];
+  const keysById = [];
   return {
     intern(value) {
+      const t = typeof value;
+      if (t === "number") {
+        if ((value | 0) === value && value >= 0 && value < 256) {
+          let id = smallIntIds[value];
+          if (id === -1) {
+            id = byId.length;
+            smallIntIds[value] = id;
+            byId.push(value === 0 ? 0 : value);
+            keysById.push(undefined);
+          }
+          return id;
+        }
+      } else if (t === "string") {
+        let id = byStr.get(value);
+        if (id === undefined) {
+          id = byId.length;
+          byStr.set(value, id);
+          byId.push(value);
+          keysById.push(undefined);
+        }
+        return id;
+      }
       const key = canonicalize(value);
       let id = byKey.get(key);
       if (id === undefined) {
         id = byId.length;
         byKey.set(key, id);
         byId.push(value);
+        keysById.push(key);
       }
       return id;
     },
@@ -125,8 +167,17 @@ function createInterner() {
         id = byId.length;
         byKey.set(key, id);
         byId.push(key);
+        keysById.push(key);
       }
       return id;
+    },
+    keyOf(id) {
+      let key = keysById[id];
+      if (key === undefined) {
+        key = canonicalize(byId[id]);
+        keysById[id] = key;
+      }
+      return key;
     },
     get(id) {
       return byId[id];
@@ -156,11 +207,34 @@ function normalizeRules(rules, wrap) {
   }));
 }
 
+function normalizeRawRules(rules) {
+  if (!rules) return null;
+  const arr = Array.isArray(rules)
+    ? rules.map((entry) => ({ name: entry.name, check: entry.check }))
+    : Object.entries(rules).map(([name, check]) => ({ name, check }));
+  return arr.length === 0 ? null : arr;
+}
+
+function evalRuleJs(res, ruleName) {
+  if (res === undefined || res === null) return null;
+  const t = typeof res;
+  if (t === "boolean") {
+    return res ? null : `${ruleName} violated`;
+  }
+  if (t === "string") {
+    return res.length === 0 ? `${ruleName} violated` : res;
+  }
+  throw new TypeError(
+    `rule \`${ruleName}\` must return boolean, string, null, or undefined (got ${t})`
+  );
+}
+
 function buildMachineBridge(opts) {
   const states = createInterner();
   const events = createInterner();
   const effects = createInterner();
   const phases = createInterner();
+  const statePhases = [];
 
   const seedKeys = [];
   if ("init" in opts && opts.init !== undefined) {
@@ -178,6 +252,23 @@ function buildMachineBridge(opts) {
     throw new TypeError("verify() requires `init`, non-empty `seeds`, or both");
   }
   const initKey = seedKeys[0];
+
+  const getPhaseId = (stateId) => {
+    let pId = statePhases[stateId];
+    if (pId === undefined) {
+      const state = states.get(stateId);
+      const p = opts.phase ? opts.phase(state) : "default";
+      if (typeof p === "string") {
+        pId = phases.intern(p);
+      } else if (p === state && typeof p === "object" && p !== null) {
+        pId = phases.internKey(states.keyOf(stateId));
+      } else {
+        pId = phases.intern(p);
+      }
+      statePhases[stateId] = pId;
+    }
+    return pId;
+  };
 
   const transition = (stateId, eventId) => {
     const state = states.get(stateId);
@@ -217,15 +308,15 @@ function buildMachineBridge(opts) {
     return out;
   };
 
-  const phaseFn = (stateId) => {
-    const p = opts.phase ? opts.phase(states.get(stateId)) : "default";
-    const key = typeof p === "string" ? p : canonicalize(p);
-    return phases.internKey(key);
-  };
+  const phaseFn = getPhaseId;
 
   const isTerminalFn = opts.isTerminal
     ? (stateId) => Boolean(opts.isTerminal(states.get(stateId)))
     : undefined;
+
+  const rawInvariants = normalizeRawRules(opts.invariants);
+  const rawPre = normalizeRawRules(opts.pre);
+  const rawPost = normalizeRawRules(opts.post);
 
   const invariants = normalizeRules(
     opts.invariants,
@@ -248,6 +339,102 @@ function buildMachineBridge(opts) {
       )
   );
 
+  let batchBuf = new Uint32Array(4096);
+  const userEvents = opts.events;
+  const userTransition = opts.transition;
+
+  const expandBatch = (stateIds) => {
+    let outLen = 0;
+    const batchLen = stateIds.length;
+    for (let i = 0; i < batchLen; i++) {
+      const stateId = stateIds[i];
+      const state = states.get(stateId);
+      const evList = userEvents(state);
+      if (!Array.isArray(evList)) {
+        throw new TypeError("events(state) must return an array");
+      }
+      const evLen = evList.length;
+      for (let j = 0; j < evLen; j++) {
+        const ev = evList[j];
+        const evId = events.intern(ev);
+        if (rawPre !== null) {
+          for (let r = 0; r < rawPre.length; r++) {
+            const rule = rawPre[r];
+            const msg = evalRuleJs(rule.check(state, ev), rule.name);
+            if (msg !== null) {
+              return {
+                batchIdx: i,
+                eventId: evId,
+                kind: "PreCondition",
+                rule: rule.name,
+                message: msg,
+              };
+            }
+          }
+        }
+        const res = userTransition(state, ev);
+        if (!Array.isArray(res) || res.length < 1) {
+          throw new TypeError(
+            "transition(state, event) must return a tuple [nextState, effects]"
+          );
+        }
+        const nextState = res[0];
+        const fxList = res[1] === undefined ? EMPTY_ARRAY : res[1];
+        if (!Array.isArray(fxList)) {
+          throw new TypeError(
+            "transition(state, event) second tuple element (effects) must be an array"
+          );
+        }
+        const nextId = states.intern(nextState);
+        if (rawPost !== null) {
+          for (let r = 0; r < rawPost.length; r++) {
+            const rule = rawPost[r];
+            const msg = evalRuleJs(
+              rule.check(state, ev, nextState, fxList),
+              rule.name
+            );
+            if (msg !== null) {
+              return {
+                batchIdx: i,
+                eventId: evId,
+                kind: "PostCondition",
+                rule: rule.name,
+                message: msg,
+              };
+            }
+          }
+        }
+        if (rawInvariants !== null) {
+          for (let r = 0; r < rawInvariants.length; r++) {
+            const rule = rawInvariants[r];
+            const msg = evalRuleJs(rule.check(nextState), rule.name);
+            if (msg !== null) {
+              return {
+                batchIdx: i,
+                eventId: evId,
+                kind: "Invariant",
+                rule: rule.name,
+                message: msg,
+              };
+            }
+          }
+        }
+        const nextPhaseId = getPhaseId(nextId);
+        if (outLen + 4 > batchBuf.length) {
+          const grown = new Uint32Array(batchBuf.length * 2);
+          grown.set(batchBuf);
+          batchBuf = grown;
+        }
+        batchBuf[outLen] = i;
+        batchBuf[outLen + 1] = evId;
+        batchBuf[outLen + 2] = nextId;
+        batchBuf[outLen + 3] = nextPhaseId;
+        outLen += 4;
+      }
+    }
+    return batchBuf.subarray(0, outLen);
+  };
+
   return {
     states,
     events,
@@ -261,6 +448,7 @@ function buildMachineBridge(opts) {
     invariants,
     pre,
     post,
+    expandBatch,
   };
 }
 
@@ -309,6 +497,7 @@ function verify(opts) {
     transition: bridge.transition,
     events: bridge.eventsFn,
     phase: bridge.phaseFn,
+    expandBatch: bridge.expandBatch,
     invariants: bridge.invariants,
     pre: bridge.pre,
     post: bridge.post,

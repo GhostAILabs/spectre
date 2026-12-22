@@ -1,19 +1,255 @@
 //! In-process Python bindings for [`spectre::verify`].
 
+#![forbid(unsafe_code)]
+
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::CStr;
 use std::fmt::Write as _;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyModule, PyString, PyTuple};
 use spectre::Machine;
 use spectre::concurrency::check_lock_order as spectre_check_lock_order;
 use spectre::verify::{
     DEFAULT_AUTO_MAX_STATES, DEFAULT_FUZZ_ITERATIONS, DEFAULT_FUZZ_MAX_STEPS, DEFAULT_FUZZ_SEED,
-    Mode, RuleSet, VerifyConfig, VerifyReport as SpectreVerifyReport,
-    Violation as SpectreViolation, ViolationKind, verify_from_seeds as spectre_verify_from_seeds,
+    RuleSet, VerifyConfig, VerifyReport as SpectreVerifyReport, Violation as SpectreViolation,
+    ViolationKind, shrink_trace, verify_from_seeds as spectre_verify_from_seeds,
 };
+
+const BFS_BATCH_SIZE: usize = 256;
+
+/// Fast non-cryptographic hasher for canonical state keys (same multiply-xor as FxHash).
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            self.add_word(word);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            self.add_word(u64::from(word));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let word = u16::from_ne_bytes([bytes[0], bytes[1]]);
+            self.add_word(u64::from(word));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_word(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i as u64);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+/// Compact bitset for dense sequential `usize` interned IDs.
+struct DenseSet {
+    bits: Vec<u64>,
+    len: usize,
+}
+
+impl DenseSet {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            bits: vec![0; cap.div_ceil(64)],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, id: usize) -> bool {
+        let word = id >> 6;
+        word < self.bits.len() && (self.bits[word] & (1u64 << (id & 63))) != 0
+    }
+
+    #[inline]
+    fn insert(&mut self, id: usize) -> bool {
+        let word = id >> 6;
+        if word >= self.bits.len() {
+            self.bits.resize(word + 1, 0);
+        }
+        let mask = 1u64 << (id & 63);
+        if (self.bits[word] & mask) != 0 {
+            return false;
+        }
+        self.bits[word] |= mask;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+struct PyBatchHelpers {
+    expand_fast: Py<PyAny>,
+    expand_rules: Py<PyAny>,
+    eval_phases: Py<PyAny>,
+    json_dumps: Py<PyAny>,
+}
+
+static BATCH_HELPERS: PyOnceLock<PyBatchHelpers> = PyOnceLock::new();
+
+const BATCH_HELPERS_CODE: &CStr = cr#"
+import functools
+import json
+
+json_dumps = functools.partial(json.dumps, sort_keys=True, separators=(",", ":"))
+
+def _check_rule(rule_name, res):
+    if res is None or res is True:
+        return None
+    if res is False:
+        return f"Rule `{rule_name}` returned False"
+    if type(res) is str or isinstance(res, str):
+        return res if res else f"Rule `{rule_name}` failed"
+    raise TypeError(
+        f"Rule `{rule_name}` must return bool, None, or str, got {type(res).__name__}"
+    )
+
+def expand_fast(batch_states, events_fn, transition_fn):
+    counts = []
+    evs = []
+    nxts = []
+    c_app = counts.append
+    e_app = evs.append
+    n_app = nxts.append
+    for state in batch_states:
+        ev_iter = events_fn(state)
+        n = 0
+        for ev in ev_iter:
+            res = transition_fn(state, ev)
+            if (type(res) is not tuple and not isinstance(res, tuple)) or len(res) != 2:
+                raise TypeError(
+                    "transition(state, event) must return a (next_state, effects) 2-tuple"
+                )
+            nxt, fx = res
+            if type(fx) is not list and type(fx) is not tuple:
+                iter(fx)
+            e_app(ev)
+            n_app(nxt)
+            n += 1
+        c_app(n)
+    return counts, evs, nxts
+
+def expand_rules(batch_states, events_fn, transition_fn, pre_rules, post_rules, inv_rules):
+    counts = []
+    evs = []
+    nxts = []
+    c_app = counts.append
+    e_app = evs.append
+    n_app = nxts.append
+    for idx, state in enumerate(batch_states):
+        n = 0
+        for ev in events_fn(state):
+            for name, cb in pre_rules:
+                msg = _check_rule(name, cb(state, ev))
+                if msg is not None:
+                    return (False, idx, ev, "pre_condition", name, msg)
+            res = transition_fn(state, ev)
+            if (type(res) is not tuple and not isinstance(res, tuple)) or len(res) != 2:
+                raise TypeError(
+                    "transition(state, event) must return a (next_state, effects) 2-tuple"
+                )
+            nxt, fx = res
+            fx_list = fx if type(fx) is list else list(fx)
+            for name, cb in post_rules:
+                msg = _check_rule(name, cb(state, ev, nxt, fx_list))
+                if msg is not None:
+                    return (False, idx, ev, "post_condition", name, msg)
+            for name, cb in inv_rules:
+                msg = _check_rule(name, cb(nxt))
+                if msg is not None:
+                    return (False, idx, ev, "invariant", name, msg)
+            e_app(ev)
+            n_app(nxt)
+            n += 1
+        c_app(n)
+    return (True, counts, evs, nxts)
+
+def eval_phases(states, phase_fn):
+    return [phase_fn(s) for s in states]
+"#;
+
+fn get_batch_helpers(py: Python<'_>) -> PyResult<&'static PyBatchHelpers> {
+    BATCH_HELPERS.get_or_try_init(py, || {
+        let module = PyModule::from_code(
+            py,
+            BATCH_HELPERS_CODE,
+            c"spectre_py_batch.py",
+            c"spectre_py_batch",
+        )?;
+        Ok(PyBatchHelpers {
+            expand_fast: module.getattr("expand_fast")?.unbind(),
+            expand_rules: module.getattr("expand_rules")?.unbind(),
+            eval_phases: module.getattr("eval_phases")?.unbind(),
+            json_dumps: module.getattr("json_dumps")?.unbind(),
+        })
+    })
+}
+
+#[inline]
+fn push_i64(v: i64, out: &mut String) {
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let neg = v < 0;
+    let mut n: u64 = if neg {
+        v.wrapping_neg() as u64
+    } else {
+        v as u64
+    };
+    let mut pos = buf.len();
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
 
 /// Interned identifier for a canonicalized Python value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -52,6 +288,67 @@ fn canonicalize_py(
     out: &mut String,
     json_dumps: &Py<PyAny>,
 ) -> PyResult<()> {
+    if obj.is_exact_instance_of::<PyInt>() {
+        if let Ok(v) = obj.extract::<i64>() {
+            push_i64(v, out);
+        } else {
+            let s = obj.str()?;
+            out.push_str(&s.to_cow()?);
+        }
+        return Ok(());
+    }
+    if let Ok(s) = obj.cast_exact::<PyString>() {
+        write_json_str(&s.to_cow()?, out);
+        return Ok(());
+    }
+    if let Ok(list) = obj.cast_exact::<PyList>() {
+        out.push('[');
+        for (idx, item) in list.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            canonicalize_py(py, &item, out, json_dumps)?;
+        }
+        out.push(']');
+        return Ok(());
+    }
+    if let Ok(dict) = obj.cast_exact::<PyDict>() {
+        let mut entries = Vec::with_capacity(dict.len());
+        let mut all_str_keys = true;
+        for (k, v) in dict.iter() {
+            if let Ok(ks) = k.cast::<PyString>() {
+                entries.push((ks.to_cow()?.into_owned(), v));
+            } else {
+                all_str_keys = false;
+                break;
+            }
+        }
+        if all_str_keys {
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            out.push('{');
+            for (idx, (k, v)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_str(k, out);
+                out.push(':');
+                canonicalize_py(py, v, out, json_dumps)?;
+            }
+            out.push('}');
+            return Ok(());
+        }
+    }
+    if let Ok(tuple) = obj.cast_exact::<PyTuple>() {
+        out.push('[');
+        for (idx, item) in tuple.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            canonicalize_py(py, &item, out, json_dumps)?;
+        }
+        out.push(']');
+        return Ok(());
+    }
     if obj.is_none() {
         out.push_str("null");
         return Ok(());
@@ -62,7 +359,7 @@ fn canonicalize_py(
     }
     if obj.is_instance_of::<PyInt>() {
         if let Ok(v) = obj.extract::<i64>() {
-            let _ = write!(out, "{v}");
+            push_i64(v, out);
         } else {
             let s = obj.str()?;
             out.push_str(&s.to_cow()?);
@@ -152,7 +449,8 @@ struct PyVerifyContext {
     transition: Py<PyAny>,
     phase: Py<PyAny>,
     is_terminal: Option<Py<PyAny>>,
-    key_to_id: HashMap<String, usize>,
+    key_to_id: FxHashMap<String, usize>,
+    small_int_ids: [Option<usize>; 256],
     id_to_py: Vec<Py<PyAny>>,
     scratch: String,
     py_err: Option<PyErr>,
@@ -171,30 +469,43 @@ impl PyVerifyContext {
             ensure_callable(f, "is_terminal")?;
         }
 
-        let json_mod = py.import("json")?;
-        let functools_mod = py.import("functools")?;
-        let dumps_fn = json_mod.getattr("dumps")?;
-
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("sort_keys", true)?;
-        kwargs.set_item("separators", (",", ":"))?;
-        let json_dumps = functools_mod
-            .getattr("partial")?
-            .call((dumps_fn,), Some(&kwargs))?;
+        let helpers = get_batch_helpers(py)?;
 
         Ok(Self {
-            json_dumps: json_dumps.unbind(),
+            json_dumps: helpers.json_dumps.clone_ref(py),
             transition: transition.unbind(),
             phase: phase.unbind(),
             is_terminal: is_terminal.map(Bound::unbind),
-            key_to_id: HashMap::new(),
-            id_to_py: Vec::new(),
+            key_to_id: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
+            small_int_ids: [None; 256],
+            id_to_py: Vec::with_capacity(1024),
             scratch: String::with_capacity(128),
             py_err: None,
         })
     }
 
     fn intern_py(&mut self, py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<InternedVal> {
+        if obj.is_exact_instance_of::<PyInt>()
+            && let Ok(v) = obj.extract::<i64>()
+            && (0..256).contains(&v)
+        {
+            let idx = v as usize;
+            if let Some(id) = self.small_int_ids[idx] {
+                return Ok(InternedVal(id));
+            }
+            self.scratch.clear();
+            push_i64(v, &mut self.scratch);
+            if let Some(&id) = self.key_to_id.get(&self.scratch) {
+                self.small_int_ids[idx] = Some(id);
+                return Ok(InternedVal(id));
+            }
+            let id = self.id_to_py.len();
+            self.key_to_id.insert(self.scratch.clone(), id);
+            self.small_int_ids[idx] = Some(id);
+            self.id_to_py.push(obj.clone().unbind());
+            return Ok(InternedVal(id));
+        }
+
         self.scratch.clear();
         canonicalize_py(py, obj, &mut self.scratch, &self.json_dumps)?;
         if let Some(&id) = self.key_to_id.get(&self.scratch) {
@@ -917,6 +1228,331 @@ fn finalize_verify_result(
     }
 }
 
+struct BfsNode {
+    seed_idx: usize,
+    depth: usize,
+    parent: Option<(usize, InternedVal)>,
+}
+
+fn reconstruct_trace(
+    nodes: &[BfsNode],
+    mut idx: usize,
+    last_event: InternedVal,
+) -> Vec<InternedVal> {
+    let mut trace = Vec::with_capacity(nodes[idx].depth + 1);
+    trace.push(last_event);
+    while let Some((parent_idx, event)) = nodes[idx].parent {
+        trace.push(event);
+        idx = parent_idx;
+    }
+    trace.reverse();
+    trace
+}
+
+fn parse_violation_kind_py(kind: &str) -> ViolationKind {
+    match kind {
+        "pre_condition" => ViolationKind::PreCondition,
+        "post_condition" => ViolationKind::PostCondition,
+        _ => ViolationKind::Invariant,
+    }
+}
+
+fn make_py_rule_list<'py>(py: Python<'py>, rules: &[NamedRule]) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for r in rules {
+        let pair = PyTuple::new(
+            py,
+            [
+                PyString::new(py, &r.name).into_any(),
+                r.callback.bind(py).clone(),
+            ],
+        )?;
+        list.append(pair)?;
+    }
+    Ok(list)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_batched_bfs_py(
+    py: Python<'_>,
+    ctx: &mut PyVerifyContext,
+    seeds: &[InternedVal],
+    events_fn: &Bound<'_, PyAny>,
+    transition_fn: &Bound<'_, PyAny>,
+    phase_fn: &Bound<'_, PyAny>,
+    inv_rules: &[NamedRule],
+    pre_rules: &[NamedRule],
+    post_rules: &[NamedRule],
+    max_states: usize,
+    max_depth: Option<usize>,
+) -> PyResult<Result<SpectreVerifyReport, (usize, SpectreViolation<PyMachine>)>> {
+    if seeds.is_empty() {
+        return Ok(Ok(SpectreVerifyReport {
+            states_explored: 0,
+            transitions_checked: 0,
+            phases_covered: 0,
+            exhaustive: true,
+        }));
+    }
+
+    // Check invariants on all seeds first (matching crates/spectre/src/verify/bfs.rs).
+    for (seed_idx, &seed) in seeds.iter().enumerate() {
+        let py_seed = ctx.id_to_py[seed.0].bind(py);
+        for rule in inv_rules {
+            let out = rule.callback.bind(py).call1((py_seed,))?;
+            if let Err(message) = interpret_rule_result(&rule.name, &out)? {
+                return Ok(Err((
+                    seed_idx,
+                    SpectreViolation {
+                        kind: ViolationKind::Invariant,
+                        rule: rule.name.clone(),
+                        message,
+                        trace: Vec::new(),
+                        state: Box::new(seed),
+                    },
+                )));
+            }
+        }
+    }
+
+    if max_states == 0 {
+        return Ok(Ok(SpectreVerifyReport {
+            states_explored: 0,
+            transitions_checked: 0,
+            phases_covered: 0,
+            exhaustive: false,
+        }));
+    }
+
+    let helpers = get_batch_helpers(py)?;
+    let has_rules = !inv_rules.is_empty() || !pre_rules.is_empty() || !post_rules.is_empty();
+    let py_pre = if has_rules {
+        Some(make_py_rule_list(py, pre_rules)?)
+    } else {
+        None
+    };
+    let py_post = if has_rules {
+        Some(make_py_rule_list(py, post_rules)?)
+    } else {
+        None
+    };
+    let py_inv = if has_rules {
+        Some(make_py_rule_list(py, inv_rules)?)
+    } else {
+        None
+    };
+
+    let initial_cap = max_states.min(4096);
+    let mut visited = DenseSet::with_capacity(initial_cap);
+    let mut phases = DenseSet::with_capacity(64);
+    let mut nodes: Vec<BfsNode> = Vec::with_capacity(initial_cap);
+    let mut queue: VecDeque<(usize, InternedVal)> = VecDeque::with_capacity(initial_cap.min(1024));
+    let mut exhaustive = true;
+
+    let mut seed_phase_ids: Vec<InternedVal> = Vec::with_capacity(seeds.len());
+    for (seed_idx, &seed) in seeds.iter().enumerate() {
+        if visited.len() < max_states {
+            if visited.insert(seed.0) {
+                seed_phase_ids.push(seed);
+                let node_idx = nodes.len();
+                nodes.push(BfsNode {
+                    seed_idx,
+                    depth: 0,
+                    parent: None,
+                });
+                queue.push_back((node_idx, seed));
+            }
+        } else if !visited.contains(seed.0) {
+            exhaustive = false;
+        }
+    }
+
+    if !seed_phase_ids.is_empty() {
+        let py_states = PyList::new(
+            py,
+            seed_phase_ids.iter().map(|s| ctx.id_to_py[s.0].bind(py)),
+        )?;
+        let py_phases = helpers.eval_phases.bind(py).call1((py_states, phase_fn))?;
+        let phase_list = py_phases.cast::<PyList>()?;
+        for (&sid, py_phase) in seed_phase_ids.iter().zip(phase_list.iter()) {
+            let phase_id = if py_phase.is(ctx.id_to_py[sid.0].bind(py)) {
+                sid
+            } else {
+                ctx.intern_py(py, &py_phase)?
+            };
+            phases.insert(phase_id.0);
+        }
+    }
+
+    let mut states_explored = 0usize;
+    let mut transitions_checked = 0usize;
+    let mut batch_nodes: Vec<usize> = Vec::with_capacity(BFS_BATCH_SIZE);
+    let mut batch_state_ids: Vec<InternedVal> = Vec::with_capacity(BFS_BATCH_SIZE);
+    let mut new_phase_ids: Vec<InternedVal> = Vec::with_capacity(BFS_BATCH_SIZE * 2);
+
+    while !queue.is_empty() {
+        if let Some(limit) = max_depth {
+            let mut handled_at_limit = false;
+            while let Some(&(node_idx, state)) = queue.front() {
+                if nodes[node_idx].depth < limit {
+                    break;
+                }
+                queue.pop_front();
+                handled_at_limit = true;
+                states_explored += 1;
+                let py_state = ctx.id_to_py[state.0].bind(py);
+                let iterable = events_fn.call1((py_state,))?;
+                if iterable.try_iter()?.next().transpose()?.is_some() {
+                    exhaustive = false;
+                }
+            }
+            if handled_at_limit {
+                continue;
+            }
+        }
+
+        batch_nodes.clear();
+        batch_state_ids.clear();
+        while batch_nodes.len() < BFS_BATCH_SIZE {
+            let Some(&(node_idx, state)) = queue.front() else {
+                break;
+            };
+            if max_depth.is_some_and(|limit| nodes[node_idx].depth >= limit) {
+                break;
+            }
+            queue.pop_front();
+            batch_nodes.push(node_idx);
+            batch_state_ids.push(state);
+        }
+
+        if batch_nodes.is_empty() {
+            continue;
+        }
+
+        let py_batch = PyList::new(
+            py,
+            batch_state_ids.iter().map(|s| ctx.id_to_py[s.0].bind(py)),
+        )?;
+
+        let (idxs_obj, evs_obj, nxts_obj) = if !has_rules {
+            let res = helpers
+                .expand_fast
+                .bind(py)
+                .call1((py_batch, events_fn, transition_fn))?;
+            let tuple = res.cast::<PyTuple>()?;
+            (tuple.get_item(0)?, tuple.get_item(1)?, tuple.get_item(2)?)
+        } else {
+            let res = helpers.expand_rules.bind(py).call1((
+                py_batch,
+                events_fn,
+                transition_fn,
+                py_pre.as_ref().unwrap(),
+                py_post.as_ref().unwrap(),
+                py_inv.as_ref().unwrap(),
+            ))?;
+            let tuple = res.cast::<PyTuple>()?;
+            let ok: bool = tuple.get_item(0)?.extract()?;
+            if !ok {
+                let batch_idx: usize = tuple.get_item(1)?.extract()?;
+                let ev_py = tuple.get_item(2)?;
+                let kind_str: String = tuple.get_item(3)?.extract()?;
+                let rule_name: String = tuple.get_item(4)?.extract()?;
+                let message: String = tuple.get_item(5)?.extract()?;
+                let event_id = ctx.intern_py(py, &ev_py)?;
+                let parent_node_idx = batch_nodes[batch_idx];
+                let seed_idx = nodes[parent_node_idx].seed_idx;
+                let trace = reconstruct_trace(&nodes, parent_node_idx, event_id);
+                return Ok(Err((
+                    seed_idx,
+                    SpectreViolation {
+                        kind: parse_violation_kind_py(&kind_str),
+                        rule: rule_name,
+                        message,
+                        trace,
+                        state: Box::new(batch_state_ids[batch_idx]),
+                    },
+                )));
+            }
+            (tuple.get_item(1)?, tuple.get_item(2)?, tuple.get_item(3)?)
+        };
+
+        states_explored += batch_nodes.len();
+        let counts_list = idxs_obj.cast::<PyList>()?;
+        let evs_list = evs_obj.cast::<PyList>()?;
+        let nxts_list = nxts_obj.cast::<PyList>()?;
+        let n_trans = nxts_list.len();
+        transitions_checked += n_trans;
+        new_phase_ids.clear();
+
+        let mut offset = 0usize;
+        for (batch_idx, count_obj) in counts_list.iter().enumerate() {
+            let count: usize = count_obj.extract()?;
+            let parent_node_idx = batch_nodes[batch_idx];
+            let parent_seed_idx = nodes[parent_node_idx].seed_idx;
+            let parent_depth = nodes[parent_node_idx].depth;
+
+            for i in offset..(offset + count) {
+                let nxt_py = nxts_list.get_item(i)?;
+                let next_id = ctx.intern_py(py, &nxt_py)?;
+
+                if visited.len() < max_states {
+                    if visited.insert(next_id.0) {
+                        let ev_py = evs_list.get_item(i)?;
+                        let event_id = ctx.intern_py(py, &ev_py)?;
+                        new_phase_ids.push(next_id);
+                        let next_idx = nodes.len();
+                        nodes.push(BfsNode {
+                            seed_idx: parent_seed_idx,
+                            depth: parent_depth + 1,
+                            parent: Some((parent_node_idx, event_id)),
+                        });
+                        queue.push_back((next_idx, next_id));
+                    }
+                } else if !visited.contains(next_id.0) {
+                    new_phase_ids.push(next_id);
+                    exhaustive = false;
+                }
+            }
+            offset += count;
+        }
+
+        if !new_phase_ids.is_empty() {
+            let py_new_states =
+                PyList::new(py, new_phase_ids.iter().map(|s| ctx.id_to_py[s.0].bind(py)))?;
+            let py_phases = helpers
+                .eval_phases
+                .bind(py)
+                .call1((py_new_states, phase_fn))?;
+            let phase_list = py_phases.cast::<PyList>()?;
+            for (&sid, py_phase) in new_phase_ids.iter().zip(phase_list.iter()) {
+                let phase_id = if py_phase.is(ctx.id_to_py[sid.0].bind(py)) {
+                    sid
+                } else {
+                    ctx.intern_py(py, &py_phase)?
+                };
+                phases.insert(phase_id.0);
+            }
+        }
+    }
+
+    Ok(Ok(SpectreVerifyReport {
+        states_explored,
+        transitions_checked,
+        phases_covered: phases.len(),
+        exhaustive,
+    }))
+}
+
+fn clone_named_rules(py: Python<'_>, rules: &[NamedRule]) -> Vec<NamedRule> {
+    rules
+        .iter()
+        .map(|r| NamedRule {
+            name: r.name.clone(),
+            callback: r.callback.clone_ref(py),
+        })
+        .collect()
+}
+
 fn default_fuzz_arg() -> Py<PyAny> {
     Python::attach(|py| PyBool::new(py, true).to_owned().into_any().unbind())
 }
@@ -961,9 +1597,8 @@ fn verify(
     let inv_rules = parse_rules(invariants, "invariants")?;
     let pre_rules = parse_rules(pre, "pre")?;
     let post_rules = parse_rules(post, "post")?;
-    let rules = build_ruleset(inv_rules, pre_rules, post_rules);
 
-    let mut ctx = PyVerifyContext::new(py, transition, phase, is_terminal)?;
+    let mut ctx = PyVerifyContext::new(py, transition.clone(), phase.clone(), is_terminal)?;
 
     let mut seed_states = Vec::new();
     if let Some(init_obj) = init
@@ -984,73 +1619,96 @@ fn verify(
         ));
     }
 
-    let guard = ContextGuard::install(ctx)?;
-    let events_cb = make_events_callback(events.unbind());
-    let result = match fuzz_opts {
-        None => spectre_verify_from_seeds(
-            &seed_states,
-            &(),
-            &rules,
-            &events_cb,
-            VerifyConfig {
-                mode: Mode::Exhaustive { max_states },
-                max_depth,
-            },
-        ),
-        Some(f) if max_states == 0 => spectre_verify_from_seeds(
+    // Pure fuzz mode (max_states == 0 with fuzz enabled) skips BFS entirely.
+    if let Some(f) = fuzz_opts
+        && max_states == 0
+    {
+        let rules = build_ruleset(inv_rules, pre_rules, post_rules);
+        let guard = ContextGuard::install(ctx)?;
+        let events_cb = make_events_callback(events.unbind());
+        let result = spectre_verify_from_seeds(
             &seed_states,
             &(),
             &rules,
             &events_cb,
             VerifyConfig::fuzz(f.iterations, f.max_steps, f.rng_seed),
-        ),
+        );
+        let ctx = guard
+            .take_ctx()
+            .ok_or_else(|| PyRuntimeError::new_err("Internal spectre_py context missing"))?;
+        return finalize_verify_result(py, ctx, result);
+    }
+
+    let bfs_cap = match fuzz_opts {
         Some(f) if max_states == DEFAULT_AUTO_MAX_STATES && f == FuzzParams::default() => {
-            spectre_verify_from_seeds(
-                &seed_states,
-                &(),
-                &rules,
-                &events_cb,
-                VerifyConfig {
-                    mode: Mode::Auto,
-                    max_depth,
-                },
-            )
+            DEFAULT_AUTO_MAX_STATES
         }
-        Some(f) => {
-            match spectre_verify_from_seeds(
-                &seed_states,
-                &(),
-                &rules,
-                &events_cb,
-                VerifyConfig {
-                    mode: Mode::Exhaustive { max_states },
-                    max_depth,
-                },
-            ) {
-                Ok(bfs_report) if bfs_report.exhaustive => Ok(bfs_report),
-                Ok(bfs_report) => spectre_verify_from_seeds(
-                    &seed_states,
-                    &(),
-                    &rules,
-                    &events_cb,
-                    VerifyConfig::fuzz(f.iterations, f.max_steps, f.rng_seed),
-                )
-                .map(|fuzz_report| SpectreVerifyReport {
-                    states_explored: bfs_report.states_explored + fuzz_report.states_explored,
-                    transitions_checked: bfs_report.transitions_checked
-                        + fuzz_report.transitions_checked,
-                    phases_covered: bfs_report.phases_covered.max(fuzz_report.phases_covered),
-                    exhaustive: false,
-                }),
-                Err(violation) => Err(violation),
-            }
-        }
+        _ => max_states,
     };
 
-    let ctx = guard
-        .take_ctx()
-        .ok_or_else(|| PyRuntimeError::new_err("Internal spectre_py context missing"))?;
-    finalize_verify_result(py, ctx, result)
+    let bfs_res = run_batched_bfs_py(
+        py,
+        &mut ctx,
+        &seed_states,
+        &events,
+        &transition,
+        &phase,
+        &inv_rules,
+        &pre_rules,
+        &post_rules,
+        bfs_cap,
+        max_depth,
+    )?;
+
+    match bfs_res {
+        Ok(bfs_report) if bfs_report.exhaustive || fuzz_opts.is_none() => {
+            finalize_verify_result(py, ctx, Ok(bfs_report))
+        }
+        Ok(bfs_report) => {
+            let f = fuzz_opts.unwrap();
+            let rules = build_ruleset(inv_rules, pre_rules, post_rules);
+            let guard = ContextGuard::install(ctx)?;
+            let events_cb = make_events_callback(events.unbind());
+            let result = spectre_verify_from_seeds(
+                &seed_states,
+                &(),
+                &rules,
+                &events_cb,
+                VerifyConfig::fuzz(f.iterations, f.max_steps, f.rng_seed),
+            )
+            .map(|fuzz_report| SpectreVerifyReport {
+                states_explored: bfs_report.states_explored + fuzz_report.states_explored,
+                transitions_checked: bfs_report.transitions_checked
+                    + fuzz_report.transitions_checked,
+                phases_covered: bfs_report.phases_covered.max(fuzz_report.phases_covered),
+                exhaustive: false,
+            });
+            let ctx = guard
+                .take_ctx()
+                .ok_or_else(|| PyRuntimeError::new_err("Internal spectre_py context missing"))?;
+            finalize_verify_result(py, ctx, result)
+        }
+        Err((seed_idx, raw_violation)) => {
+            let shrunk_res = if raw_violation.trace.is_empty() {
+                Err(raw_violation)
+            } else {
+                let rules = build_ruleset(
+                    clone_named_rules(py, &inv_rules),
+                    clone_named_rules(py, &pre_rules),
+                    clone_named_rules(py, &post_rules),
+                );
+                let guard = ContextGuard::install(ctx)?;
+                let shrunk =
+                    shrink_trace(&rules, &seed_states[seed_idx], &raw_violation.trace, &())
+                        .unwrap_or(raw_violation);
+                ctx = guard.take_ctx().ok_or_else(|| {
+                    PyRuntimeError::new_err("Internal spectre_py context missing")
+                })?;
+                Err(shrunk)
+            };
+            finalize_verify_result(py, ctx, shrunk_res)
+        }
+    }
 }
 
 /// Check lock acquisition ordering by walking reachable transitions via bounded BFS,

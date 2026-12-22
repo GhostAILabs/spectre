@@ -1,18 +1,24 @@
+#![forbid(unsafe_code)]
 #![deny(clippy::all)]
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 
-use napi::{Env, Error, JsFunction, JsObject, JsUnknown, Result, Status, ValueType};
+use napi::{
+    Env, Error, JsFunction, JsObject, JsTypedArray, JsUnknown, Result, Status, TypedArrayType,
+    ValueType,
+};
 use napi_derive::napi;
 use spectre::Machine;
 use spectre::concurrency::check_lock_order as spectre_check_lock_order;
 use spectre::verify::{
     DEFAULT_AUTO_MAX_STATES, DEFAULT_FUZZ_ITERATIONS, DEFAULT_FUZZ_MAX_STEPS, DEFAULT_FUZZ_SEED,
-    Mode, RuleSet, VerifyConfig, VerifyReport as SpectreVerifyReport, ViolationKind,
-    verify_from_seeds as spectre_verify_from_seeds,
+    RuleSet, VerifyConfig, VerifyReport as SpectreVerifyReport, Violation, ViolationKind,
+    shrink_trace, verify_from_seeds as spectre_verify_from_seeds,
 };
 
 const JS_ERROR_MSG: &str = "js_callback_error";
+const BFS_BATCH_SIZE: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct JsVal(u32);
@@ -43,36 +49,71 @@ impl Machine for JsMachine {
     }
 }
 
-struct HandleScope {
-    env: napi::sys::napi_env,
-    scope: napi::sys::napi_handle_scope,
+/// Compact bitset for dense sequential `u32` IDs assigned by the JS interner.
+struct DenseSet {
+    bits: Vec<u64>,
+    len: usize,
 }
 
-impl HandleScope {
-    fn open(env: Env) -> Result<Self> {
-        let raw_env = env.raw();
-        let mut scope = std::ptr::null_mut();
-        // SAFETY: `raw_env` is a valid N-API environment on the active JS thread.
-        let status = unsafe { napi::sys::napi_open_handle_scope(raw_env, &mut scope) };
-        if status != napi::sys::Status::napi_ok {
-            return Err(Error::new(
-                Status::GenericFailure,
-                "failed to open N-API handle scope",
-            ));
+impl DenseSet {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            bits: vec![0; cap.div_ceil(64)],
+            len: 0,
         }
-        Ok(Self {
-            env: raw_env,
-            scope,
-        })
+    }
+
+    #[inline]
+    fn contains(&self, id: u32) -> bool {
+        let idx = id as usize;
+        let word = idx >> 6;
+        word < self.bits.len() && (self.bits[word] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u32) -> bool {
+        let idx = id as usize;
+        let word = idx >> 6;
+        if word >= self.bits.len() {
+            self.bits.resize(word + 1, 0);
+        }
+        let mask = 1u64 << (idx & 63);
+        if (self.bits[word] & mask) != 0 {
+            return false;
+        }
+        self.bits[word] |= mask;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
     }
 }
 
-impl Drop for HandleScope {
-    fn drop(&mut self) {
-        // SAFETY: `self.scope` was opened on `self.env` and has not been closed yet.
-        unsafe {
-            let _ = napi::sys::napi_close_handle_scope(self.env, self.scope);
-        }
+struct BfsNode {
+    seed_idx: usize,
+    depth: usize,
+    parent: Option<(usize, JsVal)>,
+}
+
+fn reconstruct_trace(nodes: &[BfsNode], mut idx: usize, last_event: JsVal) -> Vec<JsVal> {
+    let mut trace = Vec::with_capacity(nodes[idx].depth + 1);
+    trace.push(last_event);
+    while let Some((parent_idx, event)) = nodes[idx].parent {
+        trace.push(event);
+        idx = parent_idx;
+    }
+    trace.reverse();
+    trace
+}
+
+fn parse_violation_kind(kind: &str) -> ViolationKind {
+    match kind {
+        "PreCondition" => ViolationKind::PreCondition,
+        "PostCondition" => ViolationKind::PostCondition,
+        _ => ViolationKind::Invariant,
     }
 }
 
@@ -218,7 +259,6 @@ fn call_transition(state: &JsVal, event: &JsVal) -> (JsVal, Vec<JsVal>) {
         }
 
         let res = (|| -> Result<(JsVal, Vec<JsVal>)> {
-            let _scope = HandleScope::open(rt.env)?;
             let js_state = rt.env.create_uint32(state.0)?.into_unknown();
             let js_event = rt.env.create_uint32(event.0)?.into_unknown();
             let out = rt.transition.call(None, &[js_state, js_event])?;
@@ -270,7 +310,6 @@ fn call_events(state: &JsVal) -> Vec<JsVal> {
         }
 
         let res = (|| -> Result<Vec<JsVal>> {
-            let _scope = HandleScope::open(rt.env)?;
             let js_state = rt.env.create_uint32(state.0)?.into_unknown();
             let out = rt.events.call(None, &[js_state])?;
             js_unknown_to_u32_vec(out, "events")
@@ -297,7 +336,6 @@ fn call_phase(state: &JsVal) -> JsVal {
         }
 
         let res = (|| -> Result<JsVal> {
-            let _scope = HandleScope::open(rt.env)?;
             let js_state = rt.env.create_uint32(state.0)?.into_unknown();
             let out = rt.phase.call(None, &[js_state])?;
             if out.get_type()? != ValueType::Number {
@@ -333,7 +371,6 @@ fn call_is_terminal(state: &JsVal) -> bool {
         };
 
         let res = (|| -> Result<bool> {
-            let _scope = HandleScope::open(rt.env)?;
             let js_state = rt.env.create_uint32(state.0)?.into_unknown();
             let out = func.call(None, &[js_state])?;
             out.coerce_to_bool()?.get_value()
@@ -368,7 +405,6 @@ fn call_resource_fn(state: &JsVal, event: &JsVal, is_held: bool) -> Vec<String> 
         };
 
         let res = (|| -> Result<Vec<String>> {
-            let _scope = HandleScope::open(rt.env)?;
             let js_state = rt.env.create_uint32(state.0)?.into_unknown();
             let js_event = rt.env.create_uint32(event.0)?.into_unknown();
             let out = func.call(None, &[js_state, js_event])?;
@@ -401,7 +437,6 @@ fn build_ruleset(
                 return Err(JS_ERROR_MSG.to_owned());
             }
             let res = (|| -> Result<Option<String>> {
-                let _scope = HandleScope::open(env)?;
                 let js_state = env.create_uint32(state.0)?.into_unknown();
                 let out = func.call(None, &[js_state])?;
                 eval_rule_result(out, &rule_name)
@@ -425,7 +460,6 @@ fn build_ruleset(
                 return Err(JS_ERROR_MSG.to_owned());
             }
             let res = (|| -> Result<Option<String>> {
-                let _scope = HandleScope::open(env)?;
                 let js_state = env.create_uint32(state.0)?.into_unknown();
                 let js_event = env.create_uint32(event.0)?.into_unknown();
                 let out = func.call(None, &[js_state, js_event])?;
@@ -452,7 +486,6 @@ fn build_ruleset(
                     return Err(JS_ERROR_MSG.to_owned());
                 }
                 let res = (|| -> Result<Option<String>> {
-                    let _scope = HandleScope::open(env)?;
                     let js_prev = env.create_uint32(prev.0)?.into_unknown();
                     let js_event = env.create_uint32(event.0)?.into_unknown();
                     let js_next = env.create_uint32(next.0)?.into_unknown();
@@ -543,6 +576,7 @@ pub struct JsVerifyOptions {
     pub transition: JsFunction,
     pub events: JsFunction,
     pub phase: JsFunction,
+    pub expand_batch: JsFunction,
     pub invariants: Option<Vec<JsRuleEntry>>,
     pub pre: Option<Vec<JsRuleEntry>>,
     pub post: Option<Vec<JsRuleEntry>>,
@@ -588,6 +622,197 @@ pub struct JsLockOrderResult {
     pub cycle: Option<Vec<String>>,
 }
 
+fn run_batched_bfs(
+    env: Env,
+    seeds: &[JsVal],
+    rules: &RuleSet<JsMachine>,
+    expand_batch: &JsFunction,
+    max_states: usize,
+    max_depth: Option<usize>,
+) -> Result<std::result::Result<SpectreVerifyReport, Violation<JsMachine>>> {
+    if seeds.is_empty() {
+        return Ok(Ok(SpectreVerifyReport {
+            states_explored: 0,
+            transitions_checked: 0,
+            phases_covered: 0,
+            exhaustive: true,
+        }));
+    }
+
+    for seed in seeds {
+        if let Err(violation) = rules.check_invariants(seed) {
+            if let Some(err) = take_runtime_error() {
+                return Err(err);
+            }
+            return Ok(Err(violation));
+        }
+    }
+
+    if max_states == 0 {
+        return Ok(Ok(SpectreVerifyReport {
+            states_explored: 0,
+            transitions_checked: 0,
+            phases_covered: 0,
+            exhaustive: false,
+        }));
+    }
+
+    let initial_cap = max_states.min(4096);
+    let mut visited = DenseSet::with_capacity(initial_cap);
+    let mut phases = DenseSet::with_capacity(64);
+    let mut nodes: Vec<BfsNode> = Vec::with_capacity(initial_cap);
+    let mut queue: VecDeque<(usize, JsVal)> = VecDeque::with_capacity(initial_cap.min(1024));
+    let mut exhaustive = true;
+
+    for (seed_idx, seed) in seeds.iter().enumerate() {
+        if visited.len() < max_states {
+            if visited.insert(seed.0) {
+                let p = call_phase(seed);
+                if let Some(err) = take_runtime_error() {
+                    return Err(err);
+                }
+                phases.insert(p.0);
+                let node_idx = nodes.len();
+                nodes.push(BfsNode {
+                    seed_idx,
+                    depth: 0,
+                    parent: None,
+                });
+                queue.push_back((node_idx, *seed));
+            }
+        } else if !visited.contains(seed.0) {
+            exhaustive = false;
+        }
+    }
+
+    let mut states_explored = 0usize;
+    let mut transitions_checked = 0usize;
+    let mut batch_nodes: Vec<usize> = Vec::with_capacity(BFS_BATCH_SIZE);
+    let mut batch_state_ids: Vec<u32> = Vec::with_capacity(BFS_BATCH_SIZE);
+
+    while !queue.is_empty() {
+        // Handle any front states already at max_depth.
+        if let Some(limit) = max_depth {
+            let mut handled_at_limit = false;
+            while let Some(&(node_idx, state)) = queue.front() {
+                if nodes[node_idx].depth < limit {
+                    break;
+                }
+                queue.pop_front();
+                handled_at_limit = true;
+                states_explored += 1;
+                let evs = call_events(&state);
+                if let Some(err) = take_runtime_error() {
+                    return Err(err);
+                }
+                if !evs.is_empty() {
+                    exhaustive = false;
+                }
+            }
+            if handled_at_limit {
+                continue;
+            }
+        }
+
+        batch_nodes.clear();
+        batch_state_ids.clear();
+        while batch_nodes.len() < BFS_BATCH_SIZE {
+            let Some(&(node_idx, state)) = queue.front() else {
+                break;
+            };
+            if max_depth.is_some_and(|limit| nodes[node_idx].depth >= limit) {
+                break;
+            }
+            queue.pop_front();
+            batch_nodes.push(node_idx);
+            batch_state_ids.push(state.0);
+        }
+
+        if batch_nodes.is_empty() {
+            continue;
+        }
+
+        let mut bytes = Vec::with_capacity(batch_state_ids.len() * 4);
+        for &id in &batch_state_ids {
+            bytes.extend_from_slice(&id.to_ne_bytes());
+        }
+        let ab = env.create_arraybuffer_with_data(bytes)?;
+        let js_ids = ab
+            .into_raw()
+            .into_typedarray(TypedArrayType::Uint32, batch_state_ids.len(), 0)?
+            .into_unknown();
+
+        let out = expand_batch.call(None, &[js_ids])?;
+
+        if out.is_typedarray()? {
+            states_explored += batch_nodes.len();
+            let ta = JsTypedArray::try_from(out)?;
+            let ta_val = ta.into_value()?;
+            let data: &[u32] = ta_val.as_ref();
+
+            for &[batch_idx_u32, event_id_u32, next_id_u32, next_phase_id] in
+                data.as_chunks::<4>().0
+            {
+                let batch_idx = batch_idx_u32 as usize;
+                let event_id = JsVal(event_id_u32);
+                let next_id = JsVal(next_id_u32);
+                transitions_checked += 1;
+
+                let parent_node_idx = batch_nodes[batch_idx];
+                let parent_seed_idx = nodes[parent_node_idx].seed_idx;
+                let parent_depth = nodes[parent_node_idx].depth;
+
+                if visited.len() < max_states {
+                    if visited.insert(next_id.0) {
+                        phases.insert(next_phase_id);
+                        let next_idx = nodes.len();
+                        nodes.push(BfsNode {
+                            seed_idx: parent_seed_idx,
+                            depth: parent_depth + 1,
+                            parent: Some((parent_node_idx, event_id)),
+                        });
+                        queue.push_back((next_idx, next_id));
+                    }
+                } else if !visited.contains(next_id.0) {
+                    phases.insert(next_phase_id);
+                    exhaustive = false;
+                }
+            }
+        } else {
+            let obj: JsObject = out.coerce_to_object()?;
+            let batch_idx = obj.get_named_property::<u32>("batchIdx")? as usize;
+            let event_id = JsVal(obj.get_named_property::<u32>("eventId")?);
+            let kind_str: String = obj.get_named_property("kind")?;
+            let rule: String = obj.get_named_property("rule")?;
+            let message: String = obj.get_named_property("message")?;
+
+            let parent_node_idx = batch_nodes[batch_idx];
+            let seed_idx = nodes[parent_node_idx].seed_idx;
+            let trace = reconstruct_trace(&nodes, parent_node_idx, event_id);
+            let raw_violation = Violation::<JsMachine> {
+                kind: parse_violation_kind(&kind_str),
+                rule,
+                message,
+                trace: trace.clone(),
+                state: Box::new(JsVal(batch_state_ids[batch_idx])),
+            };
+            let shrunk =
+                shrink_trace(rules, &seeds[seed_idx], &trace, &()).unwrap_or(raw_violation);
+            if let Some(err) = take_runtime_error() {
+                return Err(err);
+            }
+            return Ok(Err(shrunk));
+        }
+    }
+
+    Ok(Ok(SpectreVerifyReport {
+        states_explored,
+        transitions_checked,
+        phases_covered: phases.len(),
+        exhaustive,
+    }))
+}
+
 #[napi]
 pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
     if opts.seeds.is_empty() {
@@ -601,7 +826,6 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
     let max_states = opts.max_states.map(|v| v as usize);
     let max_depth = opts.max_depth.map(|v| v as usize);
     let fuzz_opts = opts.fuzz.map(|f| {
-        let is_default = f.iterations.is_none() && f.max_steps.is_none() && f.rng_seed.is_none();
         (
             f.iterations
                 .map(|v| v as usize)
@@ -610,11 +834,11 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                 .map(|v| v as usize)
                 .unwrap_or(DEFAULT_FUZZ_MAX_STEPS),
             f.rng_seed.map(|v| v as u64).unwrap_or(DEFAULT_FUZZ_SEED),
-            is_default,
         )
     });
 
     let seeds: Vec<JsVal> = opts.seeds.into_iter().map(JsVal).collect();
+    let expand_batch = opts.expand_batch;
     let _guard = RuntimeGuard::install(Runtime {
         env,
         transition: opts.transition,
@@ -627,19 +851,15 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
     })?;
 
     let result = match fuzz_opts {
-        None => spectre_verify_from_seeds(
+        None => run_batched_bfs(
+            env,
             &seeds,
-            &(),
             &rules,
-            call_events,
-            VerifyConfig {
-                mode: Mode::Exhaustive {
-                    max_states: max_states.unwrap_or(DEFAULT_AUTO_MAX_STATES),
-                },
-                max_depth,
-            },
-        ),
-        Some((iterations, max_steps, rng_seed, _)) if max_states == Some(0) => {
+            &expand_batch,
+            max_states.unwrap_or(DEFAULT_AUTO_MAX_STATES),
+            max_depth,
+        )?,
+        Some((iterations, max_steps, rng_seed)) if max_states == Some(0) => {
             spectre_verify_from_seeds(
                 &seeds,
                 &(),
@@ -648,28 +868,9 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                 VerifyConfig::fuzz(iterations, max_steps, rng_seed),
             )
         }
-        Some((_, _, _, true)) if max_states.is_none() => spectre_verify_from_seeds(
-            &seeds,
-            &(),
-            &rules,
-            call_events,
-            VerifyConfig {
-                mode: Mode::Auto,
-                max_depth,
-            },
-        ),
-        Some((iterations, max_steps, rng_seed, _)) => {
+        Some((iterations, max_steps, rng_seed)) => {
             let cap = max_states.unwrap_or(DEFAULT_AUTO_MAX_STATES);
-            match spectre_verify_from_seeds(
-                &seeds,
-                &(),
-                &rules,
-                call_events,
-                VerifyConfig {
-                    mode: Mode::Exhaustive { max_states: cap },
-                    max_depth,
-                },
-            ) {
+            match run_batched_bfs(env, &seeds, &rules, &expand_batch, cap, max_depth)? {
                 Ok(bfs_report) if bfs_report.exhaustive => Ok(bfs_report),
                 Ok(bfs_report) => spectre_verify_from_seeds(
                     &seeds,
