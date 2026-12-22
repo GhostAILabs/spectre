@@ -105,3 +105,33 @@ jobs:
           bun run examples/typescript/payment_saga.ts
           bun run examples/typescript/auth_rbac.ts
           node -e "const s = require('./bindings/typescript'); const r = s.verify({ init: 0, transition: (st, ev) => [st + ev, []], events: (st) => st < 2 ? [1] : [], phase: (st) => String(st), fuzz: false }); if (!r.ok) process.exit(1);"
+
+  benchmark:
+    name: Performance Benchmark (Rust / Python / TS)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            bindings/python -> target
+            bindings/typescript -> target
+
+      - name: Run release benchmark suite & publish summary
+        run: |
+          {
+            echo "## Spectre Benchmark Results"
+            echo ""
+            ./scripts/bench.sh --markdown | tee /tmp/bench.md
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/bench.md
