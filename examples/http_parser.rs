@@ -173,26 +173,34 @@ fn parse_header(
     line: &str,
     ctx: &HttpCtx,
 ) -> Result<Vec<HttpEffect>, &'static str> {
-    let max_h = s.max_headers.min(ctx.max_headers);
-    ensure(s.request.headers.len() < max_h, "too many headers")?;
+    ensure(
+        s.request.headers.len() < s.max_headers.min(ctx.max_headers),
+        "too many headers",
+    )?;
     let (raw_n, raw_v) = line.split_once(':').ok_or("malformed header")?;
     let ok_n = !raw_n.is_empty()
         && raw_n
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     ensure(ok_n, "invalid header name")?;
-    let name = raw_n.to_ascii_lowercase();
-    let val = raw_v.trim_matches(|c| c == ' ' || c == '\t');
-    let ok_v = !val.bytes().any(|b| b.is_ascii_control() && b != b'\t');
-    ensure(ok_v, "invalid header value")?;
+    let (name, val) = (
+        raw_n.to_ascii_lowercase(),
+        raw_v.trim_matches(|c| c == ' ' || c == '\t'),
+    );
+    ensure(
+        !val.bytes().any(|b| b.is_ascii_control() && b != b'\t'),
+        "invalid header value",
+    )?;
     match name.as_str() {
         "content-length" => {
             ensure(!s.has_transfer_encoding, "conflicting CL and TE")?;
             let digits = !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit());
             ensure(digits, "invalid CL")?;
             let cl = val.parse::<usize>().map_err(|_| "CL overflow")?;
-            let max_b = s.max_body_bytes.min(ctx.max_body_bytes);
-            ensure(cl <= max_b, "CL exceeds max_body_bytes")?;
+            ensure(
+                cl <= s.max_body_bytes.min(ctx.max_body_bytes),
+                "CL exceeds max_body_bytes",
+            )?;
             ensure(s.content_length.is_none_or(|p| p == cl), "duplicate CL")?;
             s.content_length = Some(cl);
         }
@@ -404,10 +412,11 @@ fn main() {
             println!("rejected: {err}");
         }
         for HttpEffect::RequestReady(r) in fx {
-            let (m, t, n) = (&r.method, &r.target, r.headers.len());
             println!(
-                "ready: {m} {t} ({n} hdrs, body={:?})",
-                String::from_utf8_lossy(&r.body)
+                "ready: {} {} ({} hdrs)",
+                r.method,
+                r.target,
+                r.headers.len()
             );
         }
     }
