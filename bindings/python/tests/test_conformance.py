@@ -372,6 +372,186 @@ class TestCrossLanguageConformance(unittest.TestCase):
                 fuzz=mutated,
             )
 
+    def test_phase_scoped_rules_in_phase_on_enter_on_exit_on_transition(self):
+        # State: {"phase": "idle" | "active" | "done", "token": str | None, "count": int}
+        def p_phase(s: dict) -> str:
+            return s["phase"]
+
+        def p_events(s: dict) -> list[str]:
+            if s["phase"] == "idle":
+                return ["start"]
+            if s["phase"] == "active":
+                return ["tick", "finish"]
+            return []
+
+        def p_transition(s: dict, ev: str) -> tuple[dict, list[str]]:
+            if s["phase"] == "idle" and ev == "start":
+                return {"phase": "active", "token": "tok", "count": 1}, ["started"]
+            if s["phase"] == "active" and ev == "tick" and s["count"] < 2:
+                return {"phase": "active", "token": s["token"], "count": s["count"] + 1}, []
+            if s["phase"] == "active" and ev == "finish":
+                return {"phase": "done", "token": None, "count": s["count"]}, ["finished"]
+            return s, []
+
+        init_state = {"phase": "idle", "token": None, "count": 0}
+
+        # All 4 phase-scoped helpers pass via Model fluent builder.
+        model = (
+            spectre.Model(
+                p_transition,
+                p_events,
+                p_phase,
+                is_terminal=lambda s: s["phase"] == "done",
+            )
+            .in_phase("active", "has_token", lambda s: s["token"] is not None)
+            .on_enter("active", "emits_started", lambda _p, _ev, _n, fx: "started" in fx)
+            .on_exit("active", "clears_token", lambda _p, _ev, n, _fx: n["token"] is None)
+            .on_transition(
+                "active",
+                "done",
+                "emits_finished",
+                lambda _p, _ev, _n, fx: "finished" in fx,
+            )
+        )
+        ok_report = model.verify(init_state, fuzz=False)
+        self.assertTrue(ok_report.ok)
+        self.assertTrue(ok_report.exhaustive)
+
+        # Violation detection for in_phase (via verify() kwargs).
+        bad_in_phase = spectre.verify(
+            init=init_state,
+            transition=p_transition,
+            events=p_events,
+            phase=p_phase,
+            in_phase=[("active", "count_must_be_1", lambda s: s["count"] == 1)],
+            fuzz=False,
+        )
+        self.assertFalse(bad_in_phase.ok)
+        self.assertEqual(bad_in_phase.violation.kind, "invariant")
+        self.assertEqual(bad_in_phase.violation.rule, "count_must_be_1")
+        self.assertEqual(bad_in_phase.violation.trace, ["start", "tick"])
+
+        # Violation detection for on_enter (fires on idle -> active, not active -> active).
+        bad_on_enter = spectre.verify(
+            init=init_state,
+            transition=p_transition,
+            events=p_events,
+            phase=p_phase,
+            on_enter=[("active", "must_emit_wrong", lambda _p, _ev, _n, fx: "missing" in fx)],
+            fuzz=False,
+        )
+        self.assertFalse(bad_on_enter.ok)
+        self.assertEqual(bad_on_enter.violation.kind, "post_condition")
+        self.assertEqual(bad_on_enter.violation.rule, "must_emit_wrong")
+        self.assertEqual(bad_on_enter.violation.trace, ["start"])
+
+        # Violation detection for on_exit (fires on active -> done).
+        bad_on_exit = spectre.verify(
+            init=init_state,
+            transition=p_transition,
+            events=p_events,
+            phase=p_phase,
+            on_exit=[("active", "keep_token_on_exit", lambda _p, _ev, n, _fx: n["token"] is not None)],
+            fuzz=False,
+        )
+        self.assertFalse(bad_on_exit.ok)
+        self.assertEqual(bad_on_exit.violation.kind, "post_condition")
+        self.assertEqual(bad_on_exit.violation.rule, "keep_token_on_exit")
+        self.assertEqual(bad_on_exit.violation.trace, ["start", "finish"])
+
+        # Violation detection for on_transition (fires on active -> done).
+        bad_on_trans = spectre.verify(
+            init=init_state,
+            transition=p_transition,
+            events=p_events,
+            phase=p_phase,
+            on_transition=[
+                ("active", "done", "must_reach_count_2", lambda p, _ev, _n, _fx: p["count"] >= 2)
+            ],
+            fuzz=False,
+        )
+        self.assertFalse(bad_on_trans.ok)
+        self.assertEqual(bad_on_trans.violation.kind, "post_condition")
+        self.assertEqual(bad_on_trans.violation.rule, "must_reach_count_2")
+        self.assertEqual(bad_on_trans.violation.trace, ["start", "finish"])
+
+    def test_can_always_reach_terminal_dag_livelock_and_bounded_lint(self):
+        # 1. Passing on a DAG (conformance machine always reaches done=True).
+        dag_report = spectre.verify(
+            init=INIT,
+            transition=transition,
+            events=events,
+            phase=phase,
+            is_terminal=is_terminal,
+            can_always_reach_terminal=True,
+            max_states=100,
+            fuzz=False,
+        )
+        self.assertTrue(dag_report.ok)
+        self.assertTrue(dag_report.exhaustive)
+        self.assertFalse(dag_report.has_lints())
+
+        # 2. Catching a 2-state livelock cycle (A <-> B) reachable from init.
+        def live_phase(s: str) -> str:
+            return s
+
+        def live_is_terminal(s: str) -> bool:
+            return s == "done"
+
+        def live_events(s: str) -> list[str]:
+            if s == "init":
+                return ["finish", "enter_cycle"]
+            if s == "A":
+                return ["to_B"]
+            if s == "B":
+                return ["to_A"]
+            return []
+
+        def live_transition(s: str, ev: str) -> tuple[str, list]:
+            if s == "init" and ev == "finish":
+                return "done", []
+            if s == "init" and ev == "enter_cycle":
+                return "A", []
+            if s == "A" and ev == "to_B":
+                return "B", []
+            if s == "B" and ev == "to_A":
+                return "A", []
+            return s, []
+
+        livelock_model = spectre.Model(
+            live_transition,
+            live_events,
+            live_phase,
+            is_terminal=live_is_terminal,
+        ).can_always_reach_terminal()
+        live_report = livelock_model.verify("init", max_states=100, fuzz=False)
+        self.assertFalse(live_report.ok)
+        self.assertIsNotNone(live_report.violation)
+        self.assertEqual(live_report.violation.kind, "liveness")
+        self.assertEqual(live_report.violation.rule, "can_always_reach_terminal")
+        self.assertGreater(len(live_report.violation.steps), 0)
+        self.assertEqual(live_report.violation.trace, ["enter_cycle"])
+        parsed_live = json.loads(live_report.format_json())
+        self.assertFalse(parsed_live["ok"])
+        self.assertEqual(parsed_live["violation"]["kind"], "liveness")
+
+        # 3. Emitting advisory lint when exploration is bounded (max_states cap hit).
+        bounded_report = spectre.verify(
+            init=INIT,
+            transition=transition,
+            events=events,
+            phase=phase,
+            is_terminal=is_terminal,
+            can_always_reach_terminal=True,
+            max_states=4,
+            fuzz=False,
+        )
+        self.assertTrue(bounded_report.ok)
+        self.assertFalse(bounded_report.exhaustive)
+        self.assertTrue(bounded_report.has_lints())
+        self.assertEqual([w.rule for w in bounded_report.lints], ["can_always_reach_terminal"])
+        self.assertIn("not exhaustive", bounded_report.lints[0].message)
+
 
 if __name__ == "__main__":
     unittest.main()

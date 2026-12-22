@@ -27,7 +27,24 @@ export interface NamedRule<Fn> {
 
 export type RuleCollection<Fn> = Record<string, Fn> | Array<NamedRule<Fn>>;
 
-export type ViolationKind = "Invariant" | "PreCondition" | "PostCondition";
+export interface PhaseRule<Phase, Fn> {
+  phase: Phase;
+  name: string;
+  check: Fn;
+}
+
+export interface TransitionRule<Phase, Fn> {
+  from: Phase;
+  to: Phase;
+  name: string;
+  check: Fn;
+}
+
+export type ViolationKind =
+  | "Invariant"
+  | "PreCondition"
+  | "PostCondition"
+  | "Liveness";
 
 export interface TraceStep<State = unknown, Event = unknown, Effect = unknown> {
   step: number;
@@ -109,6 +126,13 @@ export interface VerifyOptions<
   invariants?: RuleCollection<InvariantFn<State>>;
   pre?: RuleCollection<PreConditionFn<State, Event>>;
   post?: RuleCollection<PostConditionFn<State, Event, Effect>>;
+  inPhase?: Array<PhaseRule<Phase, InvariantFn<State>>>;
+  onEnter?: Array<PhaseRule<Phase, PostConditionFn<State, Event, Effect>>>;
+  onExit?: Array<PhaseRule<Phase, PostConditionFn<State, Event, Effect>>>;
+  onTransition?: Array<
+    TransitionRule<Phase, PostConditionFn<State, Event, Effect>>
+  >;
+  canAlwaysReachTerminal?: boolean;
   isTerminal?: (state: State) => boolean;
   maxStates?: number;
   maxDepth?: number;
@@ -200,6 +224,13 @@ export interface MachineSpec<
   invariants?: RuleCollection<InvariantFn<State>>;
   pre?: RuleCollection<PreConditionFn<State, Event>>;
   post?: RuleCollection<PostConditionFn<State, Event, Effect>>;
+  inPhase?: Array<PhaseRule<Phase, InvariantFn<State>>>;
+  onEnter?: Array<PhaseRule<Phase, PostConditionFn<State, Event, Effect>>>;
+  onExit?: Array<PhaseRule<Phase, PostConditionFn<State, Event, Effect>>>;
+  onTransition?: Array<
+    TransitionRule<Phase, PostConditionFn<State, Event, Effect>>
+  >;
+  canAlwaysReachTerminal?: boolean;
   isTerminal?: (state: State) => boolean;
   requirePhases?: readonly Phase[];
   warnDeadEnds?: boolean;
@@ -218,6 +249,7 @@ export interface ModelVerifyOptions<
   fuzz?: boolean | FuzzOptions;
   requirePhases?: readonly Phase[];
   warnDeadEnds?: boolean;
+  canAlwaysReachTerminal?: boolean;
   lints?: RuleCollection<LintFn<Event, State, Effect, Phase>>;
 }
 
@@ -239,6 +271,28 @@ export interface MachineModel<
   Effect = unknown,
   Phase = unknown,
 > {
+  inPhase(
+    phase: Phase,
+    name: string,
+    check: InvariantFn<State>
+  ): MachineModel<State, Event, Effect, Phase>;
+  onEnter(
+    phase: Phase,
+    name: string,
+    check: PostConditionFn<State, Event, Effect>
+  ): MachineModel<State, Event, Effect, Phase>;
+  onExit(
+    phase: Phase,
+    name: string,
+    check: PostConditionFn<State, Event, Effect>
+  ): MachineModel<State, Event, Effect, Phase>;
+  onTransition(
+    from: Phase,
+    to: Phase,
+    name: string,
+    check: PostConditionFn<State, Event, Effect>
+  ): MachineModel<State, Event, Effect, Phase>;
+  canAlwaysReachTerminal(): MachineModel<State, Event, Effect, Phase>;
   verify(
     init: State,
     options?: ModelVerifyOptions<State, Event, Effect, Phase>

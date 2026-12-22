@@ -622,17 +622,24 @@ struct RuleCallbacks {
     post: Vec<JsFunction>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_ruleset(
     invariants: Option<Vec<JsRuleEntry>>,
     pre: Option<Vec<JsRuleEntry>>,
     post: Option<Vec<JsRuleEntry>>,
+    in_phase: Option<Vec<JsPhaseRuleEntry>>,
+    on_enter: Option<Vec<JsPhaseRuleEntry>>,
+    on_exit: Option<Vec<JsPhaseRuleEntry>>,
+    on_transition: Option<Vec<JsTransitionRuleEntry>>,
+    can_always_reach_terminal: bool,
 ) -> (RuleSet<JsMachine>, RuleCallbacks) {
     let mut rules = RuleSet::new();
     let mut inv_fns = Vec::new();
     let mut pre_fns = Vec::new();
     let mut post_fns = Vec::new();
 
-    for (idx, entry) in invariants.unwrap_or_default().into_iter().enumerate() {
+    for entry in invariants.unwrap_or_default() {
+        let idx = inv_fns.len();
         let rule_name = entry.name.clone();
         inv_fns.push(entry.check);
         rules = rules.invariant(entry.name, move |state: &JsState| {
@@ -640,7 +647,8 @@ fn build_ruleset(
         });
     }
 
-    for (idx, entry) in pre.unwrap_or_default().into_iter().enumerate() {
+    for entry in pre.unwrap_or_default() {
+        let idx = pre_fns.len();
         let rule_name = entry.name.clone();
         pre_fns.push(entry.check);
         rules = rules.pre(entry.name, move |state: &JsState, event: &JsEvent| {
@@ -648,7 +656,8 @@ fn build_ruleset(
         });
     }
 
-    for (idx, entry) in post.unwrap_or_default().into_iter().enumerate() {
+    for entry in post.unwrap_or_default() {
+        let idx = post_fns.len();
         let rule_name = entry.name.clone();
         post_fns.push(entry.check);
         rules = rules.post(
@@ -657,6 +666,59 @@ fn build_ruleset(
                 call_post(idx, &rule_name, prev, event, next, effects)
             },
         );
+    }
+
+    for entry in in_phase.unwrap_or_default() {
+        let idx = inv_fns.len();
+        let rule_name = entry.name.clone();
+        inv_fns.push(entry.check);
+        rules = rules.in_phase(JsPhase(entry.phase), entry.name, move |state: &JsState| {
+            call_invariant(idx, &rule_name, state)
+        });
+    }
+
+    for entry in on_enter.unwrap_or_default() {
+        let idx = post_fns.len();
+        let rule_name = entry.name.clone();
+        post_fns.push(entry.check);
+        rules = rules.on_enter(
+            JsPhase(entry.phase),
+            entry.name,
+            move |prev: &JsState, event: &JsEvent, next: &JsState, effects: &[JsEffect]| {
+                call_post(idx, &rule_name, prev, event, next, effects)
+            },
+        );
+    }
+
+    for entry in on_exit.unwrap_or_default() {
+        let idx = post_fns.len();
+        let rule_name = entry.name.clone();
+        post_fns.push(entry.check);
+        rules = rules.on_exit(
+            JsPhase(entry.phase),
+            entry.name,
+            move |prev: &JsState, event: &JsEvent, next: &JsState, effects: &[JsEffect]| {
+                call_post(idx, &rule_name, prev, event, next, effects)
+            },
+        );
+    }
+
+    for entry in on_transition.unwrap_or_default() {
+        let idx = post_fns.len();
+        let rule_name = entry.name.clone();
+        post_fns.push(entry.check);
+        rules = rules.on_transition(
+            JsPhase(entry.from_phase),
+            JsPhase(entry.to_phase),
+            entry.name,
+            move |prev: &JsState, event: &JsEvent, next: &JsState, effects: &[JsEffect]| {
+                call_post(idx, &rule_name, prev, event, next, effects)
+            },
+        );
+    }
+
+    if can_always_reach_terminal {
+        rules = rules.can_always_reach_terminal();
     }
 
     (
@@ -824,6 +886,21 @@ pub struct JsRuleEntry {
 }
 
 #[napi(object)]
+pub struct JsPhaseRuleEntry {
+    pub phase: u32,
+    pub name: String,
+    pub check: JsFunction,
+}
+
+#[napi(object)]
+pub struct JsTransitionRuleEntry {
+    pub from_phase: u32,
+    pub to_phase: u32,
+    pub name: String,
+    pub check: JsFunction,
+}
+
+#[napi(object)]
 pub struct JsFuzzOptions {
     pub iterations: Option<u32>,
     pub max_steps: Option<u32>,
@@ -841,6 +918,11 @@ pub struct JsVerifyOptions {
     pub invariants: Option<Vec<JsRuleEntry>>,
     pub pre: Option<Vec<JsRuleEntry>>,
     pub post: Option<Vec<JsRuleEntry>>,
+    pub in_phase: Option<Vec<JsPhaseRuleEntry>>,
+    pub on_enter: Option<Vec<JsPhaseRuleEntry>>,
+    pub on_exit: Option<Vec<JsPhaseRuleEntry>>,
+    pub on_transition: Option<Vec<JsTransitionRuleEntry>>,
+    pub can_always_reach_terminal: Option<bool>,
     pub is_terminal: Option<JsFunction>,
     pub max_states: Option<u32>,
     pub max_depth: Option<u32>,
@@ -1147,7 +1229,23 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
             "verify() requires `init`, non-empty `seeds`, or both",
         ));
     }
-    let (rules, rule_cbs) = build_ruleset(opts.invariants, opts.pre, opts.post);
+    let can_always_reach_terminal = opts.can_always_reach_terminal == Some(true);
+    let has_phase_rules = opts.in_phase.as_ref().is_some_and(|v| !v.is_empty())
+        || opts.on_enter.as_ref().is_some_and(|v| !v.is_empty())
+        || opts.on_exit.as_ref().is_some_and(|v| !v.is_empty())
+        || opts.on_transition.as_ref().is_some_and(|v| !v.is_empty());
+    let use_rust_bfs = can_always_reach_terminal || has_phase_rules;
+
+    let (rules, rule_cbs) = build_ruleset(
+        opts.invariants,
+        opts.pre,
+        opts.post,
+        opts.in_phase,
+        opts.on_enter,
+        opts.on_exit,
+        opts.on_transition,
+        can_always_reach_terminal,
+    );
 
     let max_states = opts.max_states.map(|v| v as usize);
     let max_depth = opts.max_depth.map(|v| v as usize);
@@ -1191,15 +1289,38 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         error: None,
     })?;
 
+    let run_bfs = |cap: usize| -> Result<
+        std::result::Result<SpectreVerifyReport<JsMachine>, Violation<JsMachine>>,
+    > {
+        if use_rust_bfs {
+            if cap == 0 {
+                let mut report = SpectreVerifyReport::default();
+                if can_always_reach_terminal {
+                    report.lints.push(LintWarning {
+                        rule: "can_always_reach_terminal".to_owned(),
+                        message: "skipped because exploration was not exhaustive".to_owned(),
+                    });
+                }
+                return Ok(Ok(report));
+            }
+            let mut bfs_cfg = VerifyConfig::exhaustive(cap);
+            if let Some(limit) = max_depth {
+                bfs_cfg = bfs_cfg.with_max_depth(limit);
+            }
+            Ok(spectre_verify_from_seeds(
+                &seeds,
+                &(),
+                &rules,
+                call_events,
+                bfs_cfg,
+            ))
+        } else {
+            run_batched_bfs(env, &seeds, &rules, &expand_batch, cap, max_depth)
+        }
+    };
+
     let result = match fuzz_opts {
-        None => run_batched_bfs(
-            env,
-            &seeds,
-            &rules,
-            &expand_batch,
-            max_states.unwrap_or(DEFAULT_AUTO_MAX_STATES),
-            max_depth,
-        )?,
+        None => run_bfs(max_states.unwrap_or(DEFAULT_AUTO_MAX_STATES))?,
         Some((iterations, max_steps, rng_seed)) if max_states == Some(0) => {
             spectre_verify_from_seeds(
                 &seeds,
@@ -1211,7 +1332,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         }
         Some((iterations, max_steps, rng_seed)) => {
             let cap = max_states.unwrap_or(DEFAULT_AUTO_MAX_STATES);
-            match run_batched_bfs(env, &seeds, &rules, &expand_batch, cap, max_depth)? {
+            match run_bfs(cap)? {
                 Ok(bfs_report) if bfs_report.exhaustive => Ok(bfs_report),
                 Ok(bfs_report) => spectre_verify_from_seeds(
                     &seeds,
@@ -1235,7 +1356,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                         exhaustive: false,
                         reached_phases: merged_phases,
                         dead_end_states: bfs_report.dead_end_states,
-                        lints: Vec::new(),
+                        lints: fuzz_report.lints,
                         violation: None,
                     }
                 }),

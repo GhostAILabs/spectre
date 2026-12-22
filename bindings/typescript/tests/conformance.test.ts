@@ -400,4 +400,196 @@ describe("diagnostics, formatters, and lints parity", () => {
       })
     ).toThrow(RangeError);
   });
+
+  test("phase-scoped rules: inPhase, onEnter, onExit, onTransition (pass + violation detection)", () => {
+    type P = "idle" | "active" | "done";
+    interface S {
+      phase: P;
+      token: string | null;
+      count: number;
+    }
+    type E = "start" | "tick" | "finish";
+    type Fx = "started" | "finished";
+
+    const pPhase = (s: S): P => s.phase;
+    const pEvents = (s: S): E[] => {
+      if (s.phase === "idle") return ["start"];
+      if (s.phase === "active") return ["tick", "finish"];
+      return [];
+    };
+    const pTransition = (s: S, ev: E): [S, Fx[]] => {
+      if (s.phase === "idle" && ev === "start") {
+        return [{ phase: "active", token: "tok", count: 1 }, ["started"]];
+      }
+      if (s.phase === "active" && ev === "tick" && s.count < 2) {
+        return [{ phase: "active", token: s.token, count: s.count + 1 }, []];
+      }
+      if (s.phase === "active" && ev === "finish") {
+        return [{ phase: "done", token: null, count: s.count }, ["finished"]];
+      }
+      return [s, []];
+    };
+    const initState: S = { phase: "idle", token: null, count: 0 };
+
+    // All 4 phase-scoped helpers pass via defineMachine fluent builder.
+    const model = defineMachine<S, E, Fx, P>({
+      transition: pTransition,
+      events: pEvents,
+      phase: pPhase,
+      isTerminal: (s) => s.phase === "done",
+    })
+      .inPhase("active", "has_token", (s) => s.token !== null)
+      .onEnter("active", "emits_started", (_p, _ev, _n, fx) => fx.includes("started"))
+      .onExit("active", "clears_token", (_p, _ev, n) => n.token === null)
+      .onTransition("active", "done", "emits_finished", (_p, _ev, _n, fx) =>
+        fx.includes("finished")
+      );
+
+    const okReport = model.verify(initState, { fuzz: false });
+    expect(okReport.ok).toBe(true);
+    expect(okReport.exhaustive).toBe(true);
+
+    // Violation detection for inPhase via verify() options.
+    const badInPhase = verify<S, E, Fx, P>({
+      init: initState,
+      transition: pTransition,
+      events: pEvents,
+      phase: pPhase,
+      inPhase: [{ phase: "active", name: "count_must_be_1", check: (s) => s.count === 1 }],
+      fuzz: false,
+    });
+    expect(badInPhase.ok).toBe(false);
+    expect(badInPhase.violation?.kind).toBe("Invariant");
+    expect(badInPhase.violation?.rule).toBe("count_must_be_1");
+    expect(badInPhase.violation?.trace).toEqual(["start", "tick"]);
+
+    // Violation detection for onEnter.
+    const badOnEnter = verify<S, E, Fx, P>({
+      init: initState,
+      transition: pTransition,
+      events: pEvents,
+      phase: pPhase,
+      onEnter: [
+        {
+          phase: "active",
+          name: "must_emit_wrong",
+          check: (_p, _ev, _n, fx) => (fx as string[]).includes("missing"),
+        },
+      ],
+      fuzz: false,
+    });
+    expect(badOnEnter.ok).toBe(false);
+    expect(badOnEnter.violation?.kind).toBe("PostCondition");
+    expect(badOnEnter.violation?.rule).toBe("must_emit_wrong");
+    expect(badOnEnter.violation?.trace).toEqual(["start"]);
+
+    // Violation detection for onExit.
+    const badOnExit = verify<S, E, Fx, P>({
+      init: initState,
+      transition: pTransition,
+      events: pEvents,
+      phase: pPhase,
+      onExit: [
+        {
+          phase: "active",
+          name: "keep_token_on_exit",
+          check: (_p, _ev, n) => n.token !== null,
+        },
+      ],
+      fuzz: false,
+    });
+    expect(badOnExit.ok).toBe(false);
+    expect(badOnExit.violation?.kind).toBe("PostCondition");
+    expect(badOnExit.violation?.rule).toBe("keep_token_on_exit");
+    expect(badOnExit.violation?.trace).toEqual(["start", "finish"]);
+
+    // Violation detection for onTransition.
+    const badOnTrans = verify<S, E, Fx, P>({
+      init: initState,
+      transition: pTransition,
+      events: pEvents,
+      phase: pPhase,
+      onTransition: [
+        {
+          from: "active",
+          to: "done",
+          name: "must_reach_count_2",
+          check: (p) => p.count >= 2,
+        },
+      ],
+      fuzz: false,
+    });
+    expect(badOnTrans.ok).toBe(false);
+    expect(badOnTrans.violation?.kind).toBe("PostCondition");
+    expect(badOnTrans.violation?.rule).toBe("must_reach_count_2");
+    expect(badOnTrans.violation?.trace).toEqual(["start", "finish"]);
+  });
+
+  test("canAlwaysReachTerminal: passes on DAG, catches A <-> B livelock, and emits lint when bounded", () => {
+    // 1. Passing on a DAG.
+    const dagReport = verify({
+      init: INIT,
+      transition,
+      events,
+      phase,
+      isTerminal,
+      canAlwaysReachTerminal: true,
+      maxStates: 100,
+      fuzz: false,
+    });
+    expect(dagReport.ok).toBe(true);
+    expect(dagReport.exhaustive).toBe(true);
+    expect(dagReport.hasLints).toBe(false);
+
+    // 2. Catching a 2-state livelock cycle (A <-> B) reachable from init.
+    type LiveState = "init" | "done" | "A" | "B";
+    type LiveEvent = "finish" | "enter_cycle" | "to_B" | "to_A";
+
+    const livelockModel = defineMachine<LiveState, LiveEvent, never, LiveState>({
+      transition: (s, ev) => {
+        if (s === "init" && ev === "finish") return ["done", []];
+        if (s === "init" && ev === "enter_cycle") return ["A", []];
+        if (s === "A" && ev === "to_B") return ["B", []];
+        if (s === "B" && ev === "to_A") return ["A", []];
+        return [s, []];
+      },
+      events: (s) => {
+        if (s === "init") return ["finish", "enter_cycle"];
+        if (s === "A") return ["to_B"];
+        if (s === "B") return ["to_A"];
+        return [];
+      },
+      phase: (s) => s,
+      isTerminal: (s) => s === "done",
+    }).canAlwaysReachTerminal();
+
+    const liveReport = livelockModel.verify("init", { maxStates: 100, fuzz: false });
+    expect(liveReport.ok).toBe(false);
+    expect(liveReport.violation).toBeDefined();
+    expect(liveReport.violation?.kind).toBe("Liveness");
+    expect(liveReport.violation?.rule).toBe("can_always_reach_terminal");
+    expect(liveReport.violation?.trace).toEqual(["enter_cycle"]);
+    expect(liveReport.violation?.steps.length).toBeGreaterThan(0);
+
+    const parsedLive = JSON.parse(liveReport.formatJson());
+    expect(parsedLive.ok).toBe(false);
+    expect(parsedLive.violation.kind).toBe("liveness");
+
+    // 3. Emitting advisory lint when exploration is bounded (maxStates cap hit).
+    const boundedReport = verify({
+      init: INIT,
+      transition,
+      events,
+      phase,
+      isTerminal,
+      canAlwaysReachTerminal: true,
+      maxStates: 4,
+      fuzz: false,
+    });
+    expect(boundedReport.ok).toBe(true);
+    expect(boundedReport.exhaustive).toBe(false);
+    expect(boundedReport.hasLints).toBe(true);
+    expect(boundedReport.lints.map((w) => w.rule)).toEqual(["can_always_reach_terminal"]);
+    expect(boundedReport.lints[0].message).toContain("not exhaustive");
+  });
 });

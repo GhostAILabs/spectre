@@ -222,6 +222,25 @@ function normalizeRawRules(rules) {
   return arr.length === 0 ? null : arr;
 }
 
+function normalizePhaseRules(rules, phases, wrap) {
+  if (!rules || rules.length === 0) return undefined;
+  return rules.map((entry) => ({
+    phase: phases.intern(entry.phase),
+    name: entry.name,
+    check: wrap(entry.check),
+  }));
+}
+
+function normalizeTransitionRules(rules, phases, wrap) {
+  if (!rules || rules.length === 0) return undefined;
+  return rules.map((entry) => ({
+    fromPhase: phases.intern(entry.from),
+    toPhase: phases.intern(entry.to),
+    name: entry.name,
+    check: wrap(entry.check),
+  }));
+}
+
 function evalRuleJs(res, ruleName) {
   if (res === undefined || res === null) return null;
   const t = typeof res;
@@ -325,25 +344,31 @@ function buildMachineBridge(opts) {
   const rawPre = normalizeRawRules(opts.pre);
   const rawPost = normalizeRawRules(opts.post);
 
-  const invariants = normalizeRules(
-    opts.invariants,
-    (fn) => (stateId) => fn(states.get(stateId))
-  );
+  const wrapInv = (fn) => (stateId) => fn(states.get(stateId));
+  const wrapPost = (fn) => (prevId, eventId, nextId, effectIds) =>
+    fn(
+      states.get(prevId),
+      events.get(eventId),
+      states.get(nextId),
+      effectIds.map((id) => effects.get(id))
+    );
+
+  const invariants = normalizeRules(opts.invariants, wrapInv);
 
   const pre = normalizeRules(
     opts.pre,
     (fn) => (stateId, eventId) => fn(states.get(stateId), events.get(eventId))
   );
 
-  const post = normalizeRules(
-    opts.post,
-    (fn) => (prevId, eventId, nextId, effectIds) =>
-      fn(
-        states.get(prevId),
-        events.get(eventId),
-        states.get(nextId),
-        effectIds.map((id) => effects.get(id))
-      )
+  const post = normalizeRules(opts.post, wrapPost);
+
+  const inPhase = normalizePhaseRules(opts.inPhase, phases, wrapInv);
+  const onEnter = normalizePhaseRules(opts.onEnter, phases, wrapPost);
+  const onExit = normalizePhaseRules(opts.onExit, phases, wrapPost);
+  const onTransition = normalizeTransitionRules(
+    opts.onTransition,
+    phases,
+    wrapPost
   );
 
   let batchBuf = new Uint32Array(4096);
@@ -464,6 +489,10 @@ function buildMachineBridge(opts) {
     invariants,
     pre,
     post,
+    inPhase,
+    onEnter,
+    onExit,
+    onTransition,
     expandBatch,
   };
 }
@@ -615,6 +644,11 @@ function verify(opts) {
     invariants: bridge.invariants,
     pre: bridge.pre,
     post: bridge.post,
+    inPhase: bridge.inPhase,
+    onEnter: bridge.onEnter,
+    onExit: bridge.onExit,
+    onTransition: bridge.onTransition,
+    canAlwaysReachTerminal: opts.canAlwaysReachTerminal ? true : undefined,
     isTerminal: bridge.isTerminalFn,
     maxStates: opts.maxStates,
     maxDepth: opts.maxDepth,
@@ -730,14 +764,36 @@ function defineMachine(spec) {
   const rawInvariants = normalizeRawRules(spec.invariants);
   const rawPre = normalizeRawRules(spec.pre);
   const rawPost = normalizeRawRules(spec.post);
+  const inPhaseRules = Array.isArray(spec.inPhase) ? spec.inPhase.slice() : [];
+  const onEnterRules = Array.isArray(spec.onEnter) ? spec.onEnter.slice() : [];
+  const onExitRules = Array.isArray(spec.onExit) ? spec.onExit.slice() : [];
+  const onTransitionRules = Array.isArray(spec.onTransition)
+    ? spec.onTransition.slice()
+    : [];
+  let canAlwaysReachTerminalFlag = Boolean(spec.canAlwaysReachTerminal);
 
   const checkInvariants = (state, trace) => {
-    if (rawInvariants === null) return;
-    for (let i = 0; i < rawInvariants.length; i++) {
-      const rule = rawInvariants[i];
-      const msg = evalRuleJs(rule.check(state), rule.name);
-      if (msg !== null) {
-        throw new Error(formatRunnerViolation("invariant", rule.name, msg, trace));
+    if (rawInvariants !== null) {
+      for (let i = 0; i < rawInvariants.length; i++) {
+        const rule = rawInvariants[i];
+        const msg = evalRuleJs(rule.check(state), rule.name);
+        if (msg !== null) {
+          throw new Error(formatRunnerViolation("invariant", rule.name, msg, trace));
+        }
+      }
+    }
+    if (inPhaseRules.length > 0) {
+      const statePhaseKey = canonicalize(spec.phase(state));
+      for (let i = 0; i < inPhaseRules.length; i++) {
+        const rule = inPhaseRules[i];
+        if (statePhaseKey === canonicalize(rule.phase)) {
+          const msg = evalRuleJs(rule.check(state), rule.name);
+          if (msg !== null) {
+            throw new Error(
+              formatRunnerViolation("invariant", rule.name, msg, trace)
+            );
+          }
+        }
       }
     }
   };
@@ -800,6 +856,62 @@ function defineMachine(spec) {
           }
         }
 
+        if (
+          onEnterRules.length > 0 ||
+          onExitRules.length > 0 ||
+          onTransitionRules.length > 0
+        ) {
+          const prevPhaseKey = canonicalize(spec.phase(currentState));
+          const nextPhaseKey = canonicalize(spec.phase(nextState));
+          for (let i = 0; i < onEnterRules.length; i++) {
+            const rule = onEnterRules[i];
+            const targetKey = canonicalize(rule.phase);
+            if (prevPhaseKey !== targetKey && nextPhaseKey === targetKey) {
+              const msg = evalRuleJs(
+                rule.check(currentState, event, nextState, fxList),
+                rule.name
+              );
+              if (msg !== null) {
+                throw new Error(
+                  formatRunnerViolation("post_condition", rule.name, msg, failTrace())
+                );
+              }
+            }
+          }
+          for (let i = 0; i < onExitRules.length; i++) {
+            const rule = onExitRules[i];
+            const targetKey = canonicalize(rule.phase);
+            if (prevPhaseKey === targetKey && nextPhaseKey !== targetKey) {
+              const msg = evalRuleJs(
+                rule.check(currentState, event, nextState, fxList),
+                rule.name
+              );
+              if (msg !== null) {
+                throw new Error(
+                  formatRunnerViolation("post_condition", rule.name, msg, failTrace())
+                );
+              }
+            }
+          }
+          for (let i = 0; i < onTransitionRules.length; i++) {
+            const rule = onTransitionRules[i];
+            if (
+              prevPhaseKey === canonicalize(rule.from) &&
+              nextPhaseKey === canonicalize(rule.to)
+            ) {
+              const msg = evalRuleJs(
+                rule.check(currentState, event, nextState, fxList),
+                rule.name
+              );
+              if (msg !== null) {
+                throw new Error(
+                  formatRunnerViolation("post_condition", rule.name, msg, failTrace())
+                );
+              }
+            }
+          }
+        }
+
         checkInvariants(nextState, failTrace());
 
         currentState = nextState;
@@ -809,11 +921,39 @@ function defineMachine(spec) {
     };
   };
 
-  return {
+  const model = {
+    inPhase(phase, name, check) {
+      inPhaseRules.push({ phase, name, check });
+      return model;
+    },
+    onEnter(phase, name, check) {
+      onEnterRules.push({ phase, name, check });
+      return model;
+    },
+    onExit(phase, name, check) {
+      onExitRules.push({ phase, name, check });
+      return model;
+    },
+    onTransition(from, to, name, check) {
+      onTransitionRules.push({ from, to, name, check });
+      return model;
+    },
+    canAlwaysReachTerminal() {
+      canAlwaysReachTerminalFlag = true;
+      return model;
+    },
     verify(init, options) {
       return verify({
         ...spec,
         events: eventsFn,
+        inPhase: inPhaseRules,
+        onEnter: onEnterRules,
+        onExit: onExitRules,
+        onTransition: onTransitionRules,
+        canAlwaysReachTerminal:
+          options && options.canAlwaysReachTerminal !== undefined
+            ? options.canAlwaysReachTerminal
+            : canAlwaysReachTerminalFlag,
         init,
         ...(options || {}),
       });
@@ -831,6 +971,7 @@ function defineMachine(spec) {
       return { state: r.state, effects };
     },
   };
+  return model;
 }
 
 module.exports = {

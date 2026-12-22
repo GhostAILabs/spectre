@@ -16,7 +16,37 @@ RuleCollection = (
     | Callable[..., RuleResult]
 )
 
-ViolationKind = Literal["invariant", "pre_condition", "post_condition"]
+ViolationKind = Literal["invariant", "pre_condition", "post_condition", "liveness"]
+
+PhaseInvariantCollection = (
+    Mapping[
+        Any,
+        Mapping[str, InvariantFn]
+        | Sequence[tuple[str, InvariantFn] | InvariantFn]
+        | InvariantFn,
+    ]
+    | Sequence[tuple[Any, str, InvariantFn]]
+)
+
+PhasePostCollection = (
+    Mapping[
+        Any,
+        Mapping[str, PostConditionFn]
+        | Sequence[tuple[str, PostConditionFn] | PostConditionFn]
+        | PostConditionFn,
+    ]
+    | Sequence[tuple[Any, str, PostConditionFn]]
+)
+
+TransitionPostCollection = (
+    Mapping[
+        tuple[Any, Any],
+        Mapping[str, PostConditionFn]
+        | Sequence[tuple[str, PostConditionFn] | PostConditionFn]
+        | PostConditionFn,
+    ]
+    | Sequence[tuple[Any, Any, str, PostConditionFn]]
+)
 
 
 class FuzzConfigDict(TypedDict, total=False):
@@ -231,7 +261,28 @@ class Model:
         | Sequence[tuple[str, PostConditionFn] | PostConditionFn]
         | PostConditionFn
         | None = None,
+        in_phase: PhaseInvariantCollection | None = None,
+        on_enter: PhasePostCollection | None = None,
+        on_exit: PhasePostCollection | None = None,
+        on_transition: TransitionPostCollection | None = None,
+        can_always_reach_terminal: bool = False,
     ) -> None: ...
+
+    def in_phase(self, phase: Any, name: str, check: InvariantFn) -> Model: ...
+
+    def on_enter(self, phase: Any, name: str, check: PostConditionFn) -> Model: ...
+
+    def on_exit(self, phase: Any, name: str, check: PostConditionFn) -> Model: ...
+
+    def on_transition(
+        self,
+        from_phase: Any,
+        to_phase: Any,
+        name: str,
+        check: PostConditionFn,
+    ) -> Model: ...
+
+    def can_always_reach_terminal(self) -> Model: ...
 
     def verify(
         self,
@@ -247,6 +298,7 @@ class Model:
         | Sequence[tuple[str, LintFn] | LintFn]
         | LintFn
         | None = None,
+        can_always_reach_terminal: bool = False,
     ) -> VerifyReport: ...
 
     def runner(self, init: Any) -> Runner: ...
@@ -273,6 +325,11 @@ def verify(
     | Sequence[tuple[str, PostConditionFn] | PostConditionFn]
     | PostConditionFn
     | None = None,
+    in_phase: PhaseInvariantCollection | None = None,
+    on_enter: PhasePostCollection | None = None,
+    on_exit: PhasePostCollection | None = None,
+    on_transition: TransitionPostCollection | None = None,
+    can_always_reach_terminal: bool = False,
     is_terminal: Callable[[Any], bool] | None = None,
     max_states: int = 10_000,
     max_depth: int | None = None,
