@@ -2,7 +2,7 @@
 
 use spectre::Machine;
 use spectre::verify::{
-    ParallelRuleSet, RuleSet, VerifyConfig, ViolationKind, ensure, verify, verify_parallel,
+    RuleSet, VerifyConfig, ViolationKind, ensure, verify, verify_parallel,
     verify_parallel_from_seeds,
 };
 
@@ -113,26 +113,6 @@ fn vault_rules(ctx: &VaultCtx) -> RuleSet<VaultMachine> {
         })
 }
 
-fn vault_parallel_rules(ctx: &VaultCtx) -> ParallelRuleSet<VaultMachine> {
-    let max_balance = ctx.max_balance;
-    ParallelRuleSet::<VaultMachine>::new()
-        .invariant("balance_bounded", move |s| {
-            ensure(
-                s.balance <= 10,
-                format!("balance {} exceeded 10", s.balance),
-            )
-        })
-        .pre("positive_max_balance", move |_s, _ev| {
-            ensure(max_balance > 0, "max_balance must be positive")
-        })
-        .post("alarm_is_terminal", |old, _ev, next, effects| {
-            ensure(
-                !VaultMachine::is_terminal(old) || (next == old && effects.is_empty()),
-                "terminal alarm state changed",
-            )
-        })
-}
-
 fn vault_events(_state: &VaultState) -> Vec<VaultEvent> {
     vec![
         VaultEvent::Noop,
@@ -190,7 +170,7 @@ fn parallel_bfs_matches_single_threaded_counts() {
     let par = verify_parallel(
         &init_vault(),
         &ctx,
-        &vault_parallel_rules(&ctx),
+        &vault_rules(&ctx),
         vault_events,
         VerifyConfig::exhaustive(5_000),
     )
@@ -210,7 +190,7 @@ fn parallel_bfs_matches_single_threaded_counts() {
     let par_grid = verify_parallel::<WideGrid, _>(
         &[0, 0, 0],
         &side,
-        &ParallelRuleSet::new(),
+        &RuleSet::new(),
         |_| vec![0, 1, 2],
         VerifyConfig::exhaustive(3_000),
     )
@@ -234,7 +214,7 @@ fn parallel_bfs_matches_single_threaded_counts() {
     let par_bounded = verify_parallel::<WideGrid, _>(
         &[0, 0, 0],
         &side,
-        &ParallelRuleSet::new(),
+        &RuleSet::new(),
         |_| vec![0, 1, 2],
         bounded_cfg,
     )
@@ -253,7 +233,7 @@ fn parallel_bfs_and_fuzz_catch_and_shrink_all_violation_kinds() {
         max_balance: 10,
         allow_bug: true,
     };
-    let buggy_rules = vault_parallel_rules(&buggy_ctx);
+    let buggy_rules = vault_rules(&buggy_ctx);
     let bfs_inv = verify_parallel(
         &init_vault(),
         &buggy_ctx,
@@ -294,7 +274,7 @@ fn parallel_bfs_and_fuzz_catch_and_shrink_all_violation_kinds() {
         let violation = verify_parallel(
             &init_vault(),
             &zero_ctx,
-            &vault_parallel_rules(&zero_ctx),
+            &vault_rules(&zero_ctx),
             vault_events,
             cfg,
         )
@@ -309,17 +289,15 @@ fn parallel_bfs_and_fuzz_catch_and_shrink_all_violation_kinds() {
         max_balance: 10,
         allow_bug: false,
     };
-    let post_rules = ParallelRuleSet::<VaultMachine>::new().post(
-        "no_large_deposit",
-        |old, ev, next, _effects| {
+    let post_rules =
+        RuleSet::<VaultMachine>::new().post("no_large_deposit", |old, ev, next, _effects| {
             ensure(
                 !(old.phase == VaultPhase::Unlocked
                     && *ev == VaultEvent::Deposit(7)
                     && next.balance >= 7),
                 "deposit of 7 is forbidden",
             )
-        },
-    );
+        });
     for cfg in [bfs_cfg, fuzz_cfg] {
         let violation = verify_parallel(&init_vault(), &valid_ctx, &post_rules, vault_events, cfg)
             .expect_err("parallel verifier must catch post-condition violation");
@@ -333,7 +311,7 @@ fn parallel_bfs_and_fuzz_catch_and_shrink_all_violation_kinds() {
 
     // 4. Wide-frontier multi-threaded BFS violation catches and shrinks cleanly.
     let side = 14u8;
-    let wide_rules = ParallelRuleSet::<WideGrid>::new().invariant("avoid_target", |s| {
+    let wide_rules = RuleSet::<WideGrid>::new().invariant("avoid_target", |s| {
         ensure(*s != [5, 5, 5], "reached forbidden coordinate [5, 5, 5]")
     });
     let violation = verify_parallel::<WideGrid, _>(
@@ -385,7 +363,7 @@ fn parallel_verify_from_seeds_preserves_failing_seed_index() {
         let violation = verify_parallel_from_seeds(
             &seeds,
             &buggy_ctx,
-            &vault_parallel_rules(&buggy_ctx),
+            &vault_rules(&buggy_ctx),
             events_for_seed_test,
             cfg,
         )

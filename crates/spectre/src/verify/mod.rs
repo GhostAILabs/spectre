@@ -1,9 +1,9 @@
 //! State-space verification for [`Machine`] implementations.
 //!
-//! Define invariants, pre-conditions, and post-conditions in a [`RuleSet`] (or
-//! [`ParallelRuleSet`] for multi-threaded exploration), then verify reachable
-//! states with [`verify`], [`verify_from_seeds`], [`verify_parallel`], or the
-//! reusable [`Model`] and interactive [`Runner`] wrappers.
+//! Define invariants, pre-conditions, and post-conditions in a [`RuleSet`],
+//! then verify reachable states with [`verify`], [`verify_from_seeds`],
+//! [`verify_parallel`], or the reusable [`Model`] and interactive [`Runner`]
+//! wrappers.
 //!
 //! Verification strategies are configured via [`VerifyConfig`] and [`Mode`]:
 //! - [`Mode::Auto`] runs bounded BFS up to [`DEFAULT_AUTO_MAX_STATES`] and
@@ -28,7 +28,6 @@ use engine::bfs::{BfsConfig, verify_bfs_seeds};
 use engine::fuzz::{FuzzOptions, verify_fuzz_seeds};
 use engine::fxhash::FxHashSet;
 use engine::parallel::{verify_bfs_parallel_seeds, verify_fuzz_parallel_seeds};
-use engine::shrink::shrink_trace_with;
 
 pub(crate) type SeededRunResult<M> =
     Result<(VerifyReport, FxHashSet<<M as Machine>::Phase>), (usize, Violation<M>)>;
@@ -37,7 +36,7 @@ pub use crate::assert_verified;
 pub use engine::shrink::shrink_trace;
 pub use model::{Model, Runner, StepOutcome};
 pub use report::{VerifyReport, Violation, ViolationKind};
-pub use rules::{ParallelRuleSet, RuleSet, ensure};
+pub use rules::{RuleSet, ensure};
 
 /// Default BFS state cap used by [`Mode::Auto`].
 pub const DEFAULT_AUTO_MAX_STATES: usize = 10_000;
@@ -240,7 +239,7 @@ where
 pub fn verify_parallel<M, F>(
     init: &M::State,
     ctx: &M::Ctx,
-    rules: &ParallelRuleSet<M>,
+    rules: &RuleSet<M>,
     events: F,
     config: VerifyConfig,
 ) -> Result<VerifyReport, Violation<M>>
@@ -261,7 +260,7 @@ where
 pub fn verify_parallel_from_seeds<M, F>(
     seeds: &[M::State],
     ctx: &M::Ctx,
-    rules: &ParallelRuleSet<M>,
+    rules: &RuleSet<M>,
     events: F,
     config: VerifyConfig,
 ) -> Result<VerifyReport, Violation<M>>
@@ -279,13 +278,8 @@ where
         |bfs_cfg| verify_bfs_parallel_seeds(seeds, ctx, rules, &events, bfs_cfg),
         |fuzz_opts| verify_fuzz_parallel_seeds(seeds, ctx, rules, &events, fuzz_opts),
         |seed_idx, violation| {
-            let mut shrunk = shrink_trace_with(
-                |state, trace, c| rules.check_trace(state, trace, c),
-                &seeds[seed_idx],
-                &violation.trace,
-                ctx,
-            )
-            .unwrap_or(violation);
+            let mut shrunk =
+                shrink_trace(rules, &seeds[seed_idx], &violation.trace, ctx).unwrap_or(violation);
             shrunk.seed_index = seed_idx;
             shrunk
         },

@@ -3,8 +3,8 @@
 use spectre::Machine;
 use spectre::graph::PhaseGraph;
 use spectre::verify::{
-    Mode, ParallelRuleSet, RuleSet, VerifyConfig, VerifyReport, ViolationKind, ensure,
-    shrink_trace, verify, verify_from_seeds, verify_parallel,
+    Mode, RuleSet, VerifyConfig, VerifyReport, ViolationKind, ensure, shrink_trace, verify,
+    verify_from_seeds, verify_parallel,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -886,11 +886,6 @@ fn ruleset_and_parallel_property_helpers() {
         .forbid_phase("no_corrupted", HelperPhase::Corrupted)
         .allow_phase_transitions("monotonic", |old, next| old <= next);
 
-    let par_rules = ParallelRuleSet::<HelperMachine>::new()
-        .terminal_immutable()
-        .forbid_phase("no_corrupted", HelperPhase::Corrupted)
-        .allow_phase_transitions("monotonic", |old, next| old <= next);
-
     let cfg = VerifyConfig::exhaustive(100);
     let clean_ctx = HelperCtx::default();
 
@@ -898,14 +893,8 @@ fn ruleset_and_parallel_property_helpers() {
         .expect("clean machine should pass all built-in helpers");
     assert!(seq_ok.exhaustive);
 
-    let par_ok = verify_parallel(
-        &HelperPhase::Draft,
-        &clean_ctx,
-        &par_rules,
-        helper_events,
-        cfg,
-    )
-    .expect("clean machine should pass all parallel built-in helpers");
+    let par_ok = verify_parallel(&HelperPhase::Draft, &clean_ctx, &rules, helper_events, cfg)
+        .expect("clean machine should pass all parallel built-in helpers");
     assert!(par_ok.exhaustive);
 
     // terminal_immutable catches state mutation in terminal state
@@ -918,14 +907,8 @@ fn ruleset_and_parallel_property_helpers() {
     assert_eq!(v_seq.kind, ViolationKind::PostCondition);
     assert_eq!(v_seq.rule, "terminal_immutable");
 
-    let v_par = verify_parallel(
-        &HelperPhase::Draft,
-        &mutate_ctx,
-        &par_rules,
-        helper_events,
-        cfg,
-    )
-    .expect_err("parallel terminal mutation must fail");
+    let v_par = verify_parallel(&HelperPhase::Draft, &mutate_ctx, &rules, helper_events, cfg)
+        .expect_err("parallel terminal mutation must fail");
     assert_eq!(v_par.kind, ViolationKind::PostCondition);
     assert_eq!(v_par.rule, "terminal_immutable");
 
@@ -939,14 +922,8 @@ fn ruleset_and_parallel_property_helpers() {
     assert_eq!(v_emit_seq.kind, ViolationKind::PostCondition);
     assert_eq!(v_emit_seq.rule, "terminal_immutable");
 
-    let v_emit_par = verify_parallel(
-        &HelperPhase::Draft,
-        &emit_ctx,
-        &par_rules,
-        helper_events,
-        cfg,
-    )
-    .expect_err("parallel terminal effect emission must fail");
+    let v_emit_par = verify_parallel(&HelperPhase::Draft, &emit_ctx, &rules, helper_events, cfg)
+        .expect_err("parallel terminal effect emission must fail");
     assert_eq!(v_emit_par.kind, ViolationKind::PostCondition);
     assert_eq!(v_emit_par.rule, "terminal_immutable");
 
@@ -969,7 +946,7 @@ fn ruleset_and_parallel_property_helpers() {
     let v_corrupt_par = verify_parallel(
         &HelperPhase::Draft,
         &corrupt_ctx,
-        &par_rules,
+        &rules,
         helper_events,
         cfg,
     )
@@ -996,7 +973,7 @@ fn ruleset_and_parallel_property_helpers() {
     let v_regress_par = verify_parallel(
         &HelperPhase::Draft,
         &regress_ctx,
-        &par_rules,
+        &rules,
         helper_events,
         cfg,
     )

@@ -2,9 +2,7 @@
 use std::time::{Duration, Instant};
 
 use spectre::Machine;
-use spectre::verify::{
-    ParallelRuleSet, RuleSet, VerifyConfig, VerifyReport, verify, verify_parallel,
-};
+use spectre::verify::{RuleSet, VerifyConfig, VerifyReport, verify, verify_parallel};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Payment {
@@ -112,7 +110,7 @@ fn grid_parallel<const N: usize>(side: u8, config: VerifyConfig) -> VerifyReport
     verify_parallel::<Grid<N>, _>(
         &[0; N],
         &side,
-        &ParallelRuleSet::new(),
+        &RuleSet::new(),
         |_| (0..N).collect(),
         config,
     )

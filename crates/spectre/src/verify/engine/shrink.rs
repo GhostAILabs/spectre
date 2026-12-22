@@ -13,21 +13,7 @@ pub fn shrink_trace<M: Machine>(
     trace: &[M::Event],
     ctx: &M::Ctx,
 ) -> Option<Violation<M>> {
-    shrink_trace_with(
-        |state, events, c| rules.check_trace(state, events, c),
-        init,
-        trace,
-        ctx,
-    )
-}
-
-pub(crate) fn shrink_trace_with<M: Machine>(
-    check_trace: impl Fn(&M::State, &[M::Event], &M::Ctx) -> Result<M::State, Violation<M>>,
-    init: &M::State,
-    trace: &[M::Event],
-    ctx: &M::Ctx,
-) -> Option<Violation<M>> {
-    let mut best = check_trace(init, trace, ctx).err()?;
+    let mut best = rules.check_trace(init, trace, ctx).err()?;
     let target_kind = best.kind;
     let target_rule = best.rule.clone();
 
@@ -42,7 +28,7 @@ pub(crate) fn shrink_trace_with<M: Machine>(
             candidate.extend_from_slice(&best.trace[..idx]);
             candidate.extend_from_slice(&best.trace[end..]);
 
-            if let Err(violation) = check_trace(init, &candidate, ctx)
+            if let Err(violation) = rules.check_trace(init, &candidate, ctx)
                 && violation.kind == target_kind
                 && violation.rule == target_rule
                 && violation.trace.len() < best.trace.len()

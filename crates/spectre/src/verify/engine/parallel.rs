@@ -7,7 +7,7 @@ use crate::Machine;
 
 use super::super::SeededRunResult;
 use super::super::report::{VerifyReport, Violation};
-use super::super::rules::ParallelRuleSet;
+use super::super::rules::RuleSet;
 use super::bfs::{BfsConfig, BfsNode, reconstruct_trace};
 use super::fuzz::{FuzzLoopResult, FuzzOptions, run_fuzz_loop};
 use super::fxhash::{FxHashSet, FxHasher};
@@ -94,7 +94,7 @@ type InboxBatch<M> = Vec<(
 pub(crate) fn verify_bfs_parallel_seeds<M, F>(
     seeds: &[M::State],
     ctx: &M::Ctx,
-    rules: &ParallelRuleSet<M>,
+    rules: &RuleSet<M>,
     events: &F,
     config: BfsConfig,
 ) -> SeededRunResult<M>
@@ -500,7 +500,7 @@ where
 pub(crate) fn verify_fuzz_parallel_seeds<M, F>(
     seeds: &[M::State],
     ctx: &M::Ctx,
-    rules: &ParallelRuleSet<M>,
+    rules: &RuleSet<M>,
     events: &F,
     config: FuzzOptions,
 ) -> SeededRunResult<M>

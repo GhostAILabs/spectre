@@ -92,7 +92,7 @@ assertVerified(report, { exhaustive: true });
 
 Disabling fuzzing asks for breadth-first search only. It does **not** guarantee that the search finished. A passing, exhaustive report covers all reachable states and generated events for these inputs, not every possible payment amount or provider behavior.
 
-For large Rust searches or heavy fuzzing, use `ParallelRuleSet` with `verify_parallel(&init, &ctx, &rules, events, cfg)` when your rule closures are `Send + Sync`.
+For large Rust searches or heavy fuzzing, pass the same `RuleSet` to `verify_parallel(&init, &ctx, &rules, events, cfg)`.
 
 ## Replay a failure and keep it as a test
 

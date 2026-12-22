@@ -125,6 +125,9 @@ struct Runtime {
     is_terminal: Option<JsFunction>,
     held: Option<JsFunction>,
     requested: Option<JsFunction>,
+    invariants: Vec<JsFunction>,
+    pre: Vec<JsFunction>,
+    post: Vec<JsFunction>,
     error: Option<Error>,
 }
 
@@ -155,20 +158,6 @@ impl Drop for RuntimeGuard {
             *cell.borrow_mut() = None;
         });
     }
-}
-
-fn has_runtime_error() -> bool {
-    RUNTIME.with(|cell| cell.borrow().as_ref().is_some_and(|rt| rt.error.is_some()))
-}
-
-fn record_runtime_error(err: Error) {
-    RUNTIME.with(|cell| {
-        if let Some(rt) = cell.borrow_mut().as_mut()
-            && rt.error.is_none()
-        {
-            rt.error = Some(err);
-        }
-    });
 }
 
 fn take_runtime_error() -> Option<Error> {
@@ -421,97 +410,154 @@ fn call_resource_fn(state: &JsVal, event: &JsVal, is_held: bool) -> Vec<String> 
     })
 }
 
+fn call_invariant(idx: usize, rule_name: &str, state: &JsVal) -> std::result::Result<(), String> {
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return Ok(());
+        };
+        if rt.error.is_some() {
+            return Err(JS_ERROR_MSG.to_owned());
+        }
+        let res = (|| -> Result<Option<String>> {
+            let js_state = rt.env.create_uint32(state.0)?.into_unknown();
+            let out = rt.invariants[idx].call(None, &[js_state])?;
+            eval_rule_result(out, rule_name)
+        })();
+        match res {
+            Ok(None) => Ok(()),
+            Ok(Some(msg)) => Err(msg),
+            Err(err) => {
+                rt.error = Some(err);
+                Err(JS_ERROR_MSG.to_owned())
+            }
+        }
+    })
+}
+
+fn call_pre(
+    idx: usize,
+    rule_name: &str,
+    state: &JsVal,
+    event: &JsVal,
+) -> std::result::Result<(), String> {
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return Ok(());
+        };
+        if rt.error.is_some() {
+            return Err(JS_ERROR_MSG.to_owned());
+        }
+        let res = (|| -> Result<Option<String>> {
+            let js_state = rt.env.create_uint32(state.0)?.into_unknown();
+            let js_event = rt.env.create_uint32(event.0)?.into_unknown();
+            let out = rt.pre[idx].call(None, &[js_state, js_event])?;
+            eval_rule_result(out, rule_name)
+        })();
+        match res {
+            Ok(None) => Ok(()),
+            Ok(Some(msg)) => Err(msg),
+            Err(err) => {
+                rt.error = Some(err);
+                Err(JS_ERROR_MSG.to_owned())
+            }
+        }
+    })
+}
+
+fn call_post(
+    idx: usize,
+    rule_name: &str,
+    prev: &JsVal,
+    event: &JsVal,
+    next: &JsVal,
+    effects: &[JsVal],
+) -> std::result::Result<(), String> {
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return Ok(());
+        };
+        if rt.error.is_some() {
+            return Err(JS_ERROR_MSG.to_owned());
+        }
+        let res = (|| -> Result<Option<String>> {
+            let js_prev = rt.env.create_uint32(prev.0)?.into_unknown();
+            let js_event = rt.env.create_uint32(event.0)?.into_unknown();
+            let js_next = rt.env.create_uint32(next.0)?.into_unknown();
+            let mut js_effects = rt.env.create_array_with_length(effects.len())?;
+            for (fx_idx, fx) in effects.iter().enumerate() {
+                js_effects.set_element(fx_idx as u32, rt.env.create_uint32(fx.0)?)?;
+            }
+            let out = rt.post[idx].call(
+                None,
+                &[js_prev, js_event, js_next, js_effects.into_unknown()],
+            )?;
+            eval_rule_result(out, rule_name)
+        })();
+        match res {
+            Ok(None) => Ok(()),
+            Ok(Some(msg)) => Err(msg),
+            Err(err) => {
+                rt.error = Some(err);
+                Err(JS_ERROR_MSG.to_owned())
+            }
+        }
+    })
+}
+
+struct RuleCallbacks {
+    invariants: Vec<JsFunction>,
+    pre: Vec<JsFunction>,
+    post: Vec<JsFunction>,
+}
+
 fn build_ruleset(
-    env: Env,
     invariants: Option<Vec<JsRuleEntry>>,
     pre: Option<Vec<JsRuleEntry>>,
     post: Option<Vec<JsRuleEntry>>,
-) -> RuleSet<JsMachine> {
+) -> (RuleSet<JsMachine>, RuleCallbacks) {
     let mut rules = RuleSet::new();
+    let mut inv_fns = Vec::new();
+    let mut pre_fns = Vec::new();
+    let mut post_fns = Vec::new();
 
-    for entry in invariants.unwrap_or_default() {
+    for (idx, entry) in invariants.unwrap_or_default().into_iter().enumerate() {
         let rule_name = entry.name.clone();
-        let func = entry.check;
+        inv_fns.push(entry.check);
         rules = rules.invariant(entry.name, move |state: &JsVal| {
-            if has_runtime_error() {
-                return Err(JS_ERROR_MSG.to_owned());
-            }
-            let res = (|| -> Result<Option<String>> {
-                let js_state = env.create_uint32(state.0)?.into_unknown();
-                let out = func.call(None, &[js_state])?;
-                eval_rule_result(out, &rule_name)
-            })();
-            match res {
-                Ok(None) => Ok(()),
-                Ok(Some(msg)) => Err(msg),
-                Err(err) => {
-                    record_runtime_error(err);
-                    Err(JS_ERROR_MSG.to_owned())
-                }
-            }
+            call_invariant(idx, &rule_name, state)
         });
     }
 
-    for entry in pre.unwrap_or_default() {
+    for (idx, entry) in pre.unwrap_or_default().into_iter().enumerate() {
         let rule_name = entry.name.clone();
-        let func = entry.check;
+        pre_fns.push(entry.check);
         rules = rules.pre(entry.name, move |state: &JsVal, event: &JsVal| {
-            if has_runtime_error() {
-                return Err(JS_ERROR_MSG.to_owned());
-            }
-            let res = (|| -> Result<Option<String>> {
-                let js_state = env.create_uint32(state.0)?.into_unknown();
-                let js_event = env.create_uint32(event.0)?.into_unknown();
-                let out = func.call(None, &[js_state, js_event])?;
-                eval_rule_result(out, &rule_name)
-            })();
-            match res {
-                Ok(None) => Ok(()),
-                Ok(Some(msg)) => Err(msg),
-                Err(err) => {
-                    record_runtime_error(err);
-                    Err(JS_ERROR_MSG.to_owned())
-                }
-            }
+            call_pre(idx, &rule_name, state, event)
         });
     }
 
-    for entry in post.unwrap_or_default() {
+    for (idx, entry) in post.unwrap_or_default().into_iter().enumerate() {
         let rule_name = entry.name.clone();
-        let func = entry.check;
+        post_fns.push(entry.check);
         rules = rules.post(
             entry.name,
             move |prev: &JsVal, event: &JsVal, next: &JsVal, effects: &[JsVal]| {
-                if has_runtime_error() {
-                    return Err(JS_ERROR_MSG.to_owned());
-                }
-                let res = (|| -> Result<Option<String>> {
-                    let js_prev = env.create_uint32(prev.0)?.into_unknown();
-                    let js_event = env.create_uint32(event.0)?.into_unknown();
-                    let js_next = env.create_uint32(next.0)?.into_unknown();
-                    let mut js_effects = env.create_array_with_length(effects.len())?;
-                    for (idx, fx) in effects.iter().enumerate() {
-                        js_effects.set_element(idx as u32, env.create_uint32(fx.0)?)?;
-                    }
-                    let out = func.call(
-                        None,
-                        &[js_prev, js_event, js_next, js_effects.into_unknown()],
-                    )?;
-                    eval_rule_result(out, &rule_name)
-                })();
-                match res {
-                    Ok(None) => Ok(()),
-                    Ok(Some(msg)) => Err(msg),
-                    Err(err) => {
-                        record_runtime_error(err);
-                        Err(JS_ERROR_MSG.to_owned())
-                    }
-                }
+                call_post(idx, &rule_name, prev, event, next, effects)
             },
         );
     }
 
-    rules
+    (
+        rules,
+        RuleCallbacks {
+            invariants: inv_fns,
+            pre: pre_fns,
+            post: post_fns,
+        },
+    )
 }
 
 fn kind_to_string(kind: ViolationKind) -> String {
@@ -828,7 +874,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
             "verify() requires `init`, non-empty `seeds`, or both",
         ));
     }
-    let rules = build_ruleset(env, opts.invariants, opts.pre, opts.post);
+    let (rules, rule_cbs) = build_ruleset(opts.invariants, opts.pre, opts.post);
 
     let max_states = opts.max_states.map(|v| v as usize);
     let max_depth = opts.max_depth.map(|v| v as usize);
@@ -854,6 +900,9 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         is_terminal: opts.is_terminal,
         held: None,
         requested: None,
+        invariants: rule_cbs.invariants,
+        pre: rule_cbs.pre,
+        post: rule_cbs.post,
         error: None,
     })?;
 
@@ -913,6 +962,9 @@ pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLock
         is_terminal: None,
         held: Some(opts.held),
         requested: Some(opts.requested),
+        invariants: Vec::new(),
+        pre: Vec::new(),
+        post: Vec::new(),
         error: None,
     })?;
 
