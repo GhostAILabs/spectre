@@ -3218,7 +3218,7 @@ impl PyModel {
         require_phases=None,
         warn_dead_ends=false,
         lints=None,
-        can_always_reach_terminal=false,
+        can_always_reach_terminal=None,
     ))]
     fn verify(
         &self,
@@ -3231,7 +3231,7 @@ impl PyModel {
         require_phases: Option<Bound<'_, PyAny>>,
         warn_dead_ends: bool,
         lints: Option<Bound<'_, PyAny>>,
-        can_always_reach_terminal: bool,
+        can_always_reach_terminal: Option<bool>,
     ) -> PyResult<Py<PyVerifyReport>> {
         let req_phases = parse_require_phases(py, require_phases)?;
         let lint_rules = parse_rules(lints, "lints")?;
@@ -3250,7 +3250,7 @@ impl PyModel {
             clone_phase_rules(py, &self.on_enter),
             clone_phase_rules(py, &self.on_exit),
             clone_transition_rules(py, &self.on_transition),
-            self.can_always_reach_terminal || can_always_reach_terminal,
+            can_always_reach_terminal.unwrap_or(self.can_always_reach_terminal),
             max_states,
             max_depth,
             fuzz,

@@ -535,6 +535,16 @@ class TestCrossLanguageConformance(unittest.TestCase):
         self.assertFalse(parsed_live["ok"])
         self.assertEqual(parsed_live["violation"]["kind"], "liveness")
 
+        # Explicit False in Model.verify(...) overrides model-level can_always_reach_terminal=True.
+        overridden_report = livelock_model.verify(
+            "init",
+            max_states=100,
+            fuzz=False,
+            can_always_reach_terminal=False,
+        )
+        self.assertTrue(overridden_report.ok)
+        self.assertIsNone(overridden_report.violation)
+
         # 3. Emitting advisory lint when exploration is bounded (max_states cap hit).
         bounded_report = spectre.verify(
             init=INIT,

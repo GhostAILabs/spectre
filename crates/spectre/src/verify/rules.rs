@@ -178,14 +178,15 @@ impl<M: Machine> RuleSet<M> {
 
     /// Add a phase-scoped state invariant that runs `f(state)` whenever `M::phase(state) == phase`.
     #[must_use]
-    pub fn in_phase<F>(self, phase: M::Phase, name: impl Into<String>, f: F) -> Self
+    pub fn in_phase<F, E>(self, phase: M::Phase, name: impl Into<Cow<'static, str>>, f: F) -> Self
     where
         M::Phase: PartialEq + Send + Sync + 'static,
-        F: Fn(&M::State) -> Result<(), String> + Send + Sync + 'static,
+        F: Fn(&M::State) -> Result<(), E> + Send + Sync + 'static,
+        E: Into<String>,
     {
-        self.invariant(name.into(), move |state| {
+        self.invariant(name, move |state| {
             if M::phase(state) == phase {
-                f(state)
+                f(state).map_err(Into::into)
             } else {
                 Ok(())
             }
@@ -194,18 +195,22 @@ impl<M: Machine> RuleSet<M> {
 
     /// Add a phase-scoped post-condition that runs `f(prev, ev, next, fx)` whenever
     /// the machine enters `phase` (`M::phase(prev) != phase && M::phase(next) == phase`).
+    ///
+    /// Excludes same-phase self-transitions; use [`Self::on_transition`] with `from == to`
+    /// to check self-transitions.
     #[must_use]
-    pub fn on_enter<F>(self, phase: M::Phase, name: impl Into<String>, f: F) -> Self
+    pub fn on_enter<F, E>(self, phase: M::Phase, name: impl Into<Cow<'static, str>>, f: F) -> Self
     where
         M::Phase: PartialEq + Send + Sync + 'static,
-        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), String>
+        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), E>
             + Send
             + Sync
             + 'static,
+        E: Into<String>,
     {
-        self.post(name.into(), move |prev, ev, next, fx| {
+        self.post(name, move |prev, ev, next, fx| {
             if M::phase(prev) != phase && M::phase(next) == phase {
-                f(prev, ev, next, fx)
+                f(prev, ev, next, fx).map_err(Into::into)
             } else {
                 Ok(())
             }
@@ -214,18 +219,22 @@ impl<M: Machine> RuleSet<M> {
 
     /// Add a phase-scoped post-condition that runs `f(prev, ev, next, fx)` whenever
     /// the machine exits `phase` (`M::phase(prev) == phase && M::phase(next) != phase`).
+    ///
+    /// Excludes same-phase self-transitions; use [`Self::on_transition`] with `from == to`
+    /// to check self-transitions.
     #[must_use]
-    pub fn on_exit<F>(self, phase: M::Phase, name: impl Into<String>, f: F) -> Self
+    pub fn on_exit<F, E>(self, phase: M::Phase, name: impl Into<Cow<'static, str>>, f: F) -> Self
     where
         M::Phase: PartialEq + Send + Sync + 'static,
-        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), String>
+        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), E>
             + Send
             + Sync
             + 'static,
+        E: Into<String>,
     {
-        self.post(name.into(), move |prev, ev, next, fx| {
+        self.post(name, move |prev, ev, next, fx| {
             if M::phase(prev) == phase && M::phase(next) != phase {
-                f(prev, ev, next, fx)
+                f(prev, ev, next, fx).map_err(Into::into)
             } else {
                 Ok(())
             }
@@ -234,24 +243,27 @@ impl<M: Machine> RuleSet<M> {
 
     /// Add a phase-scoped post-condition that runs `f(prev, ev, next, fx)` whenever
     /// the machine transitions from `from` to `to` (`M::phase(prev) == from && M::phase(next) == to`).
+    ///
+    /// Includes same-phase self-transitions when `from == to`.
     #[must_use]
-    pub fn on_transition<F>(
+    pub fn on_transition<F, E>(
         self,
         from: M::Phase,
         to: M::Phase,
-        name: impl Into<String>,
+        name: impl Into<Cow<'static, str>>,
         f: F,
     ) -> Self
     where
         M::Phase: PartialEq + Send + Sync + 'static,
-        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), String>
+        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), E>
             + Send
             + Sync
             + 'static,
+        E: Into<String>,
     {
-        self.post(name.into(), move |prev, ev, next, fx| {
+        self.post(name, move |prev, ev, next, fx| {
             if M::phase(prev) == from && M::phase(next) == to {
-                f(prev, ev, next, fx)
+                f(prev, ev, next, fx).map_err(Into::into)
             } else {
                 Ok(())
             }

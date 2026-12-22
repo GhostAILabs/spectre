@@ -3,8 +3,8 @@
 //! Unlike explicit-state BFS (which explores concrete states one by one),
 //! [`SmtProof`] proves state invariants by **mathematical induction**:
 //!
-//! - **Base case:** `Bounds(s) ∧ Init(s) ⇒ Inv(s)`
-//! - **Inductive step (for every transition):** `Bounds(s) ∧ Inv(s) ∧ Guard(s) ⇒ Inv(next(s))`
+//! - **Base case:** `Init(s) ⇒ Bounds(s) ∧ Inv(s)`
+//! - **Inductive step (for every transition):** `Bounds(s) ∧ Inv(s) ∧ Guard(s) ⇒ Bounds(next(s)) ∧ Inv(next(s))`
 //!
 //! This allows proving safety over huge or unbounded integer domains such as
 //! `0 <= orders <= 1_000_000_000` in microseconds without enumerating a billion
@@ -37,8 +37,12 @@ use std::io::{Read, Write};
 use std::ops::{Add, Mul, Neg, Sub};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Maximum permitted expression AST depth to prevent stack overflow on pathological inputs.
+const MAX_EXPR_DEPTH: usize = 256;
 
 // ============================================================================
 // Expression AST
@@ -48,7 +52,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SymInt(IntExpr);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum IntExpr {
     Var(String),
     Const(i128),
@@ -65,7 +69,7 @@ enum IntExpr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SymBool(BoolExpr);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum BoolExpr {
     Const(bool),
     Not(Box<BoolExpr>),
@@ -121,22 +125,26 @@ impl SymInt {
     }
 
     /// Conditional expression: `if cond { then_e } else { else_e }`.
-    pub fn ite(cond: SymBool, then_e: SymInt, else_e: SymInt) -> Self {
+    pub fn ite(
+        cond: impl Into<SymBool>,
+        then_e: impl Into<SymInt>,
+        else_e: impl Into<SymInt>,
+    ) -> Self {
         Self(IntExpr::Ite(
-            Box::new(cond.0),
-            Box::new(then_e.0),
-            Box::new(else_e.0),
+            Box::new(cond.into().0),
+            Box::new(then_e.into().0),
+            Box::new(else_e.into().0),
         ))
     }
 
     /// Minimum of two symbolic integers.
-    pub fn min(a: SymInt, b: SymInt) -> Self {
-        Self(IntExpr::Min(Box::new(a.0), Box::new(b.0)))
+    pub fn min(a: impl Into<SymInt>, b: impl Into<SymInt>) -> Self {
+        Self(IntExpr::Min(Box::new(a.into().0), Box::new(b.into().0)))
     }
 
     /// Maximum of two symbolic integers.
-    pub fn max(a: SymInt, b: SymInt) -> Self {
-        Self(IntExpr::Max(Box::new(a.0), Box::new(b.0)))
+    pub fn max(a: impl Into<SymInt>, b: impl Into<SymInt>) -> Self {
+        Self(IntExpr::Max(Box::new(a.into().0), Box::new(b.into().0)))
     }
 
     /// Symbolic equality (`self == other`).
@@ -194,6 +202,12 @@ impl SymInt {
     }
 }
 
+impl From<i32> for SymInt {
+    fn from(val: i32) -> Self {
+        Self::constant(i128::from(val))
+    }
+}
+
 impl From<i64> for SymInt {
     fn from(val: i64) -> Self {
         Self::constant(i128::from(val))
@@ -212,27 +226,60 @@ impl From<&SymInt> for SymInt {
     }
 }
 
-impl Add for SymInt {
+impl<R: Into<SymInt>> Add<R> for SymInt {
     type Output = SymInt;
 
-    fn add(self, rhs: SymInt) -> SymInt {
-        SymInt(IntExpr::Add(Box::new(self.0), Box::new(rhs.0)))
+    fn add(self, rhs: R) -> SymInt {
+        SymInt(IntExpr::Add(Box::new(self.0), Box::new(rhs.into().0)))
     }
 }
 
-impl Sub for SymInt {
+impl<R: Into<SymInt>> Add<R> for &SymInt {
     type Output = SymInt;
 
-    fn sub(self, rhs: SymInt) -> SymInt {
-        SymInt(IntExpr::Sub(Box::new(self.0), Box::new(rhs.0)))
+    fn add(self, rhs: R) -> SymInt {
+        SymInt(IntExpr::Add(
+            Box::new(self.0.clone()),
+            Box::new(rhs.into().0),
+        ))
     }
 }
 
-impl Mul for SymInt {
+impl<R: Into<SymInt>> Sub<R> for SymInt {
     type Output = SymInt;
 
-    fn mul(self, rhs: SymInt) -> SymInt {
-        SymInt(IntExpr::Mul(Box::new(self.0), Box::new(rhs.0)))
+    fn sub(self, rhs: R) -> SymInt {
+        SymInt(IntExpr::Sub(Box::new(self.0), Box::new(rhs.into().0)))
+    }
+}
+
+impl<R: Into<SymInt>> Sub<R> for &SymInt {
+    type Output = SymInt;
+
+    fn sub(self, rhs: R) -> SymInt {
+        SymInt(IntExpr::Sub(
+            Box::new(self.0.clone()),
+            Box::new(rhs.into().0),
+        ))
+    }
+}
+
+impl<R: Into<SymInt>> Mul<R> for SymInt {
+    type Output = SymInt;
+
+    fn mul(self, rhs: R) -> SymInt {
+        SymInt(IntExpr::Mul(Box::new(self.0), Box::new(rhs.into().0)))
+    }
+}
+
+impl<R: Into<SymInt>> Mul<R> for &SymInt {
+    type Output = SymInt;
+
+    fn mul(self, rhs: R) -> SymInt {
+        SymInt(IntExpr::Mul(
+            Box::new(self.0.clone()),
+            Box::new(rhs.into().0),
+        ))
     }
 }
 
@@ -241,6 +288,269 @@ impl Neg for SymInt {
 
     fn neg(self) -> SymInt {
         SymInt(IntExpr::Neg(Box::new(self.0)))
+    }
+}
+
+impl Neg for &SymInt {
+    type Output = SymInt;
+
+    fn neg(self) -> SymInt {
+        SymInt(IntExpr::Neg(Box::new(self.0.clone())))
+    }
+}
+
+fn drain_int_children(
+    expr: &mut IntExpr,
+    int_stack: &mut Vec<IntExpr>,
+    bool_stack: &mut Vec<BoolExpr>,
+) {
+    match expr {
+        IntExpr::Var(_) | IntExpr::Const(_) => {}
+        IntExpr::Neg(a) => {
+            int_stack.push(std::mem::replace(a.as_mut(), IntExpr::Const(0)));
+        }
+        IntExpr::Add(a, b)
+        | IntExpr::Sub(a, b)
+        | IntExpr::Mul(a, b)
+        | IntExpr::Min(a, b)
+        | IntExpr::Max(a, b) => {
+            int_stack.push(std::mem::replace(a.as_mut(), IntExpr::Const(0)));
+            int_stack.push(std::mem::replace(b.as_mut(), IntExpr::Const(0)));
+        }
+        IntExpr::Ite(c, t, e) => {
+            bool_stack.push(std::mem::replace(c.as_mut(), BoolExpr::Const(false)));
+            int_stack.push(std::mem::replace(t.as_mut(), IntExpr::Const(0)));
+            int_stack.push(std::mem::replace(e.as_mut(), IntExpr::Const(0)));
+        }
+    }
+}
+
+fn drain_bool_children(
+    expr: &mut BoolExpr,
+    int_stack: &mut Vec<IntExpr>,
+    bool_stack: &mut Vec<BoolExpr>,
+) {
+    match expr {
+        BoolExpr::Const(_) => {}
+        BoolExpr::Not(a) => {
+            bool_stack.push(std::mem::replace(a.as_mut(), BoolExpr::Const(false)));
+        }
+        BoolExpr::And(a, b) | BoolExpr::Or(a, b) | BoolExpr::Implies(a, b) => {
+            bool_stack.push(std::mem::replace(a.as_mut(), BoolExpr::Const(false)));
+            bool_stack.push(std::mem::replace(b.as_mut(), BoolExpr::Const(false)));
+        }
+        BoolExpr::Cmp(_, a, b) => {
+            int_stack.push(std::mem::replace(a.as_mut(), IntExpr::Const(0)));
+            int_stack.push(std::mem::replace(b.as_mut(), IntExpr::Const(0)));
+        }
+    }
+}
+
+fn drain_ast_stacks(int_stack: &mut Vec<IntExpr>, bool_stack: &mut Vec<BoolExpr>) {
+    while !int_stack.is_empty() || !bool_stack.is_empty() {
+        while let Some(mut node) = int_stack.pop() {
+            drain_int_children(&mut node, int_stack, bool_stack);
+        }
+        while let Some(mut node) = bool_stack.pop() {
+            drain_bool_children(&mut node, int_stack, bool_stack);
+        }
+    }
+}
+
+impl Drop for IntExpr {
+    fn drop(&mut self) {
+        let mut int_stack = Vec::new();
+        let mut bool_stack = Vec::new();
+        drain_int_children(self, &mut int_stack, &mut bool_stack);
+        drain_ast_stacks(&mut int_stack, &mut bool_stack);
+    }
+}
+
+impl Drop for BoolExpr {
+    fn drop(&mut self) {
+        let mut int_stack = Vec::new();
+        let mut bool_stack = Vec::new();
+        drain_bool_children(self, &mut int_stack, &mut bool_stack);
+        drain_ast_stacks(&mut int_stack, &mut bool_stack);
+    }
+}
+
+enum CloneTask<'a> {
+    EvalInt(&'a IntExpr),
+    EvalBool(&'a BoolExpr),
+    BuildNeg,
+    BuildAdd,
+    BuildSub,
+    BuildMul,
+    BuildMin,
+    BuildMax,
+    BuildIte,
+    BuildNot,
+    BuildAnd,
+    BuildOr,
+    BuildImplies,
+    BuildCmp(CmpOp),
+}
+
+fn run_clone_tasks(
+    mut tasks: Vec<CloneTask<'_>>,
+    int_vals: &mut Vec<IntExpr>,
+    bool_vals: &mut Vec<BoolExpr>,
+) {
+    while let Some(task) = tasks.pop() {
+        match task {
+            CloneTask::EvalInt(e) => match e {
+                IntExpr::Var(s) => int_vals.push(IntExpr::Var(s.clone())),
+                IntExpr::Const(c) => int_vals.push(IntExpr::Const(*c)),
+                IntExpr::Neg(a) => {
+                    tasks.push(CloneTask::BuildNeg);
+                    tasks.push(CloneTask::EvalInt(a));
+                }
+                IntExpr::Add(a, b) => {
+                    tasks.push(CloneTask::BuildAdd);
+                    tasks.push(CloneTask::EvalInt(b));
+                    tasks.push(CloneTask::EvalInt(a));
+                }
+                IntExpr::Sub(a, b) => {
+                    tasks.push(CloneTask::BuildSub);
+                    tasks.push(CloneTask::EvalInt(b));
+                    tasks.push(CloneTask::EvalInt(a));
+                }
+                IntExpr::Mul(a, b) => {
+                    tasks.push(CloneTask::BuildMul);
+                    tasks.push(CloneTask::EvalInt(b));
+                    tasks.push(CloneTask::EvalInt(a));
+                }
+                IntExpr::Min(a, b) => {
+                    tasks.push(CloneTask::BuildMin);
+                    tasks.push(CloneTask::EvalInt(b));
+                    tasks.push(CloneTask::EvalInt(a));
+                }
+                IntExpr::Max(a, b) => {
+                    tasks.push(CloneTask::BuildMax);
+                    tasks.push(CloneTask::EvalInt(b));
+                    tasks.push(CloneTask::EvalInt(a));
+                }
+                IntExpr::Ite(c, t, e) => {
+                    tasks.push(CloneTask::BuildIte);
+                    tasks.push(CloneTask::EvalInt(e));
+                    tasks.push(CloneTask::EvalInt(t));
+                    tasks.push(CloneTask::EvalBool(c));
+                }
+            },
+            CloneTask::EvalBool(e) => match e {
+                BoolExpr::Const(b) => bool_vals.push(BoolExpr::Const(*b)),
+                BoolExpr::Not(a) => {
+                    tasks.push(CloneTask::BuildNot);
+                    tasks.push(CloneTask::EvalBool(a));
+                }
+                BoolExpr::And(a, b) => {
+                    tasks.push(CloneTask::BuildAnd);
+                    tasks.push(CloneTask::EvalBool(b));
+                    tasks.push(CloneTask::EvalBool(a));
+                }
+                BoolExpr::Or(a, b) => {
+                    tasks.push(CloneTask::BuildOr);
+                    tasks.push(CloneTask::EvalBool(b));
+                    tasks.push(CloneTask::EvalBool(a));
+                }
+                BoolExpr::Implies(a, b) => {
+                    tasks.push(CloneTask::BuildImplies);
+                    tasks.push(CloneTask::EvalBool(b));
+                    tasks.push(CloneTask::EvalBool(a));
+                }
+                BoolExpr::Cmp(op, a, b) => {
+                    tasks.push(CloneTask::BuildCmp(*op));
+                    tasks.push(CloneTask::EvalInt(b));
+                    tasks.push(CloneTask::EvalInt(a));
+                }
+            },
+            CloneTask::BuildNeg => {
+                let a = int_vals.pop().expect("clone stack underflow");
+                int_vals.push(IntExpr::Neg(Box::new(a)));
+            }
+            CloneTask::BuildAdd => {
+                let b = int_vals.pop().expect("clone stack underflow");
+                let a = int_vals.pop().expect("clone stack underflow");
+                int_vals.push(IntExpr::Add(Box::new(a), Box::new(b)));
+            }
+            CloneTask::BuildSub => {
+                let b = int_vals.pop().expect("clone stack underflow");
+                let a = int_vals.pop().expect("clone stack underflow");
+                int_vals.push(IntExpr::Sub(Box::new(a), Box::new(b)));
+            }
+            CloneTask::BuildMul => {
+                let b = int_vals.pop().expect("clone stack underflow");
+                let a = int_vals.pop().expect("clone stack underflow");
+                int_vals.push(IntExpr::Mul(Box::new(a), Box::new(b)));
+            }
+            CloneTask::BuildMin => {
+                let b = int_vals.pop().expect("clone stack underflow");
+                let a = int_vals.pop().expect("clone stack underflow");
+                int_vals.push(IntExpr::Min(Box::new(a), Box::new(b)));
+            }
+            CloneTask::BuildMax => {
+                let b = int_vals.pop().expect("clone stack underflow");
+                let a = int_vals.pop().expect("clone stack underflow");
+                int_vals.push(IntExpr::Max(Box::new(a), Box::new(b)));
+            }
+            CloneTask::BuildIte => {
+                let c = bool_vals.pop().expect("clone stack underflow");
+                let e = int_vals.pop().expect("clone stack underflow");
+                let t = int_vals.pop().expect("clone stack underflow");
+                int_vals.push(IntExpr::Ite(Box::new(c), Box::new(t), Box::new(e)));
+            }
+            CloneTask::BuildNot => {
+                let a = bool_vals.pop().expect("clone stack underflow");
+                bool_vals.push(BoolExpr::Not(Box::new(a)));
+            }
+            CloneTask::BuildAnd => {
+                let b = bool_vals.pop().expect("clone stack underflow");
+                let a = bool_vals.pop().expect("clone stack underflow");
+                bool_vals.push(BoolExpr::And(Box::new(a), Box::new(b)));
+            }
+            CloneTask::BuildOr => {
+                let b = bool_vals.pop().expect("clone stack underflow");
+                let a = bool_vals.pop().expect("clone stack underflow");
+                bool_vals.push(BoolExpr::Or(Box::new(a), Box::new(b)));
+            }
+            CloneTask::BuildImplies => {
+                let b = bool_vals.pop().expect("clone stack underflow");
+                let a = bool_vals.pop().expect("clone stack underflow");
+                bool_vals.push(BoolExpr::Implies(Box::new(a), Box::new(b)));
+            }
+            CloneTask::BuildCmp(op) => {
+                let b = int_vals.pop().expect("clone stack underflow");
+                let a = int_vals.pop().expect("clone stack underflow");
+                bool_vals.push(BoolExpr::Cmp(op, Box::new(a), Box::new(b)));
+            }
+        }
+    }
+}
+
+impl Clone for IntExpr {
+    fn clone(&self) -> Self {
+        let mut int_vals = Vec::new();
+        let mut bool_vals = Vec::new();
+        run_clone_tasks(
+            vec![CloneTask::EvalInt(self)],
+            &mut int_vals,
+            &mut bool_vals,
+        );
+        int_vals.pop().expect("clone produced no value")
+    }
+}
+
+impl Clone for BoolExpr {
+    fn clone(&self) -> Self {
+        let mut int_vals = Vec::new();
+        let mut bool_vals = Vec::new();
+        run_clone_tasks(
+            vec![CloneTask::EvalBool(self)],
+            &mut int_vals,
+            &mut bool_vals,
+        );
+        bool_vals.pop().expect("clone produced no value")
     }
 }
 
@@ -430,28 +740,24 @@ impl SmtProof {
     }
 
     /// Declare a bounded integer variable (`lo <= var <= hi`).
+    ///
+    /// Declaring bounds automatically generates an implicit inductive invariant
+    /// `bounds:<name>` (`lo <= name && name <= hi`) that is checked in both the
+    /// base case (`Init => Bounds`) and every transition step.
     pub fn var(mut self, name: impl Into<String>, lo: i128, hi: i128) -> Self {
         let name = name.into();
         let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-        if let Some(existing) = self.vars.iter_mut().find(|v| v.name == name) {
-            existing.bounds = Some((lo, hi));
-        } else {
-            self.vars.push(VarDecl {
-                name,
-                bounds: Some((lo, hi)),
-            });
-        }
+        self.vars.push(VarDecl {
+            name,
+            bounds: Some((lo, hi)),
+        });
         self
     }
 
     /// Declare an unbounded integer variable (`-∞ < var < +∞`).
     pub fn unbounded_var(mut self, name: impl Into<String>) -> Self {
         let name = name.into();
-        if let Some(existing) = self.vars.iter_mut().find(|v| v.name == name) {
-            existing.bounds = None;
-        } else {
-            self.vars.push(VarDecl { name, bounds: None });
-        }
+        self.vars.push(VarDecl { name, bounds: None });
         self
     }
 
@@ -491,35 +797,68 @@ impl SmtProof {
         self
     }
 
-    /// Emit a standalone SMT-LIB2 script checking the base case for all invariants.
+    /// Add an unguarded named symbolic transition (`guard = true`).
     ///
-    /// `unsat` means `Bounds(s) ∧ Init(s) ⇒ ∀i. Inv_i(s)`.
+    /// Any declared variable omitted from `updates` stays unchanged in the next state.
+    pub fn transition_always<S: Into<String>>(
+        self,
+        name: impl Into<String>,
+        updates: impl IntoIterator<Item = (S, SymInt)>,
+    ) -> Self {
+        self.transition(name, SymBool::constant(true), updates)
+    }
+
+    /// Emit a standalone SMT-LIB2 script checking the base case for all invariants
+    /// (including implicit `bounds:<name>` invariants for bounded variables).
+    ///
+    /// `unsat` means `Init(s) ⇒ Bounds(s) ∧ ∀i. Inv_i(s)`.
     pub fn to_smtlib2_base(&self) -> String {
-        let inv_refs: Vec<&BoolExpr> = self.invariants.iter().map(|i| &i.cond).collect();
+        let eff_invs = self.effective_invariants();
+        let inv_refs: Vec<&BoolExpr> = eff_invs.iter().map(|i| &i.cond).collect();
         self.emit_base_query(&inv_refs)
     }
 
-    /// Emit a standalone SMT-LIB2 script checking the inductive step for `transitions[transition_idx]`.
+    /// Emit a standalone SMT-LIB2 script checking the inductive step for `transitions[transition_idx]`
+    /// (including implicit `bounds:<name>` invariants for bounded variables).
     ///
-    /// `unsat` means `Bounds(s) ∧ Inv(s) ∧ Guard(s) ⇒ ∀i. Inv_i(next(s))`.
+    /// `unsat` means `Bounds(s) ∧ Inv(s) ∧ Guard(s) ⇒ Bounds(next(s)) ∧ ∀i. Inv_i(next(s))`.
     ///
     /// # Panics
     ///
     /// Panics if `transition_idx >= number of transitions`.
     pub fn to_smtlib2_step(&self, transition_idx: usize) -> String {
         let tr = &self.transitions[transition_idx];
-        let inv_refs: Vec<&BoolExpr> = self.invariants.iter().map(|i| &i.cond).collect();
+        let eff_invs = self.effective_invariants();
+        let inv_refs: Vec<&BoolExpr> = eff_invs.iter().map(|i| &i.cond).collect();
         self.emit_step_query(tr, &inv_refs)
     }
 
     /// Execute the 3-stage verification pipeline.
     pub fn verify(&self, config: &SmtConfig) -> SmtReport {
         let start = Instant::now();
-        let deadline = start + Duration::from_millis(config.timeout_ms);
-        let all_vars = self.effective_vars();
+        let deadline = start
+            .checked_add(Duration::from_millis(config.timeout_ms))
+            .unwrap_or_else(|| start + Duration::from_secs(365 * 24 * 3600));
         let mut obligations_checked = 0usize;
 
-        if self.invariants.is_empty() {
+        // Validate AST depth (iteratively, before any recursive traversal),
+        // variable names, duplicate declarations, and undeclared variable references.
+        if let Err(reason) = self.validate() {
+            return SmtReport {
+                outcome: SmtOutcome::Unknown {
+                    phase: "validation".to_string(),
+                    invariant: String::new(),
+                    reason,
+                },
+                obligations_checked: 0,
+                elapsed_ms: elapsed_ms(start),
+            };
+        }
+
+        let all_vars = &self.vars;
+        let eff_invs = self.effective_invariants();
+
+        if eff_invs.is_empty() {
             return SmtReport {
                 outcome: SmtOutcome::Proved {
                     method: "interval-refinement",
@@ -530,16 +869,54 @@ impl SmtProof {
         }
 
         // Stage 1: Fast concrete boundary & heuristic refuter.
-        if let Some(cex) = self.stage1_refute(&all_vars, config, &mut obligations_checked) {
-            return SmtReport {
-                outcome: cex,
-                obligations_checked,
-                elapsed_ms: elapsed_ms(start),
-            };
+        match self.stage1_refute(
+            all_vars,
+            &eff_invs,
+            config,
+            deadline,
+            &mut obligations_checked,
+        ) {
+            Stage1Result::Counterexample(cex) => {
+                return SmtReport {
+                    outcome: cex,
+                    obligations_checked,
+                    elapsed_ms: elapsed_ms(start),
+                };
+            }
+            Stage1Result::TimedOut { phase, invariant } => {
+                return SmtReport {
+                    outcome: SmtOutcome::Unknown {
+                        phase,
+                        invariant,
+                        reason: "timed out during Stage 1 boundary refutation".to_string(),
+                    },
+                    obligations_checked,
+                    elapsed_ms: elapsed_ms(start),
+                };
+            }
+            Stage1Result::NoCounterexample => {}
         }
 
         // Stage 2: Sound pure-Rust interval & guard-refinement prover.
-        let unresolved = self.stage2_interval_prove(&all_vars, &mut obligations_checked);
+        let unresolved = match self.stage2_interval_prove(
+            all_vars,
+            &eff_invs,
+            deadline,
+            &mut obligations_checked,
+        ) {
+            Stage2Result::Done(u) => u,
+            Stage2Result::TimedOut { phase, invariant } => {
+                return SmtReport {
+                    outcome: SmtOutcome::Unknown {
+                        phase,
+                        invariant,
+                        reason: "timed out during Stage 2 interval refinement".to_string(),
+                    },
+                    obligations_checked,
+                    elapsed_ms: elapsed_ms(start),
+                };
+            }
+        };
         if unresolved.is_empty() {
             return SmtReport {
                 outcome: SmtOutcome::Proved {
@@ -584,11 +961,10 @@ impl SmtProof {
         for ob in &unresolved {
             obligations_checked += 1;
             let script = match ob.kind {
-                ObligationKind::Base => self.emit_base_query(&[&self.invariants[ob.inv_idx].cond]),
-                ObligationKind::Step(t_idx) => self.emit_step_query(
-                    &self.transitions[t_idx],
-                    &[&self.invariants[ob.inv_idx].cond],
-                ),
+                ObligationKind::Base => self.emit_base_query(&[&eff_invs[ob.inv_idx].cond]),
+                ObligationKind::Step(t_idx) => {
+                    self.emit_step_query(&self.transitions[t_idx], &[&eff_invs[ob.inv_idx].cond])
+                }
             };
 
             match run_external_solver(&program, &args, &script, deadline, &declared_names) {
@@ -626,11 +1002,32 @@ impl SmtProof {
         }
     }
 
-    fn effective_vars(&self) -> Vec<VarDecl> {
-        let mut out = self.vars.clone();
-        let mut seen: BTreeSet<String> = out.iter().map(|v| v.name.clone()).collect();
-        let mut referenced = BTreeSet::new();
+    fn validate(&self) -> Result<(), String> {
+        // 1. Check AST depth iteratively first so subsequent traversals cannot stack-overflow.
+        for init in &self.inits {
+            check_bool_depth(init, MAX_EXPR_DEPTH)?;
+        }
+        for inv in &self.invariants {
+            check_bool_depth(&inv.cond, MAX_EXPR_DEPTH)?;
+        }
+        for tr in &self.transitions {
+            check_bool_depth(&tr.guard, MAX_EXPR_DEPTH)?;
+            for expr in tr.updates.values() {
+                check_int_depth(expr, MAX_EXPR_DEPTH)?;
+            }
+        }
 
+        // 2. Validate declared variable names and reject duplicates.
+        let mut declared = BTreeSet::new();
+        for v in &self.vars {
+            validate_var_name(&v.name)?;
+            if !declared.insert(v.name.clone()) {
+                return Err(format!("duplicate variable declaration: '{}'", v.name));
+            }
+        }
+
+        // 3. Reject any undeclared variable references in init, invariants, guards, or updates.
+        let mut referenced = BTreeSet::new();
         for init in &self.inits {
             collect_vars_bool(init, &mut referenced);
         }
@@ -644,10 +1041,35 @@ impl SmtProof {
                 collect_vars_int(v, &mut referenced);
             }
         }
-
         for name in referenced {
-            if seen.insert(name.clone()) {
-                out.push(VarDecl { name, bounds: None });
+            if !declared.contains(&name) {
+                return Err(format!("undeclared variable '{name}'"));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn effective_invariants(&self) -> Vec<Invariant> {
+        let mut out = self.invariants.clone();
+        for v in &self.vars {
+            if let Some((lo, hi)) = v.bounds {
+                let cond = BoolExpr::And(
+                    Box::new(BoolExpr::Cmp(
+                        CmpOp::Ge,
+                        Box::new(IntExpr::Var(v.name.clone())),
+                        Box::new(IntExpr::Const(lo)),
+                    )),
+                    Box::new(BoolExpr::Cmp(
+                        CmpOp::Le,
+                        Box::new(IntExpr::Var(v.name.clone())),
+                        Box::new(IntExpr::Const(hi)),
+                    )),
+                );
+                out.push(Invariant {
+                    name: format!("bounds:{}", v.name),
+                    cond,
+                });
             }
         }
         out
@@ -663,7 +1085,7 @@ impl SmtProof {
     }
 
     fn emit_base_query(&self, target_invs: &[&BoolExpr]) -> String {
-        let all_vars = self.effective_vars();
+        let all_vars = &self.vars;
         let logic = if self.is_nonlinear() {
             "QF_NIA"
         } else {
@@ -671,20 +1093,8 @@ impl SmtProof {
         };
         let mut s = String::new();
         let _ = writeln!(s, "(set-logic {logic})");
-        for v in &all_vars {
-            let _ = writeln!(s, "(declare-const {} Int)", v.name);
-        }
-        for v in &all_vars {
-            if let Some((lo, hi)) = v.bounds {
-                let _ = writeln!(
-                    s,
-                    "(assert (and (>= {} {}) (<= {} {})))",
-                    v.name,
-                    fmt_smt_int(lo),
-                    v.name,
-                    fmt_smt_int(hi)
-                );
-            }
+        for v in all_vars {
+            let _ = writeln!(s, "(declare-const {} Int)", quote_smt_ident(&v.name));
         }
         for init in &self.inits {
             let _ = writeln!(s, "(assert {})", fmt_smt_bool(init, None));
@@ -701,7 +1111,8 @@ impl SmtProof {
     }
 
     fn emit_step_query(&self, tr: &Transition, target_invs: &[&BoolExpr]) -> String {
-        let all_vars = self.effective_vars();
+        let all_vars = &self.vars;
+        let declared_names: BTreeSet<&str> = all_vars.iter().map(|v| v.name.as_str()).collect();
         let logic = if self.is_nonlinear() {
             "QF_NIA"
         } else {
@@ -709,23 +1120,26 @@ impl SmtProof {
         };
         let mut s = String::new();
         let _ = writeln!(s, "(set-logic {logic})");
-        for v in &all_vars {
-            let _ = writeln!(s, "(declare-const {} Int)", v.name);
+        for v in all_vars {
+            let _ = writeln!(s, "(declare-const {} Int)", quote_smt_ident(&v.name));
         }
         let mut next_names = BTreeMap::new();
-        for v in &all_vars {
-            let next_name = format!("{}__next", v.name);
-            let _ = writeln!(s, "(declare-const {next_name} Int)");
-            next_names.insert(v.name.clone(), next_name);
+        for (idx, v) in all_vars.iter().enumerate() {
+            let mut raw_next = format!("__spectre_next_{idx}_{}", v.name);
+            while declared_names.contains(raw_next.as_str()) {
+                raw_next.push('_');
+            }
+            let quoted_next = quote_smt_ident(&raw_next);
+            let _ = writeln!(s, "(declare-const {quoted_next} Int)");
+            next_names.insert(v.name.clone(), quoted_next);
         }
-        for v in &all_vars {
+        for v in all_vars {
             if let Some((lo, hi)) = v.bounds {
+                let q = quote_smt_ident(&v.name);
                 let _ = writeln!(
                     s,
-                    "(assert (and (>= {} {}) (<= {} {})))",
-                    v.name,
+                    "(assert (and (>= {q} {}) (<= {q} {})))",
                     fmt_smt_int(lo),
-                    v.name,
                     fmt_smt_int(hi)
                 );
             }
@@ -734,7 +1148,7 @@ impl SmtProof {
             let _ = writeln!(s, "(assert {})", fmt_smt_bool(&inv.cond, None));
         }
         let _ = writeln!(s, "(assert {})", fmt_smt_bool(&tr.guard, None));
-        for v in &all_vars {
+        for v in all_vars {
             let next_name = &next_names[&v.name];
             if let Some(upd) = tr.updates.get(&v.name) {
                 let _ = writeln!(
@@ -743,7 +1157,7 @@ impl SmtProof {
                     fmt_smt_int_expr(upd, None)
                 );
             } else {
-                let _ = writeln!(s, "(assert (= {next_name} {}))", v.name);
+                let _ = writeln!(s, "(assert (= {next_name} {}))", quote_smt_ident(&v.name));
             }
         }
         if !target_invs.is_empty() {
@@ -764,14 +1178,23 @@ impl SmtProof {
     fn stage1_refute(
         &self,
         all_vars: &[VarDecl],
+        eff_invs: &[Invariant],
         config: &SmtConfig,
+        deadline: Instant,
         obligations_checked: &mut usize,
-    ) -> Option<SmtOutcome> {
+    ) -> Stage1Result {
+        if Instant::now() >= deadline {
+            return Stage1Result::TimedOut {
+                phase: "base".to_string(),
+                invariant: eff_invs[0].name.clone(),
+            };
+        }
+
         let mut ast_consts = BTreeSet::new();
         for init in &self.inits {
             collect_consts_bool(init, &mut ast_consts);
         }
-        for inv in &self.invariants {
+        for inv in eff_invs {
             collect_consts_bool(&inv.cond, &mut ast_consts);
         }
         for tr in &self.transitions {
@@ -781,21 +1204,41 @@ impl SmtProof {
             }
         }
 
-        let per_var_candidates: Vec<Vec<i128>> = all_vars
+        // Base-case probes do NOT clamp to variable bounds so out-of-bounds `init`
+        // assignments (e.g. `var("x", 0, 10)` with `init: x == 11`) are caught immediately.
+        let mut base_consts = ast_consts.clone();
+        for v in all_vars {
+            if let Some((lo, hi)) = v.bounds {
+                base_consts.insert(lo);
+                base_consts.insert(hi);
+            }
+        }
+        let base_per_var: Vec<Vec<i128>> = all_vars
             .iter()
-            .map(|v| build_candidates(v.bounds, &ast_consts))
+            .map(|_| build_candidates(None, &base_consts))
             .collect();
-
-        let probes = generate_probes(
+        let Some(base_probes) = generate_probes(
             all_vars,
-            &per_var_candidates,
+            &base_per_var,
             config.heuristic_probes,
             config.rng_seed,
-        );
+            deadline,
+        ) else {
+            return Stage1Result::TimedOut {
+                phase: "base".to_string(),
+                invariant: eff_invs[0].name.clone(),
+            };
+        };
 
-        // Check base case concretely.
-        *obligations_checked += self.invariants.len();
-        for env in &probes {
+        // Check base case concretely: Init(s) => Bounds(s) ∧ Inv(s).
+        *obligations_checked += eff_invs.len();
+        for env in &base_probes {
+            if Instant::now() >= deadline {
+                return Stage1Result::TimedOut {
+                    phase: "base".to_string(),
+                    invariant: eff_invs[0].name.clone(),
+                };
+            }
             let init_holds = self
                 .inits
                 .iter()
@@ -803,9 +1246,9 @@ impl SmtProof {
             if !init_holds {
                 continue;
             }
-            for inv in &self.invariants {
+            for inv in eff_invs {
                 if eval_bool_concrete(&inv.cond, env) == Some(false) {
-                    return Some(SmtOutcome::Counterexample {
+                    return Stage1Result::Counterexample(SmtOutcome::Counterexample {
                         phase: "base".to_string(),
                         invariant: inv.name.clone(),
                         values: env.clone(),
@@ -815,12 +1258,40 @@ impl SmtProof {
             }
         }
 
+        if self.transitions.is_empty() {
+            return Stage1Result::NoCounterexample;
+        }
+
+        // Step-case probes respect declared pre-state bounds `Bounds(s)` (part of the
+        // inductive hypothesis) while checking `Bounds(next(s)) ∧ Inv(next(s))`.
+        let step_per_var: Vec<Vec<i128>> = all_vars
+            .iter()
+            .map(|v| build_candidates(v.bounds, &ast_consts))
+            .collect();
+        let Some(step_probes) = generate_probes(
+            all_vars,
+            &step_per_var,
+            config.heuristic_probes,
+            config.rng_seed,
+            deadline,
+        ) else {
+            return Stage1Result::TimedOut {
+                phase: format!("step:{}", self.transitions[0].name),
+                invariant: eff_invs[0].name.clone(),
+            };
+        };
+
         // Check each transition step concretely.
         for tr in &self.transitions {
-            *obligations_checked += self.invariants.len();
-            for env in &probes {
-                let inv_holds = self
-                    .invariants
+            *obligations_checked += eff_invs.len();
+            for env in &step_probes {
+                if Instant::now() >= deadline {
+                    return Stage1Result::TimedOut {
+                        phase: format!("step:{}", tr.name),
+                        invariant: eff_invs[0].name.clone(),
+                    };
+                }
+                let inv_holds = eff_invs
                     .iter()
                     .all(|inv| eval_bool_concrete(&inv.cond, env) == Some(true));
                 if !inv_holds {
@@ -832,9 +1303,9 @@ impl SmtProof {
                 let Some(next_env) = eval_next_concrete(env, &tr.updates) else {
                     continue;
                 };
-                for inv in &self.invariants {
+                for inv in eff_invs {
                     if eval_bool_concrete(&inv.cond, &next_env) == Some(false) {
-                        return Some(SmtOutcome::Counterexample {
+                        return Stage1Result::Counterexample(SmtOutcome::Counterexample {
                             phase: format!("step:{}", tr.name),
                             invariant: inv.name.clone(),
                             values: env.clone(),
@@ -845,7 +1316,7 @@ impl SmtProof {
             }
         }
 
-        None
+        Stage1Result::NoCounterexample
     }
 
     // ========================================================================
@@ -855,16 +1326,40 @@ impl SmtProof {
     fn stage2_interval_prove(
         &self,
         all_vars: &[VarDecl],
+        eff_invs: &[Invariant],
+        deadline: Instant,
         obligations_checked: &mut usize,
-    ) -> Vec<UnresolvedObligation> {
+    ) -> Stage2Result {
+        if Instant::now() >= deadline {
+            return Stage2Result::TimedOut {
+                phase: "base".to_string(),
+                invariant: eff_invs[0].name.clone(),
+            };
+        }
+
         let mut unresolved = Vec::new();
         let base_bounds = initial_interval_env(all_vars);
 
-        // Base case
-        let mut base_env = base_bounds.clone();
-        refine_all(&self.inits, &mut base_env);
+        // Base case: start from unconstrained TOP intervals (do NOT assume Bounds(s))
+        // so that Init(s) => Bounds(s) ∧ Inv(s) is soundly verified.
+        let mut base_env: IntervalEnv = all_vars
+            .iter()
+            .map(|v| (v.name.clone(), Interval::TOP))
+            .collect();
+        if !refine_all(&self.inits, &mut base_env, deadline) {
+            return Stage2Result::TimedOut {
+                phase: "base".to_string(),
+                invariant: eff_invs[0].name.clone(),
+            };
+        }
         let base_feasible = is_env_feasible(&base_env);
-        for (inv_idx, inv) in self.invariants.iter().enumerate() {
+        for (inv_idx, inv) in eff_invs.iter().enumerate() {
+            if Instant::now() >= deadline {
+                return Stage2Result::TimedOut {
+                    phase: "base".to_string(),
+                    invariant: inv.name.clone(),
+                };
+            }
             *obligations_checked += 1;
             if base_feasible && eval_bool_interval(&inv.cond, &base_env) != TriBool::True {
                 unresolved.push(UnresolvedObligation {
@@ -876,13 +1371,24 @@ impl SmtProof {
             }
         }
 
-        // Inductive steps
+        // Inductive steps: assume Bounds(s) ∧ Inv(s) ∧ Guard(s), prove Bounds(next(s)) ∧ Inv(next(s)).
         let inv_conds: Vec<BoolExpr> = self.invariants.iter().map(|i| i.cond.clone()).collect();
         for (t_idx, tr) in self.transitions.iter().enumerate() {
+            if Instant::now() >= deadline {
+                return Stage2Result::TimedOut {
+                    phase: format!("step:{}", tr.name),
+                    invariant: eff_invs[0].name.clone(),
+                };
+            }
             let mut step_env = base_bounds.clone();
             let mut assumptions = inv_conds.clone();
             assumptions.push(tr.guard.clone());
-            refine_all(&assumptions, &mut step_env);
+            if !refine_all(&assumptions, &mut step_env, deadline) {
+                return Stage2Result::TimedOut {
+                    phase: format!("step:{}", tr.name),
+                    invariant: eff_invs[0].name.clone(),
+                };
+            }
 
             let step_feasible = is_env_feasible(&step_env);
             let next_env = if step_feasible {
@@ -896,7 +1402,13 @@ impl SmtProof {
                 step_env.clone()
             };
 
-            for (inv_idx, inv) in self.invariants.iter().enumerate() {
+            for (inv_idx, inv) in eff_invs.iter().enumerate() {
+                if Instant::now() >= deadline {
+                    return Stage2Result::TimedOut {
+                        phase: format!("step:{}", tr.name),
+                        invariant: inv.name.clone(),
+                    };
+                }
                 *obligations_checked += 1;
                 if step_feasible && eval_bool_interval(&inv.cond, &next_env) != TriBool::True {
                     unresolved.push(UnresolvedObligation {
@@ -909,8 +1421,19 @@ impl SmtProof {
             }
         }
 
-        unresolved
+        Stage2Result::Done(unresolved)
     }
+}
+
+enum Stage1Result {
+    NoCounterexample,
+    Counterexample(SmtOutcome),
+    TimedOut { phase: String, invariant: String },
+}
+
+enum Stage2Result {
+    Done(Vec<UnresolvedObligation>),
+    TimedOut { phase: String, invariant: String },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -928,8 +1451,79 @@ struct UnresolvedObligation {
 }
 
 // ============================================================================
-// AST Traversal & SMT-LIB2 Formatting Helpers
+// AST Validation, Traversal & SMT-LIB2 Formatting Helpers
 // ============================================================================
+
+fn validate_var_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("variable name must not be empty".to_string());
+    }
+    if name.contains('|') || name.contains('\\') {
+        return Err(format!(
+            "invalid variable name '{name}': must not contain '|' or '\\'"
+        ));
+    }
+    Ok(())
+}
+
+fn quote_smt_ident(name: &str) -> String {
+    format!("|{name}|")
+}
+
+enum ExprRef<'a> {
+    Int(&'a IntExpr),
+    Bool(&'a BoolExpr),
+}
+
+fn check_expr_depth(root: ExprRef<'_>, max_depth: usize) -> Result<(), String> {
+    let mut stack = vec![(root, 1usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > max_depth {
+            return Err(format!("expression depth exceeded maximum ({max_depth})"));
+        }
+        let next_depth = depth + 1;
+        match node {
+            ExprRef::Int(e) => match e {
+                IntExpr::Var(_) | IntExpr::Const(_) => {}
+                IntExpr::Neg(a) => stack.push((ExprRef::Int(a), next_depth)),
+                IntExpr::Add(a, b)
+                | IntExpr::Sub(a, b)
+                | IntExpr::Mul(a, b)
+                | IntExpr::Min(a, b)
+                | IntExpr::Max(a, b) => {
+                    stack.push((ExprRef::Int(a), next_depth));
+                    stack.push((ExprRef::Int(b), next_depth));
+                }
+                IntExpr::Ite(c, t, e) => {
+                    stack.push((ExprRef::Bool(c), next_depth));
+                    stack.push((ExprRef::Int(t), next_depth));
+                    stack.push((ExprRef::Int(e), next_depth));
+                }
+            },
+            ExprRef::Bool(e) => match e {
+                BoolExpr::Const(_) => {}
+                BoolExpr::Not(a) => stack.push((ExprRef::Bool(a), next_depth)),
+                BoolExpr::And(a, b) | BoolExpr::Or(a, b) | BoolExpr::Implies(a, b) => {
+                    stack.push((ExprRef::Bool(a), next_depth));
+                    stack.push((ExprRef::Bool(b), next_depth));
+                }
+                BoolExpr::Cmp(_, a, b) => {
+                    stack.push((ExprRef::Int(a), next_depth));
+                    stack.push((ExprRef::Int(b), next_depth));
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+fn check_int_depth(expr: &IntExpr, max_depth: usize) -> Result<(), String> {
+    check_expr_depth(ExprRef::Int(expr), max_depth)
+}
+
+fn check_bool_depth(expr: &BoolExpr, max_depth: usize) -> Result<(), String> {
+    check_expr_depth(ExprRef::Bool(expr), max_depth)
+}
 
 fn collect_vars_int(expr: &IntExpr, out: &mut BTreeSet<String>) {
     match expr {
@@ -1060,7 +1654,7 @@ fn fmt_smt_int_expr(expr: &IntExpr, rename: Option<&BTreeMap<String, String>>) -
         IntExpr::Var(name) => rename
             .and_then(|m| m.get(name))
             .cloned()
-            .unwrap_or_else(|| name.clone()),
+            .unwrap_or_else(|| quote_smt_ident(name)),
         IntExpr::Const(c) => fmt_smt_int(*c),
         IntExpr::Neg(a) => format!("(- {})", fmt_smt_int_expr(a, rename)),
         IntExpr::Add(a, b) => format!(
@@ -1158,20 +1752,36 @@ fn build_candidates(bounds: Option<(i128, i128)>, ast_consts: &BTreeSet<i128>) -
     }
     if let Some((lo, hi)) = bounds {
         vals.insert(lo);
-        vals.insert(lo.saturating_add(1));
-        vals.insert(lo.saturating_add(2));
+        if let Some(v) = lo.checked_add(1) {
+            vals.insert(v);
+        }
+        if let Some(v) = lo.checked_add(2) {
+            vals.insert(v);
+        }
         vals.insert(hi);
-        vals.insert(hi.saturating_sub(1));
-        vals.insert(hi.saturating_sub(2));
-        let mid = lo + (hi - lo) / 2;
+        if let Some(v) = hi.checked_sub(1) {
+            vals.insert(v);
+        }
+        if let Some(v) = hi.checked_sub(2) {
+            vals.insert(v);
+        }
+        let mid = lo.wrapping_add((hi.abs_diff(lo) / 2) as i128);
         vals.insert(mid);
     }
     for &c in ast_consts {
-        vals.insert(c.saturating_sub(2));
-        vals.insert(c.saturating_sub(1));
+        if let Some(v) = c.checked_sub(2) {
+            vals.insert(v);
+        }
+        if let Some(v) = c.checked_sub(1) {
+            vals.insert(v);
+        }
         vals.insert(c);
-        vals.insert(c.saturating_add(1));
-        vals.insert(c.saturating_add(2));
+        if let Some(v) = c.checked_add(1) {
+            vals.insert(v);
+        }
+        if let Some(v) = c.checked_add(2) {
+            vals.insert(v);
+        }
     }
     if let Some((lo, hi)) = bounds {
         vals.retain(|&v| v >= lo && v <= hi);
@@ -1214,9 +1824,13 @@ fn generate_probes(
     per_var: &[Vec<i128>],
     heuristic_probes: usize,
     rng_seed: u64,
-) -> Vec<BTreeMap<String, i128>> {
+    deadline: Instant,
+) -> Option<Vec<BTreeMap<String, i128>>> {
+    if Instant::now() >= deadline {
+        return None;
+    }
     if all_vars.is_empty() {
-        return vec![BTreeMap::new()];
+        return Some(vec![BTreeMap::new()]);
     }
 
     let mut out = Vec::new();
@@ -1230,7 +1844,9 @@ fn generate_probes(
 
     if product <= max_cartesian {
         let mut cur = BTreeMap::new();
-        cartesian_rec(all_vars, per_var, 0, &mut cur, &mut out);
+        if !cartesian_rec(all_vars, per_var, 0, &mut cur, &mut out, deadline) {
+            return None;
+        }
     } else {
         // Per-variable boundary sweep around the first candidate of every other variable.
         let mut base = BTreeMap::new();
@@ -1240,6 +1856,9 @@ fn generate_probes(
         out.push(base.clone());
         for (v, cands) in all_vars.iter().zip(per_var.iter()) {
             for &val in cands {
+                if Instant::now() >= deadline {
+                    return None;
+                }
                 let mut env = base.clone();
                 env.insert(v.name.clone(), val);
                 out.push(env);
@@ -1250,6 +1869,9 @@ fn generate_probes(
     // Deterministic SplitMix64 random probes (mix of candidate pool and uniform range).
     let mut rng = SplitMix64::new(rng_seed);
     for step in 0..heuristic_probes {
+        if step % 64 == 0 && Instant::now() >= deadline {
+            return None;
+        }
         let mut env = BTreeMap::new();
         for (v, cands) in all_vars.iter().zip(per_var.iter()) {
             let val = if step % 2 == 0 && !cands.is_empty() {
@@ -1265,7 +1887,7 @@ fn generate_probes(
         out.push(env);
     }
 
-    out
+    Some(out)
 }
 
 fn cartesian_rec(
@@ -1274,15 +1896,22 @@ fn cartesian_rec(
     idx: usize,
     cur: &mut BTreeMap<String, i128>,
     out: &mut Vec<BTreeMap<String, i128>>,
-) {
+    deadline: Instant,
+) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
     if idx == vars.len() {
         out.push(cur.clone());
-        return;
+        return true;
     }
     for &val in &per_var[idx] {
         cur.insert(vars[idx].name.clone(), val);
-        cartesian_rec(vars, per_var, idx + 1, cur, out);
+        if !cartesian_rec(vars, per_var, idx + 1, cur, out, deadline) {
+            return false;
+        }
     }
+    true
 }
 
 fn eval_int_concrete(expr: &IntExpr, env: &BTreeMap<String, i128>) -> Option<i128> {
@@ -1582,19 +2211,26 @@ fn mark_infeasible(env: &mut IntervalEnv) {
     }
 }
 
-fn refine_all(conds: &[BoolExpr], env: &mut IntervalEnv) {
+fn refine_all(conds: &[BoolExpr], env: &mut IntervalEnv, deadline: Instant) -> bool {
     for _ in 0..4 {
+        if Instant::now() >= deadline {
+            return false;
+        }
         let before = env.clone();
         for cond in conds {
+            if Instant::now() >= deadline {
+                return false;
+            }
             refine_bool(cond, env);
             if !is_env_feasible(env) {
-                return;
+                return true;
             }
         }
         if *env == before {
             break;
         }
     }
+    true
 }
 
 fn refine_bool(cond: &BoolExpr, env: &mut IntervalEnv) {
@@ -1893,27 +2529,35 @@ fn run_external_solver(
         }
     };
 
+    // Write SMT-LIB2 script on a dedicated thread so a non-reading solver can
+    // never deadlock the main thread before the deadline loop runs.
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(script.as_bytes());
-        let _ = stdin.flush();
+        let script_bytes = script.as_bytes().to_vec();
+        thread::spawn(move || {
+            let _ = stdin.write_all(&script_bytes);
+            let _ = stdin.flush();
+            // `stdin` is dropped here, closing the pipe so the solver sees EOF.
+        });
     }
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
 
-    let stdout_handle = thread::spawn(move || {
+    thread::spawn(move || {
         let mut buf = String::new();
         if let Some(mut out) = stdout_pipe {
             let _ = out.read_to_string(&mut buf);
         }
-        buf
+        let _ = stdout_tx.send(buf);
     });
-    let stderr_handle = thread::spawn(move || {
+    thread::spawn(move || {
         let mut buf = String::new();
         if let Some(mut err) = stderr_pipe {
             let _ = err.read_to_string(&mut buf);
         }
-        buf
+        let _ = stderr_tx.send(buf);
     });
 
     let timed_out = loop {
@@ -1941,8 +2585,27 @@ fn run_external_solver(
         ));
     }
 
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
+    // Even after the child exits, a grandchild process may have inherited the
+    // stdout/stderr pipes. Bound waiting on the reader channels by `deadline`
+    // instead of blocking indefinitely on `.join()`.
+    let stdout = match stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(s) => s,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return ExternalResult::Unknown(format!(
+                "timed out waiting for stdout from external solver '{program}'"
+            ));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => String::new(),
+    };
+    let stderr = match stderr_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(s) => s,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return ExternalResult::Unknown(format!(
+                "timed out waiting for stderr from external solver '{program}'"
+            ));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => String::new(),
+    };
 
     parse_solver_output(&stdout, &stderr, declared_vars)
 }
@@ -2011,12 +2674,16 @@ fn parse_smtlib2_model(text: &str, declared_vars: &BTreeSet<String>) -> BTreeMap
     let mut i = 0;
     while i < tokens.len() {
         if tokens[i] == "define-fun" && i + 5 < tokens.len() {
-            let name = &tokens[i + 1];
+            let raw_name = &tokens[i + 1];
+            let name = raw_name
+                .strip_prefix('|')
+                .and_then(|s| s.strip_suffix('|'))
+                .unwrap_or(raw_name);
             // Expect: define-fun <name> ( ) Int <val-expr>
             if tokens[i + 2] == "(" && tokens[i + 3] == ")" && tokens[i + 4] == "Int" {
                 if let Some((val, consumed)) = parse_int_tokens(&tokens[i + 5..]) {
                     if declared_vars.contains(name) {
-                        values.insert(name.clone(), val);
+                        values.insert(name.to_string(), val);
                     }
                     i += 5 + consumed;
                     continue;
@@ -2032,11 +2699,20 @@ fn tokenize_sexp(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_comment = false;
+    let mut in_quoted = false;
 
     for ch in text.chars() {
         if in_comment {
             if ch == '\n' {
                 in_comment = false;
+            }
+            continue;
+        }
+        if in_quoted {
+            cur.push(ch);
+            if ch == '|' {
+                tokens.push(std::mem::take(&mut cur));
+                in_quoted = false;
             }
             continue;
         }
@@ -2046,6 +2722,13 @@ fn tokenize_sexp(text: &str) -> Vec<String> {
                     tokens.push(std::mem::take(&mut cur));
                 }
                 in_comment = true;
+            }
+            '|' => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                cur.push('|');
+                in_quoted = true;
             }
             '(' | ')' => {
                 if !cur.is_empty() {
@@ -2084,8 +2767,10 @@ fn parse_int_tokens(tokens: &[String]) -> Option<(i128, usize)> {
         {
             let neg = if v == (i128::MAX as u128) + 1 {
                 i128::MIN
-            } else {
+            } else if v <= i128::MAX as u128 {
                 -(v as i128)
+            } else {
+                return None;
             };
             return Some((neg, 4));
         }

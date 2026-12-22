@@ -58,21 +58,40 @@ For common rules, chain these helpers on `RuleSet`:
 - `.forbid_phase(name, phase)` rejects that phase even in the initial state.
 - `.allow_phase_transitions(name, allow)` calls `allow(old_phase, next_phase)` on every step. Return `true` for permitted pairs, including valid stays in the same phase.
 - `.in_phase(phase, name, |s| ...)` checks a state invariant only while `M::phase(s) == phase`.
-- `.on_enter(phase, name, |prev, ev, next, fx| ...)` and `.on_exit(phase, name, ...)` check post-conditions specifically when entering or leaving `phase`.
-- `.on_transition(from, to, name, |prev, ev, next, fx| ...)` checks a post-condition only on `from -> to` phase transitions.
-- `.can_always_reach_terminal()` runs a reverse-BFS after exhaustive BFS to prove every reachable state can reach a terminal state (catching livelocks and dead-end cycles as `ViolationKind::Liveness`, and emitting an advisory lint if exploration was not exhaustive).
+- `.on_enter(phase, name, |prev, ev, next, fx| ...)` and `.on_exit(phase, name, ...)` check post-conditions specifically when entering or leaving `phase` (excluding same-phase self-transitions).
+- `.on_transition(from, to, name, |prev, ev, next, fx| ...)` checks a post-condition only on `from -> to` phase transitions (including same-phase self-transitions when `from == to`).
+- `.can_always_reach_terminal()` runs a reverse-BFS after exhaustive BFS to check that every reachable state has some path to a terminal state (not that every execution necessarily terminates); unreachable terminal states are reported as `ViolationKind::Liveness`, and incomplete exploration produces an advisory lint rather than a proof.
 
 ```rust
 let rules = RuleSet::<PaymentMachine>::new()
     .in_phase(PaymentPhase::Refunding, "pending_nonzero", |s| {
-        ensure(s.pending > 0, "Refunding must track a pending amount".into())
+        let pending = match s.status {
+            PaymentStatus::Refunding { pending_cents } => pending_cents,
+            _ => 0,
+        };
+        ensure(pending > 0, "Refunding must track a positive pending_cents")
     })
-    .on_enter(PaymentPhase::Refunded, "emits_receipt", |_prev, _ev, _next, fx| {
-        ensure(!fx.is_empty(), "entering Refunded must emit receipt".into())
+    .on_enter(PaymentPhase::Refunded, "exact_full_refund", |_prev, _ev, next, _fx| {
+        ensure(
+            next.refunded_cents == next.captured_cents,
+            "entering Refunded requires refunded_cents == captured_cents",
+        )
     })
-    .on_transition(PaymentPhase::Captured, PaymentPhase::Refunding, "valid_req", |_prev, _ev, next, _fx| {
-        ensure(next.pending <= next.captured, "pending exceeds captured".into())
-    })
+    .on_transition(
+        PaymentPhase::Captured,
+        PaymentPhase::Refunding,
+        "emits_refund_effect",
+        |_prev, _ev, next, fx| {
+            let pending = match next.status {
+                PaymentStatus::Refunding { pending_cents } => pending_cents,
+                _ => 0,
+            };
+            ensure(
+                fx.contains(&PaymentEffect::Refund { cents: pending }),
+                "Captured -> Refunding must emit matching Refund effect",
+            )
+        },
+    )
     .can_always_reach_terminal();
 ```
 
@@ -80,11 +99,18 @@ let rules = RuleSet::<PaymentMachine>::new()
 
 ```python
 init = make_payment(100)
-model = spectre.Model(
-    transition, BFS_EVENTS, phase,
-    is_terminal=is_terminal,
-    invariants=INVARIANTS,
-    post=POST_CONDITIONS,
+model = (
+    spectre.Model(
+        transition, BFS_EVENTS, phase,
+        is_terminal=is_terminal,
+        invariants=INVARIANTS,
+        post=POST_CONDITIONS,
+    )
+    .in_phase("Refunding", "pending_nonzero", lambda s: s["pending_cents"] > 0)
+    .on_enter("Refunded", "exact_full_refund", lambda _p, _e, n, _fx: n["refunded_cents"] == n["captured_cents"])
+    .on_exit("Draft", "leaves_draft_cleanly", lambda _p, _e, n, _fx: n["status"] != "Draft")
+    .on_transition("Captured", "Refunding", "emits_refund", lambda _p, _e, n, fx: len(fx) == 1)
+    .can_always_reach_terminal()
 )
 report = model.verify(init, max_states=10_000, fuzz=False)
 report.assert_ok(exhaustive=True)
@@ -103,7 +129,12 @@ const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect>({
   isTerminal,
   invariants: INVARIANTS,
   post: POST_CONDITIONS,
-});
+})
+  .inPhase("Refunding", "pending_nonzero", (s) => s.pendingCents > 0)
+  .onEnter("Refunded", "exact_full_refund", (_p, _e, n) => n.refundedCents === n.capturedCents)
+  .onExit("Draft", "leaves_draft_cleanly", (_p, _e, n) => n.status !== "Draft")
+  .onTransition("Captured", "Refunding", "emits_refund", (_p, _e, _n, fx) => fx.length === 1)
+  .canAlwaysReachTerminal();
 const report = model.verify(init, { maxStates: 10_000, fuzz: false });
 assertVerified(report, { exhaustive: true });
 ```
@@ -168,36 +199,34 @@ In Python and TypeScript, check completeness on the lock-order result itself:
 
 If the search stopped early, raise `max_states` (`maxStates` in TypeScript) or simplify the model.
 
-## Symbolic / SMT Proofs (Optional `smt` Feature)
+## Symbolic / SMT Proofs (Rust Only — Optional `smt` Feature)
 
-Explicit-state BFS cannot enumerate a billion integer values like `0 <= orders <= 1_000_000_000`. Enable `features = ["smt"]` on `spectre-fsm` (still 100% pure Rust with zero external crate dependencies) to prove integer safety invariants by **mathematical induction** using `spectre::smt::SmtProof`:
+Explicit-state BFS cannot enumerate a billion integer values like `0 <= orders <= 1_000_000_000`. In Rust, enable `features = ["smt"]` on `spectre-fsm` (100% pure Rust with zero external crate dependencies) to prove integer safety invariants by **mathematical induction** using `spectre::smt::SmtProof`:
 
 ```rust
-use spectre::smt::{SmtConfig, SmtOutcome, SmtProof, SymBool, SymInt};
+use spectre::smt::{SmtConfig, SmtProof, SymInt};
 
 let orders = SymInt::var("orders");
-let next_orders = SymInt::ite(
-    orders.lt(1_000_000_000_i128),
-    orders.clone() + SymInt::constant(1),
-    orders.clone(),
-);
+let next_orders = SymInt::ite(orders.lt(1_000_000_000), &orders + 1, &orders);
 
 let proof = SmtProof::new()
     .var("orders", 0, 1_000_000_000)
-    .init(orders.eq(0_i64))
-    .invariant("orders_in_bounds", orders.ge(0_i64).and(orders.le(1_000_000_000_i128)))
-    .transition("add_order", SymBool::constant(true), [("orders", next_orders)]);
+    .init(orders.eq(0))
+    .invariant("orders_in_bounds", orders.ge(0).and(orders.le(1_000_000_000)))
+    .transition_always("add_order", [("orders", next_orders)]);
 
 let report = proof.verify(&SmtConfig::default());
-assert!(matches!(report.outcome, SmtOutcome::Proved { .. }));
+assert!(report.is_proved());
 ```
 
-`SmtProof::verify` runs a 3-stage pipeline:
+`SmtProof::verify` runs a 3-stage pipeline under a single wall-clock deadline (`SmtConfig::timeout_ms`):
 1. **Boundary & heuristic refuter** (pure Rust, microseconds): probes variable bounds, AST constant neighborhoods (`c - 2..=c + 2`), and deterministic SplitMix64 samples to catch off-by-one bugs immediately.
 2. **Sound interval & guard-refinement prover** (pure Rust, microseconds): refines intervals from `init`, `invariant`, `guard`, and `ite` conditions to discharge bounded arithmetic proofs with zero external binaries.
-3. **External SMT-LIB2 subprocess** (`z3`, `cvc5`, or `SmtBackend::Custom`): only invoked if Stage 2 is inconclusive and `backend != SmtBackend::HeuristicOnly`, enforced by a strict wall-clock `SmtConfig::timeout_ms`.
+3. **External SMT-LIB2 subprocess** (`z3`, `cvc5`, or `SmtBackend::Custom`): the default `SmtBackend::Auto` may launch an installed `z3` or `cvc5` executable on `PATH` if Stage 2 is inconclusive; set `SmtBackend::HeuristicOnly` to stay strictly in-process.
 
-> **Runtime blowup disclaimer:** General SMT solving is NP-hard and can blow up in runtime on non-linear (`QF_NIA`) or deeply branching formulas. Always set a bounded `SmtConfig::timeout_ms` (default `5_000` ms) and fall back to randomized explicit-state testing with `VerifyConfig::fuzz(...)` whenever `SmtProof::verify` returns `SmtOutcome::Unknown`.
+Declared `.var(name, lo, hi)` bounds are checked as implicit inductive invariants (`bounds:<name>`) in both the base case and every transition. Step counterexamples (`phase: "step:<transition>"`) witness **failed induction** — a pre-state satisfying the invariants and guard whose successor violates an invariant. That pre-state may be unreachable from `init` if your invariant needs strengthening to be inductive.
+
+> **Practical guidance:** Keep formulas linear (`QF_LIA`) and invariants small when possible; non-linear multiplication (`QF_NIA`) or deeply nested `ite` trees can stall external solvers. Keep `SmtConfig::timeout_ms` bounded (default `5_000` ms), check `report.is_unknown()`, and pair symbolic proofs with explicit-state `VerifyConfig::fuzz(...)` when a query returns `SmtOutcome::Unknown`.
 
 ## Where to use Spectre
 

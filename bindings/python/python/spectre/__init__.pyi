@@ -298,7 +298,7 @@ class Model:
         | Sequence[tuple[str, LintFn] | LintFn]
         | LintFn
         | None = None,
-        can_always_reach_terminal: bool = False,
+        can_always_reach_terminal: bool | None = None,
     ) -> VerifyReport: ...
 
     def runner(self, init: Any) -> Runner: ...
