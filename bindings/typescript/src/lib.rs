@@ -552,6 +552,7 @@ fn finalize_verify_result(
                 rule: violation.rule,
                 message: violation.message,
                 trace: violation.trace.into_iter().map(|v| v.0).collect(),
+                seed_index: violation.seed_index as u32,
             }),
         }),
     }
@@ -603,6 +604,7 @@ pub struct JsViolation {
     pub rule: String,
     pub message: String,
     pub trace: Vec<u32>,
+    pub seed_index: u32,
 }
 
 #[napi(object)]
@@ -639,11 +641,12 @@ fn run_batched_bfs(
         }));
     }
 
-    for seed in seeds {
-        if let Err(violation) = rules.check_invariants(seed) {
+    for (seed_idx, seed) in seeds.iter().enumerate() {
+        if let Err(mut violation) = rules.check_invariants(seed) {
             if let Some(err) = take_runtime_error() {
                 return Err(err);
             }
+            violation.seed_index = seed_idx;
             return Ok(Err(violation));
         }
     }
@@ -795,9 +798,11 @@ fn run_batched_bfs(
                 message,
                 trace: trace.clone(),
                 state: Box::new(JsVal(batch_state_ids[batch_idx])),
+                seed_index: seed_idx,
             };
-            let shrunk =
+            let mut shrunk =
                 shrink_trace(rules, &seeds[seed_idx], &trace, &()).unwrap_or(raw_violation);
+            shrunk.seed_index = seed_idx;
             if let Some(err) = take_runtime_error() {
                 return Err(err);
             }

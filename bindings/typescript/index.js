@@ -466,6 +466,7 @@ function hydrateReport(raw, events) {
       rule: raw.violation.rule,
       message: raw.violation.message,
       trace: raw.violation.trace.map((k) => events.get(k)),
+      seedIndex: raw.violation.seedIndex ?? 0,
     };
   }
   return report;
@@ -577,6 +578,9 @@ function formatReport(report) {
     return `FAIL (${mode}): ${report.statesExplored} states, ${report.transitionsExplored} transitions, ${report.phasesReached} phases`;
   }
   const lines = [`FAIL [${formatViolationKind(v.kind)}] ${v.rule}: ${v.message}`];
+  if (v.seedIndex > 0) {
+    lines.push(`  seed #${v.seedIndex}`);
+  }
   if (
     report.statesExplored > 0 ||
     report.transitionsExplored > 0 ||
@@ -598,9 +602,22 @@ function formatReport(report) {
   return lines.join("\n");
 }
 
+function assertVerified(report, options) {
+  if (!report.ok) {
+    throw new Error(formatReport(report));
+  }
+  if (options && options.exhaustive && !report.exhaustive) {
+    throw new Error(
+      "Spectre: exhaustive verification required (no violation found, but exploration did not saturate)"
+    );
+  }
+  return report;
+}
+
 module.exports = {
   verify,
   checkLockOrder,
   canonicalize,
   formatReport,
+  assertVerified,
 };

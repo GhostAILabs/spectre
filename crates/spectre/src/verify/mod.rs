@@ -16,6 +16,7 @@ use fuzz::FuzzOptions;
 pub(crate) type SeededRunResult<M> =
     Result<(VerifyReport, FxHashSet<<M as Machine>::Phase>), (usize, Violation<M>)>;
 
+pub use crate::assert_verified;
 pub use parallel::{
     ParallelInvariant, ParallelInvariantFn, ParallelPostCondition, ParallelPostConditionFn,
     ParallelPreCondition, ParallelPreConditionFn, ParallelRuleSet, verify_parallel,
@@ -143,6 +144,13 @@ where
     M::State: Hash,
     F: Fn(&M::State) -> Vec<M::Event>,
 {
+    let shrink = |seed_idx: usize, violation: Violation<M>| {
+        let mut shrunk =
+            shrink_trace(rules, &seeds[seed_idx], &violation.trace, ctx).unwrap_or(violation);
+        shrunk.seed_index = seed_idx;
+        shrunk
+    };
+
     match config.mode {
         Mode::Exhaustive { max_states } => {
             let bfs_cfg = BfsConfig {
@@ -151,11 +159,7 @@ where
             };
             match bfs::verify_bfs_seeds(seeds, ctx, rules, &events, bfs_cfg) {
                 Ok((report, _phases)) => Ok(report),
-                Err((seed_idx, violation)) => {
-                    let shrunk = shrink_trace(rules, &seeds[seed_idx], &violation.trace, ctx)
-                        .unwrap_or(violation);
-                    Err(shrunk)
-                }
+                Err((seed_idx, violation)) => Err(shrink(seed_idx, violation)),
             }
         }
         Mode::Fuzz {
@@ -170,11 +174,7 @@ where
             };
             match fuzz::verify_fuzz_seeds(seeds, ctx, rules, &events, fuzz_opts) {
                 Ok((report, _phases)) => Ok(report),
-                Err((seed_idx, violation)) => {
-                    let shrunk = shrink_trace(rules, &seeds[seed_idx], &violation.trace, ctx)
-                        .unwrap_or(violation);
-                    Err(shrunk)
-                }
+                Err((seed_idx, violation)) => Err(shrink(seed_idx, violation)),
             }
         }
         Mode::Auto => {
@@ -185,11 +185,7 @@ where
             let (bfs_report, bfs_phases) =
                 match bfs::verify_bfs_seeds(seeds, ctx, rules, &events, bfs_cfg) {
                     Ok(res) => res,
-                    Err((seed_idx, violation)) => {
-                        let shrunk = shrink_trace(rules, &seeds[seed_idx], &violation.trace, ctx)
-                            .unwrap_or(violation);
-                        return Err(shrunk);
-                    }
+                    Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
                 };
 
             if bfs_report.exhaustive || seeds.is_empty() {
@@ -199,11 +195,7 @@ where
             let (fuzz_report, fuzz_phases) =
                 match fuzz::verify_fuzz_seeds(seeds, ctx, rules, &events, FuzzOptions::default()) {
                     Ok(res) => res,
-                    Err((seed_idx, violation)) => {
-                        let shrunk = shrink_trace(rules, &seeds[seed_idx], &violation.trace, ctx)
-                            .unwrap_or(violation);
-                        return Err(shrunk);
-                    }
+                    Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
                 };
 
             let phases_covered = bfs_phases.union(&fuzz_phases).count();

@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { canonicalize, checkLockOrder, formatReport, verify } from "../index";
+import {
+  assertVerified,
+  canonicalize,
+  checkLockOrder,
+  formatReport,
+  verify,
+} from "../index";
 
 // ---------------------------------------------------------------------------
 // Realistic Payment State Machine
@@ -496,5 +502,54 @@ describe("@ghostailabs/spectre", () => {
     expect(failText).toContain("trace (2 steps):");
     expect(failText).toContain('1. "inc"');
     expect(failText).toContain('2. "inc"');
+  });
+
+  test("assertVerified handles passing, truncated, and failing reports with seedIndex", () => {
+    const okReport = verify({
+      init: { n: 0 },
+      transition: (s) => [{ n: Math.min(s.n + 1, 2) }, []],
+      events: () => ["inc"],
+      phase: (s) => s.n,
+      maxStates: 100,
+      fuzz: false,
+    });
+    expect(assertVerified(okReport)).toBe(okReport);
+    expect(assertVerified(okReport, { exhaustive: true })).toBe(okReport);
+
+    const boundedReport = verify({
+      init: { n: 0 },
+      transition: (s) => [{ n: s.n + 1 }, []],
+      events: () => ["inc"],
+      phase: (s) => s.n,
+      maxStates: 3,
+      fuzz: false,
+    });
+    expect(assertVerified(boundedReport)).toBe(boundedReport);
+    expect(() => assertVerified(boundedReport, { exhaustive: true })).toThrow(
+      "Spectre: exhaustive verification required"
+    );
+
+    const failReport = verify({
+      seeds: [
+        { n: 0, bad: false },
+        { n: 0, bad: true },
+      ],
+      transition: (s) => [
+        { n: s.bad ? s.n + 1 : 0, bad: s.bad },
+        [],
+      ],
+      events: () => ["step"],
+      phase: (s) => `${s.bad}:${s.n}`,
+      invariants: {
+        max_one: (s) => (s.n <= 1 ? true : "n exceeded 1"),
+      },
+      maxStates: 100,
+      fuzz: false,
+    });
+    expect(failReport.ok).toBe(false);
+    expect(failReport.violation?.seedIndex).toBe(1);
+    expect(() => assertVerified(failReport)).toThrow(
+      /FAIL \[invariant\] max_one: n exceeded 1[\s\S]*seed #1[\s\S]*trace \(2 steps\):/
+    );
   });
 });

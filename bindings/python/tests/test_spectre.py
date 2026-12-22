@@ -484,6 +484,58 @@ class TestSpectrePy(unittest.TestCase):
         self.assertIn("1. 'inc'", fail_text)
         self.assertIn("2. 'inc'", fail_text)
 
+    def test_assert_ok_transitions_checked_and_seed_index(self):
+        # Passing exhaustive report returns self and exposes transitions_checked alias.
+        ok_report = spectre_py.verify(
+            {"n": 0},
+            transition=lambda s, ev: ({"n": min(s["n"] + 1, 2)}, []),
+            events=lambda _s: ["inc"],
+            phase=lambda s: s["n"],
+            max_states=100,
+            fuzz=False,
+        )
+        self.assertIs(ok_report.assert_ok(), ok_report)
+        self.assertIs(ok_report.assert_ok(exhaustive=True), ok_report)
+        self.assertEqual(ok_report.transitions_checked, ok_report.transitions_explored)
+
+        # Truncated report passes assert_ok(), but fails assert_ok(exhaustive=True).
+        bounded_report = spectre_py.verify(
+            {"n": 0},
+            transition=lambda s, _ev: ({"n": s["n"] + 1}, []),
+            events=lambda _s: ["inc"],
+            phase=lambda s: s["n"],
+            max_states=3,
+            fuzz=False,
+        )
+        self.assertIs(bounded_report.assert_ok(), bounded_report)
+        with self.assertRaisesRegex(
+            AssertionError, "Spectre: exhaustive verification required"
+        ):
+            bounded_report.assert_ok(exhaustive=True)
+
+        # Failing report raises AssertionError with formatted violation trace and seed_index.
+        fail_report = spectre_py.verify(
+            seeds=[{"n": 0, "bad": False}, {"n": 0, "bad": True}],
+            transition=lambda s, _ev: (
+                {"n": s["n"] + 1 if s["bad"] else 0, "bad": s["bad"]},
+                [],
+            ),
+            events=lambda _s: ["step"],
+            phase=lambda s: (s["bad"], s["n"]),
+            invariants={"max_one": lambda s: s["n"] <= 1 or "n exceeded 1"},
+            max_states=100,
+            fuzz=False,
+        )
+        self.assertFalse(fail_report.ok)
+        self.assertIsNotNone(fail_report.violation)
+        self.assertEqual(fail_report.violation.seed_index, 1)
+        with self.assertRaises(AssertionError) as ctx:
+            fail_report.assert_ok()
+        msg = str(ctx.exception)
+        self.assertIn("FAIL [invariant] max_one: n exceeded 1", msg)
+        self.assertIn("seed #1", msg)
+        self.assertIn("trace (2 steps):", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -67,7 +67,8 @@ where
     }
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
-        if let Err(violation) = rules.check_invariants(seed) {
+        if let Err(mut violation) = rules.check_invariants(seed) {
+            violation.seed_index = seed_idx;
             return Err((seed_idx, violation));
         }
     }
@@ -129,6 +130,7 @@ where
                 Ok(res) => res,
                 Err(mut violation) => {
                     violation.trace = reconstruct_trace(&nodes, node_idx, event);
+                    violation.seed_index = node_seed_idx;
                     return Err((node_seed_idx, violation));
                 }
             };

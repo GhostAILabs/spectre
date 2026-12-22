@@ -144,8 +144,8 @@ def main() -> None:
         post=POST_CONDITIONS,
         max_states=10_000,
         fuzz=False,
-    )
-    assert bfs.ok and bfs.exhaustive and bfs.phases_reached == 6, bfs
+    ).assert_ok(exhaustive=True)
+    assert bfs.phases_reached == 6, bfs
     print(
         f"PASS [Exhaustive BFS]: {bfs.states_explored} states, "
         f"{bfs.transitions_explored} transitions, {bfs.phases_reached} phases, "
@@ -163,8 +163,8 @@ def main() -> None:
         post=POST_CONDITIONS,
         max_states=8,
         fuzz={"iterations": 500, "max_steps": 24, "rng_seed": 0x5EED_1001},
-    )
-    assert hybrid.ok and not hybrid.exhaustive and hybrid.phases_reached == 6, hybrid
+    ).assert_ok()
+    assert not hybrid.exhaustive and hybrid.phases_reached == 6, hybrid
     print(
         f"PASS [Hybrid BFS+Fuzz]: {hybrid.states_explored} states, "
         f"{hybrid.transitions_explored} transitions, {hybrid.phases_reached} phases, "

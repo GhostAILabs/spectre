@@ -35,6 +35,7 @@ pub struct Violation<M: Machine> {
     pub message: String,
     pub trace: Vec<M::Event>,
     pub state: Box<M::State>,
+    pub seed_index: usize,
 }
 
 impl<M: Machine> Violation<M> {
@@ -55,6 +56,9 @@ impl<M: Machine> Violation<M> {
             self.rule,
             self.message
         );
+        if self.seed_index > 0 {
+            let _ = writeln!(out, "  seed #{}", self.seed_index);
+        }
 
         let init_phase = M::phase(init);
         if self.trace.is_empty() {
@@ -104,6 +108,7 @@ impl<M: Machine> Clone for Violation<M> {
             message: self.message.clone(),
             trace: self.trace.clone(),
             state: self.state.clone(),
+            seed_index: self.seed_index,
         }
     }
 }
@@ -120,6 +125,7 @@ where
             .field("message", &self.message)
             .field("trace", &self.trace)
             .field("state", &self.state)
+            .field("seed_index", &self.seed_index)
             .finish()
     }
 }
@@ -137,6 +143,9 @@ where
             self.rule,
             self.message
         )?;
+        if self.seed_index > 0 {
+            writeln!(f, "  seed #{}", self.seed_index)?;
+        }
         if self.trace.is_empty() {
             writeln!(f, "  trace: (initial state, 0 steps)")?;
         } else {
@@ -205,4 +214,56 @@ impl fmt::Display for VerifyReport {
             self.states_explored, self.transitions_checked, self.phases_covered
         )
     }
+}
+
+/// Assert that a Spectre verification `Result<VerifyReport, Violation<M>>` succeeded,
+/// returning the [`VerifyReport`] on success or panicking with a formatted counterexample.
+///
+/// # Forms
+/// - `assert_verified!(result)` — panics with [`Violation`]'s `Display` output on `Err`.
+/// - `assert_verified!(result, exhaustive)` — also panics if `!report.exhaustive`.
+/// - `assert_verified!(result, init, ctx)` — panics with [`VerifyReport::render_failure`]
+///   step-by-step replay output on `Err`.
+/// - `assert_verified!(result, init, ctx, exhaustive)` — step-by-step replay on `Err`,
+///   and panics if `!report.exhaustive`.
+#[macro_export]
+macro_rules! assert_verified {
+    ($result:expr $(,)?) => {
+        match $result {
+            ::core::result::Result::Ok(report) => report,
+            ::core::result::Result::Err(violation) => {
+                ::std::panic!("{violation}");
+            }
+        }
+    };
+    ($result:expr, exhaustive $(,)?) => {{
+        let report = $crate::assert_verified!($result);
+        if !report.exhaustive {
+            ::std::panic!(
+                "Spectre: exhaustive verification required — no violation found, but exploration stopped at limit ({report})"
+            );
+        }
+        report
+    }};
+    ($result:expr, $init:expr, $ctx:expr $(,)?) => {{
+        let res = $result;
+        if let ::core::option::Option::Some(rendered) =
+            $crate::verify::VerifyReport::render_failure(&res, $init, $ctx)
+        {
+            ::std::panic!("{rendered}");
+        }
+        match res {
+            ::core::result::Result::Ok(report) => report,
+            ::core::result::Result::Err(_) => ::core::unreachable!(),
+        }
+    }};
+    ($result:expr, $init:expr, $ctx:expr, exhaustive $(,)?) => {{
+        let report = $crate::assert_verified!($result, $init, $ctx);
+        if !report.exhaustive {
+            ::std::panic!(
+                "Spectre: exhaustive verification required — no violation found, but exploration stopped at limit ({report})"
+            );
+        }
+        report
+    }};
 }

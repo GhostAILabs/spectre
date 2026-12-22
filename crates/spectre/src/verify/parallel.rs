@@ -162,6 +162,7 @@ impl<M: Machine> ParallelRuleSet<M> {
                     message,
                     trace: Vec::new(),
                     state: Box::new(state.clone()),
+                    seed_index: 0,
                 });
             }
         }
@@ -183,6 +184,7 @@ impl<M: Machine> ParallelRuleSet<M> {
                     message,
                     trace: vec![event.clone()],
                     state: Box::new(state.clone()),
+                    seed_index: 0,
                 });
             }
         }
@@ -197,6 +199,7 @@ impl<M: Machine> ParallelRuleSet<M> {
                     message,
                     trace: vec![event.clone()],
                     state: Box::new(next),
+                    seed_index: 0,
                 });
             }
         }
@@ -277,13 +280,15 @@ where
     F: Fn(&M::State) -> Vec<M::Event> + Sync,
 {
     let shrink = |seed_idx: usize, violation: Violation<M>| {
-        shrink_trace_with(
+        let mut shrunk = shrink_trace_with(
             |state, trace, c| rules.check_trace(state, trace, c),
             &seeds[seed_idx],
             &violation.trace,
             ctx,
         )
-        .unwrap_or(violation)
+        .unwrap_or(violation);
+        shrunk.seed_index = seed_idx;
+        shrunk
     };
 
     match config.mode {
@@ -453,7 +458,8 @@ where
     }
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
-        if let Err(violation) = rules.check_invariants(seed) {
+        if let Err(mut violation) = rules.check_invariants(seed) {
+            violation.seed_index = seed_idx;
             return Err((seed_idx, violation));
         }
     }
@@ -521,6 +527,7 @@ where
                     Ok(res) => res,
                     Err(mut violation) => {
                         violation.trace = reconstruct_trace(&prefix_nodes, node_idx, event);
+                        violation.seed_index = node_seed_idx;
                         return Err((node_seed_idx, violation));
                     }
                 };
@@ -807,6 +814,7 @@ where
         let seed_idx = all_nodes[shard_id][node_idx].seed_idx;
         violation.trace =
             reconstruct_sharded_trace(&prefix_nodes, &all_nodes, shard_id, node_idx, event);
+        violation.seed_index = seed_idx;
         return Err((seed_idx, violation));
     }
 
@@ -896,6 +904,7 @@ where
                     violation_found.store(true, Ordering::Relaxed);
                     trace.push(event);
                     violation.trace = trace;
+                    violation.seed_index = seed_idx;
                     return Err((seed_idx, violation));
                 }
             };
@@ -961,7 +970,8 @@ where
     }
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
-        if let Err(violation) = rules.check_invariants(seed) {
+        if let Err(mut violation) = rules.check_invariants(seed) {
+            violation.seed_index = seed_idx;
             return Err((seed_idx, violation));
         }
     }

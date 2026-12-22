@@ -824,3 +824,240 @@ fn parallel_bfs_and_fuzz_catch_and_shrink_all_violation_kinds() {
     assert_eq!(violation.trace.len(), 15);
     assert_eq!(*violation.state, [5, 5, 5]);
 }
+
+#[test]
+fn verify_from_seeds_preserves_failing_seed_index() {
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: false,
+    };
+
+    // Seed 0: safe terminal Alarm state (never violates balance <= 10).
+    // Seed 1: safe Locked state with balance 0.
+    // Seed 2: Unlocked state with balance 8; depositing 4 under allow_bug=true violates balance <= 10.
+    let safe_alarm = VaultState {
+        phase: VaultPhase::Alarm,
+        balance: 0,
+        failed_attempts: 0,
+    };
+    let safe_locked = VaultState {
+        phase: VaultPhase::Locked,
+        balance: 0,
+        failed_attempts: 0,
+    };
+    let near_limit = VaultState {
+        phase: VaultPhase::Unlocked,
+        balance: 8,
+        failed_attempts: 0,
+    };
+
+    // 1. Multi-step shrunk violation in BFS, Fuzz, and Parallel verifiers.
+    let buggy_ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: true,
+    };
+    // Only seed #2 can reach balance > 10 if we forbid unlocking from Locked by using a custom events fn.
+    let events_for_seed_test = |s: &VaultState| match s.phase {
+        VaultPhase::Unlocked => vec![VaultEvent::Deposit(4)],
+        _ => Vec::new(),
+    };
+    let seeds = [safe_alarm.clone(), safe_locked.clone(), near_limit.clone()];
+
+    for cfg in [
+        VerifyConfig::exhaustive(500),
+        VerifyConfig::fuzz(200, 10, 0x5EED),
+    ] {
+        let violation = verify_from_seeds(
+            &seeds,
+            &buggy_ctx,
+            &vault_rules(&buggy_ctx),
+            events_for_seed_test,
+            cfg,
+        )
+        .expect_err("seed #2 must violate balance_bounded");
+        assert_eq!(violation.seed_index, 2);
+        assert_eq!(violation.trace, vec![VaultEvent::Deposit(4)]);
+        assert!(
+            violation.to_string().contains("seed #2"),
+            "Display should include seed #2, got:\n{violation}"
+        );
+        let rendered = VerifyReport::render_failure(&Err(violation), &seeds[2], &buggy_ctx)
+            .expect("render_failure must return Some for Err");
+        assert!(
+            rendered.contains("seed #2"),
+            "render_failure should include seed #2, got:\n{rendered}"
+        );
+    }
+
+    for cfg in [
+        VerifyConfig::exhaustive(500),
+        VerifyConfig::fuzz(200, 10, 0x5EED),
+    ] {
+        let violation = spectre::verify::verify_parallel_from_seeds(
+            &seeds,
+            &buggy_ctx,
+            &vault_parallel_rules(&buggy_ctx),
+            events_for_seed_test,
+            cfg,
+        )
+        .expect_err("parallel verifier must preserve seed #2");
+        assert_eq!(violation.seed_index, 2);
+    }
+
+    // 2. Initial-state invariant violation on seed #1.
+    let bad_seed = VaultState {
+        phase: VaultPhase::Locked,
+        balance: 99,
+        failed_attempts: 0,
+    };
+    let init_fail = verify_from_seeds(
+        &[safe_alarm, bad_seed],
+        &ctx,
+        &vault_rules(&ctx),
+        vault_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect_err("seed #1 violates invariant immediately");
+    assert_eq!(init_fail.seed_index, 1);
+    assert!(init_fail.trace.is_empty());
+
+    // 3. Single-seed verify() defaults seed_index to 0 and omits `seed #` in output.
+    let single_fail = verify(
+        &init_vault(),
+        &buggy_ctx,
+        &vault_rules(&buggy_ctx),
+        vault_events,
+        VerifyConfig::exhaustive(500),
+    )
+    .expect_err("single-seed verify must fail");
+    assert_eq!(single_fail.seed_index, 0);
+    assert!(!single_fail.to_string().contains("seed #"));
+}
+
+#[test]
+fn assert_verified_macro_passing_and_panicking_cases() {
+    let valid_ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: false,
+    };
+    let init = init_vault();
+    let rules = vault_rules(&valid_ctx);
+
+    // Passing forms return VerifyReport.
+    let r1 = spectre::assert_verified!(verify(
+        &init,
+        &valid_ctx,
+        &rules,
+        vault_events,
+        VerifyConfig::exhaustive(5_000),
+    ));
+    assert!(r1.exhaustive);
+
+    let r2 = spectre::verify::assert_verified!(
+        verify(
+            &init,
+            &valid_ctx,
+            &rules,
+            vault_events,
+            VerifyConfig::exhaustive(5_000),
+        ),
+        exhaustive
+    );
+    assert_eq!(r1, r2);
+
+    let r3 = spectre::assert_verified!(
+        verify(
+            &init,
+            &valid_ctx,
+            &rules,
+            vault_events,
+            VerifyConfig::exhaustive(5_000),
+        ),
+        &init,
+        &valid_ctx,
+        exhaustive
+    );
+    assert_eq!(r1, r3);
+
+    // Truncated exploration passes non-exhaustive form, panics on `exhaustive` form.
+    let bounded = verify(
+        &init,
+        &valid_ctx,
+        &rules,
+        vault_events,
+        VerifyConfig::exhaustive(2),
+    );
+    let r_bounded = spectre::assert_verified!(bounded);
+    assert!(!r_bounded.exhaustive);
+
+    let truncated_panic = std::panic::catch_unwind(|| {
+        spectre::assert_verified!(
+            verify(
+                &init,
+                &valid_ctx,
+                &vault_rules(&valid_ctx),
+                vault_events,
+                VerifyConfig::exhaustive(2),
+            ),
+            exhaustive
+        );
+    })
+    .expect_err("truncated exploration must panic when `exhaustive` is required");
+    let truncated_msg = truncated_panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .unwrap_or("");
+    assert!(
+        truncated_msg.contains("Spectre: exhaustive verification required"),
+        "unexpected truncation panic message: {truncated_msg}"
+    );
+
+    // Failing exploration panics with Violation Display or rich render_failure replay.
+    let buggy_ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: true,
+    };
+    let basic_panic = std::panic::catch_unwind(|| {
+        spectre::assert_verified!(verify(
+            &init,
+            &buggy_ctx,
+            &vault_rules(&buggy_ctx),
+            vault_events,
+            VerifyConfig::exhaustive(500),
+        ));
+    })
+    .expect_err("violation must panic");
+    let basic_msg = basic_panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .unwrap_or("");
+    assert!(
+        basic_msg.contains("FAIL [invariant] balance_bounded:"),
+        "unexpected basic panic message: {basic_msg}"
+    );
+
+    let replay_panic = std::panic::catch_unwind(|| {
+        spectre::assert_verified!(
+            verify(
+                &init,
+                &buggy_ctx,
+                &vault_rules(&buggy_ctx),
+                vault_events,
+                VerifyConfig::exhaustive(500),
+            ),
+            &init,
+            &buggy_ctx
+        );
+    })
+    .expect_err("violation with init/ctx must panic with replay trace");
+    let replay_msg = replay_panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .unwrap_or("");
+    assert!(
+        replay_msg.contains("FAIL [invariant] balance_bounded:")
+            && replay_msg.contains("<-- violated here")
+            && replay_msg.contains("effects:"),
+        "unexpected replay panic message: {replay_msg}"
+    );
+}

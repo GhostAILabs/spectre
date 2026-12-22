@@ -8,7 +8,7 @@ use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyAssertionError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyModule, PyString, PyTuple};
@@ -1006,6 +1006,8 @@ pub struct PyViolation {
     pub message: String,
     #[pyo3(get)]
     pub trace: Py<PyList>,
+    #[pyo3(get)]
+    pub seed_index: usize,
 }
 
 #[pymethods]
@@ -1014,6 +1016,9 @@ impl PyViolation {
         let trace_list = self.trace.bind(py);
         let len = trace_list.len();
         let mut out = format!("FAIL [{}] {}: {}", self.kind, self.rule, self.message);
+        if self.seed_index > 0 {
+            out.push_str(&format!("\n  seed #{}", self.seed_index));
+        }
         if len == 0 {
             out.push_str("\n  trace: (initial state, 0 steps)");
         } else {
@@ -1030,8 +1035,8 @@ impl PyViolation {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         let trace_repr: String = self.trace.bind(py).repr()?.extract()?;
         Ok(format!(
-            "Violation(kind={:?}, rule={:?}, message={:?}, trace={})",
-            self.kind, self.rule, self.message, trace_repr
+            "Violation(kind={:?}, rule={:?}, message={:?}, trace={}, seed_index={})",
+            self.kind, self.rule, self.message, trace_repr, self.seed_index
         ))
     }
 }
@@ -1149,6 +1154,29 @@ pub struct PyVerifyReport {
 
 #[pymethods]
 impl PyVerifyReport {
+    #[getter]
+    fn transitions_checked(&self) -> usize {
+        self.transitions_explored
+    }
+
+    #[pyo3(signature = (*, exhaustive = false))]
+    fn assert_ok<'py>(slf: Bound<'py, Self>, exhaustive: bool) -> PyResult<Bound<'py, Self>> {
+        let py = slf.py();
+        {
+            let report = slf.borrow();
+            if !report.ok {
+                let msg = report.__str__(py)?;
+                return Err(PyAssertionError::new_err(msg));
+            }
+            if exhaustive && !report.exhaustive {
+                return Err(PyAssertionError::new_err(
+                    "Spectre: exhaustive verification required (no violation found, but exploration did not saturate)",
+                ));
+            }
+        }
+        Ok(slf)
+    }
+
     fn __str__(&self, py: Python<'_>) -> PyResult<String> {
         if self.ok {
             let mode = if self.exhaustive {
@@ -1214,6 +1242,7 @@ fn finalize_verify_result(
                     rule: violation.rule,
                     message: violation.message,
                     trace: py_trace.unbind(),
+                    seed_index: violation.seed_index,
                 },
             )?;
             Ok(PyVerifyReport {
@@ -1309,6 +1338,7 @@ fn run_batched_bfs_py(
                         message,
                         trace: Vec::new(),
                         state: Box::new(seed),
+                        seed_index: seed_idx,
                     },
                 )));
             }
@@ -1470,6 +1500,7 @@ fn run_batched_bfs_py(
                         message,
                         trace,
                         state: Box::new(batch_state_ids[batch_idx]),
+                        seed_index: seed_idx,
                     },
                 )));
             }
@@ -1698,9 +1729,10 @@ fn verify(
                     clone_named_rules(py, &post_rules),
                 );
                 let guard = ContextGuard::install(ctx)?;
-                let shrunk =
+                let mut shrunk =
                     shrink_trace(&rules, &seed_states[seed_idx], &raw_violation.trace, &())
                         .unwrap_or(raw_violation);
+                shrunk.seed_index = seed_idx;
                 ctx = guard.take_ctx().ok_or_else(|| {
                     PyRuntimeError::new_err("Internal spectre_py context missing")
                 })?;

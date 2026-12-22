@@ -146,6 +146,7 @@ impl<M: Machine> RuleSet<M> {
                     message,
                     trace: Vec::new(),
                     state: Box::new(state.clone()),
+                    seed_index: 0,
                 });
             }
         }
@@ -167,6 +168,7 @@ impl<M: Machine> RuleSet<M> {
                     message,
                     trace: vec![event.clone()],
                     state: Box::new(state.clone()),
+                    seed_index: 0,
                 });
             }
         }
@@ -181,6 +183,7 @@ impl<M: Machine> RuleSet<M> {
                     message,
                     trace: vec![event.clone()],
                     state: Box::new(next),
+                    seed_index: 0,
                 });
             }
         }

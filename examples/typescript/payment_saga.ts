@@ -6,7 +6,12 @@
  */
 
 import assert from "node:assert/strict";
-import { verify, type InvariantFn, type PostConditionFn } from "../../bindings/typescript";
+import {
+  assertVerified,
+  verify,
+  type InvariantFn,
+  type PostConditionFn,
+} from "../../bindings/typescript";
 
 type PaymentPhase =
   | "Draft"
@@ -141,37 +146,39 @@ const FUZZ_EVENTS = eventsFor([0, 1, 15, 25, 40, 50, 60, 100, 200]);
 console.log("=== Payment & Refund Saga (TypeScript) ===");
 
 // 1. Exhaustive BFS verification (fuzz: false)
-const bfs = verify<PaymentState, PaymentEvent, PaymentEffect>({
-  init: makePayment(100),
-  transition,
-  events: () => BFS_EVENTS,
-  phase: (s) => s.status,
-  isTerminal,
-  invariants: INVARIANTS,
-  post: POST_CONDITIONS,
-  maxStates: 10_000,
-  fuzz: false,
-});
-assert.equal(bfs.ok, true);
-assert.equal(bfs.exhaustive, true);
+const bfs = assertVerified(
+  verify<PaymentState, PaymentEvent, PaymentEffect>({
+    init: makePayment(100),
+    transition,
+    events: () => BFS_EVENTS,
+    phase: (s) => s.status,
+    isTerminal,
+    invariants: INVARIANTS,
+    post: POST_CONDITIONS,
+    maxStates: 10_000,
+    fuzz: false,
+  }),
+  { exhaustive: true }
+);
 assert.equal(bfs.phasesReached, 6);
 console.log(
   `PASS [Exhaustive BFS]: ${bfs.statesExplored} states, ${bfs.transitionsExplored} transitions, ${bfs.phasesReached} phases, exhaustive=${bfs.exhaustive}`
 );
 
 // 2. Hybrid BFS + coverage-guided fuzzing
-const hybrid = verify<PaymentState, PaymentEvent, PaymentEffect>({
-  init: makePayment(100),
-  transition,
-  events: () => FUZZ_EVENTS,
-  phase: (s) => s.status,
-  isTerminal,
-  invariants: INVARIANTS,
-  post: POST_CONDITIONS,
-  maxStates: 8,
-  fuzz: { iterations: 500, maxSteps: 24, rngSeed: 0x5eed1001 },
-});
-assert.equal(hybrid.ok, true);
+const hybrid = assertVerified(
+  verify<PaymentState, PaymentEvent, PaymentEffect>({
+    init: makePayment(100),
+    transition,
+    events: () => FUZZ_EVENTS,
+    phase: (s) => s.status,
+    isTerminal,
+    invariants: INVARIANTS,
+    post: POST_CONDITIONS,
+    maxStates: 8,
+    fuzz: { iterations: 500, maxSteps: 24, rngSeed: 0x5eed1001 },
+  })
+);
 assert.equal(hybrid.exhaustive, false);
 assert.equal(hybrid.phasesReached, 6);
 console.log(

@@ -34,6 +34,7 @@ export interface Violation<Event> {
   rule: string;
   message: string;
   trace: Event[];
+  seedIndex: number;
 }
 
 export interface VerifyReport<Event> {
@@ -100,4 +101,13 @@ export function checkLockOrder<
 
 export function canonicalize(value: unknown): string;
 
+export interface AssertVerifiedOptions {
+  exhaustive?: boolean;
+}
+
 export function formatReport<Event>(report: VerifyReport<Event>): string;
+
+export function assertVerified<Event>(
+  report: VerifyReport<Event>,
+  options?: AssertVerifiedOptions
+): VerifyReport<Event>;

@@ -54,6 +54,9 @@ class Violation:
     @property
     def trace(self) -> list[Any]: ...
 
+    @property
+    def seed_index(self) -> int: ...
+
     def __str__(self) -> str: ...
 
 
@@ -70,6 +73,9 @@ class VerifyReport:
     def transitions_explored(self) -> int: ...
 
     @property
+    def transitions_checked(self) -> int: ...
+
+    @property
     def phases_reached(self) -> int: ...
 
     @property
@@ -77,6 +83,8 @@ class VerifyReport:
 
     @property
     def violation(self) -> Violation | None: ...
+
+    def assert_ok(self, *, exhaustive: bool = False) -> VerifyReport: ...
 
     def __str__(self) -> str: ...
 
@@ -101,7 +109,7 @@ def verify(
     | PostConditionFn
     | None = None,
     is_terminal: Callable[[Any], bool] | None = None,
-    max_states: int = 5_000,
+    max_states: int = 10_000,
     max_depth: int | None = None,
     fuzz: bool | FuzzOptions | FuzzConfigDict | None = True,
 ) -> VerifyReport:
