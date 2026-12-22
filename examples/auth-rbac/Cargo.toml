@@ -1,0 +1,11 @@
+[package]
+name = "auth-rbac"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+spectre-core = { path = "../../crates/spectre-core" }
+spectre-verify = { path = "../../crates/spectre-verify" }
