@@ -6,13 +6,12 @@ Spectre exposes state machine utilities for production code with formal verifica
 
 ## Why?
 
-With Spectre, adding a retry means spelling out which states allow it, not just wrapping a call in a loop.
-That costs you some flexibility, but now you can prove that a payment workflow never retries a charge after it succeeds.
+As agents write more code, Spectre trades some flexibility for explicit control flow.
 
-The same tradeoff pays off at protocol boundaries: a revoked user can't write, and two workers can't hold the same lock.
-
-Model the decision to allow a write, not how a CRUD handler maps fields. That glue changes often,
-and UI rendering or continuous calculations may have no discrete phases worth modeling at all.
+- Model retry rules, not the HTTP client.
+- Model who can write, not how fields map.
+- Model lock ownership, not the worker loop.
+- Skip UI layout and continuous math.
 
 ## Quickstart
 
