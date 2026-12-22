@@ -27,58 +27,90 @@ Check effects as well as state. A transition can leave the balance untouched and
 
 ## Run the same proof in three languages
 
-These snippets use the definitions, imports and rules in the linked payment examples. The examples check refund limits, exact full refunds, double charges and terminal immutability. The duplicate-refund effect check above is an additional rule you can write. Each starts with 100 cents and explores the same refund requests: 0, 40, 60, 100 and 150 cents. The sequence `40` then `60` tests an exact refund across two requests; `60` then `60` tests rejection after a partial refund.
+Build one model for verification, replay and step-by-step tests. These snippets use the linked examples’ payment definitions and rules. Each starts with 100 cents and tries refunds of 0, 40, 60, 100 and 150 cents. After a successful 60-cent refund, a 40-cent request should succeed and another 60-cent request should fail.
+
+Python and TypeScript accept a fixed event list or array, as shown below, or an `events(state)` callback. Use a callback to test boundaries that move with the balance.
 
 ### [Rust](../examples/rust/payment_saga.rs)
 
 ```rust
-let report = verify(
-    &PaymentState::new(100),
-    &PaymentCtx,
-    &rule_set(),
-    bfs_events,
-    VerifyConfig::exhaustive(10_000),
-).expect("payment rule failed");
-assert!(report.exhaustive);
+use spectre::verify::{Model, assert_verified};
+
+let init = PaymentState::new(100);
+let ctx = PaymentCtx;
+let model = Model::new(ctx, bfs_events, rule_set());
+let cfg = VerifyConfig::exhaustive(10_000);
+let result = model.verify(&init, cfg);
+assert_verified!(result, &init, &ctx, exhaustive);
 ```
+
+Passing `&init` and `&ctx` prints a step-by-step replay on failure. Use `assert_verified!(result, exhaustive)` for a shorter failure report. To inspect reachable phase changes, use `model.graph(&init)` on a machine whose phases implement `Ord + Debug` and events implement `Debug`.
+
+For common rules, chain these helpers on `RuleSet`:
+
+- `.terminal_immutable()` checks that events in a terminal state leave it unchanged and emit nothing. Keep generating events there.
+- `.forbid_phase(name, phase)` rejects that phase even in the initial state.
+- `.allow_phase_transitions(name, allow)` calls `allow(old_phase, next_phase)` on every step. Return `true` for permitted pairs, including valid stays in the same phase.
 
 ### [Python](../examples/python/payment_saga.py)
 
 ```python
-report = spectre_py.verify(
-    make_payment(100),
-    transition=transition,
-    events=lambda _s: BFS_EVENTS,
-    phase=phase,
+init = make_payment(100)
+model = spectre_py.Model(
+    transition, BFS_EVENTS, phase,
     is_terminal=is_terminal,
     invariants=INVARIANTS,
     post=POST_CONDITIONS,
-    max_states=10_000,
-    fuzz=False,
 )
-assert report.ok, report.violation
-assert report.exhaustive
+report = model.verify(init, max_states=10_000, fuzz=False)
+report.assert_ok(exhaustive=True)
 ```
 
 ### [TypeScript](../examples/typescript/payment_saga.ts)
 
 ```ts
-const report = verify<PaymentState, PaymentEvent, PaymentEffect>({
-  init: makePayment(100),
+import { assertVerified, defineMachine } from "@ghostailabs/spectre";
+
+const init = makePayment(100);
+const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect>({
   transition,
-  events: () => BFS_EVENTS,
+  events: BFS_EVENTS,
   phase: (s) => s.status,
   isTerminal,
   invariants: INVARIANTS,
   post: POST_CONDITIONS,
-  maxStates: 10_000,
-  fuzz: false,
 });
-assert.equal(report.ok, true, JSON.stringify(report.violation));
-assert.equal(report.exhaustive, true);
+const report = model.verify(init, { maxStates: 10_000, fuzz: false });
+assertVerified(report, { exhaustive: true });
 ```
 
 Disabling fuzzing asks for breadth-first search only. It does **not** guarantee that the search finished. A passing, exhaustive report covers all reachable states and generated events for these inputs, not every possible payment amount or provider behavior.
+
+For large Rust searches or heavy fuzzing, use `ParallelRuleSet` with `verify_parallel(&init, &ctx, &rules, events, cfg)` when your rule closures are `Send + Sync`.
+
+## Replay a failure and keep it as a test
+
+Read the failing rule and trace from Rust’s `Err` or `report.violation` in Python and TypeScript. For multiple starting states, use the violation’s zero-based `seed_index` (Rust and Python) or `seedIndex` (TypeScript) to pick the right start. Count `init` first if you supplied it alongside `seeds`.
+
+Use `replay` to check the whole sequence. It checks initial invariants and every step. On success you get the final state and all effects in order. Use a checked runner to see which step emitted each effect.
+
+| Language | Replay a saved trace | Start a runner | Inspect successful steps |
+| --- | --- | --- | --- |
+| Rust | `model.replay(&init, &trace)` | `let mut run = model.runner(init).unwrap();` | `run.state()`, `run.trace()` |
+| Python | `state, effects = model.replay(init, trace)` | `run = model.runner(init)` | `run.state`, `run.trace` |
+| TypeScript | `const { state, effects } = model.replay(init, trace);` | `const run = model.runner(init);` | `run.state`, `run.trace` |
+
+For example, a repeated submission must not charge twice. This Python test checks **which** step emitted the charge:
+
+```python
+run = model.runner(init)
+_, first = run.step({"type": "Submit"})
+_, second = run.step({"type": "Submit"})
+assert first == [{"type": "Charge", "cents": 100}]
+assert second == []
+```
+
+In Rust, `run.step(ev).unwrap()` returns a `StepOutcome` with `state` and `effects`. TypeScript’s `run.step(ev)` returns the same fields. A failed rule leaves the runner at the last successful step.
 
 ## Check lock acquisition order
 
@@ -86,7 +118,13 @@ Use `spectre::concurrency::check_lock_order` (`check_lock_order` in Python, `che
 
 If one worker can request `ledger` while holding `account`, the order includes `account → ledger`. A retry path that takes the locks in reverse adds `ledger → account`. The cycle flags a possible deadlock. Make both paths acquire `account` first and check again.
 
-An acyclic order rules out circular waits for **any number of workers** if every worker follows that order and the model covers every possible held-to-requested pair. The check is bounded by `max_states`. Confirm the same model and events fit that bound with an exhaustive `verify` run. If adding workers introduces new acquisition orders, include those too.
+An acyclic order rules out circular waits only if the model covers every possible held-to-requested pair. In Rust, check the returned `LockOrderGraph` before claiming coverage:
+
+```rust
+assert!(graph.is_exhaustive(), "stopped after {} states", graph.states_explored());
+```
+
+If the search stopped early, raise `max_states` or simplify the model. In Python and TypeScript, confirm the same states and events fit the cap with an exhaustive verification run.
 
 ## Where to use Spectre
 
