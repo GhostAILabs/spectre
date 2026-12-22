@@ -4,11 +4,11 @@
 //! parsing over chunked byte streams, and proves CL+TE smuggling rejection, header/body bounds,
 //! and exact RequestReady emission.
 
-use spectre_core::{HasPhase, Machine, Phase};
-use spectre_verify::{
+use spectre::verify::{
     BfsConfig, FuzzConfig, HybridConfig, RuleSet, VerifyReport, Violation, ensure, verify_bfs,
     verify_hybrid,
 };
+use spectre::{HasPhase, Machine, Phase};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Phase)]
 #[phase(name = HttpPhase)]
@@ -430,7 +430,7 @@ pub fn verify_parser_hybrid(seed: u64) -> Result<VerifyReport, Violation<HttpPar
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spectre_verify::{ViolationKind, verify_fuzz};
+    use spectre::verify::{ViolationKind, verify_fuzz};
 
     fn parse_stream(ctx: &HttpCtx, raw: &[u8], chunk: usize) -> (HttpState, Vec<HttpEffect>) {
         let mut parser = HttpStreamParser::new(ctx.clone());

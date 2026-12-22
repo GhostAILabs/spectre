@@ -1,7 +1,7 @@
-use spectre_core::Machine;
+use crate::Machine;
 
-use crate::report::Violation;
-use crate::rules::RuleSet;
+use super::report::Violation;
+use super::rules::RuleSet;
 
 /// Minimize a failing event sequence by removing redundant chunks and events
 /// while preserving the same rule violation.

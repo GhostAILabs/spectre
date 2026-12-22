@@ -1,10 +1,10 @@
 use core::hash::Hash;
 use std::collections::{HashSet, VecDeque};
 
-use spectre_core::Machine;
+use crate::Machine;
 
-use crate::report::{VerifyReport, Violation};
-use crate::rules::RuleSet;
+use super::report::{VerifyReport, Violation};
+use super::rules::RuleSet;
 
 /// Configuration for bounded breadth-first search verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,16 +1,15 @@
 [package]
-name = "spectre-core"
+name = "spectre"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Core state-machine primitive for Spectre."
+description = "Pure Rust state-machine framework with built-in bounded verification."
 
 [features]
+default = ["derive"]
 derive = ["dep:spectre-macros"]
+verify = []
 
 [dependencies]
 spectre-macros = { path = "../spectre-macros", optional = true }
-
-[dev-dependencies]
-spectre-macros = { path = "../spectre-macros" }

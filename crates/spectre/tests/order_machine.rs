@@ -1,10 +1,8 @@
+#![cfg(feature = "derive")]
+
 use std::collections::HashSet;
 
-#[cfg(feature = "derive")]
-use spectre_core::Phase;
-use spectre_core::{HasPhase, Machine};
-#[cfg(not(feature = "derive"))]
-use spectre_macros::Phase;
+use spectre::{HasPhase, Machine, Phase};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Phase)]
 #[phase(name = OrderPhase)]

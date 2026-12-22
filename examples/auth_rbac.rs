@@ -3,11 +3,11 @@
 //! Models login, failed-attempt lockout, MFA verification, allowlisted admin elevation,
 //! and session revocation, and proves no privilege escalation or unauthorized admin effects.
 
-use spectre_core::{HasPhase, Machine, Phase};
-use spectre_verify::{
+use spectre::verify::{
     BfsConfig, FuzzConfig, HybridConfig, RuleSet, VerifyReport, Violation, ensure, verify_bfs,
     verify_hybrid,
 };
+use spectre::{HasPhase, Machine, Phase};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Phase)]
 #[phase(name = AuthPhase)]
@@ -330,7 +330,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spectre_verify::{ViolationKind, verify_fuzz};
+    use spectre::verify::{ViolationKind, verify_fuzz};
 
     fn go(
         r: &RuleSet<AuthMachine>,

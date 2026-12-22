@@ -1,5 +1,7 @@
-use spectre_core::Machine;
-use spectre_verify::{
+#![cfg(feature = "verify")]
+
+use spectre::Machine;
+use spectre::verify::{
     BfsConfig, FuzzConfig, HybridConfig, RuleSet, ViolationKind, ensure, shrink_trace, verify_bfs,
     verify_fuzz, verify_hybrid,
 };

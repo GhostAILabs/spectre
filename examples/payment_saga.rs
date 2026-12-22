@@ -3,11 +3,11 @@
 //! Models payment submission, authorization, capture, partial/full refunds, and cancellation,
 //! and proves no double-charge, no over-refund, exact full refund, and terminal immutability.
 
-use spectre_core::{HasPhase, Machine, Phase};
-use spectre_verify::{
+use spectre::verify::{
     BfsConfig, FuzzConfig, HybridConfig, RuleSet, VerifyReport, Violation, ensure, verify_bfs,
     verify_hybrid,
 };
+use spectre::{HasPhase, Machine, Phase};
 
 // ---------------------------------------------------------------------------
 // State, Event, Effect, Context
@@ -287,7 +287,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spectre_verify::ViolationKind;
+    use spectre::verify::ViolationKind;
 
     #[test]
     fn charge_duplicate_retries_and_partial_refunds() {

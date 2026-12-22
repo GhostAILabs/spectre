@@ -3,7 +3,7 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{Data, DeriveInput, Fields, Ident, Meta, parse_macro_input};
 
-/// Derives a companion fieldless phase enum and implements `spectre_core::HasPhase`.
+/// Derives a companion fieldless phase enum and implements `spectre::HasPhase`.
 ///
 /// By default, an enum `Foo` generates `FooPhase` with the same visibility and
 /// `#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]`.
@@ -145,7 +145,7 @@ fn expand_derive_phase(input: DeriveInput) -> syn::Result<TokenStream2> {
             #(#phase_variants,)*
         }
 
-        impl #impl_generics ::spectre_core::HasPhase for #enum_ident #ty_generics #where_clause {
+        impl #impl_generics ::spectre::HasPhase for #enum_ident #ty_generics #where_clause {
             type Phase = #phase_ident;
 
             fn phase(&self) -> Self::Phase {

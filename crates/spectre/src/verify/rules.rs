@@ -1,6 +1,6 @@
-use spectre_core::Machine;
+use crate::Machine;
 
-use crate::report::{Violation, ViolationKind};
+use super::report::{Violation, ViolationKind};
 
 /// Returns `Ok(())` when `cond` is true, or `Err(msg)` otherwise.
 #[inline]

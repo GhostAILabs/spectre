@@ -1,9 +1,9 @@
 use std::collections::{HashSet, VecDeque};
 
-use spectre_core::Machine;
+use crate::Machine;
 
-use crate::report::{VerifyReport, Violation};
-use crate::rules::RuleSet;
+use super::report::{VerifyReport, Violation};
+use super::rules::RuleSet;
 
 const MAX_CORPUS_SIZE: usize = 1024;
 

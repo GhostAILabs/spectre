@@ -1,6 +1,6 @@
 use core::fmt;
 
-use spectre_core::Machine;
+use crate::Machine;
 
 /// Category of verification rule that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

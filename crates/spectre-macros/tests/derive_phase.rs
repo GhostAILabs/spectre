@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use spectre_core::{HasPhase, Machine};
+use spectre::{HasPhase, Machine};
 use spectre_macros::Phase;
 
 #[derive(Debug, Clone, PartialEq, Eq, Phase)]

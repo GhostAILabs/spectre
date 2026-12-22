@@ -1,3 +1,6 @@
+pub mod concurrency;
+pub mod world;
+
 mod bfs;
 mod fuzz;
 mod report;
@@ -6,7 +9,7 @@ mod shrink;
 
 use core::hash::Hash;
 
-use spectre_core::Machine;
+use crate::Machine;
 
 pub use bfs::{BfsConfig, verify_bfs};
 pub use fuzz::{FuzzConfig, verify_fuzz};

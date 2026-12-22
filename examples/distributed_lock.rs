@@ -3,11 +3,11 @@
 //! Models lock acquisition, renewal, lease expiry, and fenced writes across workers,
 //! and proves mutual exclusion, strictly monotonic fencing tokens, and no stale writes.
 
-use spectre_core::{HasPhase, Machine, Phase};
-use spectre_verify::{
+use spectre::verify::{
     BfsConfig, FuzzConfig, HybridConfig, RuleSet, VerifyReport, Violation, ensure, verify_bfs,
     verify_hybrid,
 };
+use spectre::{HasPhase, Machine, Phase};
 
 // ---------------------------------------------------------------------------
 // State, Event, Effect, Context
@@ -289,7 +289,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spectre_verify::ViolationKind;
+    use spectre::verify::ViolationKind;
 
     #[test]
     fn mutual_exclusion_renewal_and_stale_write_rejection() {

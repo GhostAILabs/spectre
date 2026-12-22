@@ -15,4 +15,4 @@ quote = "1"
 syn = "2"
 
 [dev-dependencies]
-spectre-core = { path = "../spectre-core" }
+spectre = { path = "../spectre", default-features = false }
