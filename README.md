@@ -4,21 +4,21 @@ Spectre is a state machine library designed for keeping agent-driven development
 
 Spectre exposes state machine utilities for production code with formal verification guarantees. Instead of writing complex implementation details, just prove the key behaviors of your system!
 
-## Why?
+## When to use
 
-As agents write more code, proving strict rules keeps it tractable.
+Use Spectre when a rule must hold without exception. As agents write more code, line-by-line review can miss edge cases, but Spectre can check the rule across every reachable path and interleaving in a finite model. Skip it for subjective goals and stateless glue, or when continuous or unbounded inputs make exhaustive checks impractical.
 
 **Good for**
 
-- "An order can never be charged twice." — check every retry path, including timeouts after payment.
-- "A revoked user can never write." — a single write after revocation breaks the guarantee.
-- "Two workers never hold the same lock." — few enough states to check every worker interleaving.
+- "An order can never be charged twice." — check what happens when a charge succeeds but the client times out.
+- "A revoked user can never write." — check writes queued before revocation but committed after it.
+- "Two workers never hold the same lock." — check every ordering of acquire and release attempts.
 
 **Not good for**
 
-- "Make this layout feel cleaner." — “cleaner” changes with feedback and has no pass/fail test.
-- "Map these JSON fields to a table." — explicit states add bookkeeping to a stateless transformation.
-- "Smooth out the physics curve." — continuous inputs make exhaustive enumeration impossible.
+- "Make this layout feel cleaner." — “cleaner” has no pass/fail criterion.
+- "Map these JSON fields to a table." — a stateless mapping needs no transitions.
+- "Smooth out the physics curve." — you can’t enumerate every point on a continuous curve.
 
 ## Quickstart
 
