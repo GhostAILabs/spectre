@@ -577,11 +577,12 @@ class TestSpectrePy(unittest.TestCase):
         self.assertFalse(fail_report.ok)
         self.assertIsNotNone(fail_report.violation)
         fail_text = str(fail_report)
-        self.assertEqual(fail_text, str(fail_report.violation))
+        self.assertEqual(fail_text, fail_report.format_pretty())
         self.assertTrue(fail_text.startswith("FAIL [invariant] max_one: n exceeded 1"))
-        self.assertIn("trace (2 steps):", fail_text)
-        self.assertIn("1. 'inc'", fail_text)
-        self.assertIn("2. 'inc'", fail_text)
+        self.assertIn("init: {'n': 0} [phase: 'zero']", fail_text)
+        self.assertIn("1. 'inc' -> {'n': 1} [phase: 'pos']", fail_text)
+        self.assertIn("2. 'inc' -> {'n': 2} [phase: 'pos']  <-- violated `max_one`", fail_text)
+        self.assertTrue(str(fail_report.violation).startswith("FAIL [invariant] max_one: n exceeded 1"))
 
     def test_assert_ok_transitions_checked_and_seed_index(self):
         # Passing exhaustive report returns self and exposes transitions_checked alias.
@@ -633,7 +634,9 @@ class TestSpectrePy(unittest.TestCase):
         msg = str(ctx.exception)
         self.assertIn("FAIL [invariant] max_one: n exceeded 1", msg)
         self.assertIn("seed #1", msg)
-        self.assertIn("trace (2 steps):", msg)
+        self.assertIn("1. 'step'", msg)
+        self.assertIn("2. 'step'", msg)
+        self.assertIn("<-- violated `max_one`", msg)
 
     def test_model_runner_and_replay_with_callable_and_static_events(self):
         # 1. Model with callable events

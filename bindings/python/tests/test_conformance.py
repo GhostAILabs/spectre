@@ -6,6 +6,7 @@ machine so core verification metrics and shrunk counterexample traces stay
 locked across Rust, Python, and TypeScript.
 """
 
+import json
 import unittest
 import spectre
 
@@ -146,6 +147,186 @@ class TestCrossLanguageConformance(unittest.TestCase):
         self.assertTrue(report.ok)
         self.assertFalse(report.exhaustive)
         self.assertEqual(report.phases_reached, 4)
+
+    def test_violation_steps_shrunk_from_fuzz_repro_and_formatters(self):
+        # BFS invariant failure populates TraceStep records with effects and formatters.
+        def step_transition(state: dict, event: str) -> tuple[dict, list[str]]:
+            if state["done"]:
+                return state, []
+            if event == "inc":
+                return {"count": state["count"] + 1, "done": False}, [f"inc:{state['count'] + 1}"]
+            if event == "noop":
+                return state, []
+            if event == "finish":
+                return {"count": state["count"], "done": True}, ["done"]
+            return state, []
+
+        bfs_report = spectre.verify(
+            init=INIT,
+            transition=step_transition,
+            events=lambda s: [] if s["done"] else ["inc", "finish"],
+            phase=phase,
+            is_terminal=is_terminal,
+            invariants={"max_count": lambda s: None if s["count"] <= 2 else "count exceeded 2"},
+            max_states=100,
+            fuzz=False,
+        )
+        self.assertFalse(bfs_report.ok)
+        v = bfs_report.violation
+        self.assertIsNotNone(v)
+        self.assertIsNone(v.fuzz_repro)
+        self.assertIsNone(v.shrunk_from)
+        self.assertEqual(len(v.steps), 3)
+        for idx, step in enumerate(v.steps, start=1):
+            self.assertIsInstance(step, spectre.TraceStep)
+            self.assertEqual(step.step, idx)
+            self.assertEqual(step.event, "inc")
+            self.assertEqual(step.prev_state, {"count": idx - 1, "done": False})
+            self.assertEqual(step.next_state, {"count": idx, "done": False})
+            self.assertEqual(step.effects, [f"inc:{idx}"])
+
+        # __str__ delegates to format_pretty()
+        pretty = bfs_report.format_pretty()
+        self.assertEqual(str(bfs_report), pretty)
+        self.assertIn("FAIL [invariant] max_count: count exceeded 2", pretty)
+        self.assertIn("init: ", pretty)
+        self.assertIn("<-- violated `max_count`", pretty)
+
+        compact = bfs_report.format_compact()
+        self.assertNotIn("\n", compact)
+        self.assertIn("FAIL [invariant] max_count: count exceeded 2 (3 steps)", compact)
+
+        parsed = json.loads(bfs_report.format_json())
+        self.assertFalse(parsed["ok"])
+        self.assertFalse(parsed["exhaustive"])
+        self.assertEqual(parsed["violation"]["kind"], "invariant")
+        self.assertEqual(parsed["violation"]["rule"], "max_count")
+        self.assertIsNone(parsed["violation"]["fuzz_repro"])
+        self.assertEqual(len(parsed["violation"]["steps"]), 3)
+        self.assertEqual(parsed["violation"]["steps"][0]["step"], 1)
+        self.assertEqual(parsed["violation"]["steps"][0]["effects"], ["'inc:1'"])
+
+        # Pure fuzz failure populates fuzz_repro and shrinks noisy traces (setting shrunk_from).
+        fuzz_report = spectre.verify(
+            init=INIT,
+            transition=step_transition,
+            events=lambda s: [] if s["done"] else ["noop", "noop", "noop", "inc"],
+            phase=phase,
+            is_terminal=is_terminal,
+            invariants={"max_count": lambda s: None if s["count"] <= 2 else "count exceeded 2"},
+            max_states=0,
+            fuzz={"iterations": 200, "max_steps": 32, "rng_seed": 0x1234},
+        )
+        self.assertFalse(fuzz_report.ok)
+        fv = fuzz_report.violation
+        self.assertIsNotNone(fv)
+        self.assertEqual(fv.trace, ["inc", "inc", "inc"])
+        self.assertEqual(fv.fuzz_repro, (200, 32, 0x1234))
+        self.assertIsNotNone(fv.shrunk_from)
+        self.assertGreater(fv.shrunk_from, 3)
+        self.assertEqual(len(fv.steps), 3)
+        self.assertIn("reproduce: VerifyConfig::fuzz(200, 32, 0x1234)", fuzz_report.format_pretty())
+        self.assertIn("shrunk from", fuzz_report.format_compact())
+        self.assertIn("seed 0x1234", fuzz_report.format_compact())
+        fuzz_json = json.loads(fuzz_report.format_json())
+        self.assertEqual(
+            fuzz_json["violation"]["fuzz_repro"],
+            {"iterations": 200, "max_steps": 32, "seed": "0x1234"},
+        )
+        self.assertEqual(fuzz_json["violation"]["shrunk_from"], fv.shrunk_from)
+
+    def test_require_phases_warn_dead_ends_missing_phases_and_custom_lints(self):
+        # Machine with a non-terminal dead-end state ("stalled") and an unreachable phase ("aborted").
+        def job_phase(s: str) -> str:
+            return s
+
+        def job_is_terminal(s: str) -> bool:
+            return s in ("done", "aborted")
+
+        def job_events(s: str) -> list[str]:
+            if s == "running":
+                return ["stall", "finish"]
+            if s == "stalled":
+                return ["noop"]  # self-loop only -> non-terminal dead-end
+            return []
+
+        def job_transition(s: str, ev: str) -> tuple[str, list]:
+            if s == "running" and ev == "stall":
+                return "stalled", []
+            if s == "running" and ev == "finish":
+                return "done", []
+            return s, []
+
+        report = spectre.verify(
+            init="running",
+            transition=job_transition,
+            events=job_events,
+            phase=job_phase,
+            is_terminal=job_is_terminal,
+            max_states=100,
+            fuzz=False,
+            require_phases=["running", "stalled", "done", "aborted"],
+            warn_dead_ends=True,
+            lints={
+                "min_states": lambda r: (
+                    f"only {r.states_explored} states explored"
+                    if r.states_explored < 10
+                    else None
+                )
+            },
+        )
+        self.assertTrue(report.ok)
+        self.assertTrue(report.exhaustive)
+        self.assertEqual(report.dead_end_states, 1)
+        self.assertEqual(set(report.reached_phases), {"running", "stalled", "done"})
+        self.assertEqual(
+            report.missing_phases(["running", "stalled", "done", "aborted", "aborted"]),
+            ["aborted"],
+        )
+        self.assertTrue(report.has_lints())
+        self.assertEqual(len(report.lints), 3)
+        for lint in report.lints:
+            self.assertIsInstance(lint, spectre.LintWarning)
+        self.assertEqual([w.rule for w in report.lints], ["require_phases", "warn_dead_ends", "min_states"])
+        self.assertIn("aborted", report.lints[0].message)
+        self.assertIn("1 non-terminal dead-end state(s)", report.lints[1].message)
+        self.assertIn("only 3 states explored", report.lints[2].message)
+
+        pretty = report.format_pretty()
+        self.assertEqual(str(report), pretty)
+        self.assertTrue(pretty.startswith("PASS (exhaustive): "))
+        self.assertIn("warning [lint] require_phases:", pretty)
+        self.assertIn("warning [lint] warn_dead_ends:", pretty)
+        self.assertIn("warning [lint] min_states:", pretty)
+
+        compact = report.format_compact()
+        self.assertNotIn("\n", compact)
+        self.assertIn("3 lint warning(s)", compact)
+
+        parsed = json.loads(report.format_json())
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["dead_end_states"], 1)
+        self.assertIsNone(parsed["violation"])
+        self.assertEqual(len(parsed["lints"]), 3)
+        self.assertEqual(parsed["lints"][0]["rule"], "require_phases")
+
+        # Also verify Model.verify() supports require_phases, warn_dead_ends, and lints.
+        model = spectre.Model(
+            job_transition,
+            job_events,
+            job_phase,
+            is_terminal=job_is_terminal,
+        )
+        m_report = model.verify(
+            "running",
+            fuzz=False,
+            require_phases=["running", "done"],
+            warn_dead_ends=False,
+            lints={"always_ok": lambda _r: True},
+        )
+        self.assertTrue(m_report.ok)
+        self.assertFalse(m_report.has_lints())
+        self.assertEqual(m_report.lints, [])
 
 
 if __name__ == "__main__":

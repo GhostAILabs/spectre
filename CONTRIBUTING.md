@@ -19,6 +19,17 @@ We generally decline heavy or runtime-specific dependencies, opinionated
 framework or database integrations, and configuration options without a
 concrete use case.
 
+## Cross-Language Parity & Rust-First
+
+- **Maintain full binding parity:** Every verification feature, diagnostic
+  formatter, and lint added to Rust (`crates/spectre`) should maintain full
+  parity across Python (`bindings/python`) and TypeScript
+  (`bindings/typescript`) whenever possible, verified by the shared
+  cross-language conformance suite.
+- **Cross into Rust early:** Keep Python and TypeScript wrappers thin and
+  delegate into Rust as early as possible — never duplicate verification,
+  shrinking, or diagnostic formatting logic in Python or JavaScript.
+
 ## Workspace layout
 
 - `crates/spectre/` — core traits and optional verifier (`spectre-fsm`)

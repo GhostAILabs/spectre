@@ -6,6 +6,10 @@
 - **Readable, safe code:** Keep Rust, Python, and TypeScript code idiomatic and maintainable. Avoid unnecessary or unreadable `unsafe` hacks.
 - **Bindings stay thin:** `bindings/python` (`spectre-py`) and `bindings/typescript` (`spectre-js`) should mirror `crates/spectre` cleanly without duplicating verifier logic.
 
+## Cross-Language Parity & Rust-First
+- **Full parity across bindings:** Every verification feature, diagnostic formatter, and lint added to Rust (`crates/spectre`) must maintain full parity across Python (`bindings/python`) and TypeScript (`bindings/typescript`) whenever possible, verified by the shared cross-language conformance suite.
+- **Cross into Rust early:** Bindings must cross into Rust as early as possible — keep Python/JS wrappers thin and never duplicate verification, shrinking, or diagnostic formatting logic in Python or JavaScript.
+
 ## Protected Files
 - **Never edit `README.md` or `CONTRIBUTING.md`** unless explicitly requested by the user.
 

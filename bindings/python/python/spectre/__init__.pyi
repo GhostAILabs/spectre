@@ -8,6 +8,7 @@ RuleResult = bool | str | None
 InvariantFn = Callable[[Any], RuleResult]
 PreConditionFn = Callable[[Any, Any], RuleResult]
 PostConditionFn = Callable[[Any, Any, Any, list[Any]], RuleResult]
+LintFn = Callable[[VerifyReport], RuleResult]
 
 RuleCollection = (
     Mapping[str, Callable[..., RuleResult]]
@@ -40,6 +41,37 @@ class FuzzOptions:
     ) -> None: ...
 
 
+class TraceStep:
+    """A single replayed transition step in a counterexample trajectory."""
+
+    @property
+    def step(self) -> int: ...
+
+    @property
+    def event(self) -> Any: ...
+
+    @property
+    def prev_state(self) -> Any: ...
+
+    @property
+    def next_state(self) -> Any: ...
+
+    @property
+    def effects(self) -> list[Any]: ...
+
+
+class LintWarning:
+    """Advisory warning emitted by a post-verification lint hook."""
+
+    @property
+    def rule(self) -> str: ...
+
+    @property
+    def message(self) -> str: ...
+
+    def __str__(self) -> str: ...
+
+
 class Violation:
     """Counterexample produced when a verification rule fails."""
 
@@ -57,6 +89,21 @@ class Violation:
 
     @property
     def seed_index(self) -> int: ...
+
+    @property
+    def steps(self) -> list[TraceStep]: ...
+
+    @property
+    def shrunk_from(self) -> int | None: ...
+
+    @property
+    def fuzz_repro(self) -> tuple[int, int, int] | None: ...
+
+    def format_pretty(self) -> str: ...
+
+    def format_compact(self) -> str: ...
+
+    def format_json(self) -> str: ...
 
     def __str__(self) -> str: ...
 
@@ -84,6 +131,25 @@ class VerifyReport:
 
     @property
     def violation(self) -> Violation | None: ...
+
+    @property
+    def lints(self) -> list[LintWarning]: ...
+
+    @property
+    def reached_phases(self) -> list[Any]: ...
+
+    @property
+    def dead_end_states(self) -> int: ...
+
+    def has_lints(self) -> bool: ...
+
+    def missing_phases(self, expected: Iterable[Any]) -> list[Any]: ...
+
+    def format_pretty(self) -> str: ...
+
+    def format_compact(self) -> str: ...
+
+    def format_json(self) -> str: ...
 
     def assert_ok(self, *, exhaustive: bool = False) -> VerifyReport: ...
 
@@ -175,6 +241,12 @@ class Model:
         max_states: int = 10_000,
         max_depth: int | None = None,
         fuzz: bool | FuzzOptions | FuzzConfigDict | None = True,
+        require_phases: Iterable[Any] | None = None,
+        warn_dead_ends: bool = False,
+        lints: Mapping[str, LintFn]
+        | Sequence[tuple[str, LintFn] | LintFn]
+        | LintFn
+        | None = None,
     ) -> VerifyReport: ...
 
     def runner(self, init: Any) -> Runner: ...
@@ -205,6 +277,12 @@ def verify(
     max_states: int = 10_000,
     max_depth: int | None = None,
     fuzz: bool | FuzzOptions | FuzzConfigDict | None = True,
+    require_phases: Iterable[Any] | None = None,
+    warn_dead_ends: bool = False,
+    lints: Mapping[str, LintFn]
+    | Sequence[tuple[str, LintFn] | LintFn]
+    | LintFn
+    | None = None,
 ) -> VerifyReport:
     """Verify a state machine from `init` and/or `seeds`.
 
