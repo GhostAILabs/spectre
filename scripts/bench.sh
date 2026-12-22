@@ -23,4 +23,4 @@ cp "$target/release/libspectre_js.$ext" "$stage/spectre_js.node"
 cp bindings/typescript/{index.js,bench.ts} "$stage/"
 python_seconds=$(PYTHONPATH="$stage" python3 bindings/python/bench.py)
 bun_seconds=$(bun run "$stage/bench.ts")
-cargo run --quiet --release -p spectre-examples --bin bench -- "$@" --bindings "$python_seconds" "$bun_seconds"
+cargo run --quiet --release -p spectre-bench --bin bench -- "$@" --bindings "$python_seconds" "$bun_seconds"

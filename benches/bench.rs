@@ -1,4 +1,4 @@
-//! Run with `cargo run --release -p spectre-examples --bin bench -- [--markdown]`.
+//! Run with `cargo run --release -p spectre-bench --bin bench -- [--markdown]`.
 use std::time::{Duration, Instant};
 
 use spectre::Machine;

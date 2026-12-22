@@ -31,7 +31,7 @@ Build one model for verification, replay and step-by-step tests. These snippets 
 
 Python and TypeScript accept a fixed event list or array, as shown below, or an `events(state)` callback. Use a callback to test boundaries that move with the balance.
 
-### [Rust](../examples/rust/payment_saga.rs)
+### [Rust](../examples/payment_saga/payment_saga.rs)
 
 ```rust
 use spectre::verify::{Model, assert_verified};
@@ -52,7 +52,7 @@ For common rules, chain these helpers on `RuleSet`:
 - `.forbid_phase(name, phase)` rejects that phase even in the initial state.
 - `.allow_phase_transitions(name, allow)` calls `allow(old_phase, next_phase)` on every step. Return `true` for permitted pairs, including valid stays in the same phase.
 
-### [Python](../examples/python/payment_saga.py)
+### [Python](../examples/payment_saga/payment_saga.py)
 
 ```python
 init = make_payment(100)
@@ -66,7 +66,7 @@ report = model.verify(init, max_states=10_000, fuzz=False)
 report.assert_ok(exhaustive=True)
 ```
 
-### [TypeScript](../examples/typescript/payment_saga.ts)
+### [TypeScript](../examples/payment_saga/payment_saga.ts)
 
 ```ts
 import { assertVerified, defineMachine } from "@ghostailabs/spectre";
