@@ -1,7 +1,7 @@
 use crate::Machine;
 
-use super::report::Violation;
-use super::rules::RuleSet;
+use super::super::report::Violation;
+use super::super::rules::RuleSet;
 
 /// Minimize a failing event sequence by removing redundant chunks and events
 /// while preserving the same rule violation.

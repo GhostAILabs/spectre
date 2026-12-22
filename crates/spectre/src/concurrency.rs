@@ -5,7 +5,7 @@ use core::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::Machine;
-use crate::fxhash::FxHashSet;
+use crate::verify::engine::fxhash::FxHashSet;
 
 /// Directed resource acquisition cycle (e.g. `[A, B, A]`).
 #[derive(Clone, Debug, PartialEq, Eq)]

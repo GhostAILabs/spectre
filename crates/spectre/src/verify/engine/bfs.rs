@@ -2,11 +2,11 @@ use core::hash::Hash;
 use std::collections::VecDeque;
 
 use crate::Machine;
-use crate::fxhash::FxHashSet;
 
-use super::SeededRunResult;
-use super::report::VerifyReport;
-use super::rules::RuleSet;
+use super::super::SeededRunResult;
+use super::super::report::VerifyReport;
+use super::super::rules::RuleSet;
+use super::fxhash::FxHashSet;
 
 /// Configuration for bounded breadth-first search verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

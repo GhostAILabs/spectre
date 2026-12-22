@@ -1,0 +1,396 @@
+#![cfg(feature = "verify")]
+
+use spectre::Machine;
+use spectre::verify::{
+    ParallelRuleSet, RuleSet, VerifyConfig, ViolationKind, ensure, verify, verify_parallel,
+    verify_parallel_from_seeds,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum VaultPhase {
+    Locked,
+    Unlocked,
+    Alarm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VaultState {
+    phase: VaultPhase,
+    balance: u32,
+    failed_attempts: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VaultEvent {
+    Unlock,
+    BadPin,
+    Deposit(u32),
+    Withdraw(u32),
+    Lock,
+    Noop,
+}
+
+struct VaultCtx {
+    max_balance: u32,
+    allow_bug: bool,
+}
+
+struct VaultMachine;
+
+impl Machine for VaultMachine {
+    type State = VaultState;
+    type Event = VaultEvent;
+    type Effect = ();
+    type Ctx = VaultCtx;
+    type Phase = VaultPhase;
+
+    fn transition(
+        state: &Self::State,
+        event: &Self::Event,
+        ctx: &Self::Ctx,
+    ) -> (Self::State, Vec<Self::Effect>) {
+        if state.phase == VaultPhase::Alarm {
+            return (state.clone(), Vec::new());
+        }
+
+        let mut next = state.clone();
+        match (state.phase, event) {
+            (VaultPhase::Locked, VaultEvent::Unlock) => {
+                next.phase = VaultPhase::Unlocked;
+                next.failed_attempts = 0;
+            }
+            (VaultPhase::Locked, VaultEvent::BadPin) => {
+                next.failed_attempts = next.failed_attempts.saturating_add(1);
+                if next.failed_attempts >= 3 {
+                    next.phase = VaultPhase::Alarm;
+                }
+            }
+            (VaultPhase::Unlocked, VaultEvent::Deposit(amt)) => {
+                if ctx.allow_bug {
+                    next.balance = next.balance.saturating_add(*amt);
+                } else {
+                    next.balance = next.balance.saturating_add(*amt).min(ctx.max_balance);
+                }
+            }
+            (VaultPhase::Unlocked, VaultEvent::Withdraw(amt)) => {
+                next.balance = next.balance.saturating_sub(*amt);
+            }
+            (VaultPhase::Unlocked, VaultEvent::Lock) => {
+                next.phase = VaultPhase::Locked;
+            }
+            _ => {}
+        }
+
+        (next, Vec::new())
+    }
+
+    fn phase(state: &Self::State) -> Self::Phase {
+        state.phase
+    }
+
+    fn is_terminal(state: &Self::State) -> bool {
+        state.phase == VaultPhase::Alarm
+    }
+}
+
+fn vault_rules(ctx: &VaultCtx) -> RuleSet<VaultMachine> {
+    let max_balance = ctx.max_balance;
+    RuleSet::<VaultMachine>::new()
+        .invariant("balance_bounded", move |s| {
+            ensure(
+                s.balance <= 10,
+                format!("balance {} exceeded 10", s.balance),
+            )
+        })
+        .pre("positive_max_balance", move |_s, _ev| {
+            ensure(max_balance > 0, "max_balance must be positive")
+        })
+        .post("alarm_is_terminal", |old, _ev, next, effects| {
+            ensure(
+                !VaultMachine::is_terminal(old) || (next == old && effects.is_empty()),
+                "terminal alarm state changed",
+            )
+        })
+}
+
+fn vault_parallel_rules(ctx: &VaultCtx) -> ParallelRuleSet<VaultMachine> {
+    let max_balance = ctx.max_balance;
+    ParallelRuleSet::<VaultMachine>::new()
+        .invariant("balance_bounded", move |s| {
+            ensure(
+                s.balance <= 10,
+                format!("balance {} exceeded 10", s.balance),
+            )
+        })
+        .pre("positive_max_balance", move |_s, _ev| {
+            ensure(max_balance > 0, "max_balance must be positive")
+        })
+        .post("alarm_is_terminal", |old, _ev, next, effects| {
+            ensure(
+                !VaultMachine::is_terminal(old) || (next == old && effects.is_empty()),
+                "terminal alarm state changed",
+            )
+        })
+}
+
+fn vault_events(_state: &VaultState) -> Vec<VaultEvent> {
+    vec![
+        VaultEvent::Noop,
+        VaultEvent::Unlock,
+        VaultEvent::BadPin,
+        VaultEvent::Deposit(4),
+        VaultEvent::Deposit(7),
+        VaultEvent::Withdraw(3),
+        VaultEvent::Lock,
+    ]
+}
+
+fn init_vault() -> VaultState {
+    VaultState {
+        phase: VaultPhase::Locked,
+        balance: 0,
+        failed_attempts: 0,
+    }
+}
+
+struct WideGrid;
+
+impl Machine for WideGrid {
+    type State = [u8; 3];
+    type Event = usize;
+    type Effect = ();
+    type Ctx = u8;
+    type Phase = [u8; 3];
+
+    fn transition(state: &Self::State, axis: &usize, side: &u8) -> (Self::State, Vec<()>) {
+        let mut next = *state;
+        next[*axis] = (next[*axis] + 1) % side;
+        (next, Vec::new())
+    }
+
+    fn phase(state: &Self::State) -> Self::Phase {
+        *state
+    }
+}
+
+#[test]
+fn parallel_bfs_matches_single_threaded_counts() {
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: false,
+    };
+    let seq = verify(
+        &init_vault(),
+        &ctx,
+        &vault_rules(&ctx),
+        vault_events,
+        VerifyConfig::exhaustive(5_000),
+    )
+    .expect("single-threaded vault BFS must pass");
+    let par = verify_parallel(
+        &init_vault(),
+        &ctx,
+        &vault_parallel_rules(&ctx),
+        vault_events,
+        VerifyConfig::exhaustive(5_000),
+    )
+    .expect("parallel vault BFS must pass");
+    assert_eq!(par, seq);
+
+    // Wide frontier (14^3 = 2,744 states) exercises multi-threaded chunk expansion.
+    let side = 14u8;
+    let seq_grid = verify::<WideGrid, _>(
+        &[0, 0, 0],
+        &side,
+        &RuleSet::new(),
+        |_| vec![0, 1, 2],
+        VerifyConfig::exhaustive(3_000),
+    )
+    .expect("single-threaded grid BFS must pass");
+    let par_grid = verify_parallel::<WideGrid, _>(
+        &[0, 0, 0],
+        &side,
+        &ParallelRuleSet::new(),
+        |_| vec![0, 1, 2],
+        VerifyConfig::exhaustive(3_000),
+    )
+    .expect("parallel grid BFS must pass");
+    assert_eq!(par_grid, seq_grid);
+    assert!(par_grid.exhaustive);
+    assert_eq!(par_grid.states_explored, 14 * 14 * 14);
+    assert_eq!(par_grid.transitions_checked, 14 * 14 * 14 * 3);
+    assert_eq!(par_grid.phases_covered, 14 * 14 * 14);
+
+    // Bounded depth must also match single-threaded BFS.
+    let bounded_cfg = VerifyConfig::exhaustive(3_000).with_max_depth(10);
+    let seq_bounded = verify::<WideGrid, _>(
+        &[0, 0, 0],
+        &side,
+        &RuleSet::new(),
+        |_| vec![0, 1, 2],
+        bounded_cfg,
+    )
+    .expect("single-threaded depth-bounded BFS must pass");
+    let par_bounded = verify_parallel::<WideGrid, _>(
+        &[0, 0, 0],
+        &side,
+        &ParallelRuleSet::new(),
+        |_| vec![0, 1, 2],
+        bounded_cfg,
+    )
+    .expect("parallel depth-bounded BFS must pass");
+    assert_eq!(par_bounded, seq_bounded);
+    assert!(!par_bounded.exhaustive);
+}
+
+#[test]
+fn parallel_bfs_and_fuzz_catch_and_shrink_all_violation_kinds() {
+    let bfs_cfg = VerifyConfig::exhaustive(5_000);
+    let fuzz_cfg = VerifyConfig::fuzz(400, 24, 0x5EED);
+
+    // 1. Invariant violation (BFS + Fuzz)
+    let buggy_ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: true,
+    };
+    let buggy_rules = vault_parallel_rules(&buggy_ctx);
+    let bfs_inv = verify_parallel(
+        &init_vault(),
+        &buggy_ctx,
+        &buggy_rules,
+        vault_events,
+        bfs_cfg,
+    )
+    .expect_err("parallel BFS must catch invariant violation");
+    assert_eq!(bfs_inv.kind, ViolationKind::Invariant);
+    assert_eq!(bfs_inv.rule, "balance_bounded");
+    assert_eq!(bfs_inv.trace.len(), 3);
+
+    let fuzz_inv = verify_parallel(
+        &init_vault(),
+        &buggy_ctx,
+        &buggy_rules,
+        vault_events,
+        fuzz_cfg,
+    )
+    .expect_err("parallel fuzz must catch invariant violation");
+    assert_eq!(fuzz_inv.kind, ViolationKind::Invariant);
+    assert_eq!(fuzz_inv.rule, "balance_bounded");
+    // Minimal failing traces are either Unlock+Deposit(4/7)+Deposit(7) (3 steps)
+    // or Unlock+Deposit(4)*3 (4 steps), both irreducible under ddmin.
+    assert!((3..=4).contains(&fuzz_inv.trace.len()));
+    let replayed = buggy_rules
+        .check_trace(&init_vault(), &fuzz_inv.trace, &buggy_ctx)
+        .expect_err("shrunk fuzz trace must still violate invariant");
+    assert_eq!(replayed.kind, ViolationKind::Invariant);
+    assert_eq!(replayed.rule, "balance_bounded");
+
+    // 2. Pre-condition violation (BFS + Fuzz)
+    let zero_ctx = VaultCtx {
+        max_balance: 0,
+        allow_bug: false,
+    };
+    for cfg in [bfs_cfg, fuzz_cfg] {
+        let violation = verify_parallel(
+            &init_vault(),
+            &zero_ctx,
+            &vault_parallel_rules(&zero_ctx),
+            vault_events,
+            cfg,
+        )
+        .expect_err("parallel verifier must catch pre-condition violation");
+        assert_eq!(violation.kind, ViolationKind::PreCondition);
+        assert_eq!(violation.rule, "positive_max_balance");
+        assert_eq!(violation.trace.len(), 1);
+    }
+
+    // 3. Post-condition violation (BFS + Fuzz)
+    let valid_ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: false,
+    };
+    let post_rules = ParallelRuleSet::<VaultMachine>::new().post(
+        "no_large_deposit",
+        |old, ev, next, _effects| {
+            ensure(
+                !(old.phase == VaultPhase::Unlocked
+                    && *ev == VaultEvent::Deposit(7)
+                    && next.balance >= 7),
+                "deposit of 7 is forbidden",
+            )
+        },
+    );
+    for cfg in [bfs_cfg, fuzz_cfg] {
+        let violation = verify_parallel(&init_vault(), &valid_ctx, &post_rules, vault_events, cfg)
+            .expect_err("parallel verifier must catch post-condition violation");
+        assert_eq!(violation.kind, ViolationKind::PostCondition);
+        assert_eq!(violation.rule, "no_large_deposit");
+        assert_eq!(
+            violation.trace,
+            vec![VaultEvent::Unlock, VaultEvent::Deposit(7)]
+        );
+    }
+
+    // 4. Wide-frontier multi-threaded BFS violation catches and shrinks cleanly.
+    let side = 14u8;
+    let wide_rules = ParallelRuleSet::<WideGrid>::new().invariant("avoid_target", |s| {
+        ensure(*s != [5, 5, 5], "reached forbidden coordinate [5, 5, 5]")
+    });
+    let violation = verify_parallel::<WideGrid, _>(
+        &[0, 0, 0],
+        &side,
+        &wide_rules,
+        |_| vec![0, 1, 2],
+        VerifyConfig::exhaustive(3_000),
+    )
+    .expect_err("wide parallel BFS must catch forbidden coordinate");
+    assert_eq!(violation.kind, ViolationKind::Invariant);
+    assert_eq!(violation.rule, "avoid_target");
+    assert_eq!(violation.trace.len(), 15);
+    assert_eq!(*violation.state, [5, 5, 5]);
+}
+
+#[test]
+fn parallel_verify_from_seeds_preserves_failing_seed_index() {
+    let safe_alarm = VaultState {
+        phase: VaultPhase::Alarm,
+        balance: 0,
+        failed_attempts: 0,
+    };
+    let safe_locked = VaultState {
+        phase: VaultPhase::Locked,
+        balance: 0,
+        failed_attempts: 0,
+    };
+    let near_limit = VaultState {
+        phase: VaultPhase::Unlocked,
+        balance: 8,
+        failed_attempts: 0,
+    };
+
+    let buggy_ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: true,
+    };
+    let events_for_seed_test = |s: &VaultState| match s.phase {
+        VaultPhase::Unlocked => vec![VaultEvent::Deposit(4)],
+        _ => Vec::new(),
+    };
+    let seeds = [safe_alarm, safe_locked, near_limit];
+
+    for cfg in [
+        VerifyConfig::exhaustive(500),
+        VerifyConfig::fuzz(200, 10, 0x5EED),
+    ] {
+        let violation = verify_parallel_from_seeds(
+            &seeds,
+            &buggy_ctx,
+            &vault_parallel_rules(&buggy_ctx),
+            events_for_seed_test,
+            cfg,
+        )
+        .expect_err("parallel verifier must preserve seed #2");
+        assert_eq!(violation.seed_index, 2);
+        assert_eq!(violation.trace, vec![VaultEvent::Deposit(4)]);
+    }
+}

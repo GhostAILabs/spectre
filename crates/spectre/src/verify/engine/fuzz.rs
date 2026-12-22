@@ -1,11 +1,13 @@
 use std::collections::VecDeque;
 
 use crate::Machine;
-use crate::fxhash::FxHashSet;
 
-use super::SeededRunResult;
-use super::report::VerifyReport;
-use super::rules::RuleSet;
+use super::super::report::{VerifyReport, Violation};
+use super::super::rules::{RuleSet, StepOutput};
+use super::super::{
+    DEFAULT_FUZZ_ITERATIONS, DEFAULT_FUZZ_MAX_STEPS, DEFAULT_FUZZ_SEED, SeededRunResult,
+};
+use super::fxhash::FxHashSet;
 
 pub(crate) const MAX_CORPUS_SIZE: usize = 1024;
 
@@ -23,9 +25,9 @@ pub(crate) struct FuzzOptions {
 impl Default for FuzzOptions {
     fn default() -> Self {
         Self {
-            iterations: super::DEFAULT_FUZZ_ITERATIONS,
-            max_steps: super::DEFAULT_FUZZ_MAX_STEPS,
-            rng_seed: super::DEFAULT_FUZZ_SEED,
+            iterations: DEFAULT_FUZZ_ITERATIONS,
+            max_steps: DEFAULT_FUZZ_MAX_STEPS,
+            rng_seed: DEFAULT_FUZZ_SEED,
         }
     }
 }
@@ -51,39 +53,34 @@ impl SplitMix64 {
     }
 }
 
-/// Multi-seed deterministic coverage-guided fuzzing helper returning reached phases
-/// on success, or `(seed_index, violation)` on failure.
-pub(crate) fn verify_fuzz_seeds<M, F>(
+/// Result of a single coverage-guided fuzz worker loop:
+/// `(states_explored_excluding_seeds, transitions_checked, reached_phases)`.
+pub(crate) type FuzzLoopResult<M> =
+    Result<(usize, usize, FxHashSet<<M as Machine>::Phase>), (usize, Violation<M>)>;
+
+/// Shared deterministic coverage-guided fuzzing loop used by both single-threaded
+/// and parallel verifiers.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_fuzz_loop<M, F, S, Stop, OnFail>(
     seeds: &[M::State],
     ctx: &M::Ctx,
-    rules: &RuleSet<M>,
-    events: F,
-    config: FuzzOptions,
-) -> SeededRunResult<M>
+    check_step: S,
+    events: &F,
+    iterations: usize,
+    max_steps: usize,
+    rng_seed: u64,
+    should_stop: Stop,
+    on_violation: OnFail,
+) -> FuzzLoopResult<M>
 where
     M: Machine,
     F: Fn(&M::State) -> Vec<M::Event>,
+    S: Fn(&M::State, &M::Event, &M::Ctx) -> Result<StepOutput<M>, Violation<M>>,
+    Stop: Fn() -> bool,
+    OnFail: Fn(),
 {
-    if seeds.is_empty() {
-        return Ok((
-            VerifyReport {
-                states_explored: 0,
-                transitions_checked: 0,
-                phases_covered: 0,
-                exhaustive: false,
-            },
-            FxHashSet::default(),
-        ));
-    }
-
-    for (seed_idx, seed) in seeds.iter().enumerate() {
-        if let Err(mut violation) = rules.check_invariants(seed) {
-            violation.seed_index = seed_idx;
-            return Err((seed_idx, violation));
-        }
-    }
-
-    let mut rng = SplitMix64::new(config.rng_seed);
+    let mut rng = SplitMix64::new(rng_seed);
     let mut phases: FxHashSet<M::Phase> = FxHashSet::default();
     let mut edges: FxHashSet<(M::Phase, M::Phase)> = FxHashSet::default();
     let mut corpus: Vec<(usize, M::State, Vec<M::Event>)> = Vec::with_capacity(seeds.len());
@@ -92,12 +89,16 @@ where
         corpus.push((seed_idx, seed.clone(), Vec::new()));
     }
     let mut priority: VecDeque<usize> = VecDeque::new();
-    let mut trace: Vec<M::Event> = Vec::with_capacity(config.max_steps);
+    let mut trace: Vec<M::Event> = Vec::with_capacity(max_steps);
 
-    let mut states_explored = seeds.len();
+    let mut states_explored = 0usize;
     let mut transitions_checked = 0usize;
 
-    for _ in 0..config.iterations {
+    for _ in 0..iterations {
+        if should_stop() {
+            break;
+        }
+
         trace.clear();
         let (seed_idx, mut state) = if let Some(idx) = priority.pop_front() {
             let (s_idx, ref st, ref tr) = corpus[idx];
@@ -115,7 +116,7 @@ where
 
         let mut state_phase = M::phase(&state);
 
-        for _ in 0..config.max_steps {
+        for _ in 0..max_steps {
             let mut candidates = events(&state);
             if candidates.is_empty() {
                 break;
@@ -123,9 +124,10 @@ where
 
             let event = candidates.swap_remove(rng.gen_index(candidates.len()));
 
-            let (next, _effects) = match rules.check_step(&state, &event, ctx) {
+            let (next, _effects) = match check_step(&state, &event, ctx) {
                 Ok(res) => res,
                 Err(mut violation) => {
+                    on_violation();
                     trace.push(event);
                     violation.trace = trace;
                     violation.seed_index = seed_idx;
@@ -163,8 +165,55 @@ where
         }
     }
 
+    Ok((states_explored, transitions_checked, phases))
+}
+
+/// Multi-seed deterministic coverage-guided fuzzing helper returning reached phases
+/// on success, or `(seed_index, violation)` on failure.
+pub(crate) fn verify_fuzz_seeds<M, F>(
+    seeds: &[M::State],
+    ctx: &M::Ctx,
+    rules: &RuleSet<M>,
+    events: F,
+    config: FuzzOptions,
+) -> SeededRunResult<M>
+where
+    M: Machine,
+    F: Fn(&M::State) -> Vec<M::Event>,
+{
+    if seeds.is_empty() {
+        return Ok((
+            VerifyReport {
+                states_explored: 0,
+                transitions_checked: 0,
+                phases_covered: 0,
+                exhaustive: false,
+            },
+            FxHashSet::default(),
+        ));
+    }
+
+    for (seed_idx, seed) in seeds.iter().enumerate() {
+        if let Err(mut violation) = rules.check_invariants(seed) {
+            violation.seed_index = seed_idx;
+            return Err((seed_idx, violation));
+        }
+    }
+
+    let (local_states, transitions_checked, phases) = run_fuzz_loop(
+        seeds,
+        ctx,
+        |state, event, c| rules.check_step(state, event, c),
+        &events,
+        config.iterations,
+        config.max_steps,
+        config.rng_seed,
+        || false,
+        || {},
+    )?;
+
     let report = VerifyReport {
-        states_explored,
+        states_explored: seeds.len() + local_states,
         transitions_checked,
         phases_covered: phases.len(),
         exhaustive: false,

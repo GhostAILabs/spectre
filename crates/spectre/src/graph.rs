@@ -5,7 +5,7 @@ use core::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::Machine;
-use crate::fxhash::FxHashSet;
+use crate::verify::engine::fxhash::FxHashSet;
 
 /// Maximum number of distinct event labels rendered on a single edge before summarizing.
 const MAX_EDGE_LABELS: usize = 4;

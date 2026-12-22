@@ -1,396 +1,20 @@
 use core::hash::{Hash, Hasher};
-use std::borrow::Cow;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex};
 use std::thread;
 
 use crate::Machine;
-use crate::fxhash::{FxHashSet, FxHasher};
 
+use super::super::SeededRunResult;
+use super::super::report::{VerifyReport, Violation};
+use super::super::rules::ParallelRuleSet;
 use super::bfs::{BfsConfig, BfsNode, reconstruct_trace};
-use super::fuzz::{FuzzOptions, MAX_CORPUS_SIZE, SplitMix64};
-use super::report::{VerifyReport, Violation, ViolationKind};
-use super::rules::{StepOutput, ensure};
-use super::shrink::shrink_trace_with;
-use super::{DEFAULT_AUTO_MAX_STATES, Mode, SeededRunResult, VerifyConfig};
+use super::fuzz::{FuzzLoopResult, FuzzOptions, run_fuzz_loop};
+use super::fxhash::{FxHashSet, FxHasher};
 
 const PARALLEL_MIN_FRONTIER: usize = 128;
 const PARALLEL_MIN_FUZZ_ITERS: usize = 64;
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
-
-/// Thread-safe boxed closure type for a state invariant check.
-type ParallelInvariantFn<M> =
-    Box<dyn Fn(&<M as Machine>::State) -> Result<(), String> + Send + Sync>;
-
-/// Thread-safe boxed closure type for a transition pre-condition check.
-type ParallelPreConditionFn<M> =
-    Box<dyn Fn(&<M as Machine>::State, &<M as Machine>::Event) -> Result<(), String> + Send + Sync>;
-
-/// Thread-safe boxed closure type for a transition post-condition check.
-type ParallelPostConditionFn<M> = Box<
-    dyn Fn(
-            &<M as Machine>::State,
-            &<M as Machine>::Event,
-            &<M as Machine>::State,
-            &[<M as Machine>::Effect],
-        ) -> Result<(), String>
-        + Send
-        + Sync,
->;
-
-/// Thread-safe state invariant that must hold for every reachable state.
-struct ParallelInvariant<M: Machine> {
-    name: Cow<'static, str>,
-    check: ParallelInvariantFn<M>,
-}
-
-/// Thread-safe pre-condition checked before a transition is executed.
-struct ParallelPreCondition<M: Machine> {
-    name: Cow<'static, str>,
-    check: ParallelPreConditionFn<M>,
-}
-
-/// Thread-safe post-condition checked after a transition produces `(next_state, effects)`.
-struct ParallelPostCondition<M: Machine> {
-    name: Cow<'static, str>,
-    check: ParallelPostConditionFn<M>,
-}
-
-/// Thread-safe collection of invariants, pre-conditions, and post-conditions for
-/// multi-threaded verification with [`verify_parallel`].
-pub struct ParallelRuleSet<M: Machine> {
-    invariants: Vec<ParallelInvariant<M>>,
-    pre_conditions: Vec<ParallelPreCondition<M>>,
-    post_conditions: Vec<ParallelPostCondition<M>>,
-}
-
-impl<M: Machine> Default for ParallelRuleSet<M> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<M: Machine> ParallelRuleSet<M> {
-    /// Create an empty thread-safe rule set.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            invariants: Vec::new(),
-            pre_conditions: Vec::new(),
-            post_conditions: Vec::new(),
-        }
-    }
-
-    /// Add a state invariant.
-    #[must_use]
-    pub fn invariant<F, E>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self
-    where
-        F: Fn(&M::State) -> Result<(), E> + Send + Sync + 'static,
-        E: Into<String>,
-    {
-        self.invariants.push(ParallelInvariant {
-            name: name.into(),
-            check: Box::new(move |state| check(state).map_err(Into::into)),
-        });
-        self
-    }
-
-    /// Add a transition pre-condition.
-    #[must_use]
-    pub fn pre<F, E>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self
-    where
-        F: Fn(&M::State, &M::Event) -> Result<(), E> + Send + Sync + 'static,
-        E: Into<String>,
-    {
-        self.pre_conditions.push(ParallelPreCondition {
-            name: name.into(),
-            check: Box::new(move |state, event| check(state, event).map_err(Into::into)),
-        });
-        self
-    }
-
-    /// Add a transition pre-condition (alias for [`Self::pre`]).
-    #[must_use]
-    pub fn pre_condition<F, E>(self, name: impl Into<Cow<'static, str>>, check: F) -> Self
-    where
-        F: Fn(&M::State, &M::Event) -> Result<(), E> + Send + Sync + 'static,
-        E: Into<String>,
-    {
-        self.pre(name, check)
-    }
-
-    /// Add a transition post-condition.
-    #[must_use]
-    pub fn post<F, E>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self
-    where
-        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), E>
-            + Send
-            + Sync
-            + 'static,
-        E: Into<String>,
-    {
-        self.post_conditions.push(ParallelPostCondition {
-            name: name.into(),
-            check: Box::new(move |prev, event, next, effects| {
-                check(prev, event, next, effects).map_err(Into::into)
-            }),
-        });
-        self
-    }
-
-    /// Add a transition post-condition (alias for [`Self::post`]).
-    #[must_use]
-    pub fn post_condition<F, E>(self, name: impl Into<Cow<'static, str>>, check: F) -> Self
-    where
-        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), E>
-            + Send
-            + Sync
-            + 'static,
-        E: Into<String>,
-    {
-        self.post(name, check)
-    }
-
-    /// Add a post-condition enforcing that terminal states cannot mutate or emit effects.
-    #[must_use]
-    pub fn terminal_immutable(self) -> Self {
-        self.post("terminal_immutable", |old, _ev, next, fx| {
-            ensure(
-                !M::is_terminal(old) || (next == old && fx.is_empty()),
-                "terminal state mutated or emitted effects",
-            )
-        })
-    }
-
-    /// Add a state invariant forbidding the machine from reaching `phase`.
-    #[must_use]
-    pub fn forbid_phase(self, name: impl Into<Cow<'static, str>>, phase: M::Phase) -> Self
-    where
-        M::Phase: Send + Sync + 'static,
-    {
-        self.invariant(name, move |state| {
-            ensure(M::phase(state) != phase, "reached forbidden phase")
-        })
-    }
-
-    /// Add a post-condition enforcing that every phase transition `(old_phase, next_phase)`
-    /// satisfies `allow`.
-    #[must_use]
-    pub fn allow_phase_transitions<F>(self, name: impl Into<Cow<'static, str>>, allow: F) -> Self
-    where
-        F: Fn(M::Phase, M::Phase) -> bool + Send + Sync + 'static,
-    {
-        self.post(name, move |old, _ev, next, _fx| {
-            ensure(
-                allow(M::phase(old), M::phase(next)),
-                "disallowed phase transition",
-            )
-        })
-    }
-
-    /// Check all state invariants on `state`.
-    pub fn check_invariants(&self, state: &M::State) -> Result<(), Violation<M>> {
-        for inv in &self.invariants {
-            if let Err(message) = (inv.check)(state) {
-                return Err(Violation {
-                    kind: ViolationKind::Invariant,
-                    rule: inv.name.clone().into_owned(),
-                    message,
-                    trace: Vec::new(),
-                    state: Box::new(state.clone()),
-                    seed_index: 0,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Execute one transition and verify pre-conditions, post-conditions, and invariants.
-    pub fn check_step(
-        &self,
-        state: &M::State,
-        event: &M::Event,
-        ctx: &M::Ctx,
-    ) -> Result<StepOutput<M>, Violation<M>> {
-        for pre in &self.pre_conditions {
-            if let Err(message) = (pre.check)(state, event) {
-                return Err(Violation {
-                    kind: ViolationKind::PreCondition,
-                    rule: pre.name.clone().into_owned(),
-                    message,
-                    trace: vec![event.clone()],
-                    state: Box::new(state.clone()),
-                    seed_index: 0,
-                });
-            }
-        }
-
-        let (next, effects) = M::transition(state, event, ctx);
-
-        for post in &self.post_conditions {
-            if let Err(message) = (post.check)(state, event, &next, &effects) {
-                return Err(Violation {
-                    kind: ViolationKind::PostCondition,
-                    rule: post.name.clone().into_owned(),
-                    message,
-                    trace: vec![event.clone()],
-                    state: Box::new(next),
-                    seed_index: 0,
-                });
-            }
-        }
-
-        if let Err(mut violation) = self.check_invariants(&next) {
-            violation.trace = vec![event.clone()];
-            return Err(violation);
-        }
-
-        Ok((next, effects))
-    }
-
-    /// Replay `trace` from `init`, checking invariants and every step.
-    ///
-    /// On failure, returns the [`Violation`] with the exact prefix trace that triggered it.
-    pub fn check_trace(
-        &self,
-        init: &M::State,
-        trace: &[M::Event],
-        ctx: &M::Ctx,
-    ) -> Result<M::State, Violation<M>> {
-        self.check_invariants(init)?;
-
-        let mut state = init.clone();
-        for (idx, event) in trace.iter().enumerate() {
-            match self.check_step(&state, event, ctx) {
-                Ok((next, _)) => state = next,
-                Err(mut violation) => {
-                    violation.trace = trace[..=idx].to_vec();
-                    return Err(violation);
-                }
-            }
-        }
-
-        Ok(state)
-    }
-}
-
-/// Multi-threaded verification of a [`Machine`] starting from a single initial state `init`.
-///
-/// Uses sharded, level-synchronous parallel frontier expansion for BFS (`Mode::Exhaustive` /
-/// `Mode::Auto`) and partitioned multi-worker exploration for fuzzing (`Mode::Fuzz` /
-/// `Mode::Auto` fallback). Any violation is automatically shrunk before being returned.
-pub fn verify_parallel<M, F>(
-    init: &M::State,
-    ctx: &M::Ctx,
-    rules: &ParallelRuleSet<M>,
-    events: F,
-    config: VerifyConfig,
-) -> Result<VerifyReport, Violation<M>>
-where
-    M: Machine,
-    M::State: Hash + Send + Sync,
-    M::Event: Send + Sync,
-    M::Ctx: Sync,
-    M::Phase: Send + Sync,
-    F: Fn(&M::State) -> Vec<M::Event> + Sync,
-{
-    verify_parallel_from_seeds(core::slice::from_ref(init), ctx, rules, events, config)
-}
-
-/// Multi-threaded verification of a [`Machine`] starting from one or more initial `seeds`.
-///
-/// Any violation is shrunk against its originating seed before being returned.
-pub fn verify_parallel_from_seeds<M, F>(
-    seeds: &[M::State],
-    ctx: &M::Ctx,
-    rules: &ParallelRuleSet<M>,
-    events: F,
-    config: VerifyConfig,
-) -> Result<VerifyReport, Violation<M>>
-where
-    M: Machine,
-    M::State: Hash + Send + Sync,
-    M::Event: Send + Sync,
-    M::Ctx: Sync,
-    M::Phase: Send + Sync,
-    F: Fn(&M::State) -> Vec<M::Event> + Sync,
-{
-    let shrink = |seed_idx: usize, violation: Violation<M>| {
-        let mut shrunk = shrink_trace_with(
-            |state, trace, c| rules.check_trace(state, trace, c),
-            &seeds[seed_idx],
-            &violation.trace,
-            ctx,
-        )
-        .unwrap_or(violation);
-        shrunk.seed_index = seed_idx;
-        shrunk
-    };
-
-    match config.mode {
-        Mode::Exhaustive { max_states } => {
-            let bfs_cfg = BfsConfig {
-                max_states,
-                max_depth: config.max_depth,
-            };
-            match verify_bfs_parallel_seeds(seeds, ctx, rules, &events, bfs_cfg) {
-                Ok((report, _phases)) => Ok(report),
-                Err((seed_idx, violation)) => Err(shrink(seed_idx, violation)),
-            }
-        }
-        Mode::Fuzz {
-            iterations,
-            max_steps,
-            rng_seed,
-        } => {
-            let fuzz_opts = FuzzOptions {
-                iterations,
-                max_steps,
-                rng_seed,
-            };
-            match verify_fuzz_parallel_seeds(seeds, ctx, rules, &events, fuzz_opts) {
-                Ok((report, _phases)) => Ok(report),
-                Err((seed_idx, violation)) => Err(shrink(seed_idx, violation)),
-            }
-        }
-        Mode::Auto => {
-            let bfs_cfg = BfsConfig {
-                max_states: DEFAULT_AUTO_MAX_STATES,
-                max_depth: config.max_depth,
-            };
-            let (bfs_report, bfs_phases) =
-                match verify_bfs_parallel_seeds(seeds, ctx, rules, &events, bfs_cfg) {
-                    Ok(res) => res,
-                    Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
-                };
-
-            if bfs_report.exhaustive || seeds.is_empty() {
-                return Ok(bfs_report);
-            }
-
-            let (fuzz_report, fuzz_phases) = match verify_fuzz_parallel_seeds(
-                seeds,
-                ctx,
-                rules,
-                &events,
-                FuzzOptions::default(),
-            ) {
-                Ok(res) => res,
-                Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
-            };
-
-            let phases_covered = bfs_phases.union(&fuzz_phases).count();
-            Ok(VerifyReport {
-                states_explored: bfs_report.states_explored + fuzz_report.states_explored,
-                transitions_checked: bfs_report.transitions_checked
-                    + fuzz_report.transitions_checked,
-                phases_covered,
-                exhaustive: false,
-            })
-        }
-    }
-}
 
 fn worker_count() -> usize {
     thread::available_parallelism()
@@ -467,7 +91,7 @@ type InboxBatch<M> = Vec<(
     <M as Machine>::State,
 )>;
 
-fn verify_bfs_parallel_seeds<M, F>(
+pub(crate) fn verify_bfs_parallel_seeds<M, F>(
     seeds: &[M::State],
     ctx: &M::Ctx,
     rules: &ParallelRuleSet<M>,
@@ -873,113 +497,7 @@ where
     Ok((report, phases))
 }
 
-type FuzzWorkerResult<M> =
-    Result<(usize, usize, FxHashSet<<M as Machine>::Phase>), (usize, Violation<M>)>;
-
-#[allow(clippy::too_many_arguments)]
-fn run_fuzz_worker<M, F>(
-    seeds: &[M::State],
-    ctx: &M::Ctx,
-    rules: &ParallelRuleSet<M>,
-    events: &F,
-    iterations: usize,
-    max_steps: usize,
-    rng_seed: u64,
-    violation_found: &AtomicBool,
-) -> FuzzWorkerResult<M>
-where
-    M: Machine,
-    F: Fn(&M::State) -> Vec<M::Event>,
-{
-    let mut rng = SplitMix64::new(rng_seed);
-    let mut phases: FxHashSet<M::Phase> = FxHashSet::default();
-    let mut edges: FxHashSet<(M::Phase, M::Phase)> = FxHashSet::default();
-    let mut corpus: Vec<(usize, M::State, Vec<M::Event>)> = Vec::with_capacity(seeds.len());
-    for (seed_idx, seed) in seeds.iter().enumerate() {
-        phases.insert(M::phase(seed));
-        corpus.push((seed_idx, seed.clone(), Vec::new()));
-    }
-    let mut priority: VecDeque<usize> = VecDeque::new();
-    let mut trace: Vec<M::Event> = Vec::with_capacity(max_steps);
-
-    let mut states_explored = 0usize;
-    let mut transitions_checked = 0usize;
-
-    for _ in 0..iterations {
-        if violation_found.load(Ordering::Relaxed) {
-            break;
-        }
-
-        trace.clear();
-        let (seed_idx, mut state) = if let Some(idx) = priority.pop_front() {
-            let (s_idx, ref st, ref tr) = corpus[idx];
-            trace.extend_from_slice(tr);
-            (s_idx, st.clone())
-        } else if rng.gen_index(5) == 0 {
-            let s_idx = rng.gen_index(seeds.len());
-            (s_idx, seeds[s_idx].clone())
-        } else {
-            let idx = rng.gen_index(corpus.len());
-            let (s_idx, ref st, ref tr) = corpus[idx];
-            trace.extend_from_slice(tr);
-            (s_idx, st.clone())
-        };
-
-        let mut state_phase = M::phase(&state);
-
-        for _ in 0..max_steps {
-            let mut candidates = events(&state);
-            if candidates.is_empty() {
-                break;
-            }
-
-            let event = candidates.swap_remove(rng.gen_index(candidates.len()));
-
-            let (next, _effects) = match rules.check_step(&state, &event, ctx) {
-                Ok(res) => res,
-                Err(mut violation) => {
-                    violation_found.store(true, Ordering::Relaxed);
-                    trace.push(event);
-                    violation.trace = trace;
-                    violation.seed_index = seed_idx;
-                    return Err((seed_idx, violation));
-                }
-            };
-
-            transitions_checked += 1;
-            states_explored += 1;
-
-            let next_phase = M::phase(&next);
-            let new_phase = phases.insert(next_phase.clone());
-            let prev_phase = core::mem::replace(&mut state_phase, next_phase.clone());
-            let new_edge = if corpus.len() < MAX_CORPUS_SIZE {
-                edges.insert((prev_phase, next_phase))
-            } else {
-                false
-            };
-
-            trace.push(event);
-            state = next;
-
-            let terminal = M::is_terminal(&state);
-            if (new_phase || new_edge) && !terminal && corpus.len() < MAX_CORPUS_SIZE {
-                let idx = corpus.len();
-                corpus.push((seed_idx, state.clone(), trace.clone()));
-                for _ in 0..4 {
-                    priority.push_back(idx);
-                }
-            }
-
-            if terminal && rng.gen_index(4) != 0 {
-                break;
-            }
-        }
-    }
-
-    Ok((states_explored, transitions_checked, phases))
-}
-
-fn verify_fuzz_parallel_seeds<M, F>(
+pub(crate) fn verify_fuzz_parallel_seeds<M, F>(
     seeds: &[M::State],
     ctx: &M::Ctx,
     rules: &ParallelRuleSet<M>,
@@ -1034,15 +552,16 @@ where
     let violation_found = AtomicBool::new(false);
 
     if config.iterations < PARALLEL_MIN_FUZZ_ITERS || max_threads <= 1 {
-        let (local_states, local_transitions, local_phases) = run_fuzz_worker(
+        let (local_states, local_transitions, local_phases) = run_fuzz_loop(
             seeds,
             ctx,
-            rules,
+            |state, event, c| rules.check_step(state, event, c),
             events,
             config.iterations,
             config.max_steps,
             config.rng_seed,
-            &violation_found,
+            || violation_found.load(Ordering::Relaxed),
+            || violation_found.store(true, Ordering::Relaxed),
         )?;
         phases.extend(local_phases);
         let report = VerifyReport {
@@ -1059,7 +578,7 @@ where
     let rem_iters = config.iterations % workers;
     let violation_ref = &violation_found;
 
-    let results: Vec<FuzzWorkerResult<M>> = thread::scope(|scope| {
+    let results: Vec<FuzzLoopResult<M>> = thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|worker_id| {
                 let iters = base_iters + usize::from(worker_id < rem_iters);
@@ -1067,15 +586,16 @@ where
                     .rng_seed
                     .wrapping_add((worker_id as u64).wrapping_mul(SPLITMIX_GAMMA));
                 scope.spawn(move || {
-                    run_fuzz_worker(
+                    run_fuzz_loop(
                         seeds,
                         ctx,
-                        rules,
+                        |state, event, c| rules.check_step(state, event, c),
                         events,
                         iters,
                         config.max_steps,
                         worker_seed,
-                        violation_ref,
+                        || violation_ref.load(Ordering::Relaxed),
+                        || violation_ref.store(true, Ordering::Relaxed),
                     )
                 })
             })
