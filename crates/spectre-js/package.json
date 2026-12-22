@@ -1,0 +1,18 @@
+{
+  "name": "@ghostailabs/spectre",
+  "version": "0.1.0",
+  "description": "In-process TypeScript/Node/Bun bindings for spectre::verify (napi-rs)",
+  "license": "Apache-2.0",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "spectre_js.node"
+  ],
+  "scripts": {
+    "build": "cargo build && node -e \"const fs=require('fs'),p=process.platform;const src=p==='darwin'?'target/debug/libspectre_js.dylib':p==='win32'?'target/debug/spectre_js.dll':'target/debug/libspectre_js.so';fs.copyFileSync(src,'spectre_js.node')\"",
+    "build:release": "cargo build --release && node -e \"const fs=require('fs'),p=process.platform;const src=p==='darwin'?'target/release/libspectre_js.dylib':p==='win32'?'target/release/spectre_js.dll':'target/release/libspectre_js.so';fs.copyFileSync(src,'spectre_js.node')\"",
+    "test": "bun test"
+  }
+}
