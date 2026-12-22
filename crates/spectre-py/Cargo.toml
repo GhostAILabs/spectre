@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "spectre-py"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/GhostAILabs/spectre"
+description = "In-process Python bindings for spectre state-machine verification."
+
+[lib]
+name = "spectre_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["extension-module", "abi3-py39"] }
+spectre = { path = "../spectre", features = ["verify"] }

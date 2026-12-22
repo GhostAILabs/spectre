@@ -1,0 +1,381 @@
+import unittest
+import spectre_py
+
+
+# ---------------------------------------------------------------------------
+# Realistic Payment State Machine (plain native Python dicts & functions)
+# ---------------------------------------------------------------------------
+
+def make_payment_init(amount: int = 100) -> dict:
+    return {
+        "status": "pending",
+        "amount": amount,
+        "captured": 0,
+        "refunded": 0,
+    }
+
+
+def payment_phase(state: dict) -> str:
+    return state["status"]
+
+
+def payment_is_terminal(state: dict) -> bool:
+    return state["status"] in ("cancelled", "refunded")
+
+
+def payment_events(state: dict) -> list[dict]:
+    status = state["status"]
+    if status == "pending":
+        return [{"type": "authorize"}, {"type": "cancel"}]
+    if status == "authorized":
+        return [{"type": "capture", "amount": 50}, {"type": "capture", "amount": 100}, {"type": "cancel"}]
+    if status == "captured":
+        return [{"type": "refund", "amount": 50}, {"type": "refund", "amount": 100}]
+    return []
+
+
+def payment_transition(state: dict, event: dict) -> tuple[dict, list[dict]]:
+    s = dict(state)
+    kind = event["type"]
+
+    if s["status"] == "pending":
+        if kind == "authorize":
+            s["status"] = "authorized"
+            return s, [{"effect": "hold_funds", "amount": s["amount"]}]
+        if kind == "cancel":
+            s["status"] = "cancelled"
+            return s, [{"effect": "void_payment"}]
+
+    elif s["status"] == "authorized":
+        if kind == "capture":
+            amt = min(event["amount"], s["amount"])
+            s["status"] = "captured"
+            s["captured"] = amt
+            return s, [{"effect": "settle_funds", "amount": amt}]
+        if kind == "cancel":
+            s["status"] = "cancelled"
+            return s, [{"effect": "release_hold", "amount": s["amount"]}]
+
+    elif s["status"] == "captured":
+        if kind == "refund":
+            amt = event["amount"]
+            if s["refunded"] + amt <= s["captured"]:
+                s["refunded"] += amt
+                if s["refunded"] == s["captured"]:
+                    s["status"] = "refunded"
+                return s, [{"effect": "issue_refund", "amount": amt}]
+
+    return s, []
+
+
+def buggy_payment_transition(state: dict, event: dict) -> tuple[dict, list[dict]]:
+    """Buggy variant: forgets to cap refund at captured amount, allowing over-refund."""
+    s = dict(state)
+    if s["status"] == "captured" and event["type"] == "refund":
+        amt = event["amount"]
+        s["refunded"] += amt
+        # Bug: never checks s["refunded"] <= s["captured"] and stays in "captured"
+        return s, [{"effect": "issue_refund", "amount": amt}]
+    return payment_transition(state, event)
+
+
+# ---------------------------------------------------------------------------
+# Multi-Worker Lock Machine for Deadlock-Freedom Verification
+# ---------------------------------------------------------------------------
+
+def make_lock_init() -> dict:
+    return {"w1": [], "w2": []}
+
+
+def lock_phase(state: dict) -> tuple:
+    return (tuple(state["w1"]), tuple(state["w2"]))
+
+
+def make_lock_machine(reverse_w2: bool):
+    w1_order = ["Accounts", "Ledger"]
+    w2_order = ["Ledger", "Accounts"] if reverse_w2 else ["Accounts", "Ledger"]
+
+    def events(state: dict) -> list[dict]:
+        evs = []
+        for worker, order in (("w1", w1_order), ("w2", w2_order)):
+            held = state[worker]
+            if len(held) < len(order):
+                evs.append({"worker": worker, "op": "acquire", "res": order[len(held)]})
+            if held:
+                evs.append({"worker": worker, "op": "release"})
+        return evs
+
+    def transition(state: dict, event: dict) -> tuple[dict, list]:
+        s = {"w1": list(state["w1"]), "w2": list(state["w2"])}
+        worker = event["worker"]
+        other = "w2" if worker == "w1" else "w1"
+        if event["op"] == "acquire":
+            res = event["res"]
+            if res not in s[worker] and res not in s[other]:
+                s[worker].append(res)
+        elif event["op"] == "release" and s[worker]:
+            s[worker].pop()
+        return s, []
+
+    def held(state: dict, event: dict) -> list[str]:
+        if event["op"] == "acquire":
+            return list(state[event["worker"]])
+        return []
+
+    def requested(state: dict, event: dict) -> list[str]:
+        if event["op"] == "acquire":
+            return [event["res"]]
+        return []
+
+    return events, transition, held, requested
+
+
+class TestSpectrePy(unittest.TestCase):
+    def test_verify_bfs_passes_exhaustive_payment_machine(self):
+        def captured_within_amount(state: dict) -> bool:
+            return 0 <= state["captured"] <= state["amount"]
+
+        def refunded_within_captured(state: dict):
+            if state["refunded"] > state["captured"]:
+                return f"over-refunded: {state['refunded']} > {state['captured']}"
+            return None
+
+        def post_capture_emits_settle(prev: dict, event: dict, nxt: dict, effects: list):
+            if prev["status"] == "authorized" and event["type"] == "capture":
+                if not any(e.get("effect") == "settle_funds" for e in effects):
+                    return "missing settle_funds effect"
+            return True
+
+        report = spectre_py.verify_bfs(
+            make_payment_init(),
+            payment_transition,
+            payment_events,
+            payment_phase,
+            invariants={
+                "captured_within_amount": captured_within_amount,
+                "refunded_within_captured": refunded_within_captured,
+            },
+            post={"capture_emits_settle": post_capture_emits_settle},
+            is_terminal=payment_is_terminal,
+            max_states=1_000,
+        )
+
+        self.assertTrue(report.ok)
+        self.assertTrue(report.exhaustive)
+        self.assertGreater(report.states_explored, 0)
+        self.assertGreater(report.transitions_explored, 0)
+        self.assertEqual(report.phases_reached, 5)
+        self.assertIsNone(report.violation)
+
+    def test_verify_hybrid_passes_valid_payment_machine(self):
+        invariants = {
+            "non_negative": lambda s: s["captured"] >= 0 and s["refunded"] >= 0,
+            "refund_lte_captured": lambda s: None
+            if s["refunded"] <= s["captured"]
+            else f"refund {s['refunded']} exceeded capture {s['captured']}",
+        }
+
+        # Case 1: Exhaustive BFS phase
+        report = spectre_py.verify_hybrid(
+            make_payment_init(),
+            payment_transition,
+            payment_events,
+            payment_phase,
+            invariants=invariants,
+            is_terminal=payment_is_terminal,
+            max_states=500,
+            seed=0x5EED,
+            iterations=100,
+            max_steps=32,
+        )
+        self.assertTrue(report.ok)
+        self.assertTrue(report.exhaustive)
+        self.assertIsNone(report.violation)
+
+        # Case 2: Small BFS budget forces Phase 2 coverage-guided fuzzing
+        fuzzed = spectre_py.verify_hybrid(
+            make_payment_init(),
+            payment_transition,
+            payment_events,
+            payment_phase,
+            invariants=invariants,
+            is_terminal=payment_is_terminal,
+            max_states=2,
+            seed=42,
+            iterations=150,
+            max_steps=16,
+        )
+        self.assertTrue(fuzzed.ok)
+        self.assertFalse(fuzzed.exhaustive)
+        self.assertGreater(fuzzed.states_explored, 2)
+        self.assertGreater(fuzzed.transitions_explored, 0)
+        self.assertIsNone(fuzzed.violation)
+
+    def test_buggy_machine_returns_shrunk_native_python_trace(self):
+        invariants = {
+            "refund_lte_captured": lambda s: None
+            if s["refunded"] <= s["captured"]
+            else f"refunded {s['refunded']} > captured {s['captured']}",
+        }
+
+        # BFS finds the exact shortest 3-step counterexample:
+        # authorize -> capture(50) -> refund(100)
+        bfs_report = spectre_py.verify_bfs(
+            make_payment_init(),
+            buggy_payment_transition,
+            payment_events,
+            payment_phase,
+            invariants=invariants,
+            is_terminal=payment_is_terminal,
+        )
+        self.assertFalse(bfs_report.ok)
+        self.assertIsNotNone(bfs_report.violation)
+        v = bfs_report.violation
+        self.assertEqual(v.kind, "invariant")
+        self.assertEqual(v.rule, "refund_lte_captured")
+        self.assertIn("refunded 100 > captured 50", v.message)
+        self.assertEqual(
+            v.trace,
+            [
+                {"type": "authorize"},
+                {"type": "capture", "amount": 50},
+                {"type": "refund", "amount": 100},
+            ],
+        )
+
+        # Hybrid with max_states=2 (BFS misses the depth-3 bug, fuzzer finds a
+        # potentially longer trace, and shrink_trace minimizes it to 3 events!)
+        hybrid_report = spectre_py.verify_hybrid(
+            make_payment_init(),
+            buggy_payment_transition,
+            payment_events,
+            payment_phase,
+            invariants=invariants,
+            is_terminal=payment_is_terminal,
+            max_states=2,
+            seed=0x5EED,
+            iterations=200,
+            max_steps=32,
+        )
+        self.assertFalse(hybrid_report.ok)
+        self.assertIsNotNone(hybrid_report.violation)
+        hv = hybrid_report.violation
+        self.assertEqual(hv.kind, "invariant")
+        self.assertEqual(hv.rule, "refund_lte_captured")
+        self.assertEqual(len(hv.trace), 3)
+        self.assertEqual(hv.trace[0], {"type": "authorize"})
+        self.assertEqual(hv.trace[1]["type"], "capture")
+        self.assertEqual(hv.trace[2]["type"], "refund")
+
+    def test_pre_and_post_condition_violations(self):
+        # Pre-condition failure returning False
+        pre_report = spectre_py.verify_bfs(
+            make_payment_init(),
+            payment_transition,
+            payment_events,
+            payment_phase,
+            pre={"no_cancel_allowed": lambda _s, ev: ev["type"] != "cancel"},
+        )
+        self.assertFalse(pre_report.ok)
+        self.assertEqual(pre_report.violation.kind, "pre_condition")
+        self.assertEqual(pre_report.violation.rule, "no_cancel_allowed")
+        self.assertEqual(pre_report.violation.trace, [{"type": "cancel"}])
+
+        # Post-condition failure returning string message
+        post_report = spectre_py.verify_bfs(
+            make_payment_init(),
+            payment_transition,
+            payment_events,
+            payment_phase,
+            post=[
+                (
+                    "must_emit_audit",
+                    lambda _prev, _ev, _nxt, fx: "missing audit effect"
+                    if not any(e.get("effect") == "audit" for e in fx)
+                    else True,
+                )
+            ],
+        )
+        self.assertFalse(post_report.ok)
+        self.assertEqual(post_report.violation.kind, "post_condition")
+        self.assertEqual(post_report.violation.rule, "must_emit_audit")
+        self.assertEqual(post_report.violation.message, "missing audit effect")
+        self.assertEqual(len(post_report.violation.trace), 1)
+
+    def test_check_deadlock_free_acyclic_and_cyclic(self):
+        # Acyclic: both workers acquire Accounts -> Ledger
+        events_ok, trans_ok, held_ok, req_ok = make_lock_machine(reverse_w2=False)
+        cycle_ok = spectre_py.check_deadlock_free(
+            make_lock_init(),
+            trans_ok,
+            events_ok,
+            lock_phase,
+            held_ok,
+            req_ok,
+            max_states=1_000,
+        )
+        self.assertIsNone(cycle_ok)
+
+        # Cyclic: w1 acquires Accounts -> Ledger, w2 acquires Ledger -> Accounts
+        events_bad, trans_bad, held_bad, req_bad = make_lock_machine(reverse_w2=True)
+        cycle_bad = spectre_py.check_deadlock_free(
+            make_lock_init(),
+            trans_bad,
+            events_bad,
+            lock_phase,
+            held_bad,
+            req_bad,
+            max_states=1_000,
+        )
+        self.assertEqual(cycle_bad, ["Accounts", "Ledger", "Accounts"])
+
+    def test_canonical_dict_key_order_deduplication(self):
+        # Returning dicts with different insertion order must hash to the same state
+        def transition(state: dict, _event: str) -> tuple[dict, list]:
+            return {"b": state["b"], "a": state["a"]}, []
+
+        report = spectre_py.verify_bfs(
+            {"a": 1, "b": 2},
+            transition,
+            lambda _s: ["noop"],
+            lambda _s: "same",
+            max_states=100,
+        )
+        self.assertTrue(report.ok)
+        self.assertTrue(report.exhaustive)
+        self.assertEqual(report.states_explored, 1)
+
+    def test_python_exception_propagates_and_recovers(self):
+        def exploding_transition(_state, _event):
+            raise ValueError("boom from python")
+
+        with self.assertRaisesRegex(ValueError, "boom from python"):
+            spectre_py.verify_bfs(
+                {"x": 0},
+                exploding_transition,
+                lambda _s: ["go"],
+                lambda _s: "p",
+            )
+
+        # Subsequent verification call must succeed (thread-local context cleaned up)
+        report = spectre_py.verify_bfs(
+            {"x": 0},
+            lambda s, _e: (s, []),
+            lambda _s: ["noop"],
+            lambda _s: "p",
+        )
+        self.assertTrue(report.ok)
+
+        # Non-bool/str/None invariant return raises TypeError
+        with self.assertRaises(TypeError):
+            spectre_py.verify_bfs(
+                {"x": 0},
+                lambda s, _e: (s, []),
+                lambda _s: [],
+                lambda _s: "p",
+                invariants=[lambda _s: 12345],
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
