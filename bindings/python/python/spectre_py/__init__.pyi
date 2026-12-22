@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+import asyncio
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import Any, Literal, TypedDict
 
 RuleResult = bool | str | None
@@ -102,6 +103,44 @@ class Runner:
     def trace(self) -> list[Any]: ...
 
     def step(self, event: Any) -> tuple[Any, list[Any]]: ...
+
+
+class AsyncioDriver:
+    """Asyncio state-machine driver with optional periodic tick events."""
+
+    def __init__(
+        self,
+        init: Any,
+        transition: Callable[[Any, Any], tuple[Any, Iterable[Any]]],
+        *,
+        is_terminal: Callable[[Any], bool] | None = None,
+    ) -> None: ...
+
+    @property
+    def state(self) -> Any: ...
+
+    @property
+    def is_terminal(self) -> bool: ...
+
+    def dispatch(self, event: Any) -> list[Any]: ...
+
+    def on_tick(
+        self,
+        interval_seconds: float,
+        make_event: Callable[[], Any],
+    ) -> AsyncioDriver: ...
+
+    async def step_async(
+        self,
+        event: Any,
+        handle_effect: Callable[[Any], Iterable[Any] | None | Awaitable[Iterable[Any] | None]],
+    ) -> None: ...
+
+    async def run(
+        self,
+        queue: asyncio.Queue[Any],
+        handle_effect: Callable[[Any], Iterable[Any] | None | Awaitable[Iterable[Any] | None]],
+    ) -> Any: ...
 
 
 class Model:

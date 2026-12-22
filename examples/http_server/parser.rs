@@ -215,81 +215,32 @@ fn parse_header(
     Ok(Vec::new())
 }
 
-/// Incremental byte-stream framer that feeds raw chunks into [`HttpParser`].
-pub struct HttpStreamParser {
-    ctx: HttpCtx,
-    state: HttpState,
-    buf: Vec<u8>,
-}
-
-impl HttpStreamParser {
-    pub fn new(ctx: HttpCtx) -> Self {
-        let state = HttpState::new(&ctx);
-        Self {
-            ctx,
-            state,
-            buf: Vec::new(),
+/// Extracts the next framed [`HttpEvent`] from `buf` based on the parser's current state.
+pub fn next_event(state: &HttpState, buf: &mut Vec<u8>) -> Option<Result<HttpEvent, &'static str>> {
+    use HttpPhase::{Body, Headers, RequestLine};
+    if HttpParser::is_terminal(state) {
+        return None;
+    }
+    match state.phase() {
+        RequestLine | Headers => {
+            let pos = buf.windows(2).position(|w| w == b"\r\n")?;
+            let line: Vec<u8> = buf.drain(..pos).collect();
+            buf.drain(..2);
+            match String::from_utf8(line) {
+                Ok(s) if s.is_empty() => Some(Ok(HttpEvent::EndHeaders)),
+                Ok(s) => Some(Ok(HttpEvent::Line(s))),
+                Err(_) => Some(Err("non-UTF-8 header")),
+            }
         }
-    }
-
-    pub fn state(&self) -> &HttpState {
-        &self.state
-    }
-
-    pub fn is_terminal(&self) -> bool {
-        HttpParser::is_terminal(&self.state)
-    }
-
-    pub fn error_reason(&self) -> Option<&'static str> {
-        match self.state.stage {
-            HttpStage::Error(reason) => Some(reason),
-            _ => None,
+        Body if !buf.is_empty() => {
+            let rem = state
+                .content_length
+                .unwrap_or(0)
+                .saturating_sub(state.request.body.len());
+            let take = buf.len().min(rem);
+            Some(Ok(HttpEvent::BodyChunk(buf.drain(..take).collect())))
         }
-    }
-
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<HttpEffect> {
-        use HttpPhase::{Body, Headers, RequestLine};
-        self.buf.extend_from_slice(bytes);
-        let mut fx = Vec::new();
-        while !HttpParser::is_terminal(&self.state) {
-            let ev = match self.state.phase() {
-                RequestLine | Headers => {
-                    let Some(pos) = self.buf.windows(2).position(|w| w == b"\r\n") else {
-                        break;
-                    };
-                    let line: Vec<u8> = self.buf.drain(..pos).collect();
-                    self.buf.drain(..2);
-                    match String::from_utf8(line) {
-                        Ok(s) if s.is_empty() => HttpEvent::EndHeaders,
-                        Ok(s) => HttpEvent::Line(s),
-                        Err(_) => {
-                            self.state.stage = HttpStage::Error("non-UTF-8 header");
-                            break;
-                        }
-                    }
-                }
-                Body if !self.buf.is_empty() => {
-                    let rem = self
-                        .state
-                        .content_length
-                        .unwrap_or(0)
-                        .saturating_sub(self.state.request.body.len());
-                    let take = self.buf.len().min(rem);
-                    HttpEvent::BodyChunk(self.buf.drain(..take).collect())
-                }
-                _ => break,
-            };
-            let (next, out) = HttpParser::transition(&self.state, &ev, &self.ctx);
-            self.state = next;
-            fx.extend(out);
-        }
-        fx
-    }
-
-    pub fn finish(&mut self) -> Vec<HttpEffect> {
-        let (next, out) = HttpParser::transition(&self.state, &HttpEvent::Eof, &self.ctx);
-        self.state = next;
-        out
+        _ => None,
     }
 }
 
@@ -432,13 +383,20 @@ mod tests {
     use spectre::verify::ViolationKind;
 
     fn parse_stream(ctx: &HttpCtx, raw: &[u8], chunk: usize) -> (HttpState, Vec<HttpEffect>) {
-        let mut parser = HttpStreamParser::new(ctx.clone());
+        let mut driver = spectre::Driver::<HttpParser>::new(HttpState::new(ctx), ctx.clone());
+        let mut buf = Vec::new();
         let mut fx = Vec::new();
         for part in raw.chunks(chunk) {
-            fx.extend(parser.feed(part));
+            buf.extend_from_slice(part);
+            while let Some(res) = next_event(driver.state(), &mut buf) {
+                match res {
+                    Ok(ev) => fx.extend(driver.dispatch(&ev)),
+                    Err(_) => break,
+                }
+            }
         }
-        fx.extend(parser.finish());
-        (parser.state().clone(), fx)
+        fx.extend(driver.dispatch(&HttpEvent::Eof));
+        (driver.into_state(), fx)
     }
 
     #[test]

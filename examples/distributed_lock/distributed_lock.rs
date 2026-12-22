@@ -3,8 +3,12 @@
 //! Models lock acquisition, renewal, lease expiry, and fenced writes across workers,
 //! and proves mutual exclusion, strictly monotonic fencing tokens, and no stale writes.
 
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use spectre::verify::{RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify};
-use spectre::{HasPhase, Machine, Phase};
+use spectre::{HasPhase, Machine, Phase, TokioDriver};
 
 // ---------------------------------------------------------------------------
 // State, Event, Effect, Context
@@ -245,7 +249,51 @@ fn print_report(label: &str, res: Result<VerifyReport, Violation<LockMachine>>) 
     );
 }
 
-fn main() {
+async fn run_tokio_lease_demo() -> (LockState, Vec<LockEffect>) {
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let applied: Arc<Mutex<Vec<LockEffect>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let producer = tokio::spawn(async move {
+        // Worker 1 acquires lease (ttl = 2 ticks) and writes with token 1.
+        tx.send(LockEvent::Acquire { owner: 1 }).await.unwrap();
+        tx.send(LockEvent::Write { owner: 1, token: 1 })
+            .await
+            .unwrap();
+
+        // Wait for on_tick (15ms) to advance the logical clock past lease_ttl (2 ticks).
+        tokio::time::sleep(Duration::from_millis(65)).await;
+
+        // Stale write from worker 1 is rejected; worker 2 acquires token 2 and writes.
+        tx.send(LockEvent::Write { owner: 1, token: 1 })
+            .await
+            .unwrap();
+        tx.send(LockEvent::Acquire { owner: 2 }).await.unwrap();
+        tx.send(LockEvent::Write { owner: 2, token: 2 })
+            .await
+            .unwrap();
+        drop(tx);
+    });
+
+    let applied_cb = Arc::clone(&applied);
+    let final_state = TokioDriver::<LockMachine>::new(LockState::new(), LockCtx { lease_ttl: 2 })
+        .on_tick(Duration::from_millis(15), || LockEvent::Tick)
+        .run(rx, move |effect| {
+            let applied = Arc::clone(&applied_cb);
+            async move {
+                applied.lock().unwrap().push(effect);
+                Ok::<_, Infallible>(Vec::new())
+            }
+        })
+        .await
+        .unwrap();
+
+    producer.await.unwrap();
+    let effects = applied.lock().unwrap().clone();
+    (final_state, effects)
+}
+
+#[tokio::main]
+async fn main() {
     println!("=== Distributed Lock / Fencing Token Demo ===");
     let ctx = LockCtx { lease_ttl: 2 };
     let mut state = LockState::new();
@@ -270,6 +318,12 @@ fn main() {
     println!();
     print_report("Exhaustive BFS Verification", verify_lock_bfs());
     print_report("Hybrid Verification", verify_lock_hybrid(0x5EED_2002));
+
+    let (final_state, effects) = run_tokio_lease_demo().await;
+    println!(
+        "=== TokioDriver (on_tick) Demo ===\nfinal: now={} token={} {:?}, applied={effects:?}",
+        final_state.now, final_state.last_token, final_state.status
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -385,5 +439,24 @@ mod tests {
         );
         // Minimal trace: Acquire { owner } -> Write { owner, token: 1 }
         assert_eq!(violation.trace.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn tokio_driver_expires_lease_on_tick() {
+        let (final_state, effects) = run_tokio_lease_demo().await;
+        assert!(
+            final_state.now >= 2,
+            "expected >= 2 ticks, got {}",
+            final_state.now
+        );
+        assert_eq!(final_state.last_token, 2);
+        assert_eq!(final_state.active_owner(), Some((2, 2)));
+        assert_eq!(
+            effects,
+            vec![
+                LockEffect::ApplyWrite { owner: 1, token: 1 },
+                LockEffect::ApplyWrite { owner: 2, token: 2 },
+            ]
+        );
     }
 }

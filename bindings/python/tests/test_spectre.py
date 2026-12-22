@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 import spectre_py
 
@@ -667,6 +668,125 @@ class TestSpectrePy(unittest.TestCase):
                     {"type": "refund", "amount": 100},
                 ],
             )
+
+
+class TestAsyncioDriver(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _counter_transition(state: dict, event: dict) -> tuple[dict, list[dict]]:
+        if state["done"]:
+            return state, []
+        nxt = dict(state)
+        fx: list[dict] = []
+        kind = event["type"]
+        if kind == "tick":
+            nxt["count"] += 1
+            if nxt["count"] >= nxt["target"]:
+                nxt["done"] = True
+                fx.append({"type": "done", "count": nxt["count"]})
+        elif kind == "step":
+            nxt["count"] += event["n"]
+            if nxt["count"] < nxt["target"]:
+                fx.append({"type": "followup", "n": 1})
+            else:
+                nxt["done"] = True
+                fx.append({"type": "done", "count": nxt["count"]})
+        return nxt, fx
+
+    @staticmethod
+    def _is_terminal(state: dict) -> bool:
+        return bool(state["done"])
+
+    async def test_step_async_sync_and_async_handlers_with_followups(self):
+        # Sync effect handler returning follow-up events
+        seen_sync: list[dict] = []
+        driver = spectre_py.AsyncioDriver(
+            {"count": 0, "target": 3, "done": False},
+            self._counter_transition,
+            is_terminal=self._is_terminal,
+        )
+        self.assertEqual(driver.dispatch({"type": "tick"}), [])
+        self.assertEqual(driver.state["count"], 1)
+
+        def sync_handler(effect: dict) -> list[dict]:
+            seen_sync.append(effect)
+            if effect["type"] == "followup":
+                return [{"type": "step", "n": effect["n"]}]
+            return [{"type": "tick"}]  # ignored once terminal
+
+        await driver.step_async({"type": "step", "n": 1}, sync_handler)
+        self.assertTrue(driver.is_terminal)
+        self.assertEqual(driver.state["count"], 3)
+        self.assertEqual(
+            seen_sync,
+            [{"type": "followup", "n": 1}, {"type": "done", "count": 3}],
+        )
+
+        # Async effect handler returning follow-up events
+        seen_async: list[dict] = []
+        driver2 = spectre_py.AsyncioDriver(
+            {"count": 0, "target": 2, "done": False},
+            self._counter_transition,
+            is_terminal=self._is_terminal,
+        )
+
+        async def async_handler(effect: dict) -> list[dict]:
+            await asyncio.sleep(0)
+            seen_async.append(effect)
+            if effect["type"] == "followup":
+                return [{"type": "step", "n": effect["n"]}]
+            return []
+
+        await driver2.step_async({"type": "step", "n": 1}, async_handler)
+        self.assertTrue(driver2.is_terminal)
+        self.assertEqual(driver2.state["count"], 2)
+        self.assertEqual(
+            seen_async,
+            [{"type": "followup", "n": 1}, {"type": "done", "count": 2}],
+        )
+
+    async def test_run_on_tick_reaches_terminal(self):
+        queue: asyncio.Queue[dict | None] = asyncio.Queue()
+        seen: list[dict] = []
+
+        async def handle(effect: dict) -> list[dict]:
+            seen.append(effect)
+            return []
+
+        driver = spectre_py.AsyncioDriver(
+            {"count": 0, "target": 3, "done": False},
+            self._counter_transition,
+            is_terminal=self._is_terminal,
+        ).on_tick(0.01, lambda: {"type": "tick"})
+
+        final_state = await driver.run(queue, handle)
+        self.assertEqual(final_state, {"count": 3, "target": 3, "done": True})
+        self.assertEqual(seen, [{"type": "done", "count": 3}])
+
+    async def test_run_exits_on_none_sentinel_and_already_terminal(self):
+        queue: asyncio.Queue[dict | None] = asyncio.Queue()
+        await queue.put({"type": "tick"})
+        await queue.put({"type": "tick"})
+        await queue.put(None)
+
+        driver = spectre_py.AsyncioDriver(
+            {"count": 0, "target": 10, "done": False},
+            self._counter_transition,
+            is_terminal=self._is_terminal,
+        )
+        final_state = await driver.run(queue, lambda _fx: [])
+        self.assertEqual(final_state, {"count": 2, "target": 10, "done": False})
+
+        # Already-terminal initial state returns immediately without waiting on queue
+        term_driver = spectre_py.AsyncioDriver(
+            {"count": 5, "target": 5, "done": True},
+            self._counter_transition,
+            is_terminal=self._is_terminal,
+        ).on_tick(60.0, lambda: {"type": "tick"})
+        empty_queue: asyncio.Queue[dict | None] = asyncio.Queue()
+        self.assertEqual(
+            await term_driver.run(empty_queue, lambda _fx: []),
+            {"count": 5, "target": 5, "done": True},
+        )
 
 
 if __name__ == "__main__":

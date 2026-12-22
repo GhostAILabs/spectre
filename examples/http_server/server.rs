@@ -1,12 +1,17 @@
-//! Thin Tokio async TCP driver wrapping the verified Sans-I/O [`HttpStreamParser`].
+//! Thin Tokio async TCP server driving the verified Sans-I/O [`HttpParser`] via [`spectre::Driver`].
 
 use std::io;
 use std::sync::Arc;
 
+use spectre::Driver;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
 
-use crate::parser::{HttpCtx, HttpEffect, HttpPhase, HttpRequest, HttpStreamParser};
+use crate::parser::{
+    HttpCtx, HttpEffect, HttpEvent, HttpParser, HttpRequest, HttpStage, HttpState, next_event,
+};
 
 /// Default echo handler: echoes the request body (or `METHOD TARGET\n` when empty).
 pub fn echo_handler(req: &HttpRequest) -> Vec<u8> {
@@ -33,37 +38,74 @@ where
     }
 }
 
-/// Drive a single TCP connection by feeding raw chunks into [`HttpStreamParser`].
-pub async fn handle_connection<F>(mut stream: TcpStream, ctx: HttpCtx, handler: F) -> io::Result<()>
+/// Drive a single TCP connection by framing raw chunks into [`HttpEvent`]s for [`Driver<HttpParser>`].
+pub async fn handle_connection<F>(stream: TcpStream, ctx: HttpCtx, handler: F) -> io::Result<()>
 where
     F: Fn(&HttpRequest) -> Vec<u8>,
 {
-    let mut parser = HttpStreamParser::new(ctx);
-    let mut buf = [0u8; 1024];
+    let (mut reader, writer) = stream.into_split();
+    let writer = Arc::new(Mutex::new(writer));
+    let mut driver = Driver::<HttpParser>::new(HttpState::new(&ctx), ctx);
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let handler = &handler;
 
-    while !parser.is_terminal() {
-        let n = stream.read(&mut buf).await?;
-        let effects = if n == 0 {
-            parser.finish()
-        } else {
-            parser.feed(&buf[..n])
-        };
+    while !driver.is_terminal() {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            driver
+                .run_async(HttpEvent::Eof, |effect| {
+                    handle_effect(Arc::clone(&writer), effect, handler)
+                })
+                .await?;
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
 
-        if let Some(HttpEffect::RequestReady(req)) = effects.into_iter().next() {
-            let body = handler(&req);
-            return write_response(&mut stream, "200 OK", &body).await;
+        while !driver.is_terminal() {
+            let ev = match next_event(driver.state(), &mut buf) {
+                Some(Ok(ev)) => ev,
+                Some(Err(reason)) => {
+                    let mut w = writer.lock().await;
+                    return write_response(&mut w, "400 Bad Request", reason.as_bytes()).await;
+                }
+                None => break,
+            };
+            driver
+                .run_async(ev, |effect| {
+                    handle_effect(Arc::clone(&writer), effect, handler)
+                })
+                .await?;
         }
     }
 
-    if parser.state().phase() == HttpPhase::Error {
-        let reason = parser.error_reason().unwrap_or("bad request");
-        write_response(&mut stream, "400 Bad Request", reason.as_bytes()).await?;
+    if let HttpStage::Error(reason) = driver.state().stage {
+        let mut w = writer.lock().await;
+        write_response(&mut w, "400 Bad Request", reason.as_bytes()).await?;
     }
 
     Ok(())
 }
 
-async fn write_response(stream: &mut TcpStream, status: &str, body: &[u8]) -> io::Result<()> {
+async fn handle_effect<F>(
+    writer: Arc<Mutex<OwnedWriteHalf>>,
+    effect: HttpEffect,
+    handler: &F,
+) -> io::Result<Vec<HttpEvent>>
+where
+    F: Fn(&HttpRequest) -> Vec<u8>,
+{
+    match effect {
+        HttpEffect::RequestReady(req) => {
+            let body = handler(&req);
+            let mut w = writer.lock().await;
+            write_response(&mut w, "200 OK", &body).await?;
+            Ok(Vec::new())
+        }
+    }
+}
+
+async fn write_response(stream: &mut OwnedWriteHalf, status: &str, body: &[u8]) -> io::Result<()> {
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()

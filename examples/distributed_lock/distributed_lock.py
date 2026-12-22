@@ -8,21 +8,17 @@ and checks multi-resource lock acquisition ordering with `check_lock_order`.
 
 from __future__ import annotations
 
+import asyncio
 import pathlib
 import sys
 
 try:
     import spectre_py
 except ImportError:
-    _debug_dir = (
-        pathlib.Path(__file__).resolve().parents[2]
-        / "bindings"
-        / "python"
-        / "target"
-        / "debug"
-    )
-    if _debug_dir.exists():
-        sys.path.insert(0, str(_debug_dir))
+    _py_root = pathlib.Path(__file__).resolve().parents[2] / "bindings" / "python"
+    for _dir in (_py_root / "target" / "debug", _py_root / "python"):
+        if _dir.exists():
+            sys.path.insert(0, str(_dir))
     import spectre_py
 
 
@@ -290,6 +286,50 @@ def main() -> None:
     )
     assert cyclic == ["Lease", "Storage", "Lease"], f"unexpected cycle: {cyclic}"
     print(f"PASS [Lock Order]: acyclic order verified; reversed order caught cycle {cyclic}")
+
+    # 5. AsyncioDriver with on_tick driving lease expiration
+    asyncio.run(run_asyncio_driver_demo())
+
+
+async def run_asyncio_driver_demo() -> None:
+    queue: asyncio.Queue[dict | None] = asyncio.Queue()
+    applied: list[dict] = []
+
+    async def handle_effect(effect: dict) -> list[dict]:
+        applied.append(effect)
+        return []
+
+    async def producer() -> None:
+        # Worker 1 acquires lease (ttl = 2 ticks) and writes with token 1.
+        await queue.put({"type": "Acquire", "owner": 1})
+        await queue.put({"type": "Write", "owner": 1, "token": 1})
+        # Let on_tick (15ms) advance logical clock past lease_ttl.
+        await asyncio.sleep(0.065)
+        # Stale write from worker 1 is rejected; worker 2 acquires token 2 and writes.
+        await queue.put({"type": "Write", "owner": 1, "token": 1})
+        await queue.put({"type": "Acquire", "owner": 2})
+        await queue.put({"type": "Write", "owner": 2, "token": 2})
+        await queue.put(None)
+
+    driver = spectre_py.AsyncioDriver(
+        make_lock_state(lease_ttl=2),
+        transition,
+    ).on_tick(0.015, lambda: {"type": "Tick"})
+
+    producer_task = asyncio.create_task(producer())
+    final_state = await driver.run(queue, handle_effect)
+    await producer_task
+
+    assert final_state["now"] >= 2, f"expected >= 2 ticks, got {final_state}"
+    assert final_state["owner"] == 2 and final_state["token"] == 2, final_state
+    assert applied == [
+        {"type": "ApplyWrite", "owner": 1, "token": 1},
+        {"type": "ApplyWrite", "owner": 2, "token": 2},
+    ], applied
+    print(
+        f"PASS [AsyncioDriver]: now={final_state['now']} owner={final_state['owner']} "
+        f"token={final_state['token']} applied={applied}"
+    )
 
 
 if __name__ == "__main__":

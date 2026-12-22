@@ -10,6 +10,8 @@ description = "Pure Rust state-machine framework with built-in bounded verificat
 default = ["derive"]
 derive = ["dep:spectre-macros"]
 verify = []
+tokio = ["dep:tokio"]
 
 [dependencies]
 spectre-macros = { path = "../spectre-macros", optional = true }
+tokio = { version = "1", features = ["sync", "time", "macros", "rt"], optional = true }
