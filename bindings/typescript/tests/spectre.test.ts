@@ -109,8 +109,8 @@ const PAYMENT_EVENTS: PaymentEvent[] = [
 
 describe("spectre-fsm", () => {
   test("canonicalize produces identical keys regardless of property insertion order", () => {
-    const a = { z: 1, a: { y: true, x: [1, -0, null] } };
-    const b = { a: { x: [1, 0, null], y: true }, z: 1, ignored: undefined };
+    const a = { z: 1, a: { y: true, x: [1, 0, null] } };
+    const b = { a: { x: [1, 0, null], y: true }, z: 1 };
     expect(canonicalize(a)).toBe(canonicalize(b));
   });
 
@@ -411,6 +411,8 @@ describe("spectre-fsm", () => {
     });
 
     expect(acyclic.ok).toBe(true);
+    expect(acyclic.statesExplored).toBeGreaterThan(0);
+    expect(acyclic.isExhaustive).toBe(true);
     if (acyclic.ok) {
       expect(acyclic.edges).toEqual([
         ["A", "B"],
@@ -418,6 +420,32 @@ describe("spectre-fsm", () => {
         ["B", "C"],
       ]);
     }
+
+    // Truncated BFS reports isExhaustive = false
+    const truncated = checkLockOrder<WorkerState, LockEvent, never, Lock>({
+      init: { w1: [], w2: [] },
+      transition,
+      events: (s) => {
+        const out: LockEvent[] = [];
+        for (const worker of [1, 2] as const) {
+          const cur = worker === 1 ? s.w1 : s.w2;
+          if (cur.length === 0) out.push({ worker, op: "Acquire", lock: "A" });
+          else if (cur.length === 1 && cur[0] === "A")
+            out.push({ worker, op: "Acquire", lock: "B" });
+          else if (cur.length === 2 && cur[1] === "B")
+            out.push({ worker, op: "Acquire", lock: "C" });
+          else out.push({ worker, op: "ReleaseAll" });
+        }
+        return out;
+      },
+      phase: (s) => `${s.w1.join("")}|${s.w2.join("")}`,
+      held,
+      requested,
+      maxStates: 2,
+    });
+    expect(truncated.ok).toBe(true);
+    expect(truncated.statesExplored).toBe(2);
+    expect(truncated.isExhaustive).toBe(false);
 
     // 2) Cyclic lock order: worker 1 acquires A -> B, worker 2 acquires B -> A
     const cyclic = checkLockOrder<WorkerState, LockEvent, never, Lock>({
@@ -444,6 +472,8 @@ describe("spectre-fsm", () => {
     });
 
     expect(cyclic.ok).toBe(false);
+    expect(cyclic.statesExplored).toBeGreaterThan(0);
+    expect(cyclic.isExhaustive).toBe(false);
     if (!cyclic.ok) {
       expect(cyclic.cycle).toEqual(["A", "B", "A"]);
     }
@@ -662,5 +692,77 @@ describe("spectre-fsm", () => {
         { type: "Refund", amount: 15 },
       ])
     ).toThrow(/FAIL \[invariant\] refunded_le_captured/);
+  });
+
+  test("canonicalize preserves undefined properties (audit reproduction: {} -> { x: undefined } -> { bad: true })", () => {
+    expect(canonicalize({})).not.toBe(canonicalize({ x: undefined }));
+
+    type S = Record<string, unknown>;
+    const m = defineMachine<S, string>({
+      transition: (s) => {
+        if ("bad" in s) return [s, []];
+        if ("x" in s) return [{ bad: true }, []];
+        return [{ x: undefined }, []];
+      },
+      events: () => ["step"],
+      phase: (s) => ("bad" in s ? "bad" : "x" in s ? "has_x" : "empty"),
+      invariants: {
+        safe: (s) => !("bad" in s),
+      },
+    });
+
+    const report = m.verify({}, { fuzz: false });
+    expect(report.ok).toBe(false);
+    expect(report.violation).toBeDefined();
+    expect(report.violation!.kind).toBe("Invariant");
+    expect(report.violation!.rule).toBe("safe");
+    expect(report.violation!.trace).toEqual(["step", "step"]);
+  });
+
+  test("canonicalize prevents plain-object vs special-type collisions", () => {
+    const d = new Date("2025-01-01T00:00:00.000Z");
+    const pairs: Array<[unknown, unknown]> = [
+      [NaN, { __spectre_num: "NaN" }],
+      [Infinity, { __spectre_num: "Infinity" }],
+      [-Infinity, { __spectre_num: "-Infinity" }],
+      [-0, 0],
+      [123n, { __spectre_bigint: "123" }],
+      [d, { __spectre_date: d.toISOString() }],
+      [new Set([1]), { __spectre_set: [1] }],
+      [new Map([["a", 1]]), { __spectre_map: [["a", 1]] }],
+      [undefined, "undefined"],
+      [{}, { x: undefined }],
+    ];
+
+    for (const [special, plain] of pairs) {
+      expect(canonicalize(special)).not.toBe(canonicalize(plain));
+    }
+
+    // Verify through the BFS engine that NaN and { __spectre_num: "NaN" } do not collide
+    const m = defineMachine<unknown, string>({
+      transition: (s) => {
+        if (typeof s === "number" && Number.isNaN(s)) {
+          return [{ __spectre_num: "NaN" }, []];
+        }
+        if (
+          typeof s === "object" &&
+          s !== null &&
+          "__spectre_num" in s
+        ) {
+          return [{ bad: true }, []];
+        }
+        return [s, []];
+      },
+      events: () => ["step"],
+      phase: (s) => typeof s,
+      invariants: {
+        safe: (s) =>
+          !(typeof s === "object" && s !== null && "bad" in s),
+      },
+    });
+    const report = m.verify(NaN, { fuzz: false });
+    expect(report.ok).toBe(false);
+    expect(report.violation!.rule).toBe("safe");
+    expect(report.violation!.trace).toEqual(["step", "step"]);
   });
 });

@@ -37,8 +37,9 @@ function loadNativeAddon() {
 const native = loadNativeAddon();
 
 /**
- * Deterministic canonical JSON stringification with sorted object keys.
- * Ensures structurally equal JS values hash identically in `spectre::verify`.
+ * Deterministic, unambiguous canonical serialization with sorted object keys.
+ * Preserves own `undefined` properties and uses `#`-tagged encodings for special
+ * JS values so they can never collide with ordinary plain objects.
  */
 function canonicalize(value) {
   if (value === null) {
@@ -52,14 +53,14 @@ function canonicalize(value) {
     return value ? "true" : "false";
   }
   if (t === "number") {
-    if (Object.is(value, -0)) return "0";
-    if (Number.isNaN(value)) return '{"__spectre_num":"NaN"}';
-    if (value === Infinity) return '{"__spectre_num":"Infinity"}';
-    if (value === -Infinity) return '{"__spectre_num":"-Infinity"}';
+    if (Object.is(value, -0)) return "#num(-0)";
+    if (Number.isNaN(value)) return "#num(NaN)";
+    if (value === Infinity) return "#num(Infinity)";
+    if (value === -Infinity) return "#num(-Infinity)";
     return String(value);
   }
   if (t === "bigint") {
-    return `{"__spectre_bigint":${JSON.stringify(value.toString())}}`;
+    return `#bigint(${value.toString()})`;
   }
   if (t === "string") {
     return JSON.stringify(value);
@@ -75,9 +76,11 @@ function canonicalize(value) {
         typeof a === "number" &&
         typeof b === "number" &&
         Number.isFinite(a) &&
-        Number.isFinite(b)
+        Number.isFinite(b) &&
+        !Object.is(a, -0) &&
+        !Object.is(b, -0)
       ) {
-        return `[${a === 0 ? 0 : a},${b === 0 ? 0 : b}]`;
+        return `[${a},${b}]`;
       }
       return `[${canonicalize(a)},${canonicalize(b)}]`;
     }
@@ -89,30 +92,29 @@ function canonicalize(value) {
     return out + "]";
   }
   if (value instanceof Date) {
-    return `{"__spectre_date":${JSON.stringify(value.toISOString())}}`;
+    const ts = value.getTime();
+    return Number.isNaN(ts)
+      ? "#date(Invalid)"
+      : `#date(${JSON.stringify(value.toISOString())})`;
   }
   if (value instanceof Set) {
     const items = Array.from(value, canonicalize).sort();
-    return `{"__spectre_set":[${items.join(",")}]}`;
+    return `#set([${items.join(",")}])`;
   }
   if (value instanceof Map) {
     const entries = Array.from(
       value.entries(),
       ([k, v]) => `[${canonicalize(k)},${canonicalize(v)}]`
     ).sort();
-    return `{"__spectre_map":[${entries.join(",")}]}`;
+    return `#map([${entries.join(",")}])`;
   }
   if (t === "object") {
     const keys = Object.keys(value).sort();
     let out = "{";
-    let first = true;
     for (let i = 0; i < keys.length; i++) {
+      if (i > 0) out += ",";
       const k = keys[i];
-      const v = value[k];
-      if (v === undefined) continue;
-      if (!first) out += ",";
-      first = false;
-      out += `${JSON.stringify(k)}:${canonicalize(v)}`;
+      out += `${JSON.stringify(k)}:${canonicalize(value[k])}`;
     }
     return out + "}";
   }
@@ -131,12 +133,17 @@ function createInterner() {
     intern(value) {
       const t = typeof value;
       if (t === "number") {
-        if ((value | 0) === value && value >= 0 && value < 256) {
+        if (
+          !Object.is(value, -0) &&
+          (value | 0) === value &&
+          value >= 0 &&
+          value < 256
+        ) {
           let id = smallIntIds[value];
           if (id === -1) {
             id = byId.length;
             smallIntIds[value] = id;
-            byId.push(value === 0 ? 0 : value);
+            byId.push(value);
             keysById.push(undefined);
           }
           return id;
@@ -547,11 +554,15 @@ function checkLockOrder(opts) {
     return {
       ok: true,
       edges: (raw.edges || []).map(([h, r]) => [resources.get(h), resources.get(r)]),
+      statesExplored: raw.statesExplored,
+      isExhaustive: raw.isExhaustive,
     };
   }
   return {
     ok: false,
     cycle: (raw.cycle || []).map((r) => resources.get(r)),
+    statesExplored: raw.statesExplored,
+    isExhaustive: raw.isExhaustive,
   };
 }
 

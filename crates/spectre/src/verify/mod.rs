@@ -1,3 +1,20 @@
+//! State-space verification for [`Machine`] implementations.
+//!
+//! Define invariants, pre-conditions, and post-conditions in a [`RuleSet`] (or
+//! [`ParallelRuleSet`] for multi-threaded exploration), then verify reachable
+//! states with [`verify`], [`verify_from_seeds`], [`verify_parallel`], or the
+//! reusable [`Model`] and interactive [`Runner`] wrappers.
+//!
+//! Verification strategies are configured via [`VerifyConfig`] and [`Mode`]:
+//! - [`Mode::Auto`] runs bounded BFS up to [`DEFAULT_AUTO_MAX_STATES`] and
+//!   automatically falls back to deterministic coverage-guided fuzzing if the
+//!   state space does not saturate.
+//! - [`Mode::Exhaustive`] runs BFS only up to a configured state cap.
+//! - [`Mode::Fuzz`] runs deterministic coverage-guided fuzzing directly.
+//!
+//! Counterexamples are automatically minimized with [`shrink_trace`] and can be
+//! asserted ergonomically with [`assert_verified!`].
+
 pub(crate) mod engine;
 mod model;
 mod report;

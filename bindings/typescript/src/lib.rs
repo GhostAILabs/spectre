@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
 use napi::{
@@ -622,6 +622,8 @@ pub struct JsLockOrderResult {
     pub ok: bool,
     pub edges: Option<Vec<Vec<String>>>,
     pub cycle: Option<Vec<String>>,
+    pub states_explored: u32,
+    pub is_exhaustive: bool,
 }
 
 fn run_batched_bfs(
@@ -914,10 +916,14 @@ pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLock
         error: None,
     })?;
 
+    let explored = Cell::new(0usize);
     let result = spectre_check_lock_order::<JsMachine, String, _, _, _>(
         &init,
         &(),
-        call_events,
+        |s| {
+            explored.set(explored.get() + 1);
+            call_events(s)
+        },
         |s, e| call_resource_fn(s, e, true),
         |s, e| call_resource_fn(s, e, false),
         max_states,
@@ -937,12 +943,16 @@ pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLock
                 ok: true,
                 edges: Some(edges),
                 cycle: None,
+                states_explored: graph.states_explored() as u32,
+                is_exhaustive: graph.is_exhaustive(),
             })
         }
         Err(cycle) => Ok(JsLockOrderResult {
             ok: false,
             edges: None,
             cycle: Some(cycle.path),
+            states_explored: explored.get() as u32,
+            is_exhaustive: false,
         }),
     }
 }

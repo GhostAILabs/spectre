@@ -282,14 +282,21 @@ def main() -> None:
         *make_lock_order_machine(reverse_worker2=False),
         max_states=1_000,
     )
-    assert acyclic is None, f"expected acyclic lock order, got cycle {acyclic}"
+    assert acyclic.ok and acyclic.cycle is None and acyclic.is_exhaustive, (
+        f"expected exhaustive acyclic lock order, got {acyclic}"
+    )
 
     cyclic = spectre.check_lock_order(
         *make_lock_order_machine(reverse_worker2=True),
         max_states=1_000,
     )
-    assert cyclic == ["Lease", "Storage", "Lease"], f"unexpected cycle: {cyclic}"
-    print(f"PASS [Lock Order]: acyclic order verified; reversed order caught cycle {cyclic}")
+    assert not cyclic.ok and cyclic.cycle == ["Lease", "Storage", "Lease"], (
+        f"unexpected lock order report: {cyclic}"
+    )
+    print(
+        f"PASS [Lock Order]: acyclic order verified ({acyclic.states_explored} states, "
+        f"exhaustive={acyclic.is_exhaustive}); reversed order caught cycle {cyclic.cycle}"
+    )
 
     # 5. AsyncioDriver with on_tick driving lease expiration
     asyncio.run(run_asyncio_driver_demo())

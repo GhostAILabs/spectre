@@ -83,8 +83,18 @@ export interface CheckLockOrderOptions<
 }
 
 export type LockOrderResult<Resource> =
-  | { ok: true; edges: [Resource, Resource][] }
-  | { ok: false; cycle: Resource[] };
+  | {
+      ok: true;
+      edges: [Resource, Resource][];
+      statesExplored: number;
+      isExhaustive: boolean;
+    }
+  | {
+      ok: false;
+      cycle: Resource[];
+      statesExplored: number;
+      isExhaustive: boolean;
+    };
 
 export function verify<State, Event, Effect = unknown>(
   options: VerifyOptions<State, Event, Effect>

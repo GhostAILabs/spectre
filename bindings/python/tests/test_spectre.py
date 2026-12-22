@@ -375,7 +375,7 @@ class TestSpectrePy(unittest.TestCase):
     def test_check_lock_order_acyclic_and_cyclic(self):
         # Acyclic: both workers acquire Accounts -> Ledger
         events_ok, trans_ok, held_ok, req_ok = make_lock_machine(reverse_w2=False)
-        cycle_ok = spectre.check_lock_order(
+        report_ok = spectre.check_lock_order(
             make_lock_init(),
             trans_ok,
             events_ok,
@@ -384,11 +384,29 @@ class TestSpectrePy(unittest.TestCase):
             req_ok,
             max_states=1_000,
         )
-        self.assertIsNone(cycle_ok)
+        self.assertTrue(report_ok.ok)
+        self.assertIsNone(report_ok.cycle)
+        self.assertGreater(report_ok.states_explored, 0)
+        self.assertTrue(report_ok.is_exhaustive)
+
+        # Truncated BFS reports is_exhaustive=False
+        report_trunc = spectre.check_lock_order(
+            make_lock_init(),
+            trans_ok,
+            events_ok,
+            lock_phase,
+            held_ok,
+            req_ok,
+            max_states=2,
+        )
+        self.assertTrue(report_trunc.ok)
+        self.assertIsNone(report_trunc.cycle)
+        self.assertEqual(report_trunc.states_explored, 2)
+        self.assertFalse(report_trunc.is_exhaustive)
 
         # Cyclic: w1 acquires Accounts -> Ledger, w2 acquires Ledger -> Accounts
         events_bad, trans_bad, held_bad, req_bad = make_lock_machine(reverse_w2=True)
-        cycle_bad = spectre.check_lock_order(
+        report_bad = spectre.check_lock_order(
             make_lock_init(),
             trans_bad,
             events_bad,
@@ -397,7 +415,87 @@ class TestSpectrePy(unittest.TestCase):
             req_bad,
             max_states=1_000,
         )
-        self.assertEqual(cycle_bad, ["Accounts", "Ledger", "Accounts"])
+        self.assertFalse(report_bad.ok)
+        self.assertEqual(report_bad.cycle, ["Accounts", "Ledger", "Accounts"])
+        self.assertGreater(report_bad.states_explored, 0)
+        self.assertFalse(report_bad.is_exhaustive)
+
+    def test_canonicalize_list_vs_tuple_soundness_regression(self):
+        # Audit reproduction: [] -> () -> "bad" must NOT collapse [] and ()
+        def transition(state, _event):
+            if isinstance(state, list):
+                return (), []
+            if isinstance(state, tuple):
+                return "bad", []
+            return state, []
+
+        m = spectre.Model(
+            transition=transition,
+            events=lambda _s: ["step"],
+            phase=lambda s: type(s).__name__,
+            invariants={"safe": lambda s: s != "bad"},
+        )
+        report = m.verify([], fuzz=False)
+        self.assertFalse(report.ok)
+        self.assertIsNotNone(report.violation)
+        self.assertEqual(report.violation.kind, "invariant")
+        self.assertEqual(report.violation.rule, "safe")
+        self.assertEqual(report.violation.trace, ["step", "step"])
+
+    def test_canonicalize_distinguishes_all_native_types(self):
+        # Chain through types that previously risked colliding:
+        # False -> 0 -> 0.0 -> -0.0 -> float("nan") -> True -> 1 ->
+        # "abc" -> b"abc" -> bytearray(b"abc") -> {1, 2} -> frozenset({1, 2}) -> [] -> () -> "done"
+        chain = [
+            False,
+            0,
+            0.0,
+            -0.0,
+            float("nan"),
+            True,
+            1,
+            "abc",
+            b"abc",
+            bytearray(b"abc"),
+            {1, 2},
+            frozenset({1, 2}),
+            [],
+            (),
+            "done",
+        ]
+
+        def idx_of(state):
+            for i, candidate in enumerate(chain):
+                if type(state) is type(candidate):
+                    if isinstance(state, float):
+                        import math
+
+                        if math.isnan(state) and math.isnan(candidate):
+                            return i
+                        if state == candidate and math.copysign(1.0, state) == math.copysign(
+                            1.0, candidate
+                        ):
+                            return i
+                    elif state == candidate:
+                        return i
+            raise AssertionError(f"unexpected state {state!r}")
+
+        def transition(state, _event):
+            i = idx_of(state)
+            nxt = chain[i + 1] if i + 1 < len(chain) else state
+            return nxt, []
+
+        m = spectre.Model(
+            transition=transition,
+            events=lambda _s: ["next"],
+            phase=lambda s: type(s).__name__,
+            invariants={"reach_end": lambda s: s != "done"},
+        )
+        report = m.verify(chain[0], fuzz=False)
+        self.assertFalse(report.ok)
+        self.assertIsNotNone(report.violation)
+        self.assertEqual(report.violation.rule, "reach_end")
+        self.assertEqual(len(report.violation.trace), len(chain) - 1)
 
     def test_canonical_dict_key_order_deduplication(self):
         # Returning dicts with different insertion order must hash to the same state

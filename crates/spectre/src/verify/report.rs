@@ -30,11 +30,17 @@ impl fmt::Display for ViolationKind {
 
 /// Counterexample returned when a verification rule fails.
 pub struct Violation<M: Machine> {
+    /// Category of rule that failed (invariant, pre-condition, or post-condition).
     pub kind: ViolationKind,
+    /// Name of the failing rule.
     pub rule: String,
+    /// Diagnostic message returned by the failing rule.
     pub message: String,
+    /// Sequence of events from the originating seed leading to the failure.
     pub trace: Vec<M::Event>,
+    /// Machine state at the point of failure.
     pub state: Box<M::State>,
+    /// Zero-based index of the seed state from which this violation was reached.
     pub seed_index: usize,
 }
 
@@ -173,9 +179,13 @@ where
 /// Summary returned when verification completes without finding a violation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VerifyReport {
+    /// Number of unique states explored.
     pub states_explored: usize,
+    /// Number of transitions evaluated against rules.
     pub transitions_checked: usize,
+    /// Number of distinct [`Machine::Phase`] values reached.
     pub phases_covered: usize,
+    /// `true` if BFS saturated the entire reachable state space before hitting any bound.
     pub exhaustive: bool,
 }
 

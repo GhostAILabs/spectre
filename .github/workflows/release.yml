@@ -13,8 +13,100 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  preflight:
+    name: Verify release versions & dist-tag
+    runs-on: ubuntu-latest
+    outputs:
+      cargo_version: ${{ steps.check.outputs.cargo_version }}
+      npm_tag: ${{ steps.check.outputs.npm_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate versions across Cargo, PyPI, npm, and git tag
+        id: check
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          def load_toml(path: str) -> dict:
+              return tomllib.loads(Path(path).read_text(encoding="utf-8"))
+
+          root = load_toml("Cargo.toml")
+          ws_version = root.get("workspace", {}).get("package", {}).get("version")
+
+          def resolve_cargo_version(path: str) -> str:
+              pkg = load_toml(path)["package"]
+              ver = pkg["version"]
+              if isinstance(ver, dict) and ver.get("workspace") is True:
+                  if not ws_version:
+                      raise SystemExit(f"{path}: workspace.package.version missing")
+                  return ws_version
+              return str(ver)
+
+          spectre_ver = resolve_cargo_version("crates/spectre/Cargo.toml")
+          macros_ver = resolve_cargo_version("crates/spectre-macros/Cargo.toml")
+          spectre_macros_dep = load_toml("crates/spectre/Cargo.toml")["dependencies"]["spectre-macros"]["version"]
+          py_ver = load_toml("bindings/python/pyproject.toml")["project"]["version"]
+          npm_ver = json.loads(Path("bindings/typescript/package.json").read_text(encoding="utf-8"))["version"]
+
+          def semver_to_pep440(v: str) -> str:
+              m = re.fullmatch(r"(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(\d+))?", v)
+              if not m:
+                  raise SystemExit(f"Unsupported semver format: {v!r}")
+              base, pre, num = m.groups()
+              if pre is None:
+                  return base
+              tag = {"alpha": "a", "beta": "b", "rc": "rc"}[pre]
+              return f"{base}{tag}{num}"
+
+          print(f"crates/spectre:        {spectre_ver}")
+          print(f"crates/spectre-macros: {macros_ver} (dep in spectre: {spectre_macros_dep})")
+          print(f"bindings/python:       {py_ver}")
+          print(f"bindings/typescript:   {npm_ver}")
+
+          errors = []
+          if spectre_ver != macros_ver:
+              errors.append(f"Cargo version mismatch: spectre={spectre_ver} vs spectre-macros={macros_ver}")
+          if spectre_macros_dep != macros_ver:
+              errors.append(f"spectre-macros dep mismatch: {spectre_macros_dep} vs {macros_ver}")
+          if npm_ver != spectre_ver:
+              errors.append(f"npm version mismatch: package.json={npm_ver} vs Cargo={spectre_ver}")
+          expected_py = semver_to_pep440(spectre_ver)
+          if py_ver != expected_py:
+              errors.append(f"Python version mismatch: pyproject.toml={py_ver} vs expected PEP 440 {expected_py}")
+
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref_type == "tag" and ref_name.startswith("v"):
+              expected_tag = f"v{spectre_ver}"
+              if ref_name != expected_tag:
+                  errors.append(f"Git tag mismatch: tag={ref_name} vs expected {expected_tag}")
+
+          if errors:
+              for err in errors:
+                  print(f"ERROR: {err}", file=sys.stderr)
+              raise SystemExit(1)
+
+          npm_tag = "alpha" if "-" in npm_ver else "latest"
+          print(f"Validated release version {spectre_ver} (npm dist-tag: {npm_tag})")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"cargo_version={spectre_ver}\n")
+              fh.write(f"npm_tag={npm_tag}\n")
+          PY
+
   publish-crates:
     name: Publish to crates.io
+    needs: preflight
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,8 +118,20 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: cargo publish -p spectre-macros
 
-      - name: Wait for crates.io index
-        run: sleep 20
+      - name: Wait for spectre-macros on crates.io
+        env:
+          CARGO_VERSION: ${{ needs.preflight.outputs.cargo_version }}
+        run: |
+          for i in $(seq 1 18); do
+            if curl -fsS -A "spectre-release-workflow" "https://crates.io/api/v1/crates/spectre-macros/${CARGO_VERSION}" >/dev/null 2>&1; then
+              echo "spectre-macros ${CARGO_VERSION} is available on crates.io"
+              exit 0
+            fi
+            echo "Waiting for spectre-macros ${CARGO_VERSION} on crates.io (${i}/18)..."
+            sleep 5
+          done
+          echo "Timed out waiting for spectre-macros ${CARGO_VERSION} on crates.io" >&2
+          exit 1
 
       - name: Publish spectre-fsm
         env:
@@ -36,6 +140,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
+    needs: preflight
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -70,6 +175,7 @@ jobs:
 
   publish-npm:
     name: Publish to npm
+    needs: preflight
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -89,9 +195,5 @@ jobs:
         working-directory: bindings/typescript
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          TAG_FLAG=""
-          if [[ "${GITHUB_REF_NAME}" == *alpha* ]]; then
-            TAG_FLAG="--tag alpha"
-          fi
-          npm publish --access public $TAG_FLAG
+          NPM_TAG: ${{ needs.preflight.outputs.npm_tag }}
+        run: npm publish --access public --tag "${NPM_TAG}"

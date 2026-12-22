@@ -8,7 +8,9 @@ use super::{RuleSet, VerifyConfig, VerifyReport, Violation, verify, verify_from_
 
 /// Output of a checked transition step or trace replay.
 pub struct StepOutcome<M: Machine> {
+    /// Resulting machine state after applying the event(s).
     pub state: M::State,
+    /// Effects emitted during the step or replay.
     pub effects: Vec<M::Effect>,
 }
 

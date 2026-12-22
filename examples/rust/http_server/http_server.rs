@@ -149,7 +149,7 @@ fn verify_http() {
                 Ok(())
             }
         })
-        .post_condition("respond_only_on_terminal", |_, _, next, fx| {
+        .post("respond_only_on_terminal", |_, _, next, fx| {
             match (next.stage.phase(), fx) {
                 (HttpPhase::Complete, [HttpEffect::Respond(200, _)]) if next.has_host => Ok(()),
                 (HttpPhase::Error, [HttpEffect::Respond(400, _)]) | (_, []) => Ok(()),

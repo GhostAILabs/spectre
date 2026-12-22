@@ -8,6 +8,7 @@ from typing import Any
 
 from ._native import (
     FuzzOptions,
+    LockOrderReport,
     Model,
     Runner,
     VerifyReport,
@@ -118,6 +119,7 @@ class AsyncioDriver:
 __all__ = [
     "AsyncioDriver",
     "FuzzOptions",
+    "LockOrderReport",
     "Model",
     "Runner",
     "VerifyReport",

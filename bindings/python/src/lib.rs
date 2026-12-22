@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
 use std::fmt::Write as _;
@@ -12,7 +12,8 @@ use pyo3::exceptions::{PyAssertionError, PyRuntimeError, PyTypeError, PyValueErr
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyModule, PyString, PyTuple,
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyModule, PySet,
+    PyString, PyTuple,
 };
 use spectre::Machine;
 use spectre::concurrency::check_lock_order as spectre_check_lock_order;
@@ -282,8 +283,72 @@ fn write_json_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// Write a deterministic canonical JSON representation of `obj` directly into `out`,
-/// avoiding per-call Python `json.dumps` FFI overhead for common native Python types.
+fn write_hex_bytes(bytes: &[u8], out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+}
+
+fn canonicalize_dict(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    out: &mut String,
+    json_dumps: &Py<PyAny>,
+) -> PyResult<()> {
+    let mut str_entries = Vec::with_capacity(dict.len());
+    let mut all_str_keys = true;
+    for (k, v) in dict.iter() {
+        if let Ok(ks) = k.cast_exact::<PyString>() {
+            str_entries.push((ks.to_cow()?.into_owned(), v));
+        } else {
+            all_str_keys = false;
+            break;
+        }
+    }
+    if all_str_keys {
+        str_entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+        out.push('{');
+        for (idx, (k, v)) in str_entries.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str("s:");
+            write_json_str(k, out);
+            out.push(':');
+            canonicalize_py(py, v, out, json_dumps)?;
+        }
+        out.push('}');
+        return Ok(());
+    }
+
+    let mut entries = Vec::with_capacity(dict.len());
+    for (k, v) in dict.iter() {
+        let mut k_buf = String::new();
+        canonicalize_py(py, &k, &mut k_buf, json_dumps)?;
+        let mut v_buf = String::new();
+        canonicalize_py(py, &v, &mut v_buf, json_dumps)?;
+        entries.push((k_buf, v_buf));
+    }
+    entries.sort();
+    out.push('{');
+    for (idx, (k, v)) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(k);
+        out.push(':');
+        out.push_str(v);
+    }
+    out.push('}');
+    Ok(())
+}
+
+/// Write a deterministic, type-tagged canonical representation of `obj` directly into `out`,
+/// ensuring distinct Python types (e.g. `list` vs `tuple`, `bool` vs `int`, `set` vs `frozenset`,
+/// `bytes` vs `str`, `-0.0` vs `0.0`) never collide.
 fn canonicalize_py(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
@@ -291,6 +356,7 @@ fn canonicalize_py(
     json_dumps: &Py<PyAny>,
 ) -> PyResult<()> {
     if obj.is_exact_instance_of::<PyInt>() {
+        out.push_str("i:");
         if let Ok(v) = obj.extract::<i64>() {
             push_i64(v, out);
         } else {
@@ -300,6 +366,7 @@ fn canonicalize_py(
         return Ok(());
     }
     if let Ok(s) = obj.cast_exact::<PyString>() {
+        out.push_str("s:");
         write_json_str(&s.to_cow()?, out);
         return Ok(());
     }
@@ -315,51 +382,29 @@ fn canonicalize_py(
         return Ok(());
     }
     if let Ok(dict) = obj.cast_exact::<PyDict>() {
-        let mut entries = Vec::with_capacity(dict.len());
-        let mut all_str_keys = true;
-        for (k, v) in dict.iter() {
-            if let Ok(ks) = k.cast::<PyString>() {
-                entries.push((ks.to_cow()?.into_owned(), v));
-            } else {
-                all_str_keys = false;
-                break;
-            }
-        }
-        if all_str_keys {
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-            out.push('{');
-            for (idx, (k, v)) in entries.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                write_json_str(k, out);
-                out.push(':');
-                canonicalize_py(py, v, out, json_dumps)?;
-            }
-            out.push('}');
-            return Ok(());
-        }
+        return canonicalize_dict(py, dict, out, json_dumps);
     }
     if let Ok(tuple) = obj.cast_exact::<PyTuple>() {
-        out.push('[');
+        out.push('(');
         for (idx, item) in tuple.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
             canonicalize_py(py, &item, out, json_dumps)?;
         }
-        out.push(']');
+        out.push(')');
         return Ok(());
     }
     if obj.is_none() {
-        out.push_str("null");
+        out.push('N');
         return Ok(());
     }
     if let Ok(b) = obj.cast::<PyBool>() {
-        out.push_str(if b.is_true() { "true" } else { "false" });
+        out.push_str(if b.is_true() { "b:1" } else { "b:0" });
         return Ok(());
     }
     if obj.is_instance_of::<PyInt>() {
+        out.push_str("i:");
         if let Ok(v) = obj.extract::<i64>() {
             push_i64(v, out);
         } else {
@@ -370,21 +415,70 @@ fn canonicalize_py(
     }
     if let Ok(f) = obj.cast::<PyFloat>() {
         let v = f.value();
+        out.push_str("f:");
         if v == 0.0 {
-            out.push_str("0.0");
+            out.push_str(if v.is_sign_negative() { "-0.0" } else { "0.0" });
         } else if v.is_finite() {
             let _ = write!(out, "{v:?}");
         } else if v.is_nan() {
             out.push_str("NaN");
         } else if v.is_sign_positive() {
-            out.push_str("Infinity");
+            out.push_str("Inf");
         } else {
-            out.push_str("-Infinity");
+            out.push_str("-Inf");
         }
         return Ok(());
     }
     if let Ok(s) = obj.cast::<PyString>() {
+        out.push_str("s:");
         write_json_str(&s.to_cow()?, out);
+        return Ok(());
+    }
+    if let Ok(bytes) = obj.cast::<PyBytes>() {
+        out.push_str("B:");
+        write_hex_bytes(bytes.as_bytes(), out);
+        return Ok(());
+    }
+    if let Ok(ba) = obj.cast::<PyByteArray>() {
+        out.push_str("A:");
+        let bytes = ba.to_vec();
+        write_hex_bytes(&bytes, out);
+        return Ok(());
+    }
+    if let Ok(set) = obj.cast::<PySet>() {
+        let mut items = Vec::with_capacity(set.len());
+        for item in set.iter() {
+            let mut buf = String::new();
+            canonicalize_py(py, &item, &mut buf, json_dumps)?;
+            items.push(buf);
+        }
+        items.sort();
+        out.push_str("S{");
+        for (idx, item) in items.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(item);
+        }
+        out.push('}');
+        return Ok(());
+    }
+    if let Ok(fset) = obj.cast::<PyFrozenSet>() {
+        let mut items = Vec::with_capacity(fset.len());
+        for item in fset.iter() {
+            let mut buf = String::new();
+            canonicalize_py(py, &item, &mut buf, json_dumps)?;
+            items.push(buf);
+        }
+        items.sort();
+        out.push_str("F{");
+        for (idx, item) in items.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(item);
+        }
+        out.push('}');
         return Ok(());
     }
     if let Ok(list) = obj.cast::<PyList>() {
@@ -399,44 +493,22 @@ fn canonicalize_py(
         return Ok(());
     }
     if let Ok(tuple) = obj.cast::<PyTuple>() {
-        out.push('[');
+        out.push('(');
         for (idx, item) in tuple.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
             canonicalize_py(py, &item, out, json_dumps)?;
         }
-        out.push(']');
+        out.push(')');
         return Ok(());
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut entries = Vec::with_capacity(dict.len());
-        let mut all_str_keys = true;
-        for (k, v) in dict.iter() {
-            if let Ok(ks) = k.cast::<PyString>() {
-                entries.push((ks.to_cow()?.into_owned(), v));
-            } else {
-                all_str_keys = false;
-                break;
-            }
-        }
-        if all_str_keys {
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-            out.push('{');
-            for (idx, (k, v)) in entries.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                write_json_str(k, out);
-                out.push(':');
-                canonicalize_py(py, v, out, json_dumps)?;
-            }
-            out.push('}');
-            return Ok(());
-        }
+        return canonicalize_dict(py, dict, out, json_dumps);
     }
 
     let dumped: String = json_dumps.bind(py).call1((obj,))?.extract()?;
+    out.push_str("J:");
     out.push_str(&dumped);
     Ok(())
 }
@@ -496,6 +568,7 @@ impl PyVerifyContext {
                 return Ok(InternedVal(id));
             }
             self.scratch.clear();
+            self.scratch.push_str("i:");
             push_i64(v, &mut self.scratch);
             if let Some(&id) = self.key_to_id.get(&self.scratch) {
                 self.small_int_ids[idx] = Some(id);
@@ -2100,9 +2173,61 @@ impl PyModel {
     }
 }
 
+/// Result returned by [`check_lock_order`].
+#[pyclass(name = "LockOrderReport")]
+struct PyLockOrderReport {
+    #[pyo3(get)]
+    ok: bool,
+    #[pyo3(get)]
+    cycle: Option<Vec<String>>,
+    #[pyo3(get)]
+    states_explored: usize,
+    #[pyo3(get)]
+    is_exhaustive: bool,
+}
+
+#[pymethods]
+impl PyLockOrderReport {
+    fn __repr__(&self) -> String {
+        format!(
+            "LockOrderReport(ok={}, cycle={:?}, states_explored={}, is_exhaustive={})",
+            if self.ok { "True" } else { "False" },
+            self.cycle,
+            self.states_explored,
+            if self.is_exhaustive { "True" } else { "False" },
+        )
+    }
+
+    fn __str__(&self) -> String {
+        let mode = if self.is_exhaustive {
+            "exhaustive"
+        } else {
+            "truncated"
+        };
+        if self.ok {
+            format!(
+                "PASS ({mode}): {} states explored, acyclic",
+                self.states_explored
+            )
+        } else if let Some(ref cycle) = self.cycle {
+            format!(
+                "FAIL ({mode}): lock cycle {} ({} states explored)",
+                cycle.join(" -> "),
+                self.states_explored
+            )
+        } else {
+            format!(
+                "FAIL ({mode}): lock cycle detected ({} states explored)",
+                self.states_explored
+            )
+        }
+    }
+}
+
 /// Check lock acquisition ordering by walking reachable transitions via bounded BFS,
 /// building the directed resource lock-order graph (`held -> requested`), and checking
-/// for cycles. Returns `None` when acyclic, or the exact cycle path as `list[str]`.
+/// for cycles. Returns a [`LockOrderReport`] indicating whether the graph is acyclic,
+/// any detected cycle path, the number of states explored, and whether BFS was exhaustive.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (
@@ -2124,7 +2249,7 @@ fn check_lock_order(
     held: Bound<'_, PyAny>,
     requested: Bound<'_, PyAny>,
     max_states: usize,
-) -> PyResult<Option<Vec<String>>> {
+) -> PyResult<PyLockOrderReport> {
     ensure_callable(&events, "events")?;
     ensure_callable(&held, "held")?;
     ensure_callable(&requested, "requested")?;
@@ -2169,10 +2294,14 @@ fn check_lock_order(
         }
     };
 
+    let explored = Cell::new(0usize);
     let result = spectre_check_lock_order::<PyMachine, String, _, _, _>(
         &init_state,
         &(),
-        events_cb,
+        |state| {
+            explored.set(explored.get() + 1);
+            events_cb(state)
+        },
         make_resource_cb(held_fn),
         make_resource_cb(req_fn),
         max_states,
@@ -2186,8 +2315,18 @@ fn check_lock_order(
     }
 
     match result {
-        Ok(_graph) => Ok(None),
-        Err(cycle) => Ok(Some(cycle.path)),
+        Ok(graph) => Ok(PyLockOrderReport {
+            ok: true,
+            cycle: None,
+            states_explored: graph.states_explored(),
+            is_exhaustive: graph.is_exhaustive(),
+        }),
+        Err(cycle) => Ok(PyLockOrderReport {
+            ok: false,
+            cycle: Some(cycle.path),
+            states_explored: explored.get(),
+            is_exhaustive: false,
+        }),
     }
 }
 
@@ -2195,6 +2334,7 @@ fn check_lock_order(
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFuzzOptions>()?;
+    m.add_class::<PyLockOrderReport>()?;
     m.add_class::<PyModel>()?;
     m.add_class::<PyRunner>()?;
     m.add_class::<PyVerifyReport>()?;

@@ -215,6 +215,24 @@ def verify(
     ...
 
 
+class LockOrderReport:
+    """Result returned by `check_lock_order`."""
+
+    @property
+    def ok(self) -> bool: ...
+
+    @property
+    def cycle(self) -> list[str] | None: ...
+
+    @property
+    def states_explored(self) -> int: ...
+
+    @property
+    def is_exhaustive(self) -> bool: ...
+
+    def __str__(self) -> str: ...
+
+
 def check_lock_order(
     init: Any,
     transition: Callable[[Any, Any], tuple[Any, Iterable[Any]]],
@@ -224,6 +242,6 @@ def check_lock_order(
     requested: Callable[[Any, Any], Iterable[str]],
     *,
     max_states: int = 10_000,
-) -> list[str] | None:
-    """Verify resource acquisition order is acyclic; returns None or the cycle path."""
+) -> LockOrderReport:
+    """Verify resource acquisition order is acyclic and report exploration completeness."""
     ...

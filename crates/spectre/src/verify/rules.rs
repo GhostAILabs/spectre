@@ -184,9 +184,9 @@ fn eval_trace<M: Machine>(
 
 /// Collection of invariants, pre-conditions, and post-conditions for a [`Machine`].
 pub struct RuleSet<M: Machine> {
-    pub invariants: Vec<Invariant<M>>,
-    pub pre_conditions: Vec<PreCondition<M>>,
-    pub post_conditions: Vec<PostCondition<M>>,
+    pub(crate) invariants: Vec<Invariant<M>>,
+    pub(crate) pre_conditions: Vec<PreCondition<M>>,
+    pub(crate) post_conditions: Vec<PostCondition<M>>,
 }
 
 impl<M: Machine> Default for RuleSet<M> {
@@ -234,16 +234,6 @@ impl<M: Machine> RuleSet<M> {
         self
     }
 
-    /// Add a transition pre-condition (alias for [`Self::pre`]).
-    #[must_use]
-    pub fn pre_condition<F, E>(self, name: impl Into<Cow<'static, str>>, check: F) -> Self
-    where
-        F: Fn(&M::State, &M::Event) -> Result<(), E> + 'static,
-        E: Into<String>,
-    {
-        self.pre(name, check)
-    }
-
     /// Add a transition post-condition.
     #[must_use]
     pub fn post<F, E>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self
@@ -258,16 +248,6 @@ impl<M: Machine> RuleSet<M> {
             }),
         });
         self
-    }
-
-    /// Add a transition post-condition (alias for [`Self::post`]).
-    #[must_use]
-    pub fn post_condition<F, E>(self, name: impl Into<Cow<'static, str>>, check: F) -> Self
-    where
-        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), E> + 'static,
-        E: Into<String>,
-    {
-        self.post(name, check)
     }
 
     /// Add a post-condition enforcing that terminal states cannot mutate or emit effects.
@@ -402,16 +382,6 @@ impl<M: Machine> ParallelRuleSet<M> {
         self
     }
 
-    /// Add a transition pre-condition (alias for [`Self::pre`]).
-    #[must_use]
-    pub fn pre_condition<F, E>(self, name: impl Into<Cow<'static, str>>, check: F) -> Self
-    where
-        F: Fn(&M::State, &M::Event) -> Result<(), E> + Send + Sync + 'static,
-        E: Into<String>,
-    {
-        self.pre(name, check)
-    }
-
     /// Add a transition post-condition.
     #[must_use]
     pub fn post<F, E>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self
@@ -429,19 +399,6 @@ impl<M: Machine> ParallelRuleSet<M> {
             }),
         });
         self
-    }
-
-    /// Add a transition post-condition (alias for [`Self::post`]).
-    #[must_use]
-    pub fn post_condition<F, E>(self, name: impl Into<Cow<'static, str>>, check: F) -> Self
-    where
-        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), E>
-            + Send
-            + Sync
-            + 'static,
-        E: Into<String>,
-    {
-        self.post(name, check)
     }
 
     /// Add a post-condition enforcing that terminal states cannot mutate or emit effects.
