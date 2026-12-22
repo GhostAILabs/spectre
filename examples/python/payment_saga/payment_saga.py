@@ -52,43 +52,69 @@ def is_terminal(state: dict) -> bool:
     return state["status"] in TERMINAL_PHASES
 
 
-def transition(state: dict, event: dict) -> tuple[dict, list[dict]]:
-    if is_terminal(state):
-        return state, []
-
-    nxt = dict(state)
-    fx: list[dict] = []
-    status = state["status"]
+def on_draft(state: dict, event: dict) -> tuple[dict, list[dict]]:
     kind = event["type"]
-
-    if status == "Draft" and kind == "Submit" and state["amount_cents"] > 0:
+    if kind == "Submit" and state["amount_cents"] > 0:
+        nxt = dict(state)
         nxt["status"] = "Authorizing"
         nxt["charges_emitted"] += 1
-        fx.append({"type": "Charge", "cents": state["amount_cents"]})
-    elif (status == "Draft" and kind == "Cancel") or (
-        status == "Authorizing" and kind in ("ChargeFailed", "Cancel")
-    ):
+        return nxt, [{"type": "Charge", "cents": state["amount_cents"]}]
+    if kind == "Cancel":
+        nxt = dict(state)
         nxt["status"] = "Cancelled"
-    elif status == "Authorizing" and kind == "ChargeSucceeded":
+        return nxt, []
+    return state, []
+
+
+def on_authorizing(state: dict, event: dict) -> tuple[dict, list[dict]]:
+    kind = event["type"]
+    if kind == "ChargeSucceeded":
+        nxt = dict(state)
         nxt["status"] = "Captured"
         nxt["captured_cents"] = state["amount_cents"]
-    elif status == "Captured" and kind == "RequestRefund":
+        return nxt, []
+    if kind in ("ChargeFailed", "Cancel"):
+        nxt = dict(state)
+        nxt["status"] = "Cancelled"
+        return nxt, []
+    return state, []
+
+
+def on_captured(state: dict, event: dict) -> tuple[dict, list[dict]]:
+    if event["type"] == "RequestRefund":
         cents = event["cents"]
         if 0 < cents <= state["captured_cents"] - state["refunded_cents"]:
+            nxt = dict(state)
             nxt["status"] = "Refunding"
             nxt["pending_cents"] = cents
-            fx.append({"type": "Refund", "cents": cents})
-    elif status == "Refunding" and kind == "RefundSucceeded":
+            return nxt, [{"type": "Refund", "cents": cents}]
+    return state, []
+
+
+def on_refunding(state: dict, event: dict) -> tuple[dict, list[dict]]:
+    kind = event["type"]
+    if kind == "RefundSucceeded":
+        nxt = dict(state)
         nxt["refunded_cents"] += state["pending_cents"]
         nxt["pending_cents"] = 0
         nxt["status"] = (
             "Refunded" if nxt["refunded_cents"] == nxt["captured_cents"] else "Captured"
         )
-    elif status == "Refunding" and kind == "RefundFailed":
+        return nxt, []
+    if kind == "RefundFailed":
+        nxt = dict(state)
         nxt["pending_cents"] = 0
         nxt["status"] = "Captured"
+        return nxt, []
+    return state, []
 
-    return nxt, fx
+
+TRANSITIONS = {
+    "Draft": on_draft,
+    "Authorizing": on_authorizing,
+    "Captured": on_captured,
+    "Refunding": on_refunding,
+}
 
 
 INVARIANTS = {
@@ -168,7 +194,7 @@ def main() -> None:
     # 1. Exhaustive BFS verification (fuzz=False) with liveness & phase coverage
     bfs = spectre.verify(
         make_payment(100),
-        transition=transition,
+        transitions=TRANSITIONS,
         events=lambda _s: BFS_EVENTS,
         phase=phase,
         is_terminal=is_terminal,
@@ -188,7 +214,7 @@ def main() -> None:
     # 2. Hybrid BFS + coverage-guided fuzzing
     hybrid = spectre.verify(
         make_payment(100),
-        transition=transition,
+        transitions=TRANSITIONS,
         events=lambda _s: FUZZ_EVENTS,
         phase=phase,
         is_terminal=is_terminal,
@@ -213,7 +239,7 @@ def main() -> None:
     }
     neg = spectre.verify(
         make_payment(100),
-        transition=transition,
+        transitions=TRANSITIONS,
         events=lambda _s: FUZZ_EVENTS,
         phase=phase,
         is_terminal=is_terminal,

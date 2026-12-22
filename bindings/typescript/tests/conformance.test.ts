@@ -592,4 +592,124 @@ describe("diagnostics, formatters, and lints parity", () => {
     expect(boundedReport.lints.map((w) => w.rule)).toEqual(["can_always_reach_terminal"]);
     expect(boundedReport.lints[0].message).toContain("not exhaustive");
   });
+
+  test("per-phase transitions map: verify, defineMachine, runner, replay, and validation", () => {
+    type P = "Draft" | "Active" | "Done" | "Cancelled";
+    type S = { phase: P; n: number };
+    type E = "start" | "finish" | "cancel";
+    type Fx = string;
+
+    const onDraft = (s: S, ev: E): [S, Fx[]] => {
+      if (ev === "start") return [{ phase: "Active", n: s.n + 1 }, ["started"]];
+      if (ev === "cancel") return [{ phase: "Cancelled", n: s.n }, ["cancelled"]];
+      return [s, []];
+    };
+    const onActive = (s: S, ev: E): [S, Fx[]] => {
+      if (ev === "finish") return [{ phase: "Done", n: s.n + 1 }, ["finished"]];
+      return [s, []];
+    };
+
+    const handlers = { Draft: onDraft, Active: onActive };
+    const pPhase = (s: S): P => s.phase;
+    const pTerm = (s: S): boolean => s.phase === "Done" || s.phase === "Cancelled";
+    const pEvents = (): E[] => ["start", "finish", "cancel"];
+    const initState: S = { phase: "Draft", n: 0 };
+
+    // 1. verify() with per-phase transitions (terminal phases auto-return [state, []]).
+    const rep = verify<S, E, Fx, P>({
+      init: initState,
+      transitions: handlers,
+      events: pEvents,
+      phase: pPhase,
+      isTerminal: pTerm,
+      invariants: { non_negative: (s) => s.n >= 0 },
+      canAlwaysReachTerminal: true,
+      maxStates: 100,
+      fuzz: false,
+    });
+    expect(rep.ok).toBe(true);
+    expect(rep.exhaustive).toBe(true);
+    expect(rep.phasesReached).toBe(4);
+
+    // 2. defineMachine({ transitions }) with verify(), runner(), and replay().
+    const model = defineMachine<S, E, Fx, P>({
+      transitions: handlers,
+      events: pEvents,
+      phase: pPhase,
+      isTerminal: pTerm,
+    });
+    const mRep = model.verify(initState, { maxStates: 100, fuzz: false });
+    expect(mRep.ok).toBe(true);
+    expect(mRep.exhaustive).toBe(true);
+
+    const run = model.runner(initState);
+    expect(run.step("start")).toEqual({
+      state: { phase: "Active", n: 1 },
+      effects: ["started"],
+    });
+    expect(run.step("finish")).toEqual({
+      state: { phase: "Done", n: 2 },
+      effects: ["finished"],
+    });
+    // Terminal phase not in `transitions` stays immutable with no effects.
+    expect(run.step("cancel")).toEqual({
+      state: { phase: "Done", n: 2 },
+      effects: [],
+    });
+
+    expect(model.replay(initState, ["start", "finish", "cancel"])).toEqual({
+      state: { phase: "Done", n: 2 },
+      effects: ["started", "finished"],
+    });
+
+    // 3. Explicit override on a terminal phase is respected.
+    const overrideModel = defineMachine<S, E, Fx, P>({
+      transitions: { ...handlers, Done: (s) => [s, ["ping_done"]] },
+      events: pEvents,
+      phase: pPhase,
+      isTerminal: pTerm,
+    });
+    expect(overrideModel.replay(initState, ["start", "finish", "start"]).effects).toEqual([
+      "started",
+      "finished",
+      "ping_done",
+    ]);
+
+    // 4. Missing non-terminal phase throws a clear Error.
+    const incomplete = defineMachine<S, E, Fx, P>({
+      transitions: { Draft: onDraft },
+      events: pEvents,
+      phase: pPhase,
+      isTerminal: pTerm,
+    });
+    expect(() => incomplete.replay(initState, ["start", "finish"])).toThrow(
+      /no transition handler registered for non-terminal phase/
+    );
+
+    // 5. Passing neither or both `transition` and `transitions` throws Error.
+    expect(() =>
+      verify<S, E, Fx, P>({ init: initState, events: pEvents, phase: pPhase, fuzz: false })
+    ).toThrow(/pass either `transition` or `transitions`/);
+    expect(() =>
+      verify<S, E, Fx, P>({
+        init: initState,
+        transition: onDraft,
+        transitions: handlers,
+        events: pEvents,
+        phase: pPhase,
+        fuzz: false,
+      })
+    ).toThrow(/not both/);
+    expect(() =>
+      defineMachine<S, E, Fx, P>({ events: pEvents, phase: pPhase })
+    ).toThrow(/pass either `transition` or `transitions`/);
+    expect(() =>
+      defineMachine<S, E, Fx, P>({
+        transition: onDraft,
+        transitions: handlers,
+        events: pEvents,
+        phase: pPhase,
+      })
+    ).toThrow(/not both/);
+  });
 });

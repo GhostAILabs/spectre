@@ -87,26 +87,18 @@ enum AuthEffect {
 
 struct AuthMachine;
 
-impl Machine for AuthMachine {
-    type State = AuthState;
-    type Event = AuthEvent;
-    type Effect = AuthEffect;
-    type Ctx = AuthCtx;
-    type Phase = AuthPhase;
-
-    fn transition(s: &AuthState, ev: &AuthEvent, ctx: &AuthCtx) -> (AuthState, Vec<AuthEffect>) {
-        use AuthEffect::{AuditLog, ExecuteAdminAction};
-        use AuthEvent::*;
-        use AuthStatus::{AdminSession, Anonymous, Authenticated, Locked, Revoked};
-        if s.status.is_terminal() {
-            return (s.clone(), Vec::new());
-        }
-        let (mut next, mut fx) = (s.clone(), Vec::new());
-        let msg = match (&s.status, ev) {
-            (_, FailedAuth) => {
+impl AuthMachine {
+    fn apply_common(
+        s: &AuthState,
+        ev: &AuthEvent,
+        ctx: &AuthCtx,
+    ) -> Option<(AuthState, Vec<AuthEffect>)> {
+        let mut next = s.clone();
+        let msg = match ev {
+            AuthEvent::FailedAuth => {
                 next.failed_attempts = next.failed_attempts.saturating_add(1);
                 if next.failed_attempts >= ctx.max_failed_attempts {
-                    (next.status, next.role) = (Locked, Role::Guest);
+                    (next.status, next.role) = (AuthStatus::Locked, Role::Guest);
                     "locked after max failed attempts".into()
                 } else {
                     format!(
@@ -115,46 +107,110 @@ impl Machine for AuthMachine {
                     )
                 }
             }
-            (_, Revoke) => {
-                (next.status, next.role) = (Revoked, Role::Guest);
+            AuthEvent::Revoke => {
+                (next.status, next.role) = (AuthStatus::Revoked, Role::Guest);
                 "session revoked".into()
             }
-            (Authenticated(..) | AdminSession(..), Logout) => {
-                (next.status, next.role, next.failed_attempts) = (Anonymous, Role::Guest, 0);
-                "logged out".into()
-            }
-            (Anonymous, Login { user }) if !user.is_empty() => {
-                (next.status, next.role, next.failed_attempts) =
-                    (Authenticated(user.clone(), false), Role::Member, 0);
+            _ => return None,
+        };
+        Some((next, vec![AuthEffect::AuditLog(msg)]))
+    }
+
+    fn on_anonymous(s: &AuthState, ev: &AuthEvent, ctx: &AuthCtx) -> (AuthState, Vec<AuthEffect>) {
+        if let Some(res) = Self::apply_common(s, ev, ctx) {
+            return res;
+        }
+        let mut next = s.clone();
+        let msg = match ev {
+            AuthEvent::Login { user } if !user.is_empty() => {
+                (next.status, next.role, next.failed_attempts) = (
+                    AuthStatus::Authenticated(user.clone(), false),
+                    Role::Member,
+                    0,
+                );
                 format!("login: {user}")
             }
-            (Anonymous, Login { .. }) => "login denied: empty user".into(),
-            (Anonymous, _) => "denied: unauthenticated".into(),
-            (Authenticated(u, _), VerifyMfa) => {
-                next.status = Authenticated(u.clone(), true);
+            AuthEvent::Login { .. } => "login denied: empty user".into(),
+            _ => "denied: unauthenticated".into(),
+        };
+        (next, vec![AuthEffect::AuditLog(msg)])
+    }
+
+    fn on_authenticated(
+        s: &AuthState,
+        ev: &AuthEvent,
+        ctx: &AuthCtx,
+    ) -> (AuthState, Vec<AuthEffect>) {
+        if let Some(res) = Self::apply_common(s, ev, ctx) {
+            return res;
+        }
+        let mut next = s.clone();
+        let msg = match (&s.status, ev) {
+            (_, AuthEvent::Logout) => {
+                (next.status, next.role, next.failed_attempts) =
+                    (AuthStatus::Anonymous, Role::Guest, 0);
+                "logged out".into()
+            }
+            (AuthStatus::Authenticated(u, _), AuthEvent::VerifyMfa) => {
+                next.status = AuthStatus::Authenticated(u.clone(), true);
                 "mfa verified".into()
             }
-            (Authenticated(u, true), RequestAdmin)
+            (AuthStatus::Authenticated(u, true), AuthEvent::RequestAdmin)
                 if ctx.admin_allowlist.iter().any(|a| a == u) =>
             {
-                (next.status, next.role) = (AdminSession(u.clone(), true), Role::Admin);
+                (next.status, next.role) = (AuthStatus::AdminSession(u.clone(), true), Role::Admin);
                 format!("admin granted: {u}")
             }
-            (Authenticated(..), RequestAdmin) => "admin escalation denied".into(),
-            (Authenticated(..), RunAdminAction { .. }) => "denied: not admin".into(),
-            (Authenticated(..), _) => "ignored: already authenticated".into(),
-            (AdminSession(u, _), RunAdminAction { action }) => {
-                fx.push(ExecuteAdminAction {
+            (_, AuthEvent::RequestAdmin) => "admin escalation denied".into(),
+            (_, AuthEvent::RunAdminAction { .. }) => "denied: not admin".into(),
+            _ => "ignored: already authenticated".into(),
+        };
+        (next, vec![AuthEffect::AuditLog(msg)])
+    }
+
+    fn on_admin_session(
+        s: &AuthState,
+        ev: &AuthEvent,
+        ctx: &AuthCtx,
+    ) -> (AuthState, Vec<AuthEffect>) {
+        if let Some(res) = Self::apply_common(s, ev, ctx) {
+            return res;
+        }
+        let (mut next, mut fx) = (s.clone(), Vec::new());
+        let msg = match (&s.status, ev) {
+            (_, AuthEvent::Logout) => {
+                (next.status, next.role, next.failed_attempts) =
+                    (AuthStatus::Anonymous, Role::Guest, 0);
+                "logged out".into()
+            }
+            (AuthStatus::AdminSession(u, _), AuthEvent::RunAdminAction { action }) => {
+                fx.push(AuthEffect::ExecuteAdminAction {
                     user: u.clone(),
                     action: action.clone(),
                 });
                 format!("admin action by {u}: {action}")
             }
-            (AdminSession(..), _) => "ignored: already admin".into(),
-            (Locked | Revoked, _) => return (next, fx),
+            _ => "ignored: already admin".into(),
         };
-        fx.push(AuditLog(msg));
+        fx.push(AuthEffect::AuditLog(msg));
         (next, fx)
+    }
+}
+
+impl Machine for AuthMachine {
+    type State = AuthState;
+    type Event = AuthEvent;
+    type Effect = AuthEffect;
+    type Ctx = AuthCtx;
+    type Phase = AuthPhase;
+
+    fn transition(s: &AuthState, ev: &AuthEvent, ctx: &AuthCtx) -> (AuthState, Vec<AuthEffect>) {
+        spectre::phase_transitions!(Self::phase(s), s, ev, ctx; {
+            AuthPhase::Anonymous     => Self::on_anonymous,
+            AuthPhase::Authenticated => Self::on_authenticated,
+            AuthPhase::AdminSession  => Self::on_admin_session,
+            terminal: AuthPhase::Locked | AuthPhase::Revoked,
+        })
     }
 
     fn phase(state: &AuthState) -> AuthPhase {

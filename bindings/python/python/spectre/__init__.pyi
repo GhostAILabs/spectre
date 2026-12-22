@@ -5,6 +5,8 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import Any, Literal, TypedDict
 
 RuleResult = bool | str | None
+TransitionFn = Callable[[Any, Any], tuple[Any, Iterable[Any]]]
+PhaseTransitions = Mapping[Any, TransitionFn]
 InvariantFn = Callable[[Any], RuleResult]
 PreConditionFn = Callable[[Any, Any], RuleResult]
 PostConditionFn = Callable[[Any, Any, Any, list[Any]], RuleResult]
@@ -207,8 +209,10 @@ class AsyncioDriver:
     def __init__(
         self,
         init: Any,
-        transition: Callable[[Any, Any], tuple[Any, Iterable[Any]]],
+        transition: TransitionFn | None = None,
         *,
+        transitions: PhaseTransitions | None = None,
+        phase: Callable[[Any], Any] | None = None,
         is_terminal: Callable[[Any], bool] | None = None,
     ) -> None: ...
 
@@ -244,10 +248,11 @@ class Model:
 
     def __init__(
         self,
-        transition: Callable[[Any, Any], tuple[Any, Iterable[Any]]],
-        events: Callable[[Any], Iterable[Any]] | Sequence[Any],
-        phase: Callable[[Any], Any],
+        transition: TransitionFn | None = None,
+        events: Callable[[Any], Iterable[Any]] | Sequence[Any] | None = None,
+        phase: Callable[[Any], Any] | None = None,
         *,
+        transitions: PhaseTransitions | None = None,
         is_terminal: Callable[[Any], bool] | None = None,
         invariants: Mapping[str, InvariantFn]
         | Sequence[tuple[str, InvariantFn] | InvariantFn]
@@ -310,7 +315,8 @@ def verify(
     init: Any = None,
     *,
     seeds: Iterable[Any] | None = None,
-    transition: Callable[[Any, Any], tuple[Any, Iterable[Any]]],
+    transition: TransitionFn | None = None,
+    transitions: PhaseTransitions | None = None,
     events: Callable[[Any], Iterable[Any]],
     phase: Callable[[Any], Any],
     invariants: Mapping[str, InvariantFn]
@@ -370,12 +376,14 @@ class LockOrderReport:
 
 def check_lock_order(
     init: Any,
-    transition: Callable[[Any, Any], tuple[Any, Iterable[Any]]],
-    events: Callable[[Any], Iterable[Any]],
-    phase: Callable[[Any], Any],
-    held: Callable[[Any, Any], Iterable[str]],
-    requested: Callable[[Any, Any], Iterable[str]],
+    transition: TransitionFn | None = None,
+    events: Callable[[Any], Iterable[Any]] | None = None,
+    phase: Callable[[Any], Any] | None = None,
+    held: Callable[[Any, Any], Iterable[str]] | None = None,
+    requested: Callable[[Any, Any], Iterable[str]] | None = None,
     *,
+    transitions: PhaseTransitions | None = None,
+    is_terminal: Callable[[Any], bool] | None = None,
     max_states: int = 10_000,
 ) -> LockOrderReport:
     """Verify resource acquisition order is acyclic and report exploration completeness."""

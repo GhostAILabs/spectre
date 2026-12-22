@@ -6,6 +6,23 @@
  */
 export type RuleResult = boolean | string | null | undefined | void;
 
+export type TransitionFn<State, Event, Effect = unknown> = (
+  state: State,
+  event: Event
+) => [State, Effect[]];
+
+export type PhaseTransitions<
+  State,
+  Event,
+  Effect = unknown,
+  Phase = unknown,
+> = Partial<
+  Record<
+    Phase extends string | number ? Phase : string,
+    TransitionFn<State, Event, Effect>
+  >
+>;
+
 export type InvariantFn<State> = (state: State) => RuleResult;
 
 export type PreConditionFn<State, Event> = (
@@ -120,7 +137,8 @@ export interface VerifyOptions<
 > {
   init?: State;
   seeds?: State[];
-  transition: (state: State, event: Event) => [State, Effect[]];
+  transition?: TransitionFn<State, Event, Effect>;
+  transitions?: PhaseTransitions<State, Event, Effect, Phase>;
   events: (state: State) => Event[];
   phase: (state: State) => Phase;
   invariants?: RuleCollection<InvariantFn<State>>;
@@ -149,9 +167,11 @@ export interface CheckLockOrderOptions<
   Resource = string,
 > {
   init: State;
-  transition: (state: State, event: Event) => [State, Effect[]];
+  transition?: TransitionFn<State, Event, Effect>;
+  transitions?: PhaseTransitions<State, Event, Effect>;
   events: (state: State) => Event[];
   phase?: (state: State) => unknown;
+  isTerminal?: (state: State) => boolean;
   held: (state: State, event: Event) => Resource[];
   requested: (state: State, event: Event) => Resource[];
   maxStates?: number;
@@ -218,7 +238,8 @@ export interface MachineSpec<
   Effect = unknown,
   Phase = unknown,
 > {
-  transition: (state: State, event: Event) => [State, Effect[]];
+  transition?: TransitionFn<State, Event, Effect>;
+  transitions?: PhaseTransitions<State, Event, Effect, Phase>;
   events: ((state: State) => Event[]) | readonly Event[];
   phase: (state: State) => Phase;
   invariants?: RuleCollection<InvariantFn<State>>;

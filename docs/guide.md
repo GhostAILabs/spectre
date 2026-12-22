@@ -11,6 +11,56 @@ Start with a promise you can check after a finite sequence of events. For exampl
 
 For a 100-cent capture, accepting a 40-cent request moves the payment to `Refunding`, reserves 40 cents and emits one `Refund(40)`. Only `RefundSucceeded` moves those 40 cents from pending to refunded. A definitive failure releases the reservation.
 
+## Split large transitions by phase
+
+Multi-phase machines stay readable when each phase has its own small handler instead of one giant `transition` switch. Terminal phases automatically stay immutable and emit no effects unless overridden.
+
+- **Rust (`spectre::phase_transitions!`):** Expands directly to a `match` on `Self::phase(state)`, giving compile-time exhaustiveness and zero runtime overhead:
+
+```rust
+fn transition(s: &PaymentState, e: &PaymentEvent, ctx: &PaymentCtx) -> (PaymentState, Vec<PaymentEffect>) {
+    spectre::phase_transitions!(Self::phase(s), s, e, ctx; {
+        PaymentPhase::Draft       => Self::on_draft,
+        PaymentPhase::Authorizing => Self::on_authorizing,
+        PaymentPhase::Captured    => Self::on_captured,
+        PaymentPhase::Refunding   => Self::on_refunding,
+        terminal: PaymentPhase::Refunded | PaymentPhase::Cancelled,
+    })
+}
+```
+
+- **Python (`transitions={...}`):** Pass `transitions` instead of `transition` to `Model`, `verify`, `AsyncioDriver`, or `check_lock_order`:
+
+```python
+model = spectre.Model(
+    transitions={
+        "Draft": on_draft,
+        "Authorizing": on_authorizing,
+        "Captured": on_captured,
+        "Refunding": on_refunding,
+    },
+    events=BFS_EVENTS,
+    phase=phase,
+    is_terminal=is_terminal,
+)
+```
+
+- **TypeScript (`transitions: { ... }`):** Pass `transitions` instead of `transition` to `defineMachine`, `verify`, or `checkLockOrder`:
+
+```ts
+const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPhase>({
+  transitions: {
+    Draft: onDraft,
+    Authorizing: onAuthorizing,
+    Captured: onCaptured,
+    Refunding: onRefunding,
+  },
+  events: BFS_EVENTS,
+  phase: (s) => s.status,
+  isTerminal,
+});
+```
+
 ## Run the machine in production
 
 Use the same transition in production and in the proof. Have your effect handler return provider responses as follow-up events. Your application still owns persistence and delivery; test both against real storage and provider interfaces.

@@ -562,6 +562,121 @@ class TestCrossLanguageConformance(unittest.TestCase):
         self.assertEqual([w.rule for w in bounded_report.lints], ["can_always_reach_terminal"])
         self.assertIn("not exhaustive", bounded_report.lints[0].message)
 
+    def test_per_phase_transitions_dispatch_and_validation(self):
+        def on_draft(s: dict, ev: str) -> tuple[dict, list[str]]:
+            if ev == "start":
+                return {"phase": "Active", "n": s["n"] + 1}, ["started"]
+            if ev == "cancel":
+                return {"phase": "Cancelled", "n": s["n"]}, ["cancelled"]
+            return s, []
+
+        def on_active(s: dict, ev: str) -> tuple[dict, list[str]]:
+            if ev == "finish":
+                return {"phase": "Done", "n": s["n"] + 1}, ["finished"]
+            return s, []
+
+        handlers = {"Draft": on_draft, "Active": on_active}
+        p_phase = lambda s: s["phase"]
+        p_term = lambda s: s["phase"] in ("Done", "Cancelled")
+        p_events = lambda _s: ["start", "finish", "cancel"]
+        init_state = {"phase": "Draft", "n": 0}
+
+        # 1. verify() with per-phase transitions (terminal phases auto-return (s, [])).
+        rep = spectre.verify(
+            init=init_state,
+            transitions=handlers,
+            events=p_events,
+            phase=p_phase,
+            is_terminal=p_term,
+            invariants={"non_negative": lambda s: s["n"] >= 0},
+            can_always_reach_terminal=True,
+            max_states=100,
+            fuzz=False,
+        )
+        self.assertTrue(rep.ok)
+        self.assertTrue(rep.exhaustive)
+        self.assertEqual(rep.phases_reached, 4)
+
+        # 2. Model(transitions=...) with verify(), runner(), and replay().
+        model = spectre.Model(
+            transitions=handlers,
+            events=p_events,
+            phase=p_phase,
+            is_terminal=p_term,
+        )
+        m_rep = model.verify(init_state, max_states=100, fuzz=False)
+        self.assertTrue(m_rep.ok)
+        self.assertTrue(m_rep.exhaustive)
+
+        runner = model.runner(init_state)
+        st, fx = runner.step("start")
+        self.assertEqual(st, {"phase": "Active", "n": 1})
+        self.assertEqual(fx, ["started"])
+        st, fx = runner.step("finish")
+        self.assertEqual(st, {"phase": "Done", "n": 2})
+        self.assertEqual(fx, ["finished"])
+        # Terminal phase not in `transitions` stays immutable with no effects.
+        st, fx = runner.step("cancel")
+        self.assertEqual(st, {"phase": "Done", "n": 2})
+        self.assertEqual(fx, [])
+
+        final_state, all_fx = model.replay(init_state, ["start", "finish", "cancel"])
+        self.assertEqual(final_state, {"phase": "Done", "n": 2})
+        self.assertEqual(all_fx, ["started", "finished"])
+
+        # 3. AsyncioDriver with per-phase transitions.
+        drv = spectre.AsyncioDriver(
+            init_state,
+            transitions=handlers,
+            phase=p_phase,
+            is_terminal=p_term,
+        )
+        self.assertEqual(drv.dispatch("start"), ["started"])
+        self.assertEqual(drv.dispatch("finish"), ["finished"])
+        self.assertTrue(drv.is_terminal)
+        self.assertEqual(drv.dispatch("start"), [])
+
+        # 4. Explicit override on a terminal phase is respected.
+        override_model = spectre.Model(
+            transitions={**handlers, "Done": lambda s, _ev: (s, ["ping_done"])},
+            events=p_events,
+            phase=p_phase,
+            is_terminal=p_term,
+        )
+        _, ov_fx = override_model.replay(init_state, ["start", "finish", "start"])
+        self.assertEqual(ov_fx, ["started", "finished", "ping_done"])
+
+        # 5. Missing non-terminal phase raises KeyError.
+        incomplete = spectre.Model(
+            transitions={"Draft": on_draft},
+            events=p_events,
+            phase=p_phase,
+            is_terminal=p_term,
+        )
+        with self.assertRaises(KeyError):
+            incomplete.replay(init_state, ["start", "finish"])
+
+        # 6. Neither or both `transition` and `transitions` raises ValueError.
+        with self.assertRaises(ValueError):
+            spectre.verify(init=init_state, events=p_events, phase=p_phase, fuzz=False)
+        with self.assertRaises(ValueError):
+            spectre.verify(
+                init=init_state,
+                transition=on_draft,
+                transitions=handlers,
+                events=p_events,
+                phase=p_phase,
+                fuzz=False,
+            )
+        with self.assertRaises(ValueError):
+            spectre.Model(events=p_events, phase=p_phase)
+        with self.assertRaises(ValueError):
+            spectre.Model(on_draft, p_events, p_phase, transitions=handlers)
+        with self.assertRaises(ValueError):
+            spectre.AsyncioDriver(init_state)
+        with self.assertRaises(ValueError):
+            spectre.AsyncioDriver(init_state, on_draft, transitions=handlers, phase=p_phase)
+
 
 if __name__ == "__main__":
     unittest.main()

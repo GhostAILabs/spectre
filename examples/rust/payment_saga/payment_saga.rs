@@ -76,47 +76,73 @@ enum PaymentEffect {
 
 struct PaymentMachine;
 
-impl Machine for PaymentMachine {
-    type State = PaymentState;
-    type Event = PaymentEvent;
-    type Effect = PaymentEffect;
-    type Ctx = PaymentCtx;
-    type Phase = PaymentPhase;
-
-    fn transition(
+impl PaymentMachine {
+    fn on_draft(
         state: &PaymentState,
         event: &PaymentEvent,
         _ctx: &PaymentCtx,
     ) -> (PaymentState, Vec<PaymentEffect>) {
-        if state.status.is_terminal() {
-            return (*state, Vec::new());
-        }
         let mut next = *state;
         let mut fx = Vec::new();
-        match (state.status, *event) {
-            (PaymentStatus::Draft, PaymentEvent::Submit) if state.amount_cents > 0 => {
+        match *event {
+            PaymentEvent::Submit if state.amount_cents > 0 => {
                 next.status = PaymentStatus::Authorizing;
                 next.charges_emitted = next.charges_emitted.saturating_add(1);
                 fx.push(PaymentEffect::Charge {
                     cents: state.amount_cents,
                 });
             }
-            (PaymentStatus::Draft, PaymentEvent::Cancel)
-            | (PaymentStatus::Authorizing, PaymentEvent::ChargeFailed | PaymentEvent::Cancel) => {
-                next.status = PaymentStatus::Cancelled;
-            }
-            (PaymentStatus::Authorizing, PaymentEvent::ChargeSucceeded) => {
+            PaymentEvent::Cancel => next.status = PaymentStatus::Cancelled,
+            _ => {}
+        }
+        (next, fx)
+    }
+
+    fn on_authorizing(
+        state: &PaymentState,
+        event: &PaymentEvent,
+        _ctx: &PaymentCtx,
+    ) -> (PaymentState, Vec<PaymentEffect>) {
+        let mut next = *state;
+        match *event {
+            PaymentEvent::ChargeSucceeded => {
                 next.status = PaymentStatus::Captured;
                 next.captured_cents = state.amount_cents;
             }
-            (PaymentStatus::Captured, PaymentEvent::RequestRefund { cents })
-                if cents > 0 && cents <= state.captured_cents - state.refunded_cents =>
-            {
-                next.status = PaymentStatus::Refunding {
-                    pending_cents: cents,
-                };
-                fx.push(PaymentEffect::Refund { cents });
+            PaymentEvent::ChargeFailed | PaymentEvent::Cancel => {
+                next.status = PaymentStatus::Cancelled;
             }
+            _ => {}
+        }
+        (next, Vec::new())
+    }
+
+    fn on_captured(
+        state: &PaymentState,
+        event: &PaymentEvent,
+        _ctx: &PaymentCtx,
+    ) -> (PaymentState, Vec<PaymentEffect>) {
+        let mut next = *state;
+        let mut fx = Vec::new();
+        if let PaymentEvent::RequestRefund { cents } = *event
+            && cents > 0
+            && cents <= state.captured_cents - state.refunded_cents
+        {
+            next.status = PaymentStatus::Refunding {
+                pending_cents: cents,
+            };
+            fx.push(PaymentEffect::Refund { cents });
+        }
+        (next, fx)
+    }
+
+    fn on_refunding(
+        state: &PaymentState,
+        event: &PaymentEvent,
+        _ctx: &PaymentCtx,
+    ) -> (PaymentState, Vec<PaymentEffect>) {
+        let mut next = *state;
+        match (state.status, *event) {
             (PaymentStatus::Refunding { pending_cents }, PaymentEvent::RefundSucceeded) => {
                 next.refunded_cents = next.refunded_cents.saturating_add(pending_cents);
                 next.status = if next.refunded_cents == next.captured_cents {
@@ -130,7 +156,29 @@ impl Machine for PaymentMachine {
             }
             _ => {}
         }
-        (next, fx)
+        (next, Vec::new())
+    }
+}
+
+impl Machine for PaymentMachine {
+    type State = PaymentState;
+    type Event = PaymentEvent;
+    type Effect = PaymentEffect;
+    type Ctx = PaymentCtx;
+    type Phase = PaymentPhase;
+
+    fn transition(
+        state: &PaymentState,
+        event: &PaymentEvent,
+        ctx: &PaymentCtx,
+    ) -> (PaymentState, Vec<PaymentEffect>) {
+        spectre::phase_transitions!(Self::phase(state), state, event, ctx; {
+            PaymentPhase::Draft       => Self::on_draft,
+            PaymentPhase::Authorizing => Self::on_authorizing,
+            PaymentPhase::Captured    => Self::on_captured,
+            PaymentPhase::Refunding   => Self::on_refunding,
+            terminal: PaymentPhase::Refunded | PaymentPhase::Cancelled,
+        })
     }
 
     fn phase(state: &PaymentState) -> PaymentPhase {

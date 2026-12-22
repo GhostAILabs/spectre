@@ -11,6 +11,7 @@ import {
   verify,
   type InvariantFn,
   type PhaseRule,
+  type PhaseTransitions,
   type PostConditionFn,
   type TransitionRule,
 } from "../../../bindings/typescript";
@@ -66,51 +67,92 @@ const makePayment = (amountCents = 100): PaymentState => ({
 const isTerminal = (s: PaymentState): boolean =>
   s.status === "Refunded" || s.status === "Cancelled";
 
-function transition(
+function onDraft(
   state: PaymentState,
   event: PaymentEvent
 ): [PaymentState, PaymentEffect[]] {
-  if (isTerminal(state)) {
-    return [state, []];
+  if (event.type === "Submit" && state.amountCents > 0) {
+    return [
+      {
+        ...state,
+        status: "Authorizing",
+        chargesEmitted: state.chargesEmitted + 1,
+      },
+      [{ type: "Charge", cents: state.amountCents }],
+    ];
   }
+  if (event.type === "Cancel") {
+    return [{ ...state, status: "Cancelled" }, []];
+  }
+  return [state, []];
+}
 
-  const next: PaymentState = { ...state };
-  const fx: PaymentEffect[] = [];
+function onAuthorizing(
+  state: PaymentState,
+  event: PaymentEvent
+): [PaymentState, PaymentEffect[]] {
+  if (event.type === "ChargeSucceeded") {
+    return [
+      { ...state, status: "Captured", capturedCents: state.amountCents },
+      [],
+    ];
+  }
+  if (event.type === "ChargeFailed" || event.type === "Cancel") {
+    return [{ ...state, status: "Cancelled" }, []];
+  }
+  return [state, []];
+}
 
-  if (state.status === "Draft" && event.type === "Submit" && state.amountCents > 0) {
-    next.status = "Authorizing";
-    next.chargesEmitted += 1;
-    fx.push({ type: "Charge", cents: state.amountCents });
-  } else if (
-    (state.status === "Draft" && event.type === "Cancel") ||
-    (state.status === "Authorizing" &&
-      (event.type === "ChargeFailed" || event.type === "Cancel"))
-  ) {
-    next.status = "Cancelled";
-  } else if (state.status === "Authorizing" && event.type === "ChargeSucceeded") {
-    next.status = "Captured";
-    next.capturedCents = state.amountCents;
-  } else if (
-    state.status === "Captured" &&
+function onCaptured(
+  state: PaymentState,
+  event: PaymentEvent
+): [PaymentState, PaymentEffect[]] {
+  if (
     event.type === "RequestRefund" &&
     event.cents > 0 &&
     event.cents <= state.capturedCents - state.refundedCents
   ) {
-    next.status = "Refunding";
-    next.pendingCents = event.cents;
-    fx.push({ type: "Refund", cents: event.cents });
-  } else if (state.status === "Refunding" && event.type === "RefundSucceeded") {
-    next.refundedCents += state.pendingCents;
-    next.pendingCents = 0;
-    next.status =
-      next.refundedCents === next.capturedCents ? "Refunded" : "Captured";
-  } else if (state.status === "Refunding" && event.type === "RefundFailed") {
-    next.pendingCents = 0;
-    next.status = "Captured";
+    return [
+      { ...state, status: "Refunding", pendingCents: event.cents },
+      [{ type: "Refund", cents: event.cents }],
+    ];
   }
-
-  return [next, fx];
+  return [state, []];
 }
+
+function onRefunding(
+  state: PaymentState,
+  event: PaymentEvent
+): [PaymentState, PaymentEffect[]] {
+  if (event.type === "RefundSucceeded") {
+    const refundedCents = state.refundedCents + state.pendingCents;
+    return [
+      {
+        ...state,
+        refundedCents,
+        pendingCents: 0,
+        status: refundedCents === state.capturedCents ? "Refunded" : "Captured",
+      },
+      [],
+    ];
+  }
+  if (event.type === "RefundFailed") {
+    return [{ ...state, pendingCents: 0, status: "Captured" }, []];
+  }
+  return [state, []];
+}
+
+const TRANSITIONS: PhaseTransitions<
+  PaymentState,
+  PaymentEvent,
+  PaymentEffect,
+  PaymentPhase
+> = {
+  Draft: onDraft,
+  Authorizing: onAuthorizing,
+  Captured: onCaptured,
+  Refunding: onRefunding,
+};
 
 const INVARIANTS: Record<string, InvariantFn<PaymentState>> = {
   charges_at_most_once: (s) =>
@@ -200,7 +242,7 @@ console.log("=== Payment & Refund Saga (TypeScript) ===");
 const bfs = assertVerified(
   verify<PaymentState, PaymentEvent, PaymentEffect, PaymentPhase>({
     init: makePayment(100),
-    transition,
+    transitions: TRANSITIONS,
     events: () => BFS_EVENTS,
     phase: (s) => s.status,
     isTerminal,
@@ -224,7 +266,7 @@ console.log(`=== Exhaustive BFS ===\n${bfs.formatPretty()}`);
 const hybrid = assertVerified(
   verify<PaymentState, PaymentEvent, PaymentEffect, PaymentPhase>({
     init: makePayment(100),
-    transition,
+    transitions: TRANSITIONS,
     events: () => FUZZ_EVENTS,
     phase: (s) => s.status,
     isTerminal,
@@ -246,7 +288,7 @@ console.log(`=== Hybrid BFS+Fuzz ===\n${hybrid.formatPretty()}`);
 // 3. Negative proof: deliberately broken invariant is caught and shrunk to 4 steps
 const neg = verify<PaymentState, PaymentEvent, PaymentEffect, PaymentPhase>({
   init: makePayment(100),
-  transition,
+  transitions: TRANSITIONS,
   events: () => FUZZ_EVENTS,
   phase: (s) => s.status,
   isTerminal,

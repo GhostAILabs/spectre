@@ -84,14 +84,35 @@ enum LockEffect {
 
 struct LockMachine;
 
-impl Machine for LockMachine {
-    type State = LockState;
-    type Event = LockEvent;
-    type Effect = LockEffect;
-    type Ctx = LockCtx;
-    type Phase = LockPhase;
+impl LockMachine {
+    fn grant_lease(state: &LockState, owner: u8, ctx: &LockCtx) -> LockState {
+        let mut next = *state;
+        next.last_token = next.last_token.saturating_add(1);
+        next.status = LockStatus::Held {
+            owner,
+            token: next.last_token,
+            expires_at: next.now.saturating_add(ctx.lease_ttl),
+        };
+        next
+    }
 
-    fn transition(
+    fn on_unlocked(
+        state: &LockState,
+        event: &LockEvent,
+        ctx: &LockCtx,
+    ) -> (LockState, Vec<LockEffect>) {
+        let mut next = *state;
+        match *event {
+            LockEvent::Tick => next.now = next.now.saturating_add(1),
+            LockEvent::Acquire { owner } if ctx.lease_ttl > 0 => {
+                next = Self::grant_lease(state, owner, ctx);
+            }
+            _ => {}
+        }
+        (next, Vec::new())
+    }
+
+    fn on_held(
         state: &LockState,
         event: &LockEvent,
         ctx: &LockCtx,
@@ -101,12 +122,7 @@ impl Machine for LockMachine {
         match *event {
             LockEvent::Tick => next.now = next.now.saturating_add(1),
             LockEvent::Acquire { owner } if ctx.lease_ttl > 0 && state.active_owner().is_none() => {
-                next.last_token = next.last_token.saturating_add(1);
-                next.status = LockStatus::Held {
-                    owner,
-                    token: next.last_token,
-                    expires_at: next.now.saturating_add(ctx.lease_ttl),
-                };
+                next = Self::grant_lease(state, owner, ctx);
             }
             LockEvent::Renew { owner, token } if state.active_owner() == Some((owner, token)) => {
                 next.status = LockStatus::Held {
@@ -125,6 +141,25 @@ impl Machine for LockMachine {
             _ => {}
         }
         (next, fx)
+    }
+}
+
+impl Machine for LockMachine {
+    type State = LockState;
+    type Event = LockEvent;
+    type Effect = LockEffect;
+    type Ctx = LockCtx;
+    type Phase = LockPhase;
+
+    fn transition(
+        state: &LockState,
+        event: &LockEvent,
+        ctx: &LockCtx,
+    ) -> (LockState, Vec<LockEffect>) {
+        spectre::phase_transitions!(Self::phase(state), state, event, ctx; {
+            LockPhase::Unlocked => Self::on_unlocked,
+            LockPhase::Held     => Self::on_held,
+        })
     }
 
     fn phase(state: &LockState) -> LockPhase {

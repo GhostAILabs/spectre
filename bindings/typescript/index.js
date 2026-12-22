@@ -255,7 +255,65 @@ function evalRuleJs(res, ruleName) {
   );
 }
 
-function buildMachineBridge(opts) {
+function resolveTransition(opts, callerName) {
+  const hasTransition = opts.transition !== undefined;
+  const hasTransitions = opts.transitions !== undefined;
+  if (hasTransition && hasTransitions) {
+    throw new Error(
+      `${callerName}: pass either \`transition\` or \`transitions\`, not both`
+    );
+  }
+  if (!hasTransition && !hasTransitions) {
+    throw new Error(
+      `${callerName}: pass either \`transition\` or \`transitions\``
+    );
+  }
+  if (hasTransition) {
+    if (typeof opts.transition !== "function") {
+      throw new TypeError(`${callerName}: transition must be a function`);
+    }
+    return opts.transition;
+  }
+  const map = opts.transitions;
+  if (map === null || typeof map !== "object" || Array.isArray(map)) {
+    throw new TypeError(
+      `${callerName}: transitions must be a plain object mapping phase -> function`
+    );
+  }
+  if (typeof opts.phase !== "function") {
+    throw new TypeError(
+      `${callerName}: phase must be a function when using transitions`
+    );
+  }
+  const handlers = Object.create(null);
+  for (const [key, fn] of Object.entries(map)) {
+    if (typeof fn !== "function") {
+      throw new TypeError(
+        `${callerName}: transitions[${JSON.stringify(key)}] must be a function`
+      );
+    }
+    handlers[key] = fn;
+  }
+  const phaseFn = opts.phase;
+  const isTerminalFn = opts.isTerminal;
+  return (state, event) => {
+    const p = phaseFn(state);
+    const key = String(p);
+    const handler = handlers[key];
+    if (handler !== undefined) {
+      return handler(state, event);
+    }
+    if (isTerminalFn && isTerminalFn(state)) {
+      return [state, EMPTY_ARRAY];
+    }
+    throw new Error(
+      `no transition handler registered for non-terminal phase ${JSON.stringify(p)}`
+    );
+  };
+}
+
+function buildMachineBridge(opts, callerName = "verify") {
+  const userTransition = resolveTransition(opts, callerName);
   const states = createInterner();
   const events = createInterner();
   const effects = createInterner();
@@ -299,7 +357,7 @@ function buildMachineBridge(opts) {
   const transition = (stateId, eventId) => {
     const state = states.get(stateId);
     const event = events.get(eventId);
-    const res = opts.transition(state, event);
+    const res = userTransition(state, event);
     if (!Array.isArray(res) || res.length < 1) {
       throw new TypeError(
         "transition(state, event) must return a tuple [nextState, effects]"
@@ -373,7 +431,6 @@ function buildMachineBridge(opts) {
 
   let batchBuf = new Uint32Array(4096);
   const userEvents = opts.events;
-  const userTransition = opts.transition;
 
   const expandBatch = (stateIds) => {
     let outLen = 0;
@@ -661,7 +718,7 @@ function verify(opts) {
 }
 
 function checkLockOrder(opts) {
-  const bridge = buildMachineBridge(opts);
+  const bridge = buildMachineBridge(opts, "checkLockOrder");
   const resources = new Map();
 
   const heldFn = (stateKey, eventKey) => {
@@ -743,12 +800,10 @@ function defineMachine(spec) {
   if (!spec || typeof spec !== "object") {
     throw new TypeError("defineMachine(spec) requires a machine specification object");
   }
-  if (typeof spec.transition !== "function") {
-    throw new TypeError("defineMachine: transition must be a function");
-  }
   if (typeof spec.phase !== "function") {
     throw new TypeError("defineMachine: phase must be a function");
   }
+  const transitionFn = resolveTransition(spec, "defineMachine");
   let eventsFn;
   if (typeof spec.events === "function") {
     eventsFn = spec.events;
@@ -827,7 +882,7 @@ function defineMachine(spec) {
           }
         }
 
-        const res = spec.transition(currentState, event);
+        const res = transitionFn(currentState, event);
         if (!Array.isArray(res) || res.length < 1) {
           throw new TypeError(
             "transition(state, event) must return a tuple [nextState, effects]"
@@ -945,6 +1000,8 @@ function defineMachine(spec) {
     verify(init, options) {
       return verify({
         ...spec,
+        transition: transitionFn,
+        transitions: undefined,
         events: eventsFn,
         inPhase: inPhaseRules,
         onEnter: onEnterRules,

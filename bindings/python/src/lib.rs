@@ -8,7 +8,7 @@ use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use pyo3::exceptions::{PyAssertionError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyAssertionError, PyKeyError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
@@ -2679,7 +2679,8 @@ fn verify_impl(
     init=None,
     *,
     seeds=None,
-    transition,
+    transition=None,
+    transitions=None,
     events,
     phase,
     invariants=None,
@@ -2702,7 +2703,8 @@ fn verify(
     py: Python<'_>,
     init: Option<Bound<'_, PyAny>>,
     seeds: Option<Bound<'_, PyAny>>,
-    transition: Bound<'_, PyAny>,
+    transition: Option<Bound<'_, PyAny>>,
+    transitions: Option<Bound<'_, PyAny>>,
     events: Bound<'_, PyAny>,
     phase: Bound<'_, PyAny>,
     invariants: Option<Bound<'_, PyAny>>,
@@ -2721,6 +2723,8 @@ fn verify(
     warn_dead_ends: bool,
     lints: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyVerifyReport>> {
+    let transition =
+        resolve_transition_arg(py, transition, transitions, &phase, is_terminal.as_ref())?;
     let inv_rules = parse_rules(invariants, "invariants")?;
     let pre_rules = parse_rules(pre, "pre")?;
     let post_rules = parse_rules(post, "post")?;
@@ -2753,6 +2757,113 @@ fn verify(
         warn_dead_ends,
         lint_rules,
     )
+}
+
+#[pyclass]
+struct PyPhaseDispatcher {
+    handlers: Py<PyDict>,
+    phase: Py<PyAny>,
+    is_terminal: Option<Py<PyAny>>,
+}
+
+#[pymethods]
+impl PyPhaseDispatcher {
+    #[pyo3(signature = (state, event))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        state: &Bound<'_, PyAny>,
+        event: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let p = self.phase.bind(py).call1((state,))?;
+        if let Some(handler) = self.handlers.bind(py).get_item(&p)? {
+            return handler.call1((state, event)).map(Bound::unbind);
+        }
+        if let Some(ref is_term) = self.is_terminal
+            && is_term.bind(py).call1((state,))?.is_truthy()?
+        {
+            let empty = PyList::empty(py).into_any().unbind();
+            let tuple = PyTuple::new(py, [state.clone().unbind(), empty])?;
+            return Ok(tuple.into_any().unbind());
+        }
+        let p_repr: String = p.repr()?.extract()?;
+        Err(PyKeyError::new_err(format!(
+            "no transition handler registered for non-terminal phase {p_repr}"
+        )))
+    }
+}
+
+fn resolve_transition_arg<'py>(
+    py: Python<'py>,
+    transition: Option<Bound<'py, PyAny>>,
+    transitions: Option<Bound<'py, PyAny>>,
+    phase: &Bound<'py, PyAny>,
+    is_terminal: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let transition = transition.filter(|t| !t.is_none());
+    let transitions = transitions.filter(|t| !t.is_none());
+    match (transition, transitions) {
+        (Some(_), Some(_)) => Err(PyValueError::new_err(
+            "pass either `transition` or `transitions`, not both",
+        )),
+        (None, None) => Err(PyValueError::new_err(
+            "pass either `transition` or `transitions`",
+        )),
+        (Some(t), None) => {
+            ensure_callable(&t, "transition")?;
+            Ok(t)
+        }
+        (None, Some(map)) => {
+            ensure_callable(phase, "phase")?;
+            let is_term_py = match is_terminal {
+                Some(cb) if !cb.is_none() => {
+                    ensure_callable(cb, "is_terminal")?;
+                    Some(cb.clone().unbind())
+                }
+                _ => None,
+            };
+            let handlers = PyDict::new(py);
+            if let Ok(dict) = map.cast::<PyDict>() {
+                for (k, v) in dict.iter() {
+                    if !v.is_callable() {
+                        let k_repr: String = k.repr()?.extract()?;
+                        return Err(PyTypeError::new_err(format!(
+                            "transitions[{k_repr}] must be callable"
+                        )));
+                    }
+                    handlers.set_item(k, v)?;
+                }
+            } else {
+                let map_abc = py.import("collections.abc")?.getattr("Mapping")?;
+                if !map.is_instance(&map_abc)? {
+                    return Err(PyTypeError::new_err(
+                        "transitions must be a mapping of phase -> callable",
+                    ));
+                }
+                for item in map.call_method0("items")?.try_iter()? {
+                    let pair = item?;
+                    let k = pair.get_item(0)?;
+                    let v = pair.get_item(1)?;
+                    if !v.is_callable() {
+                        let k_repr: String = k.repr()?.extract()?;
+                        return Err(PyTypeError::new_err(format!(
+                            "transitions[{k_repr}] must be callable"
+                        )));
+                    }
+                    handlers.set_item(k, v)?;
+                }
+            }
+            let dispatcher = Py::new(
+                py,
+                PyPhaseDispatcher {
+                    handlers: handlers.unbind(),
+                    phase: phase.clone().unbind(),
+                    is_terminal: is_term_py,
+                },
+            )?;
+            Ok(dispatcher.into_bound(py).into_any())
+        }
+    }
 }
 
 #[pyclass]
@@ -3077,10 +3188,11 @@ impl PyModel {
     #[new]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
-        transition,
-        events,
-        phase,
+        transition=None,
+        events=None,
+        phase=None,
         *,
+        transitions=None,
         is_terminal=None,
         invariants=None,
         pre=None,
@@ -3093,9 +3205,10 @@ impl PyModel {
     ))]
     fn new(
         py: Python<'_>,
-        transition: Bound<'_, PyAny>,
-        events: Bound<'_, PyAny>,
-        phase: Bound<'_, PyAny>,
+        transition: Option<Bound<'_, PyAny>>,
+        events: Option<Bound<'_, PyAny>>,
+        phase: Option<Bound<'_, PyAny>>,
+        transitions: Option<Bound<'_, PyAny>>,
         is_terminal: Option<Bound<'_, PyAny>>,
         invariants: Option<Bound<'_, PyAny>>,
         pre: Option<Bound<'_, PyAny>>,
@@ -3106,8 +3219,15 @@ impl PyModel {
         on_transition: Option<Bound<'_, PyAny>>,
         can_always_reach_terminal: bool,
     ) -> PyResult<Self> {
-        ensure_callable(&transition, "transition")?;
+        let events = events
+            .filter(|e| !e.is_none())
+            .ok_or_else(|| PyTypeError::new_err("Model() missing required argument: 'events'"))?;
+        let phase = phase
+            .filter(|p| !p.is_none())
+            .ok_or_else(|| PyTypeError::new_err("Model() missing required argument: 'phase'"))?;
         ensure_callable(&phase, "phase")?;
+        let transition =
+            resolve_transition_arg(py, transition, transitions, &phase, is_terminal.as_ref())?;
         let is_terminal = match is_terminal {
             Some(cb) if !cb.is_none() => {
                 ensure_callable(&cb, "is_terminal")?;
@@ -3362,24 +3482,42 @@ impl PyLockOrderReport {
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (
     init,
-    transition,
-    events,
-    phase,
-    held,
-    requested,
+    transition=None,
+    events=None,
+    phase=None,
+    held=None,
+    requested=None,
     *,
+    transitions=None,
+    is_terminal=None,
     max_states=10_000,
 ))]
 fn check_lock_order(
     py: Python<'_>,
     init: Bound<'_, PyAny>,
-    transition: Bound<'_, PyAny>,
-    events: Bound<'_, PyAny>,
-    phase: Bound<'_, PyAny>,
-    held: Bound<'_, PyAny>,
-    requested: Bound<'_, PyAny>,
+    transition: Option<Bound<'_, PyAny>>,
+    events: Option<Bound<'_, PyAny>>,
+    phase: Option<Bound<'_, PyAny>>,
+    held: Option<Bound<'_, PyAny>>,
+    requested: Option<Bound<'_, PyAny>>,
+    transitions: Option<Bound<'_, PyAny>>,
+    is_terminal: Option<Bound<'_, PyAny>>,
     max_states: usize,
 ) -> PyResult<PyLockOrderReport> {
+    let events = events.filter(|e| !e.is_none()).ok_or_else(|| {
+        PyTypeError::new_err("check_lock_order() missing required argument: 'events'")
+    })?;
+    let phase = phase.filter(|p| !p.is_none()).ok_or_else(|| {
+        PyTypeError::new_err("check_lock_order() missing required argument: 'phase'")
+    })?;
+    let held = held.filter(|h| !h.is_none()).ok_or_else(|| {
+        PyTypeError::new_err("check_lock_order() missing required argument: 'held'")
+    })?;
+    let requested = requested.filter(|r| !r.is_none()).ok_or_else(|| {
+        PyTypeError::new_err("check_lock_order() missing required argument: 'requested'")
+    })?;
+    let transition =
+        resolve_transition_arg(py, transition, transitions, &phase, is_terminal.as_ref())?;
     ensure_callable(&events, "events")?;
     ensure_callable(&held, "held")?;
     ensure_callable(&requested, "requested")?;
