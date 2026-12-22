@@ -6,20 +6,13 @@ Spectre exposes state machine utilities for production code with formal verifica
 
 ## Why?
 
-Coding agents write more code than you can review line by line. Checking formal proofs over small state machines lets you trust the behaviors that matter.
+With Spectre, adding a retry means spelling out which states allow it, not just wrapping a call in a loop.
+That costs you some flexibility, but now you can prove that a payment workflow never retries a charge after it succeeds.
 
-**Good fit:**
+The same tradeoff pays off at protocol boundaries: a revoked user can't write, and two workers can't hold the same lock.
 
-- Retries and idempotency
-- Access control
-- Locks and protocols
-- Multi-step workflows
-
-**Not a good fit:**
-
-- Stateless CRUD or glue code
-- UI layout and rendering
-- Continuous simulations
+Model the decision to allow a write, not how a CRUD handler maps fields. That glue changes often,
+and UI rendering or continuous calculations may have no discrete phases worth modeling at all.
 
 ## Quickstart
 
