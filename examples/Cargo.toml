@@ -9,10 +9,11 @@ repository.workspace = true
 [dependencies]
 spectre-core = { path = "../crates/spectre-core", features = ["derive"] }
 spectre-verify = { path = "../crates/spectre-verify" }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [[bin]]
-name = "http-parser"
-path = "http_parser.rs"
+name = "http-server"
+path = "http_server/main.rs"
 
 [[bin]]
 name = "auth-rbac"

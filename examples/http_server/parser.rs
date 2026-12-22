@@ -1,7 +1,8 @@
-//! Incremental HTTP/1.1 request parser state machine.
+//! Pure Sans-I/O incremental HTTP/1.1 request parser state machine.
 //!
-//! Models request-line, header, and Content-Length body parsing over chunked byte streams,
-//! and proves CL+TE smuggling rejection, header/body bounds, and exact RequestReady emission.
+//! Zero async or Tokio dependencies: models request-line, header, and Content-Length body
+//! parsing over chunked byte streams, and proves CL+TE smuggling rejection, header/body bounds,
+//! and exact RequestReady emission.
 
 use spectre_core::{HasPhase, Machine, Phase};
 use spectre_verify::{
@@ -11,7 +12,7 @@ use spectre_verify::{
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Phase)]
 #[phase(name = HttpPhase)]
-enum HttpStage {
+pub enum HttpStage {
     #[default]
     RequestLine,
     Headers,
@@ -23,46 +24,47 @@ enum HttpStage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct HttpCtx {
-    max_headers: usize,
-    max_body_bytes: usize,
+pub struct HttpCtx {
+    pub max_headers: usize,
+    pub max_body_bytes: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-struct HttpRequest {
-    method: String,
-    target: String,
-    version: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub struct HttpRequest {
+    pub method: String,
+    pub target: String,
+    pub version: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-struct HttpState {
-    stage: HttpStage,
-    request: HttpRequest,
-    content_length: Option<usize>,
-    has_transfer_encoding: bool,
-    bytes_consumed: usize,
-    max_headers: usize,
-    max_body_bytes: usize,
+pub struct HttpState {
+    pub stage: HttpStage,
+    pub request: HttpRequest,
+    pub content_length: Option<usize>,
+    pub has_transfer_encoding: bool,
+    pub bytes_consumed: usize,
+    pub max_headers: usize,
+    pub max_body_bytes: usize,
 }
 
 impl HttpState {
-    fn new(ctx: &HttpCtx) -> Self {
+    pub fn new(ctx: &HttpCtx) -> Self {
         Self {
             max_headers: ctx.max_headers,
             max_body_bytes: ctx.max_body_bytes,
             ..Self::default()
         }
     }
-    fn phase(&self) -> HttpPhase {
+
+    pub fn phase(&self) -> HttpPhase {
         self.stage.phase()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum HttpEvent {
+pub enum HttpEvent {
     Line(String),
     EndHeaders,
     BodyChunk(Vec<u8>),
@@ -70,11 +72,11 @@ enum HttpEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum HttpEffect {
+pub enum HttpEffect {
     RequestReady(HttpRequest),
 }
 
-struct HttpParser;
+pub struct HttpParser;
 
 impl Machine for HttpParser {
     type State = HttpState;
@@ -102,9 +104,11 @@ impl Machine for HttpParser {
             }
         }
     }
+
     fn phase(s: &HttpState) -> HttpPhase {
         s.stage.phase()
     }
+
     fn is_terminal(s: &HttpState) -> bool {
         s.stage.is_terminal()
     }
@@ -214,45 +218,85 @@ fn parse_header(
     Ok(Vec::new())
 }
 
-fn parse_stream(ctx: &HttpCtx, raw: &[u8], chunk: usize) -> (HttpState, Vec<HttpEffect>) {
-    use HttpPhase::{Body, Headers, RequestLine};
-    let (mut state, mut buf, mut fx) = (HttpState::new(ctx), Vec::new(), Vec::new());
-    for part in raw.chunks(chunk) {
-        buf.extend_from_slice(part);
-        while !HttpParser::is_terminal(&state) {
-            let ev = match state.phase() {
+/// Incremental byte-stream framer that feeds raw chunks into [`HttpParser`].
+pub struct HttpStreamParser {
+    ctx: HttpCtx,
+    state: HttpState,
+    buf: Vec<u8>,
+}
+
+impl HttpStreamParser {
+    pub fn new(ctx: HttpCtx) -> Self {
+        let state = HttpState::new(&ctx);
+        Self {
+            ctx,
+            state,
+            buf: Vec::new(),
+        }
+    }
+
+    pub fn state(&self) -> &HttpState {
+        &self.state
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        HttpParser::is_terminal(&self.state)
+    }
+
+    pub fn error_reason(&self) -> Option<&'static str> {
+        match self.state.stage {
+            HttpStage::Error(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<HttpEffect> {
+        use HttpPhase::{Body, Headers, RequestLine};
+        self.buf.extend_from_slice(bytes);
+        let mut fx = Vec::new();
+        while !HttpParser::is_terminal(&self.state) {
+            let ev = match self.state.phase() {
                 RequestLine | Headers => {
-                    let Some(p) = buf.windows(2).position(|w| w == b"\r\n") else {
+                    let Some(pos) = self.buf.windows(2).position(|w| w == b"\r\n") else {
                         break;
                     };
-                    let line: Vec<u8> = buf.drain(..p).collect();
-                    buf.drain(..2);
+                    let line: Vec<u8> = self.buf.drain(..pos).collect();
+                    self.buf.drain(..2);
                     match String::from_utf8(line) {
                         Ok(s) if s.is_empty() => HttpEvent::EndHeaders,
                         Ok(s) => HttpEvent::Line(s),
                         Err(_) => {
-                            state.stage = HttpStage::Error("non-UTF-8 header");
+                            self.state.stage = HttpStage::Error("non-UTF-8 header");
                             break;
                         }
                     }
                 }
-                Body if !buf.is_empty() => {
-                    let rem = state.content_length.unwrap_or(0) - state.request.body.len();
-                    HttpEvent::BodyChunk(buf.drain(..buf.len().min(rem)).collect())
+                Body if !self.buf.is_empty() => {
+                    let rem = self
+                        .state
+                        .content_length
+                        .unwrap_or(0)
+                        .saturating_sub(self.state.request.body.len());
+                    let take = self.buf.len().min(rem);
+                    HttpEvent::BodyChunk(self.buf.drain(..take).collect())
                 }
                 _ => break,
             };
-            let (next, out) = HttpParser::transition(&state, &ev, ctx);
-            state = next;
+            let (next, out) = HttpParser::transition(&self.state, &ev, &self.ctx);
+            self.state = next;
             fx.extend(out);
         }
+        fx
     }
-    let (next, out) = HttpParser::transition(&state, &HttpEvent::Eof, ctx);
-    fx.extend(out);
-    (next, fx)
+
+    pub fn finish(&mut self) -> Vec<HttpEffect> {
+        let (next, out) = HttpParser::transition(&self.state, &HttpEvent::Eof, &self.ctx);
+        self.state = next;
+        out
+    }
 }
 
-fn rule_set() -> RuleSet<HttpParser> {
+pub fn rule_set() -> RuleSet<HttpParser> {
     use HttpPhase::{Body, Complete, Error};
     RuleSet::<HttpParser>::new()
         .invariant("body_within_content_length", |s| {
@@ -369,12 +413,12 @@ fn fuzz_cfg(seed: u64, iterations: usize) -> FuzzConfig {
     }
 }
 
-fn verify_parser_bfs() -> Result<VerifyReport, Violation<HttpParser>> {
+pub fn verify_parser_bfs() -> Result<VerifyReport, Violation<HttpParser>> {
     let (r, init, ctx) = setup(3, 4);
     verify_bfs(&r, init, bfs_events, &ctx, BfsConfig::new(10_000))
 }
 
-fn verify_parser_hybrid(seed: u64) -> Result<VerifyReport, Violation<HttpParser>> {
+pub fn verify_parser_hybrid(seed: u64) -> Result<VerifyReport, Violation<HttpParser>> {
     let (r, init, ctx) = setup(8, 32);
     let cfg = HybridConfig {
         bfs: BfsConfig::new(200),
@@ -383,54 +427,20 @@ fn verify_parser_hybrid(seed: u64) -> Result<VerifyReport, Violation<HttpParser>
     verify_hybrid(&r, init, fuzz_events, &ctx, cfg)
 }
 
-fn show(label: &str, res: Result<VerifyReport, Violation<HttpParser>>) {
-    let r = res.unwrap_or_else(|v| {
-        eprintln!("FAIL: {v}");
-        std::process::exit(1);
-    });
-    println!(
-        "=== {label} ===\nPASS: {} states, {} transitions, {} phases, exhaustive={}",
-        r.states_explored, r.transitions_checked, r.phases_covered, r.exhaustive
-    );
-}
-
-fn main() {
-    let (_, _, ctx) = setup(16, 1024);
-    let cases: [(&str, &[u8], usize); 3] = [
-        ("Valid GET (7B chunks)", b"GET /hello HTTP/1.1\r\nHost: example.com\r\nAccept: text/plain\r\n\r\n", 7),
-        ("Valid POST (3B chunks)", b"POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nworld", 3),
-        ("CL+TE smuggling attempt", b"POST /admin HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nworld", 16),
-    ];
-    for (label, raw, chunk) in cases {
-        let (s, fx) = parse_stream(&ctx, raw, chunk);
-        println!(
-            "=== {label} ===\nphase={:?} bytes={}",
-            s.phase(),
-            s.bytes_consumed
-        );
-        if let HttpStage::Error(err) = s.stage {
-            println!("rejected: {err}");
-        }
-        for HttpEffect::RequestReady(r) in fx {
-            println!(
-                "ready: {} {} ({} hdrs)",
-                r.method,
-                r.target,
-                r.headers.len()
-            );
-        }
-    }
-    show("Exhaustive BFS Verification", verify_parser_bfs());
-    show(
-        "Hybrid Verification (BFS + Fuzz)",
-        verify_parser_hybrid(0x5EED_0001),
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use spectre_verify::{ViolationKind, verify_fuzz};
+
+    fn parse_stream(ctx: &HttpCtx, raw: &[u8], chunk: usize) -> (HttpState, Vec<HttpEffect>) {
+        let mut parser = HttpStreamParser::new(ctx.clone());
+        let mut fx = Vec::new();
+        for part in raw.chunks(chunk) {
+            fx.extend(parser.feed(part));
+        }
+        fx.extend(parser.finish());
+        (parser.state().clone(), fx)
+    }
 
     #[test]
     fn parses_valid_get_and_post_incrementally() {
