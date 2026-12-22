@@ -145,7 +145,7 @@ where
         &self,
         init: &M::State,
         config: VerifyConfig,
-    ) -> Result<VerifyReport, Violation<M>>
+    ) -> Result<VerifyReport<M>, Violation<M>>
     where
         M::State: Hash,
     {
@@ -157,7 +157,7 @@ where
         &self,
         seeds: &[M::State],
         config: VerifyConfig,
-    ) -> Result<VerifyReport, Violation<M>>
+    ) -> Result<VerifyReport<M>, Violation<M>>
     where
         M::State: Hash,
     {

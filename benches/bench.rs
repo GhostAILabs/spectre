@@ -51,7 +51,7 @@ impl Machine for Payment {
     }
 }
 
-fn small_saga() -> VerifyReport {
+fn small_saga() -> VerifyReport<Payment> {
     verify::<Payment, _>(
         &Payment::Pending,
         &(),
@@ -95,7 +95,7 @@ impl<const N: usize> Machine for Grid<N> {
     }
 }
 
-fn grid<const N: usize>(side: u8, config: VerifyConfig) -> VerifyReport {
+fn grid<const N: usize>(side: u8, config: VerifyConfig) -> VerifyReport<Grid<N>> {
     verify::<Grid<N>, _>(
         &[0; N],
         &side,
@@ -106,7 +106,7 @@ fn grid<const N: usize>(side: u8, config: VerifyConfig) -> VerifyReport {
     .unwrap_or_else(|_| panic!("grid verification failed"))
 }
 
-fn grid_parallel<const N: usize>(side: u8, config: VerifyConfig) -> VerifyReport {
+fn grid_parallel<const N: usize>(side: u8, config: VerifyConfig) -> VerifyReport<Grid<N>> {
     verify_parallel::<Grid<N>, _>(
         &[0; N],
         &side,
@@ -117,12 +117,12 @@ fn grid_parallel<const N: usize>(side: u8, config: VerifyConfig) -> VerifyReport
     .unwrap_or_else(|_| panic!("parallel grid verification failed"))
 }
 
-fn measure(
+fn measure<M: Machine>(
     name: &str,
     states: usize,
     transitions: usize,
     exhaustive: bool,
-    run: impl Fn() -> VerifyReport,
+    run: impl Fn() -> VerifyReport<M>,
 ) {
     // Batch short searches to amortize clock noise; report a single search.
     let batch = (10_000 / states).max(1);

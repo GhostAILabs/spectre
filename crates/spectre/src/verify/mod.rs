@@ -15,6 +15,8 @@
 //! Counterexamples are automatically minimized with [`shrink_trace`] and can be
 //! asserted ergonomically with [`assert_verified!`].
 
+#![allow(clippy::result_large_err)]
+
 pub(crate) mod engine;
 mod model;
 mod report;
@@ -28,20 +30,21 @@ use engine::bfs::{BfsConfig, verify_bfs_seeds};
 use engine::fuzz::{FuzzOptions, verify_fuzz_seeds};
 use engine::fxhash::FxHashSet;
 use engine::parallel::{verify_bfs_parallel_seeds, verify_fuzz_parallel_seeds};
+use report::build_trace_steps;
 
 pub(crate) type SeededRunResult<M> =
-    Result<(VerifyReport, FxHashSet<<M as Machine>::Phase>), (usize, Violation<M>)>;
+    Result<(VerifyReport<M>, FxHashSet<<M as Machine>::Phase>), (usize, Violation<M>)>;
 
 pub use crate::assert_verified;
 pub use engine::shrink::shrink_trace;
 pub use model::{Model, Runner, StepOutcome};
-pub use report::{VerifyReport, Violation, ViolationKind};
+pub use report::{LintWarning, TraceStep, VerifyReport, Violation, ViolationKind};
 pub use rules::{RuleSet, ensure};
 
 /// Default BFS state cap used by [`Mode::Auto`].
 pub const DEFAULT_AUTO_MAX_STATES: usize = 10_000;
 /// Default fuzzing iterations used by [`Mode::Auto`] fallback.
-pub const DEFAULT_FUZZ_ITERATIONS: usize = 200;
+pub const DEFAULT_FUZZ_ITERATIONS: usize = 500;
 /// Default max transition steps per fuzzing iteration used by [`Mode::Auto`] fallback.
 pub const DEFAULT_FUZZ_MAX_STEPS: usize = 64;
 /// Default deterministic PRNG seed used by [`Mode::Auto`] fallback.
@@ -179,12 +182,13 @@ impl From<VerifyConfig> for VerifyPlan {
 
 fn dispatch_verify_mode<M: Machine>(
     seeds_empty: bool,
+    rules: &RuleSet<M>,
     config: VerifyConfig,
     run_bfs: impl FnOnce(BfsConfig) -> SeededRunResult<M>,
     run_fuzz: impl FnOnce(FuzzOptions) -> SeededRunResult<M>,
     shrink: impl Fn(usize, Violation<M>) -> Violation<M>,
-) -> Result<VerifyReport, Violation<M>> {
-    match VerifyPlan::from(config) {
+) -> Result<VerifyReport<M>, Violation<M>> {
+    let mut report = match VerifyPlan::from(config) {
         VerifyPlan::Exhaustive {
             max_states,
             max_depth,
@@ -194,8 +198,8 @@ fn dispatch_verify_mode<M: Machine>(
                 max_depth,
             };
             match run_bfs(bfs_cfg) {
-                Ok((report, _phases)) => Ok(report),
-                Err((seed_idx, violation)) => Err(shrink(seed_idx, violation)),
+                Ok((report, _phases)) => report,
+                Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
             }
         }
         VerifyPlan::Fuzz {
@@ -209,8 +213,8 @@ fn dispatch_verify_mode<M: Machine>(
                 rng_seed: seed,
             };
             match run_fuzz(fuzz_opts) {
-                Ok((report, _phases)) => Ok(report),
-                Err((seed_idx, violation)) => Err(shrink(seed_idx, violation)),
+                Ok((report, _phases)) => report,
+                Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
             }
         }
         VerifyPlan::Auto {
@@ -224,35 +228,64 @@ fn dispatch_verify_mode<M: Machine>(
                 max_states: bfs_max_states,
                 max_depth: bfs_max_depth,
             };
-            let (bfs_report, bfs_phases) = match run_bfs(bfs_cfg) {
+            let (bfs_report, mut bfs_phases) = match run_bfs(bfs_cfg) {
                 Ok(res) => res,
                 Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
             };
 
             if bfs_report.exhaustive || seeds_empty {
-                return Ok(bfs_report);
+                bfs_report
+            } else {
+                let fuzz_opts = FuzzOptions {
+                    iterations: fuzz_iterations,
+                    max_steps: fuzz_max_steps,
+                    rng_seed: fuzz_seed,
+                };
+                let (fuzz_report, fuzz_phases) = match run_fuzz(fuzz_opts) {
+                    Ok(res) => res,
+                    Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
+                };
+
+                bfs_phases.extend(fuzz_phases);
+                let reached_phases: Vec<M::Phase> = bfs_phases.into_iter().collect();
+                VerifyReport {
+                    states_explored: bfs_report.states_explored + fuzz_report.states_explored,
+                    transitions_checked: bfs_report.transitions_checked
+                        + fuzz_report.transitions_checked,
+                    phases_covered: reached_phases.len(),
+                    exhaustive: false,
+                    reached_phases,
+                    dead_end_states: bfs_report.dead_end_states,
+                    lints: Vec::new(),
+                    violation: None,
+                }
             }
-
-            let fuzz_opts = FuzzOptions {
-                iterations: fuzz_iterations,
-                max_steps: fuzz_max_steps,
-                rng_seed: fuzz_seed,
-            };
-            let (fuzz_report, fuzz_phases) = match run_fuzz(fuzz_opts) {
-                Ok(res) => res,
-                Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
-            };
-
-            let phases_covered = bfs_phases.union(&fuzz_phases).count();
-            Ok(VerifyReport {
-                states_explored: bfs_report.states_explored + fuzz_report.states_explored,
-                transitions_checked: bfs_report.transitions_checked
-                    + fuzz_report.transitions_checked,
-                phases_covered,
-                exhaustive: false,
-            })
         }
+    };
+
+    if report.is_ok() {
+        rules.run_lints(&mut report);
     }
+    Ok(report)
+}
+
+fn finalize_violation<M: Machine>(
+    rules: &RuleSet<M>,
+    seed: &M::State,
+    seed_idx: usize,
+    ctx: &M::Ctx,
+    violation: Violation<M>,
+) -> Violation<M> {
+    let orig_len = violation.trace.len();
+    let fuzz_repro = violation.fuzz_repro;
+    let mut shrunk = shrink_trace(rules, seed, &violation.trace, ctx).unwrap_or(violation);
+    shrunk.seed_index = seed_idx;
+    shrunk.fuzz_repro = fuzz_repro;
+    if shrunk.trace.len() < orig_len {
+        shrunk.shrunk_from = Some(orig_len);
+    }
+    shrunk.steps = build_trace_steps::<M>(seed, ctx, &shrunk.trace, shrunk.kind);
+    shrunk
 }
 
 /// Verify a [`Machine`] starting from a single initial state `init`.
@@ -270,7 +303,7 @@ pub fn verify<M, F>(
     rules: &RuleSet<M>,
     events: F,
     config: VerifyConfig,
-) -> Result<VerifyReport, Violation<M>>
+) -> Result<VerifyReport<M>, Violation<M>>
 where
     M: Machine,
     M::State: Hash,
@@ -288,7 +321,7 @@ pub fn verify_from_seeds<M, F>(
     rules: &RuleSet<M>,
     events: F,
     config: VerifyConfig,
-) -> Result<VerifyReport, Violation<M>>
+) -> Result<VerifyReport<M>, Violation<M>>
 where
     M: Machine,
     M::State: Hash,
@@ -296,15 +329,11 @@ where
 {
     dispatch_verify_mode(
         seeds.is_empty(),
+        rules,
         config,
         |bfs_cfg| verify_bfs_seeds(seeds, ctx, rules, &events, bfs_cfg),
         |fuzz_opts| verify_fuzz_seeds(seeds, ctx, rules, &events, fuzz_opts),
-        |seed_idx, violation| {
-            let mut shrunk =
-                shrink_trace(rules, &seeds[seed_idx], &violation.trace, ctx).unwrap_or(violation);
-            shrunk.seed_index = seed_idx;
-            shrunk
-        },
+        |seed_idx, violation| finalize_violation(rules, &seeds[seed_idx], seed_idx, ctx, violation),
     )
 }
 
@@ -319,7 +348,7 @@ pub fn verify_parallel<M, F>(
     rules: &RuleSet<M>,
     events: F,
     config: VerifyConfig,
-) -> Result<VerifyReport, Violation<M>>
+) -> Result<VerifyReport<M>, Violation<M>>
 where
     M: Machine,
     M::State: Hash + Send + Sync,
@@ -340,7 +369,7 @@ pub fn verify_parallel_from_seeds<M, F>(
     rules: &RuleSet<M>,
     events: F,
     config: VerifyConfig,
-) -> Result<VerifyReport, Violation<M>>
+) -> Result<VerifyReport<M>, Violation<M>>
 where
     M: Machine,
     M::State: Hash + Send + Sync,
@@ -351,14 +380,10 @@ where
 {
     dispatch_verify_mode(
         seeds.is_empty(),
+        rules,
         config,
         |bfs_cfg| verify_bfs_parallel_seeds(seeds, ctx, rules, &events, bfs_cfg),
         |fuzz_opts| verify_fuzz_parallel_seeds(seeds, ctx, rules, &events, fuzz_opts),
-        |seed_idx, violation| {
-            let mut shrunk =
-                shrink_trace(rules, &seeds[seed_idx], &violation.trace, ctx).unwrap_or(violation);
-            shrunk.seed_index = seed_idx;
-            shrunk
-        },
+        |seed_idx, violation| finalize_violation(rules, &seeds[seed_idx], seed_idx, ctx, violation),
     )
 }

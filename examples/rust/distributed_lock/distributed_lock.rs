@@ -217,7 +217,8 @@ fn fuzz_events(state: &LockState) -> Vec<LockEvent> {
     events_for(state, &[1, 2, 3], true, true)
 }
 
-fn verify_lock_bfs() -> Result<VerifyReport, Violation<LockMachine>> {
+#[allow(clippy::result_large_err)]
+fn verify_lock_bfs() -> Result<VerifyReport<LockMachine>, Violation<LockMachine>> {
     let ctx = LockCtx { lease_ttl: 2 };
     verify(
         &LockState::new(),
@@ -228,7 +229,8 @@ fn verify_lock_bfs() -> Result<VerifyReport, Violation<LockMachine>> {
     )
 }
 
-fn verify_lock_hybrid(seed: u64) -> Result<VerifyReport, Violation<LockMachine>> {
+#[allow(clippy::result_large_err)]
+fn verify_lock_hybrid(seed: u64) -> Result<VerifyReport<LockMachine>, Violation<LockMachine>> {
     let ctx = LockCtx { lease_ttl: 3 };
     let cfg = VerifyConfig::fuzz(500, 24, seed);
     verify(&LockState::new(), &ctx, &rule_set(), fuzz_events, cfg)
@@ -238,7 +240,7 @@ fn verify_lock_hybrid(seed: u64) -> Result<VerifyReport, Violation<LockMachine>>
 // Demo Binary
 // ---------------------------------------------------------------------------
 
-fn print_report(label: &str, res: Result<VerifyReport, Violation<LockMachine>>) {
+fn print_report(label: &str, res: Result<VerifyReport<LockMachine>, Violation<LockMachine>>) {
     let r = res.unwrap_or_else(|v| {
         eprintln!("FAIL ({label}): {v}");
         std::process::exit(1);

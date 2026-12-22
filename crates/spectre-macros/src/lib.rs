@@ -145,6 +145,11 @@ fn expand_derive_phase(input: DeriveInput) -> syn::Result<TokenStream2> {
             #(#phase_variants,)*
         }
 
+        impl #phase_ident {
+            /// All phase variants declared on the machine state enum.
+            pub const ALL: &'static [Self] = &[#(Self::#phase_variants),*];
+        }
+
         impl #impl_generics ::spectre::HasPhase for #enum_ident #ty_generics #where_clause {
             type Phase = #phase_ident;
 

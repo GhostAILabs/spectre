@@ -245,7 +245,8 @@ fn setup(max_failed_attempts: u8, admins: &[&str]) -> (RuleSet<AuthMachine>, Aut
     (rule_set(&ctx), AuthState::new(&ctx), ctx)
 }
 
-fn verify_auth_bfs() -> Result<VerifyReport, Violation<AuthMachine>> {
+#[allow(clippy::result_large_err)]
+fn verify_auth_bfs() -> Result<VerifyReport<AuthMachine>, Violation<AuthMachine>> {
     let (r, init, ctx) = setup(3, &["alice"]);
     verify(
         &init,
@@ -256,7 +257,8 @@ fn verify_auth_bfs() -> Result<VerifyReport, Violation<AuthMachine>> {
     )
 }
 
-fn verify_auth_hybrid(seed: u64) -> Result<VerifyReport, Violation<AuthMachine>> {
+#[allow(clippy::result_large_err)]
+fn verify_auth_hybrid(seed: u64) -> Result<VerifyReport<AuthMachine>, Violation<AuthMachine>> {
     let (r, init, ctx) = setup(5, &["alice", "carol"]);
     verify(
         &init,
@@ -292,7 +294,7 @@ fn run_demo(label: &str, ctx: &AuthCtx, user: &str, action: &str) {
     println!();
 }
 
-fn show(label: &str, res: Result<VerifyReport, Violation<AuthMachine>>) {
+fn show(label: &str, res: Result<VerifyReport<AuthMachine>, Violation<AuthMachine>>) {
     let r = res.unwrap_or_else(|v| {
         eprintln!("FAIL: {v}");
         std::process::exit(1);

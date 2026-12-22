@@ -1298,7 +1298,7 @@ impl PyVerifyReport {
 fn finalize_verify_result(
     py: Python<'_>,
     mut ctx: PyVerifyContext,
-    result: Result<spectre::verify::VerifyReport, SpectreViolation<PyMachine>>,
+    result: Result<spectre::verify::VerifyReport<PyMachine>, SpectreViolation<PyMachine>>,
     partial_stats: Option<(usize, usize, usize)>,
 ) -> PyResult<PyVerifyReport> {
     if let Some(err) = ctx.py_err.take() {
@@ -1408,13 +1408,11 @@ fn run_batched_bfs_py(
     post_rules: &[NamedRule],
     max_states: usize,
     max_depth: Option<usize>,
-) -> PyResult<Result<SpectreVerifyReport, BfsFailure>> {
+) -> PyResult<Result<SpectreVerifyReport<PyMachine>, BfsFailure>> {
     if seeds.is_empty() {
         return Ok(Ok(SpectreVerifyReport {
-            states_explored: 0,
-            transitions_checked: 0,
-            phases_covered: 0,
             exhaustive: true,
+            ..SpectreVerifyReport::default()
         }));
     }
 
@@ -1433,6 +1431,9 @@ fn run_batched_bfs_py(
                         trace: Vec::new(),
                         state: Box::new(seed),
                         seed_index: seed_idx,
+                        steps: Vec::new(),
+                        shrunk_from: None,
+                        fuzz_repro: None,
                     },
                     states_explored: 0,
                     transitions_explored: 0,
@@ -1443,12 +1444,7 @@ fn run_batched_bfs_py(
     }
 
     if max_states == 0 {
-        return Ok(Ok(SpectreVerifyReport {
-            states_explored: 0,
-            transitions_checked: 0,
-            phases_covered: 0,
-            exhaustive: false,
-        }));
+        return Ok(Ok(SpectreVerifyReport::default()));
     }
 
     let helpers = get_batch_helpers(py)?;
@@ -1598,6 +1594,9 @@ fn run_batched_bfs_py(
                         trace,
                         state: Box::new(batch_state_ids[batch_idx]),
                         seed_index: seed_idx,
+                        steps: Vec::new(),
+                        shrunk_from: None,
+                        fuzz_repro: None,
                     },
                     states_explored: states_explored + batch_idx + 1,
                     transitions_explored: transitions_checked + batch_transitions,
@@ -1671,6 +1670,7 @@ fn run_batched_bfs_py(
         transitions_checked,
         phases_covered: ctx.observed_phases.len(),
         exhaustive,
+        ..SpectreVerifyReport::default()
     }))
 }
 
@@ -1791,6 +1791,7 @@ fn verify_impl(
                     + fuzz_report.transitions_checked,
                 phases_covered: union_phases,
                 exhaustive: false,
+                ..SpectreVerifyReport::default()
             });
             finalize_verify_result(py, ctx, result, None)
         }

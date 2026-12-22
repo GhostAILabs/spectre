@@ -57,10 +57,8 @@ where
     if seeds.is_empty() {
         return Ok((
             VerifyReport {
-                states_explored: 0,
-                transitions_checked: 0,
-                phases_covered: 0,
                 exhaustive: true,
+                ..VerifyReport::default()
             },
             FxHashSet::default(),
         ));
@@ -74,15 +72,7 @@ where
     }
 
     if config.max_states == 0 {
-        return Ok((
-            VerifyReport {
-                states_explored: 0,
-                transitions_checked: 0,
-                phases_covered: 0,
-                exhaustive: false,
-            },
-            FxHashSet::default(),
-        ));
+        return Ok((VerifyReport::default(), FxHashSet::default()));
     }
 
     let initial_cap = config.max_states.min(4096);
@@ -112,6 +102,7 @@ where
 
     let mut states_explored = 0usize;
     let mut transitions_checked = 0usize;
+    let mut dead_end_states = 0usize;
 
     while let Some((node_idx, state)) = queue.pop_front() {
         states_explored += 1;
@@ -125,6 +116,9 @@ where
             continue;
         }
 
+        let is_terminal = M::is_terminal(&state);
+        let mut has_progress = false;
+
         for event in events(&state) {
             let (next, _effects) = match rules.check_step(&state, &event, ctx) {
                 Ok(res) => res,
@@ -135,6 +129,9 @@ where
                 }
             };
             transitions_checked += 1;
+            if next != state {
+                has_progress = true;
+            }
 
             if visited.len() < config.max_states {
                 if visited.insert(next.clone()) {
@@ -152,13 +149,22 @@ where
                 exhaustive = false;
             }
         }
+
+        if !is_terminal && !has_progress {
+            dead_end_states += 1;
+        }
     }
 
+    let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
     let report = VerifyReport {
         states_explored,
         transitions_checked,
-        phases_covered: phases.len(),
+        phases_covered: reached_phases.len(),
         exhaustive,
+        reached_phases,
+        dead_end_states,
+        lints: Vec::new(),
+        violation: None,
     };
     Ok((report, phases))
 }

@@ -200,7 +200,8 @@ fn fuzz_events(_state: &PaymentState) -> Vec<PaymentEvent> {
     events_for(&[0, 1, 15, 25, 40, 50, 60, 100, 200])
 }
 
-fn verify_payment_bfs() -> Result<VerifyReport, Violation<PaymentMachine>> {
+#[allow(clippy::result_large_err)]
+fn verify_payment_bfs() -> Result<VerifyReport<PaymentMachine>, Violation<PaymentMachine>> {
     verify(
         &PaymentState::new(100),
         &PaymentCtx,
@@ -210,7 +211,10 @@ fn verify_payment_bfs() -> Result<VerifyReport, Violation<PaymentMachine>> {
     )
 }
 
-fn verify_payment_hybrid(seed: u64) -> Result<VerifyReport, Violation<PaymentMachine>> {
+#[allow(clippy::result_large_err)]
+fn verify_payment_hybrid(
+    seed: u64,
+) -> Result<VerifyReport<PaymentMachine>, Violation<PaymentMachine>> {
     let cfg = VerifyConfig::fuzz(500, 24, seed);
     verify(
         &PaymentState::new(100),
@@ -225,7 +229,7 @@ fn verify_payment_hybrid(seed: u64) -> Result<VerifyReport, Violation<PaymentMac
 // Demo Binary
 // ---------------------------------------------------------------------------
 
-fn print_report(label: &str, res: Result<VerifyReport, Violation<PaymentMachine>>) {
+fn print_report(label: &str, res: Result<VerifyReport<PaymentMachine>, Violation<PaymentMachine>>) {
     let r = res.unwrap_or_else(|v| {
         eprintln!("FAIL ({label}): {v}");
         std::process::exit(1);

@@ -570,7 +570,7 @@ fn kind_to_string(kind: ViolationKind) -> String {
 
 fn finalize_verify_result(
     result: std::result::Result<
-        spectre::verify::VerifyReport,
+        spectre::verify::VerifyReport<JsMachine>,
         spectre::verify::Violation<JsMachine>,
     >,
 ) -> Result<JsVerifyReport> {
@@ -679,13 +679,11 @@ fn run_batched_bfs(
     expand_batch: &JsFunction,
     max_states: usize,
     max_depth: Option<usize>,
-) -> Result<std::result::Result<SpectreVerifyReport, Violation<JsMachine>>> {
+) -> Result<std::result::Result<SpectreVerifyReport<JsMachine>, Violation<JsMachine>>> {
     if seeds.is_empty() {
         return Ok(Ok(SpectreVerifyReport {
-            states_explored: 0,
-            transitions_checked: 0,
-            phases_covered: 0,
             exhaustive: true,
+            ..SpectreVerifyReport::default()
         }));
     }
 
@@ -700,12 +698,7 @@ fn run_batched_bfs(
     }
 
     if max_states == 0 {
-        return Ok(Ok(SpectreVerifyReport {
-            states_explored: 0,
-            transitions_checked: 0,
-            phases_covered: 0,
-            exhaustive: false,
-        }));
+        return Ok(Ok(SpectreVerifyReport::default()));
     }
 
     let initial_cap = max_states.min(4096);
@@ -847,6 +840,9 @@ fn run_batched_bfs(
                 trace: trace.clone(),
                 state: Box::new(JsVal(batch_state_ids[batch_idx])),
                 seed_index: seed_idx,
+                steps: Vec::new(),
+                shrunk_from: None,
+                fuzz_repro: None,
             };
             let mut shrunk =
                 shrink_trace(rules, &seeds[seed_idx], &trace, &()).unwrap_or(raw_violation);
@@ -863,6 +859,7 @@ fn run_batched_bfs(
         transitions_checked,
         phases_covered: phases.len(),
         exhaustive,
+        ..SpectreVerifyReport::default()
     }))
 }
 
@@ -941,6 +938,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                         + fuzz_report.transitions_checked,
                     phases_covered: bfs_report.phases_covered.max(fuzz_report.phases_covered),
                     exhaustive: false,
+                    ..SpectreVerifyReport::default()
                 }),
                 Err(violation) => Err(violation),
             }

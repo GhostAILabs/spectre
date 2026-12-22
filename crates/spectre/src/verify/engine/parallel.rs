@@ -6,15 +6,14 @@ use std::thread;
 use crate::Machine;
 
 use super::super::SeededRunResult;
-use super::super::report::{VerifyReport, Violation};
+use super::super::report::{VerifyReport, Violation, ViolationKind};
 use super::super::rules::RuleSet;
 use super::bfs::{BfsConfig, BfsNode, reconstruct_trace};
-use super::fuzz::{FuzzLoopResult, FuzzOptions, run_fuzz_loop};
+use super::fuzz::{FuzzOptions, run_fuzz_iteration};
 use super::fxhash::{FxHashSet, FxHasher};
 
 const PARALLEL_MIN_FRONTIER: usize = 128;
 const PARALLEL_MIN_FUZZ_ITERS: usize = 64;
-const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 
 fn worker_count() -> usize {
     thread::available_parallelism()
@@ -184,12 +183,54 @@ fn record_panic(
     barrier.poison();
 }
 
+/// Worker-local violation payload sent across thread boundaries without requiring
+/// `M::Effect: Send` (detailed `TraceStep` replay happens on the coordinator thread
+/// after shrinking).
+struct RawViolation<M: Machine> {
+    kind: ViolationKind,
+    rule: String,
+    message: String,
+    trace: Vec<M::Event>,
+    state: Box<M::State>,
+    seed_index: usize,
+    fuzz_repro: Option<(usize, usize, u64)>,
+}
+
+impl<M: Machine> RawViolation<M> {
+    fn from_violation(v: Violation<M>) -> Self {
+        Self {
+            kind: v.kind,
+            rule: v.rule,
+            message: v.message,
+            trace: v.trace,
+            state: v.state,
+            seed_index: v.seed_index,
+            fuzz_repro: v.fuzz_repro,
+        }
+    }
+
+    fn into_violation(self) -> Violation<M> {
+        Violation {
+            kind: self.kind,
+            rule: self.rule,
+            message: self.message,
+            trace: self.trace,
+            state: self.state,
+            seed_index: self.seed_index,
+            steps: Vec::new(),
+            shrunk_from: None,
+            fuzz_repro: self.fuzz_repro,
+        }
+    }
+}
+
 struct BfsWorkerOutput<M: Machine> {
     states_explored: usize,
     transitions_checked: usize,
+    dead_end_states: usize,
     phases: FxHashSet<M::Phase>,
     nodes: Vec<ShardedNode<M::Event>>,
-    violation: Option<(usize, M::Event, Violation<M>)>,
+    violation: Option<(usize, M::Event, RawViolation<M>)>,
 }
 
 type InboxBatch<M> = Vec<(
@@ -218,10 +259,8 @@ where
     if seeds.is_empty() {
         return Ok((
             VerifyReport {
-                states_explored: 0,
-                transitions_checked: 0,
-                phases_covered: 0,
                 exhaustive: true,
+                ..VerifyReport::default()
             },
             FxHashSet::default(),
         ));
@@ -235,15 +274,7 @@ where
     }
 
     if config.max_states == 0 {
-        return Ok((
-            VerifyReport {
-                states_explored: 0,
-                transitions_checked: 0,
-                phases_covered: 0,
-                exhaustive: false,
-            },
-            FxHashSet::default(),
-        ));
+        return Ok((VerifyReport::default(), FxHashSet::default()));
     }
 
     let max_threads = worker_count();
@@ -274,6 +305,7 @@ where
 
     let mut states_explored = 0usize;
     let mut transitions_checked = 0usize;
+    let mut dead_end_states = 0usize;
     let mut current_depth = 0usize;
 
     // Expand early / narrow BFS waves inline on the current thread so small machines
@@ -292,6 +324,8 @@ where
         let mut next_frontier = Vec::new();
         for (node_idx, state) in frontier.drain(..) {
             let node_seed_idx = prefix_nodes[node_idx].seed_idx;
+            let is_terminal = M::is_terminal(&state);
+            let mut has_progress = false;
             for event in events(&state) {
                 let (next, _effects) = match rules.check_step(&state, &event, ctx) {
                     Ok(res) => res,
@@ -302,6 +336,9 @@ where
                     }
                 };
                 transitions_checked += 1;
+                if next != state {
+                    has_progress = true;
+                }
 
                 if visited.len() < config.max_states {
                     if visited.insert(next.clone()) {
@@ -319,6 +356,9 @@ where
                     exhaustive_inline = false;
                 }
             }
+            if !is_terminal && !has_progress {
+                dead_end_states += 1;
+            }
         }
 
         frontier = next_frontier;
@@ -326,12 +366,17 @@ where
     }
 
     if frontier.is_empty() {
+        let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
         return Ok((
             VerifyReport {
                 states_explored,
                 transitions_checked,
-                phases_covered: phases.len(),
+                phases_covered: reached_phases.len(),
                 exhaustive: exhaustive_inline,
+                reached_phases,
+                dead_end_states,
+                lints: Vec::new(),
+                violation: None,
             },
             phases,
         ));
@@ -407,8 +452,9 @@ where
                     let mut incoming: InboxBatch<M> = Vec::new();
                     let mut local_states_explored = 0usize;
                     let mut local_transitions_checked = 0usize;
+                    let mut local_dead_end_states = 0usize;
                     let mut depth = handoff_depth;
-                    let mut my_violation: Option<(usize, M::Event, Violation<M>)> = None;
+                    let mut my_violation: Option<(usize, M::Event, RawViolation<M>)> = None;
 
                     loop {
                         if level_counts_ref[depth & 1].load(Ordering::Acquire) == 0 {
@@ -449,6 +495,8 @@ where
                                     break;
                                 }
                                 let node_seed_idx = nodes[node_idx].seed_idx;
+                                let is_terminal = M::is_terminal(&state);
+                                let mut has_progress = false;
                                 for event in events(&state) {
                                     if panicked_ref.load(Ordering::Relaxed) {
                                         break;
@@ -458,11 +506,18 @@ where
                                             Ok(res) => res,
                                             Err(violation) => {
                                                 violation_ref.store(true, Ordering::Release);
-                                                my_violation = Some((node_idx, event, violation));
+                                                my_violation = Some((
+                                                    node_idx,
+                                                    event,
+                                                    RawViolation::from_violation(violation),
+                                                ));
                                                 break;
                                             }
                                         };
                                     local_transitions_checked += 1;
+                                    if next != state {
+                                        has_progress = true;
+                                    }
                                     let target = shard_index(&next, workers);
                                     outboxes[target].push((
                                         worker_id,
@@ -474,6 +529,12 @@ where
                                 }
                                 if my_violation.is_some() {
                                     break;
+                                }
+                                if !panicked_ref.load(Ordering::Relaxed)
+                                    && !is_terminal
+                                    && !has_progress
+                                {
+                                    local_dead_end_states += 1;
                                 }
                             }
                         }));
@@ -621,6 +682,7 @@ where
                     BfsWorkerOutput {
                         states_explored: local_states_explored,
                         transitions_checked: local_transitions_checked,
+                        dead_end_states: local_dead_end_states,
                         phases: my_phases,
                         nodes,
                         violation: my_violation,
@@ -645,7 +707,7 @@ where
     if outputs.iter().any(|out| out.violation.is_some()) {
         let mut all_nodes: Vec<Vec<ShardedNode<M::Event>>> =
             outputs.iter().map(|_| Vec::new()).collect();
-        let mut first_violation: Option<(usize, usize, M::Event, Violation<M>)> = None;
+        let mut first_violation: Option<(usize, usize, M::Event, RawViolation<M>)> = None;
 
         for (shard_id, out) in outputs.into_iter().enumerate() {
             all_nodes[shard_id] = out.nodes;
@@ -656,8 +718,9 @@ where
             }
         }
 
-        let (shard_id, node_idx, event, mut violation) =
+        let (shard_id, node_idx, event, raw_violation) =
             first_violation.expect("violation checked above");
+        let mut violation = raw_violation.into_violation();
         let seed_idx = all_nodes[shard_id][node_idx].seed_idx;
         violation.trace =
             reconstruct_sharded_trace(&prefix_nodes, &all_nodes, shard_id, node_idx, event);
@@ -671,14 +734,20 @@ where
     for out in outputs {
         states_explored += out.states_explored;
         transitions_checked += out.transitions_checked;
+        dead_end_states += out.dead_end_states;
         phases.extend(out.phases);
     }
 
+    let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
     let report = VerifyReport {
         states_explored,
         transitions_checked,
-        phases_covered: phases.len(),
+        phases_covered: reached_phases.len(),
         exhaustive: exhaustive.load(Ordering::Relaxed),
+        reached_phases,
+        dead_end_states,
+        lints: Vec::new(),
+        violation: None,
     };
     Ok((report, phases))
 }
@@ -699,20 +768,13 @@ where
     F: Fn(&M::State) -> Vec<M::Event> + Sync,
 {
     if seeds.is_empty() {
-        return Ok((
-            VerifyReport {
-                states_explored: 0,
-                transitions_checked: 0,
-                phases_covered: 0,
-                exhaustive: false,
-            },
-            FxHashSet::default(),
-        ));
+        return Ok((VerifyReport::default(), FxHashSet::default()));
     }
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
         if let Err(mut violation) = rules.check_invariants(seed) {
             violation.seed_index = seed_idx;
+            violation.fuzz_repro = Some((config.iterations, config.max_steps, config.rng_seed));
             return Err((seed_idx, violation));
         }
     }
@@ -723,66 +785,110 @@ where
     }
 
     if config.iterations == 0 {
+        let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
         return Ok((
             VerifyReport {
                 states_explored: seeds.len(),
                 transitions_checked: 0,
-                phases_covered: phases.len(),
+                phases_covered: reached_phases.len(),
                 exhaustive: false,
+                reached_phases,
+                dead_end_states: 0,
+                lints: Vec::new(),
+                violation: None,
             },
             phases,
         ));
     }
 
     let max_threads = worker_count();
-    let violation_found = AtomicBool::new(false);
+    let check_step =
+        |state: &M::State, event: &M::Event, c: &M::Ctx| rules.check_step(state, event, c);
 
     if config.iterations < PARALLEL_MIN_FUZZ_ITERS || max_threads <= 1 {
-        let (local_states, local_transitions, local_phases) = run_fuzz_loop(
-            seeds,
-            ctx,
-            |state, event, c| rules.check_step(state, event, c),
-            events,
-            config.iterations,
-            config.max_steps,
-            config.rng_seed,
-            || violation_found.load(Ordering::Relaxed),
-            || violation_found.store(true, Ordering::Relaxed),
-        )?;
-        phases.extend(local_phases);
+        let mut trace: Vec<M::Event> = Vec::with_capacity(config.max_steps);
+        let mut local_states = 0usize;
+        let mut local_transitions = 0usize;
+        for iter_idx in 0..config.iterations {
+            let (st, tr) = run_fuzz_iteration(
+                seeds,
+                ctx,
+                &check_step,
+                events,
+                config,
+                iter_idx,
+                &mut phases,
+                &mut trace,
+            )?;
+            local_states += st;
+            local_transitions += tr;
+        }
+        let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
         let report = VerifyReport {
             states_explored: seeds.len() + local_states,
             transitions_checked: local_transitions,
-            phases_covered: phases.len(),
+            phases_covered: reached_phases.len(),
             exhaustive: false,
+            reached_phases,
+            dead_end_states: 0,
+            lints: Vec::new(),
+            violation: None,
         };
         return Ok((report, phases));
     }
 
     let workers = (config.iterations / 32).clamp(1, max_threads);
-    let base_iters = config.iterations / workers;
-    let rem_iters = config.iterations % workers;
-    let violation_ref = &violation_found;
+    let earliest_fail = AtomicUsize::new(usize::MAX);
+    let best_failure: Mutex<Option<(usize, usize, RawViolation<M>)>> = Mutex::new(None);
+    let earliest_ref = &earliest_fail;
+    let best_ref = &best_failure;
 
-    let results: Vec<FuzzLoopResult<M>> = thread::scope(|scope| {
+    let worker_stats: Vec<(usize, usize, FxHashSet<M::Phase>)> = thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|worker_id| {
-                let iters = base_iters + usize::from(worker_id < rem_iters);
-                let worker_seed = config
-                    .rng_seed
-                    .wrapping_add((worker_id as u64).wrapping_mul(SPLITMIX_GAMMA));
                 scope.spawn(move || {
-                    run_fuzz_loop(
-                        seeds,
-                        ctx,
-                        |state, event, c| rules.check_step(state, event, c),
-                        events,
-                        iters,
-                        config.max_steps,
-                        worker_seed,
-                        || violation_ref.load(Ordering::Relaxed),
-                        || violation_ref.store(true, Ordering::Relaxed),
-                    )
+                    let mut local_phases: FxHashSet<M::Phase> = FxHashSet::default();
+                    let mut trace: Vec<M::Event> = Vec::with_capacity(config.max_steps);
+                    let mut local_states = 0usize;
+                    let mut local_transitions = 0usize;
+
+                    for iter_idx in (worker_id..config.iterations).step_by(workers) {
+                        if iter_idx >= earliest_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match run_fuzz_iteration(
+                            seeds,
+                            ctx,
+                            &check_step,
+                            events,
+                            config,
+                            iter_idx,
+                            &mut local_phases,
+                            &mut trace,
+                        ) {
+                            Ok((st, tr)) => {
+                                local_states += st;
+                                local_transitions += tr;
+                            }
+                            Err((seed_idx, violation)) => {
+                                earliest_ref.fetch_min(iter_idx, Ordering::AcqRel);
+                                let mut slot = best_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot
+                                    .as_ref()
+                                    .is_none_or(|(best_idx, _, _)| iter_idx < *best_idx)
+                                {
+                                    *slot = Some((
+                                        iter_idx,
+                                        seed_idx,
+                                        RawViolation::from_violation(violation),
+                                    ));
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    (local_states, local_transitions, local_phases)
                 })
             })
             .collect();
@@ -793,21 +899,31 @@ where
             .collect()
     });
 
+    if let Some((_iter_idx, seed_idx, raw_violation)) =
+        best_failure.into_inner().unwrap_or_else(|e| e.into_inner())
+    {
+        return Err((seed_idx, raw_violation.into_violation()));
+    }
+
     let mut states_explored = seeds.len();
     let mut transitions_checked = 0usize;
 
-    for res in results {
-        let (local_states, local_transitions, local_phases) = res?;
+    for (local_states, local_transitions, local_phases) in worker_stats {
         states_explored += local_states;
         transitions_checked += local_transitions;
         phases.extend(local_phases);
     }
 
+    let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
     let report = VerifyReport {
         states_explored,
         transitions_checked,
-        phases_covered: phases.len(),
+        phases_covered: reached_phases.len(),
         exhaustive: false,
+        reached_phases,
+        dead_end_states: 0,
+        lints: Vec::new(),
+        violation: None,
     };
     Ok((report, phases))
 }

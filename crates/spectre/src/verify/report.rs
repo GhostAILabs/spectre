@@ -28,6 +28,121 @@ impl fmt::Display for ViolationKind {
     }
 }
 
+/// A single replayed transition step in a counterexample trajectory.
+///
+/// Constructed only when verification fails — passing proofs never allocate
+/// `TraceStep` records.
+pub struct TraceStep<M: Machine> {
+    /// 1-indexed step number in the counterexample trace.
+    pub step: usize,
+    /// Event applied at this step.
+    pub event: M::Event,
+    /// Machine state before applying `event`.
+    pub prev_state: M::State,
+    /// Machine state after applying `event` (equals `prev_state` for blocked pre-conditions).
+    pub next_state: M::State,
+    /// Side effects emitted during this transition.
+    pub effects: Vec<M::Effect>,
+}
+
+impl<M: Machine> Clone for TraceStep<M> {
+    fn clone(&self) -> Self {
+        Self {
+            step: self.step,
+            event: self.event.clone(),
+            prev_state: self.prev_state.clone(),
+            next_state: self.next_state.clone(),
+            effects: self.effects.clone(),
+        }
+    }
+}
+
+impl<M: Machine> fmt::Debug for TraceStep<M>
+where
+    M::State: fmt::Debug,
+    M::Event: fmt::Debug,
+    M::Effect: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TraceStep")
+            .field("step", &self.step)
+            .field("event", &self.event)
+            .field("prev_state", &self.prev_state)
+            .field("next_state", &self.next_state)
+            .field("effects", &self.effects)
+            .finish()
+    }
+}
+
+impl<M: Machine> PartialEq for TraceStep<M>
+where
+    M::Event: PartialEq,
+    M::Effect: PartialEq,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.step == other.step
+            && self.event == other.event
+            && self.prev_state == other.prev_state
+            && self.next_state == other.next_state
+            && self.effects == other.effects
+    }
+}
+
+impl<M: Machine> Eq for TraceStep<M>
+where
+    M::Event: Eq,
+    M::Effect: Eq,
+{
+}
+
+/// Replay `trace` from `initial_state` to build detailed [`TraceStep`] records.
+///
+/// Called only on failure so passing proofs incur zero replay overhead.
+pub(crate) fn build_trace_steps<M: Machine>(
+    initial_state: &M::State,
+    ctx: &M::Ctx,
+    trace: &[M::Event],
+    kind: ViolationKind,
+) -> Vec<TraceStep<M>> {
+    let mut steps = Vec::with_capacity(trace.len());
+    let mut current = initial_state.clone();
+    let last_idx = trace.len().saturating_sub(1);
+
+    for (idx, event) in trace.iter().enumerate() {
+        let is_blocked_pre = idx == last_idx && kind == ViolationKind::PreCondition;
+        if is_blocked_pre {
+            steps.push(TraceStep {
+                step: idx + 1,
+                event: event.clone(),
+                prev_state: current.clone(),
+                next_state: current.clone(),
+                effects: Vec::new(),
+            });
+        } else {
+            let (next, effects) = M::transition(&current, event, ctx);
+            steps.push(TraceStep {
+                step: idx + 1,
+                event: event.clone(),
+                prev_state: current,
+                next_state: next.clone(),
+                effects,
+            });
+            current = next;
+        }
+    }
+
+    steps
+}
+
+/// Advisory warning emitted by a [`super::RuleSet`] lint hook after a passing verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LintWarning {
+    /// Name of the lint rule that emitted this warning.
+    pub rule: String,
+    /// Human-readable diagnostic message.
+    pub message: String,
+}
+
 /// Counterexample returned when a verification rule fails.
 pub struct Violation<M: Machine> {
     /// Category of rule that failed (invariant, pre-condition, or post-condition).
@@ -42,9 +157,23 @@ pub struct Violation<M: Machine> {
     pub state: Box<M::State>,
     /// Zero-based index of the seed state from which this violation was reached.
     pub seed_index: usize,
+    /// Detailed step-by-step trajectory populated after shrinking (empty on non-replayed errors).
+    pub steps: Vec<TraceStep<M>>,
+    /// Original trace length before shrinking, if shrinking reduced the trace length.
+    pub shrunk_from: Option<usize>,
+    /// Fuzzing reproducibility parameters `(iterations, max_steps, seed)` when found by fuzzing.
+    pub fuzz_repro: Option<(usize, usize, u64)>,
 }
 
 impl<M: Machine> Violation<M> {
+    /// Initial state of this counterexample trajectory.
+    #[must_use]
+    pub fn initial_state(&self) -> &M::State {
+        self.steps
+            .first()
+            .map_or(self.state.as_ref(), |first| &first.prev_state)
+    }
+
     /// Replay the shrunk counterexample trace from `init` and render a human-scannable
     /// step-by-step phase and effect trace.
     #[must_use]
@@ -104,6 +233,37 @@ impl<M: Machine> Violation<M> {
 
         out
     }
+
+    /// Render a `rustc`-style step-by-step diagnostic for this violation.
+    #[must_use]
+    pub fn format_pretty(&self) -> String
+    where
+        M::State: fmt::Debug,
+        M::Event: fmt::Debug,
+        M::Effect: fmt::Debug,
+        M::Phase: fmt::Debug,
+    {
+        format_violation_pretty(self, None)
+    }
+
+    /// Render a single-line compact CI summary for this violation.
+    #[must_use]
+    pub fn format_compact(&self) -> String {
+        format_violation_compact(self)
+    }
+
+    /// Render this violation as a standalone JSON object.
+    #[must_use]
+    pub fn format_json(&self) -> String
+    where
+        M::State: fmt::Debug,
+        M::Event: fmt::Debug,
+        M::Effect: fmt::Debug,
+    {
+        let mut out = String::new();
+        write_violation_json(self, &mut out);
+        out
+    }
 }
 
 impl<M: Machine> Clone for Violation<M> {
@@ -115,6 +275,9 @@ impl<M: Machine> Clone for Violation<M> {
             trace: self.trace.clone(),
             state: self.state.clone(),
             seed_index: self.seed_index,
+            steps: self.steps.clone(),
+            shrunk_from: self.shrunk_from,
+            fuzz_repro: self.fuzz_repro,
         }
     }
 }
@@ -123,6 +286,7 @@ impl<M: Machine> fmt::Debug for Violation<M>
 where
     M::State: fmt::Debug,
     M::Event: fmt::Debug,
+    M::Effect: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Violation")
@@ -132,6 +296,9 @@ where
             .field("trace", &self.trace)
             .field("state", &self.state)
             .field("seed_index", &self.seed_index)
+            .field("steps", &self.steps)
+            .field("shrunk_from", &self.shrunk_from)
+            .field("fuzz_repro", &self.fuzz_repro)
             .finish()
     }
 }
@@ -173,12 +340,12 @@ impl<M: Machine> std::error::Error for Violation<M>
 where
     M::State: fmt::Debug,
     M::Event: fmt::Debug,
+    M::Effect: fmt::Debug,
 {
 }
 
-/// Summary returned when verification completes without finding a violation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct VerifyReport {
+/// Summary returned when verification completes.
+pub struct VerifyReport<M: Machine> {
     /// Number of unique states explored.
     pub states_explored: usize,
     /// Number of transitions evaluated against rules.
@@ -187,19 +354,152 @@ pub struct VerifyReport {
     pub phases_covered: usize,
     /// `true` if BFS saturated the entire reachable state space before hitting any bound.
     pub exhaustive: bool,
+    /// Deduplicated list of [`Machine::Phase`] values reached during exploration.
+    pub reached_phases: Vec<M::Phase>,
+    /// Number of non-terminal states whose outgoing events were empty or all self-loops.
+    pub dead_end_states: usize,
+    /// Advisory lint warnings emitted after a passing verification.
+    pub lints: Vec<LintWarning>,
+    /// Optional counterexample when constructed from a failed verification result.
+    pub violation: Option<Violation<M>>,
 }
 
-impl VerifyReport {
+impl<M: Machine> Default for VerifyReport<M> {
+    fn default() -> Self {
+        Self {
+            states_explored: 0,
+            transitions_checked: 0,
+            phases_covered: 0,
+            exhaustive: false,
+            reached_phases: Vec::new(),
+            dead_end_states: 0,
+            lints: Vec::new(),
+            violation: None,
+        }
+    }
+}
+
+impl<M: Machine> Clone for VerifyReport<M> {
+    fn clone(&self) -> Self {
+        Self {
+            states_explored: self.states_explored,
+            transitions_checked: self.transitions_checked,
+            phases_covered: self.phases_covered,
+            exhaustive: self.exhaustive,
+            reached_phases: self.reached_phases.clone(),
+            dead_end_states: self.dead_end_states,
+            lints: self.lints.clone(),
+            violation: self.violation.clone(),
+        }
+    }
+}
+
+impl<M: Machine> PartialEq for VerifyReport<M> {
+    fn eq(&self, other: &Self) -> bool {
+        let phases_eq = self.reached_phases.len() == other.reached_phases.len()
+            && self
+                .reached_phases
+                .iter()
+                .all(|p| other.reached_phases.contains(p));
+        let violation_eq = match (&self.violation, &other.violation) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.kind == b.kind
+                    && a.rule == b.rule
+                    && a.message == b.message
+                    && a.state == b.state
+                    && a.seed_index == b.seed_index
+                    && a.shrunk_from == b.shrunk_from
+                    && a.fuzz_repro == b.fuzz_repro
+                    && a.trace.len() == b.trace.len()
+            }
+            _ => false,
+        };
+        self.states_explored == other.states_explored
+            && self.transitions_checked == other.transitions_checked
+            && self.phases_covered == other.phases_covered
+            && self.exhaustive == other.exhaustive
+            && self.dead_end_states == other.dead_end_states
+            && self.lints == other.lints
+            && phases_eq
+            && violation_eq
+    }
+}
+
+impl<M: Machine> Eq for VerifyReport<M> {}
+
+impl<M: Machine> fmt::Debug for VerifyReport<M>
+where
+    M::State: fmt::Debug,
+    M::Event: fmt::Debug,
+    M::Effect: fmt::Debug,
+    M::Phase: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifyReport")
+            .field("states_explored", &self.states_explored)
+            .field("transitions_checked", &self.transitions_checked)
+            .field("phases_covered", &self.phases_covered)
+            .field("exhaustive", &self.exhaustive)
+            .field("reached_phases", &self.reached_phases)
+            .field("dead_end_states", &self.dead_end_states)
+            .field("lints", &self.lints)
+            .field("violation", &self.violation)
+            .finish()
+    }
+}
+
+impl<M: Machine> VerifyReport<M> {
+    /// Returns `true` when verification passed with no violation.
+    #[must_use]
+    pub const fn is_ok(&self) -> bool {
+        self.violation.is_none()
+    }
+
+    /// Returns `true` when one or more advisory lint warnings were recorded.
+    #[must_use]
+    pub fn has_lints(&self) -> bool {
+        !self.lints.is_empty()
+    }
+
+    /// Returns every phase in `expected` that was not reached during verification.
+    #[must_use]
+    pub fn missing_phases(&self, expected: &[M::Phase]) -> Vec<M::Phase>
+    where
+        M::Phase: PartialEq + Clone,
+    {
+        let mut missing = Vec::new();
+        for phase in expected {
+            if !self.reached_phases.contains(phase) && !missing.contains(phase) {
+                missing.push(phase.clone());
+            }
+        }
+        missing
+    }
+
+    /// Convert a `Result<VerifyReport<M>, Violation<M>>` into a unified [`VerifyReport`]
+    /// so callers can use [`Self::format_pretty`], [`Self::format_compact`], and
+    /// [`Self::format_json`] uniformly for both passing and failing runs.
+    #[must_use]
+    pub fn from_result(result: Result<Self, Violation<M>>) -> Self {
+        match result {
+            Ok(report) => report,
+            Err(violation) => Self {
+                violation: Some(violation),
+                ..Self::default()
+            },
+        }
+    }
+
     /// Render a rich, replayed failure report when `result` is `Err(violation)`,
     /// or `None` when verification passed.
     #[must_use]
-    pub fn render_failure<M>(
+    pub fn render_failure(
         result: &Result<Self, Violation<M>>,
         init: &M::State,
         ctx: &M::Ctx,
     ) -> Option<String>
     where
-        M: Machine,
         M::Event: fmt::Debug,
         M::Phase: fmt::Debug,
         M::Effect: fmt::Debug,
@@ -209,24 +509,354 @@ impl VerifyReport {
             Err(violation) => Some(violation.format_trace(init, ctx)),
         }
     }
-}
 
-impl fmt::Display for VerifyReport {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    /// Render a `rustc`-style human-readable report.
+    ///
+    /// On failure, displays the step-by-step trajectory, post-condition state diffs,
+    /// trace-shrinking notes, and fuzz reproduction commands. On success, displays
+    /// exploration counts followed by any lint warnings.
+    #[must_use]
+    pub fn format_pretty(&self) -> String
+    where
+        M::State: fmt::Debug,
+        M::Event: fmt::Debug,
+        M::Effect: fmt::Debug,
+        M::Phase: fmt::Debug,
+    {
+        if let Some(ref violation) = self.violation {
+            let stats = if self.states_explored > 0 {
+                Some((self.states_explored, self.exhaustive))
+            } else {
+                None
+            };
+            return format_violation_pretty(violation, stats);
+        }
+
         let mode = if self.exhaustive {
             "exhaustive"
         } else {
             "bounded"
         };
-        write!(
-            f,
+        let mut out = format!(
             "PASS ({mode}): {} states, {} transitions, {} phases",
             self.states_explored, self.transitions_checked, self.phases_covered
-        )
+        );
+        for lint in &self.lints {
+            let _ = write!(out, "\n  warning [lint] {}: {}", lint.rule, lint.message);
+        }
+        out
+    }
+
+    /// Render a single-line compact CI summary.
+    #[must_use]
+    pub fn format_compact(&self) -> String
+    where
+        M::State: fmt::Debug,
+        M::Event: fmt::Debug,
+        M::Effect: fmt::Debug,
+        M::Phase: fmt::Debug,
+    {
+        if let Some(ref violation) = self.violation {
+            return format_violation_compact(violation);
+        }
+
+        let mode = if self.exhaustive {
+            "exhaustive"
+        } else {
+            "bounded"
+        };
+        if self.lints.is_empty() {
+            format!(
+                "PASS ({mode}): {} states, {} transitions, {} phases",
+                self.states_explored, self.transitions_checked, self.phases_covered
+            )
+        } else {
+            format!(
+                "PASS ({mode}): {} states, {} transitions, {} phases, {} lint warning(s)",
+                self.states_explored,
+                self.transitions_checked,
+                self.phases_covered,
+                self.lints.len()
+            )
+        }
+    }
+
+    /// Render a valid, zero-dependency, properly escaped JSON summary of this report.
+    #[must_use]
+    pub fn format_json(&self) -> String
+    where
+        M::State: fmt::Debug,
+        M::Event: fmt::Debug,
+        M::Effect: fmt::Debug,
+        M::Phase: fmt::Debug,
+    {
+        let mut out = String::with_capacity(256);
+        out.push('{');
+        let _ = write!(
+            out,
+            "\"ok\":{},\"exhaustive\":{},\"states_explored\":{},\"transitions_explored\":{},\"phases_covered\":{},\"dead_end_states\":{},\"lints\":[",
+            self.is_ok(),
+            self.exhaustive,
+            self.states_explored,
+            self.transitions_checked,
+            self.phases_covered,
+            self.dead_end_states
+        );
+        for (idx, lint) in self.lints.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"rule\":");
+            write_json_str(&lint.rule, &mut out);
+            out.push_str(",\"message\":");
+            write_json_str(&lint.message, &mut out);
+            out.push('}');
+        }
+        out.push_str("],\"violation\":");
+        match self.violation {
+            Some(ref v) => write_violation_json(v, &mut out),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+        out
     }
 }
 
-/// Assert that a Spectre verification `Result<VerifyReport, Violation<M>>` succeeded,
+impl<M: Machine> From<Result<Self, Violation<M>>> for VerifyReport<M> {
+    fn from(result: Result<Self, Violation<M>>) -> Self {
+        Self::from_result(result)
+    }
+}
+
+impl<M: Machine> fmt::Display for VerifyReport<M>
+where
+    M::State: fmt::Debug,
+    M::Event: fmt::Debug,
+    M::Effect: fmt::Debug,
+    M::Phase: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.format_pretty())
+    }
+}
+
+fn format_violation_pretty<M: Machine>(
+    violation: &Violation<M>,
+    stats: Option<(usize, bool)>,
+) -> String
+where
+    M::State: fmt::Debug,
+    M::Event: fmt::Debug,
+    M::Effect: fmt::Debug,
+    M::Phase: fmt::Debug,
+{
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "FAIL [{}] {}: {}",
+        violation.kind.as_str(),
+        violation.rule,
+        violation.message
+    );
+    if violation.seed_index > 0 {
+        let _ = write!(out, "\n  seed #{}", violation.seed_index);
+    }
+
+    let init_state = violation.initial_state();
+    let init_phase = M::phase(init_state);
+
+    if violation.steps.is_empty() && violation.trace.is_empty() {
+        let _ = write!(
+            out,
+            "\n  init: {init_state:?} [phase: {init_phase:?}]  <-- violated `{}`",
+            violation.rule
+        );
+    } else if !violation.steps.is_empty() {
+        let _ = write!(out, "\n  init: {init_state:?} [phase: {init_phase:?}]");
+        let last_idx = violation.steps.len() - 1;
+        for (idx, step) in violation.steps.iter().enumerate() {
+            let is_last = idx == last_idx;
+            let next_phase = M::phase(&step.next_state);
+            if is_last && violation.kind == ViolationKind::PreCondition {
+                let _ = write!(
+                    out,
+                    "\n  {}. {:?} -> (blocked) [phase: {:?}]  <-- violated `{}`",
+                    step.step, step.event, next_phase, violation.rule
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    "\n  {}. {:?} -> {:?} [phase: {:?}]",
+                    step.step, step.event, step.next_state, next_phase
+                );
+                if is_last {
+                    let _ = write!(out, "  <-- violated `{}`", violation.rule);
+                }
+            }
+            if is_last && violation.kind == ViolationKind::PostCondition {
+                let _ = write!(
+                    out,
+                    "\n    diff: prev = {:?} -> next = {:?}",
+                    step.prev_state, step.next_state
+                );
+            }
+        }
+    } else {
+        // Fallback when `steps` was not populated (e.g. direct `RuleSet::check_trace`).
+        let last_idx = violation.trace.len() - 1;
+        for (idx, event) in violation.trace.iter().enumerate() {
+            let is_last = idx == last_idx;
+            let _ = write!(out, "\n  {}. {event:?}", idx + 1);
+            if is_last {
+                let _ = write!(
+                    out,
+                    " -> {:?} [phase: {:?}]  <-- violated `{}`",
+                    violation.state,
+                    M::phase(&violation.state),
+                    violation.rule
+                );
+            }
+        }
+    }
+
+    let step_count = violation.trace.len();
+    if let Some(orig) = violation.shrunk_from {
+        match stats {
+            Some((states_explored, exhaustive)) => {
+                let mode = if exhaustive { "exhaustive" } else { "bounded" };
+                let _ = write!(
+                    out,
+                    "\n  note: shrunk from {orig} steps to {step_count} ({states_explored} states explored, {mode})"
+                );
+            }
+            None => {
+                let _ = write!(out, "\n  note: shrunk from {orig} steps to {step_count}");
+            }
+        }
+    } else if let Some((states_explored, exhaustive)) = stats {
+        let mode = if exhaustive { "exhaustive" } else { "bounded" };
+        let _ = write!(out, "\n  note: {states_explored} states explored, {mode}");
+    }
+
+    if let Some((iters, max_steps, seed)) = violation.fuzz_repro {
+        let _ = write!(
+            out,
+            "\n  reproduce: VerifyConfig::fuzz({iters}, {max_steps}, {seed:#x})"
+        );
+    }
+
+    out
+}
+
+fn format_violation_compact<M: Machine>(violation: &Violation<M>) -> String {
+    let steps = violation.trace.len();
+    let step_word = if steps == 1 { "step" } else { "steps" };
+    let mut out = format!(
+        "FAIL [{}] {}: {} ({steps} {step_word}",
+        violation.kind.as_str(),
+        violation.rule,
+        violation.message
+    );
+    if let Some(orig) = violation.shrunk_from {
+        let _ = write!(out, ", shrunk from {orig}");
+    }
+    if let Some((_, _, seed)) = violation.fuzz_repro {
+        let _ = write!(out, ", seed {seed:#x}");
+    }
+    out.push(')');
+    out
+}
+
+fn write_json_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn write_violation_json<M: Machine>(violation: &Violation<M>, out: &mut String)
+where
+    M::State: fmt::Debug,
+    M::Event: fmt::Debug,
+    M::Effect: fmt::Debug,
+{
+    out.push('{');
+    out.push_str("\"kind\":");
+    write_json_str(violation.kind.as_str(), out);
+    out.push_str(",\"rule\":");
+    write_json_str(&violation.rule, out);
+    out.push_str(",\"message\":");
+    write_json_str(&violation.message, out);
+    let _ = write!(out, ",\"seed_index\":{}", violation.seed_index);
+
+    out.push_str(",\"initial_state\":");
+    let init_str = format!("{:?}", violation.initial_state());
+    write_json_str(&init_str, out);
+
+    out.push_str(",\"violating_state\":");
+    let state_str = format!("{:?}", violation.state);
+    write_json_str(&state_str, out);
+
+    out.push_str(",\"shrunk_from\":");
+    match violation.shrunk_from {
+        Some(orig) => {
+            let _ = write!(out, "{orig}");
+        }
+        None => out.push_str("null"),
+    }
+
+    out.push_str(",\"fuzz_repro\":");
+    match violation.fuzz_repro {
+        Some((iters, max_steps, seed)) => {
+            let _ = write!(
+                out,
+                "{{\"iterations\":{iters},\"max_steps\":{max_steps},\"seed\":\"{seed:#x}\"}}"
+            );
+        }
+        None => out.push_str("null"),
+    }
+
+    out.push_str(",\"steps\":[");
+    for (idx, step) in violation.steps.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{{\"step\":{},\"event\":", step.step);
+        let ev_str = format!("{:?}", step.event);
+        write_json_str(&ev_str, out);
+        out.push_str(",\"prev_state\":");
+        let prev_str = format!("{:?}", step.prev_state);
+        write_json_str(&prev_str, out);
+        out.push_str(",\"next_state\":");
+        let next_str = format!("{:?}", step.next_state);
+        write_json_str(&next_str, out);
+        out.push_str(",\"effects\":[");
+        for (fx_idx, fx) in step.effects.iter().enumerate() {
+            if fx_idx > 0 {
+                out.push(',');
+            }
+            let fx_str = format!("{fx:?}");
+            write_json_str(&fx_str, out);
+        }
+        out.push_str("]}");
+    }
+    out.push_str("]}");
+}
+
+/// Assert that a Spectre verification `Result<VerifyReport<M>, Violation<M>>` succeeded,
 /// returning the [`VerifyReport`] on success or panicking with a formatted counterexample.
 ///
 /// # Forms

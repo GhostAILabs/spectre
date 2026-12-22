@@ -1,8 +1,9 @@
+use core::fmt;
 use std::borrow::Cow;
 
 use crate::Machine;
 
-use super::report::{Violation, ViolationKind};
+use super::report::{LintWarning, VerifyReport, Violation, ViolationKind};
 
 /// Returns `Ok(())` when `cond` is true, or `Err(msg)` otherwise.
 #[inline]
@@ -30,6 +31,9 @@ pub(crate) type PostConditionFn<M> = Box<
         + Sync,
 >;
 
+/// Boxed closure type for a post-verification lint hook.
+pub(crate) type LintFn<M> = Box<dyn Fn(&VerifyReport<M>) -> Result<(), String> + Send + Sync>;
+
 /// Output of a single machine transition: `(next_state, effects)`.
 pub(crate) type StepOutput<M> = (<M as Machine>::State, Vec<<M as Machine>::Effect>);
 
@@ -51,7 +55,13 @@ pub(crate) struct PostCondition<M: Machine> {
     pub(crate) check: PostConditionFn<M>,
 }
 
-/// Collection of invariants, pre-conditions, and post-conditions for a [`Machine`].
+/// Advisory lint hook evaluated on a passing [`VerifyReport`].
+pub(crate) struct LintRule<M: Machine> {
+    pub(crate) name: Cow<'static, str>,
+    pub(crate) check: LintFn<M>,
+}
+
+/// Collection of invariants, pre-conditions, post-conditions, and lint hooks for a [`Machine`].
 ///
 /// Rule closures are `Send + Sync`, so the same `RuleSet` works with both
 /// single-threaded [`super::verify`] and multi-threaded [`super::verify_parallel`].
@@ -59,6 +69,7 @@ pub struct RuleSet<M: Machine> {
     pub(crate) invariants: Vec<Invariant<M>>,
     pub(crate) pre_conditions: Vec<PreCondition<M>>,
     pub(crate) post_conditions: Vec<PostCondition<M>>,
+    pub(crate) lints: Vec<LintRule<M>>,
 }
 
 impl<M: Machine> Default for RuleSet<M> {
@@ -75,6 +86,7 @@ impl<M: Machine> RuleSet<M> {
             invariants: Vec::new(),
             pre_conditions: Vec::new(),
             post_conditions: Vec::new(),
+            lints: Vec::new(),
         }
     }
 
@@ -162,6 +174,70 @@ impl<M: Machine> RuleSet<M> {
         })
     }
 
+    /// Add an advisory lint hook evaluated on a passing [`VerifyReport`].
+    #[must_use]
+    pub fn lint(
+        mut self,
+        name: impl Into<String>,
+        f: impl Fn(&VerifyReport<M>) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        self.lints.push(LintRule {
+            name: Cow::Owned(name.into()),
+            check: Box::new(f),
+        });
+        self
+    }
+
+    /// Add a lint hook warning if any phase in `expected` was not reached during verification.
+    #[must_use]
+    pub fn require_phases(self, expected: &[M::Phase]) -> Self
+    where
+        M::Phase: PartialEq + Clone + fmt::Debug + Send + Sync + 'static,
+    {
+        let expected = expected.to_vec();
+        self.lint("require_phases", move |report| {
+            let missing = report.missing_phases(&expected);
+            if missing.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("unreachable phase(s): {missing:?}"))
+            }
+        })
+    }
+
+    /// Add a lint hook warning if BFS discovered non-terminal dead-end states with no
+    /// progress transitions (zero events or only self-loops).
+    #[must_use]
+    pub fn warn_dead_ends(self) -> Self {
+        self.lint("warn_dead_ends", |report| {
+            if report.dead_end_states == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{} non-terminal dead-end state(s) with no progress transitions",
+                    report.dead_end_states
+                ))
+            }
+        })
+    }
+
+    /// Evaluate all registered lint hooks on `report` when `report.is_ok()`.
+    pub(crate) fn run_lints(&self, report: &mut VerifyReport<M>) {
+        if !report.is_ok() || self.lints.is_empty() {
+            return;
+        }
+        let mut warnings = Vec::new();
+        for lint in &self.lints {
+            if let Err(message) = (lint.check)(report) {
+                warnings.push(LintWarning {
+                    rule: lint.name.clone().into_owned(),
+                    message,
+                });
+            }
+        }
+        report.lints = warnings;
+    }
+
     /// Check all state invariants on `state`.
     pub fn check_invariants(&self, state: &M::State) -> Result<(), Violation<M>> {
         for inv in &self.invariants {
@@ -173,6 +249,9 @@ impl<M: Machine> RuleSet<M> {
                     trace: Vec::new(),
                     state: Box::new(state.clone()),
                     seed_index: 0,
+                    steps: Vec::new(),
+                    shrunk_from: None,
+                    fuzz_repro: None,
                 });
             }
         }
@@ -195,6 +274,9 @@ impl<M: Machine> RuleSet<M> {
                     trace: vec![event.clone()],
                     state: Box::new(state.clone()),
                     seed_index: 0,
+                    steps: Vec::new(),
+                    shrunk_from: None,
+                    fuzz_repro: None,
                 });
             }
         }
@@ -210,6 +292,9 @@ impl<M: Machine> RuleSet<M> {
                     trace: vec![event.clone()],
                     state: Box::new(next),
                     seed_index: 0,
+                    steps: Vec::new(),
+                    shrunk_from: None,
+                    fuzz_repro: None,
                 });
             }
         }

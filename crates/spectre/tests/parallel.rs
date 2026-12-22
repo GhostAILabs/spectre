@@ -421,3 +421,62 @@ fn parallel_bfs_propagates_worker_panic_without_deadlock() {
         VerifyConfig::exhaustive(2_000),
     );
 }
+
+#[test]
+fn deterministic_parallel_fuzz_matches_sequential_violation_and_trace() {
+    let buggy_ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: true,
+    };
+    let rules = vault_rules(&buggy_ctx);
+
+    for seed in [0x5EED_C0DEu64, 0xCAFE_BABEu64, 0x1234_5678u64, 42u64] {
+        // Use >= 256 iterations so verify_parallel spawns multiple fuzz workers.
+        let cfg = VerifyConfig::fuzz(512, 32, seed);
+        let seq = verify(&init_vault(), &buggy_ctx, &rules, vault_events, cfg)
+            .expect_err("sequential fuzz must find violation");
+        let par = verify_parallel(&init_vault(), &buggy_ctx, &rules, vault_events, cfg)
+            .expect_err("parallel fuzz must find violation");
+
+        assert_eq!(seq.kind, par.kind, "seed={seed:#x}");
+        assert_eq!(seq.rule, par.rule, "seed={seed:#x}");
+        assert_eq!(seq.message, par.message, "seed={seed:#x}");
+        assert_eq!(seq.trace, par.trace, "seed={seed:#x}");
+        assert_eq!(seq.steps, par.steps, "seed={seed:#x}");
+        assert_eq!(seq.state, par.state, "seed={seed:#x}");
+        assert_eq!(seq.seed_index, par.seed_index, "seed={seed:#x}");
+        assert_eq!(seq.shrunk_from, par.shrunk_from, "seed={seed:#x}");
+        assert_eq!(seq.fuzz_repro, Some((512, 32, seed)));
+        assert_eq!(seq.fuzz_repro, par.fuzz_repro, "seed={seed:#x}");
+    }
+
+    // Multi-seed deterministic equivalence as well.
+    let seeds = vec![
+        VaultState {
+            phase: VaultPhase::Alarm,
+            balance: 0,
+            failed_attempts: 0,
+        },
+        init_vault(),
+        VaultState {
+            phase: VaultPhase::Unlocked,
+            balance: 5,
+            failed_attempts: 0,
+        },
+    ];
+    let cfg = VerifyConfig::fuzz(512, 24, 0x9999_AAAA);
+    let seq = spectre::verify::verify_from_seeds(&seeds, &buggy_ctx, &rules, vault_events, cfg)
+        .expect_err("sequential multi-seed fuzz must find violation");
+    let par = verify_parallel_from_seeds(&seeds, &buggy_ctx, &rules, vault_events, cfg)
+        .expect_err("parallel multi-seed fuzz must find violation");
+
+    assert_eq!(seq.kind, par.kind);
+    assert_eq!(seq.rule, par.rule);
+    assert_eq!(seq.message, par.message);
+    assert_eq!(seq.trace, par.trace);
+    assert_eq!(seq.steps, par.steps);
+    assert_eq!(seq.seed_index, par.seed_index);
+    assert_eq!(seq.shrunk_from, par.shrunk_from);
+    assert_eq!(seq.fuzz_repro, Some((512, 24, 0x9999_AAAA)));
+    assert_eq!(seq.fuzz_repro, par.fuzz_repro);
+}
