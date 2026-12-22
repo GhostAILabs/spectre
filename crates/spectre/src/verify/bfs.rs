@@ -19,13 +19,17 @@ pub(crate) struct BfsConfig {
 
 /// Compact parent-pointer node stored in the BFS arena so the happy path avoids
 /// cloning `Vec<M::Event>` traces for every queued state.
-struct BfsNode<E> {
-    seed_idx: usize,
-    depth: usize,
-    parent: Option<(usize, E)>,
+pub(crate) struct BfsNode<E> {
+    pub(crate) seed_idx: usize,
+    pub(crate) depth: usize,
+    pub(crate) parent: Option<(usize, E)>,
 }
 
-fn reconstruct_trace<E: Clone>(nodes: &[BfsNode<E>], mut idx: usize, last_event: E) -> Vec<E> {
+pub(crate) fn reconstruct_trace<E: Clone>(
+    nodes: &[BfsNode<E>],
+    mut idx: usize,
+    last_event: E,
+) -> Vec<E> {
     let mut trace = Vec::with_capacity(nodes[idx].depth + 1);
     trace.push(last_event);
     while let Some((parent_idx, ref event)) = nodes[idx].parent {

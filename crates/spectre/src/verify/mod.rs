@@ -1,5 +1,6 @@
 mod bfs;
 mod fuzz;
+mod parallel;
 mod report;
 mod rules;
 mod shrink;
@@ -15,6 +16,11 @@ use fuzz::FuzzOptions;
 pub(crate) type SeededRunResult<M> =
     Result<(VerifyReport, FxHashSet<<M as Machine>::Phase>), (usize, Violation<M>)>;
 
+pub use parallel::{
+    ParallelInvariant, ParallelInvariantFn, ParallelPostCondition, ParallelPostConditionFn,
+    ParallelPreCondition, ParallelPreConditionFn, ParallelRuleSet, verify_parallel,
+    verify_parallel_from_seeds,
+};
 pub use report::{VerifyReport, Violation, ViolationKind};
 pub use rules::{
     Invariant, InvariantFn, PostCondition, PostConditionFn, PreCondition, PreConditionFn, RuleSet,

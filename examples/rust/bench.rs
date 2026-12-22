@@ -2,7 +2,9 @@
 use std::time::{Duration, Instant};
 
 use spectre::Machine;
-use spectre::verify::{RuleSet, VerifyConfig, VerifyReport, verify};
+use spectre::verify::{
+    ParallelRuleSet, RuleSet, VerifyConfig, VerifyReport, verify, verify_parallel,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Payment {
@@ -106,6 +108,17 @@ fn grid<const N: usize>(side: u8, config: VerifyConfig) -> VerifyReport {
     .unwrap_or_else(|_| panic!("grid verification failed"))
 }
 
+fn grid_parallel<const N: usize>(side: u8, config: VerifyConfig) -> VerifyReport {
+    verify_parallel::<Grid<N>, _>(
+        &[0; N],
+        &side,
+        &ParallelRuleSet::new(),
+        |_| (0..N).collect(),
+        config,
+    )
+    .unwrap_or_else(|_| panic!("parallel grid verification failed"))
+}
+
 fn measure(
     name: &str,
     states: usize,
@@ -185,9 +198,18 @@ fn main() {
     measure("large_bounded", 27000, 81000, true, || {
         grid::<3>(30, VerifyConfig::exhaustive(27000))
     });
+    measure("large_100k", 104976, 419904, true, || {
+        grid::<4>(18, VerifyConfig::exhaustive(104976))
+    });
+    measure("large_100k_parallel", 104976, 419904, true, || {
+        grid_parallel::<4>(18, VerifyConfig::exhaustive(104976))
+    });
     // Fuzz counts visits (including the seed), not distinct coordinates.
     measure("fuzz_stress", 64001, 64000, false, || {
         grid::<2>(64, VerifyConfig::fuzz(1000, 64, 0x5EED))
+    });
+    measure("fuzz_stress_parallel", 64001, 64000, false, || {
+        grid_parallel::<2>(64, VerifyConfig::fuzz(1000, 64, 0x5EED))
     });
     if let Some([python, bun]) = bindings {
         row("medium_grid (Python)", "BFS", 4096, 8192, python);
