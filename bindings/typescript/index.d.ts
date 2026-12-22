@@ -29,21 +29,64 @@ export type RuleCollection<Fn> = Record<string, Fn> | Array<NamedRule<Fn>>;
 
 export type ViolationKind = "Invariant" | "PreCondition" | "PostCondition";
 
-export interface Violation<Event> {
+export interface TraceStep<State = unknown, Event = unknown, Effect = unknown> {
+  step: number;
+  event: Event;
+  prevState: State;
+  nextState: State;
+  effects: Effect[];
+}
+
+export interface LintWarning {
+  rule: string;
+  message: string;
+}
+
+export type LintFn<
+  Event = unknown,
+  State = unknown,
+  Effect = unknown,
+  Phase = unknown,
+> = (report: VerifyReport<Event, State, Effect, Phase>) => RuleResult;
+
+export interface Violation<
+  Event,
+  State = unknown,
+  Effect = unknown,
+> {
   kind: ViolationKind;
   rule: string;
   message: string;
   trace: Event[];
   seedIndex: number;
+  steps: TraceStep<State, Event, Effect>[];
+  shrunkFrom?: number;
+  fuzzRepro?: [number, number, number];
 }
 
-export interface VerifyReport<Event> {
+export interface VerifyReport<
+  Event,
+  State = unknown,
+  Effect = unknown,
+  Phase = unknown,
+> {
   ok: boolean;
   statesExplored: number;
   transitionsExplored: number;
   phasesReached: number;
   exhaustive: boolean;
-  violation?: Violation<Event>;
+  violation?: Violation<Event, State, Effect>;
+  lints: LintWarning[];
+  reachedPhases: Phase[];
+  deadEndStates: number;
+  hasLints: boolean;
+  pretty: string;
+  compact: string;
+  json: string;
+  formatPretty(): string;
+  formatCompact(): string;
+  formatJson(): string;
+  missingPhases(expected: readonly Phase[]): Phase[];
 }
 
 export interface FuzzOptions {
@@ -52,12 +95,17 @@ export interface FuzzOptions {
   rngSeed?: number;
 }
 
-export interface VerifyOptions<State, Event, Effect = unknown> {
+export interface VerifyOptions<
+  State,
+  Event,
+  Effect = unknown,
+  Phase = unknown,
+> {
   init?: State;
   seeds?: State[];
   transition: (state: State, event: Event) => [State, Effect[]];
   events: (state: State) => Event[];
-  phase: (state: State) => unknown;
+  phase: (state: State) => Phase;
   invariants?: RuleCollection<InvariantFn<State>>;
   pre?: RuleCollection<PreConditionFn<State, Event>>;
   post?: RuleCollection<PostConditionFn<State, Event, Effect>>;
@@ -65,6 +113,9 @@ export interface VerifyOptions<State, Event, Effect = unknown> {
   maxStates?: number;
   maxDepth?: number;
   fuzz?: boolean | FuzzOptions;
+  requirePhases?: readonly Phase[];
+  warnDeadEnds?: boolean;
+  lints?: RuleCollection<LintFn<Event, State, Effect, Phase>>;
 }
 
 export interface CheckLockOrderOptions<
@@ -96,9 +147,9 @@ export type LockOrderResult<Resource> =
       isExhaustive: boolean;
     };
 
-export function verify<State, Event, Effect = unknown>(
-  options: VerifyOptions<State, Event, Effect>
-): VerifyReport<Event>;
+export function verify<State, Event, Effect = unknown, Phase = unknown>(
+  options: VerifyOptions<State, Event, Effect, Phase>
+): VerifyReport<Event, State, Effect, Phase>;
 
 export function checkLockOrder<
   State,
@@ -115,51 +166,92 @@ export interface AssertVerifiedOptions {
   exhaustive?: boolean;
 }
 
-export function formatReport<Event>(report: VerifyReport<Event>): string;
+export function formatReport<
+  Event,
+  State = unknown,
+  Effect = unknown,
+  Phase = unknown,
+>(report: VerifyReport<Event, State, Effect, Phase>): string;
 
-export function assertVerified<Event>(
-  report: VerifyReport<Event>,
+export function assertVerified<
+  Event,
+  State = unknown,
+  Effect = unknown,
+  Phase = unknown,
+>(
+  report: VerifyReport<Event, State, Effect, Phase>,
   options?: AssertVerifiedOptions
-): VerifyReport<Event>;
+): VerifyReport<Event, State, Effect, Phase>;
 
 export interface StepOutcome<State, Effect = unknown> {
   state: State;
   effects: Effect[];
 }
 
-export interface MachineSpec<State, Event, Effect = unknown> {
+export interface MachineSpec<
+  State,
+  Event,
+  Effect = unknown,
+  Phase = unknown,
+> {
   transition: (state: State, event: Event) => [State, Effect[]];
   events: ((state: State) => Event[]) | readonly Event[];
-  phase: (state: State) => unknown;
+  phase: (state: State) => Phase;
   invariants?: RuleCollection<InvariantFn<State>>;
   pre?: RuleCollection<PreConditionFn<State, Event>>;
   post?: RuleCollection<PostConditionFn<State, Event, Effect>>;
   isTerminal?: (state: State) => boolean;
+  requirePhases?: readonly Phase[];
+  warnDeadEnds?: boolean;
+  lints?: RuleCollection<LintFn<Event, State, Effect, Phase>>;
 }
 
-export interface ModelVerifyOptions<State> {
+export interface ModelVerifyOptions<
+  State,
+  Event = unknown,
+  Effect = unknown,
+  Phase = unknown,
+> {
   seeds?: State[];
   maxStates?: number;
   maxDepth?: number;
   fuzz?: boolean | FuzzOptions;
+  requirePhases?: readonly Phase[];
+  warnDeadEnds?: boolean;
+  lints?: RuleCollection<LintFn<Event, State, Effect, Phase>>;
 }
 
-export interface MachineRunner<State, Event, Effect = unknown> {
+export interface MachineRunner<
+  State,
+  Event,
+  Effect = unknown,
+  Phase = unknown,
+> {
   readonly state: State;
-  readonly phase: unknown;
+  readonly phase: Phase;
   readonly trace: Event[];
   step(event: Event): StepOutcome<State, Effect>;
 }
 
-export interface MachineModel<State, Event, Effect = unknown> {
+export interface MachineModel<
+  State,
+  Event,
+  Effect = unknown,
+  Phase = unknown,
+> {
   verify(
     init: State,
-    options?: ModelVerifyOptions<State>
-  ): VerifyReport<Event>;
+    options?: ModelVerifyOptions<State, Event, Effect, Phase>
+  ): VerifyReport<Event, State, Effect, Phase>;
   replay(init: State, trace: Iterable<Event>): StepOutcome<State, Effect>;
-  runner(init: State): MachineRunner<State, Event, Effect>;
+  runner(init: State): MachineRunner<State, Event, Effect, Phase>;
 }
 
-export function defineMachine<State, Event, Effect = unknown>(
-  spec: MachineSpec<State, Event, Effect>
-): MachineModel<State, Event, Effect>;
+export function defineMachine<
+  State,
+  Event,
+  Effect = unknown,
+  Phase = unknown,
+>(
+  spec: MachineSpec<State, Event, Effect, Phase>
+): MachineModel<State, Event, Effect, Phase>;

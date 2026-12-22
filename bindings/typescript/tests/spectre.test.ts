@@ -529,10 +529,11 @@ describe("spectre-fsm", () => {
     });
     expect(failReport.ok).toBe(false);
     const failText = formatReport(failReport);
+    expect(failText).toBe(failReport.formatPretty());
     expect(failText).toContain("FAIL [invariant] max_one: n exceeded 1");
-    expect(failText).toContain("trace (2 steps):");
-    expect(failText).toContain('1. "inc"');
-    expect(failText).toContain('2. "inc"');
+    expect(failText).toContain('init: {"n":0} [phase: "Zero"]');
+    expect(failText).toContain('1. "inc" -> {"n":1} [phase: "Pos"]');
+    expect(failText).toContain('2. "inc" -> {"n":2} [phase: "Pos"]  <-- violated `max_one`');
   });
 
   test("assertVerified handles passing, truncated, and failing reports with seedIndex", () => {
@@ -580,7 +581,7 @@ describe("spectre-fsm", () => {
     expect(failReport.ok).toBe(false);
     expect(failReport.violation?.seedIndex).toBe(1);
     expect(() => assertVerified(failReport)).toThrow(
-      /FAIL \[invariant\] max_one: n exceeded 1[\s\S]*seed #1[\s\S]*trace \(2 steps\):/
+      /FAIL \[invariant\] max_one: n exceeded 1[\s\S]*seed #1[\s\S]*1\. "step"[\s\S]*2\. "step"/
     );
   });
 

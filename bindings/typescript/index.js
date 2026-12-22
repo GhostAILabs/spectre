@@ -168,12 +168,12 @@ function createInterner() {
       }
       return id;
     },
-    internKey(key) {
+    internKey(key, value) {
       let id = byKey.get(key);
       if (id === undefined) {
         id = byId.length;
         byKey.set(key, id);
-        byId.push(key);
+        byId.push(value !== undefined ? value : key);
         keysById.push(key);
       }
       return id;
@@ -268,7 +268,7 @@ function buildMachineBridge(opts) {
       if (typeof p === "string") {
         pId = phases.intern(p);
       } else if (p === state && typeof p === "object" && p !== null) {
-        pId = phases.internKey(states.keyOf(stateId));
+        pId = phases.internKey(states.keyOf(stateId), p);
       } else {
         pId = phases.intern(p);
       }
@@ -442,15 +442,24 @@ function buildMachineBridge(opts) {
     return batchBuf.subarray(0, outLen);
   };
 
+  const describe = (kind, id) => {
+    if (kind === 0) return states.keyOf(id);
+    if (kind === 1) return events.keyOf(id);
+    if (kind === 2) return effects.keyOf(id);
+    return phases.keyOf(id);
+  };
+
   return {
     states,
     events,
     effects,
+    phases,
     initKey,
     seedKeys,
     transition,
     eventsFn,
     phaseFn,
+    describe,
     isTerminalFn,
     invariants,
     pre,
@@ -459,22 +468,93 @@ function buildMachineBridge(opts) {
   };
 }
 
-function hydrateReport(raw, events) {
+function buildMissingPhasesFn(reachedPhases) {
+  let reachedKeys = null;
+  return (expected) => {
+    if (reachedKeys === null) {
+      reachedKeys = new Set(reachedPhases.map(canonicalize));
+    }
+    const missing = [];
+    const seen = new Set();
+    for (const p of expected) {
+      const k = canonicalize(p);
+      if (!reachedKeys.has(k) && !seen.has(k)) {
+        seen.add(k);
+        missing.push(p);
+      }
+    }
+    return missing;
+  };
+}
+
+function buildLintReportView(rawSnap, phases) {
+  const reachedPhases = rawSnap.reachedPhaseIds.map((id) => phases.get(id));
+  return {
+    ok: rawSnap.ok,
+    statesExplored: rawSnap.statesExplored,
+    transitionsExplored: rawSnap.transitionsExplored,
+    phasesReached: rawSnap.phasesReached,
+    exhaustive: rawSnap.exhaustive,
+    reachedPhases,
+    deadEndStates: rawSnap.deadEndStates,
+    lints: [],
+    hasLints: false,
+    missingPhases: buildMissingPhasesFn(reachedPhases),
+  };
+}
+
+function hydrateReport(raw, bridge) {
+  const reachedPhases = raw.reachedPhases.map((id) => bridge.phases.get(id));
+  const pretty = raw.pretty;
+  const compact = raw.compact;
+  const json = raw.json;
   const report = {
     ok: raw.ok,
     statesExplored: raw.statesExplored,
     transitionsExplored: raw.transitionsExplored,
     phasesReached: raw.phasesReached,
     exhaustive: raw.exhaustive,
+    lints: raw.lints,
+    reachedPhases,
+    deadEndStates: raw.deadEndStates,
+    hasLints: raw.hasLints,
+    pretty,
+    compact,
+    json,
+    formatPretty() {
+      return pretty;
+    },
+    formatCompact() {
+      return compact;
+    },
+    formatJson() {
+      return json;
+    },
+    missingPhases: buildMissingPhasesFn(reachedPhases),
   };
   if (raw.violation) {
-    report.violation = {
-      kind: raw.violation.kind,
-      rule: raw.violation.rule,
-      message: raw.violation.message,
-      trace: raw.violation.trace.map((k) => events.get(k)),
-      seedIndex: raw.violation.seedIndex ?? 0,
+    const v = raw.violation;
+    const violation = {
+      kind: v.kind,
+      rule: v.rule,
+      message: v.message,
+      trace: v.trace.map((k) => bridge.events.get(k)),
+      seedIndex: v.seedIndex ?? 0,
+      steps: v.steps.map((s) => ({
+        step: s.step,
+        event: bridge.events.get(s.event),
+        prevState: bridge.states.get(s.prevState),
+        nextState: bridge.states.get(s.nextState),
+        effects: s.effects.map((fx) => bridge.effects.get(fx)),
+      })),
     };
+    if (v.shrunkFrom !== undefined && v.shrunkFrom !== null) {
+      violation.shrunkFrom = v.shrunkFrom;
+    }
+    if (v.fuzzRepro !== undefined && v.fuzzRepro !== null) {
+      violation.fuzzRepro = v.fuzzRepro;
+    }
+    report.violation = violation;
   }
   return report;
 }
@@ -500,12 +580,22 @@ function normalizeFuzzOption(fuzz) {
 
 function verify(opts) {
   const bridge = buildMachineBridge(opts);
+  const requirePhases =
+    opts.requirePhases !== undefined
+      ? Array.from(opts.requirePhases, (p) => bridge.phases.intern(p))
+      : undefined;
+  const warnDeadEnds = opts.warnDeadEnds ? true : undefined;
+  const lints = normalizeRules(
+    opts.lints,
+    (fn) => (rawSnap) => fn(buildLintReportView(rawSnap, bridge.phases))
+  );
   const raw = native.verifyRaw({
     seeds: bridge.seedKeys,
     transition: bridge.transition,
     events: bridge.eventsFn,
     phase: bridge.phaseFn,
     expandBatch: bridge.expandBatch,
+    describe: bridge.describe,
     invariants: bridge.invariants,
     pre: bridge.pre,
     post: bridge.post,
@@ -513,8 +603,11 @@ function verify(opts) {
     maxStates: opts.maxStates,
     maxDepth: opts.maxDepth,
     fuzz: normalizeFuzzOption(opts.fuzz),
+    requirePhases,
+    warnDeadEnds,
+    lints,
   });
-  return hydrateReport(raw, bridge.events);
+  return hydrateReport(raw, bridge);
 }
 
 function checkLockOrder(opts) {
@@ -566,51 +659,8 @@ function checkLockOrder(opts) {
   };
 }
 
-function formatViolationKind(kind) {
-  switch (kind) {
-    case "Invariant":
-      return "invariant";
-    case "PreCondition":
-      return "pre_condition";
-    case "PostCondition":
-      return "post_condition";
-    default:
-      return String(kind).toLowerCase();
-  }
-}
-
 function formatReport(report) {
-  const mode = report.exhaustive ? "exhaustive" : "bounded";
-  if (report.ok) {
-    return `PASS (${mode}): ${report.statesExplored} states, ${report.transitionsExplored} transitions, ${report.phasesReached} phases`;
-  }
-  const v = report.violation;
-  if (!v) {
-    return `FAIL (${mode}): ${report.statesExplored} states, ${report.transitionsExplored} transitions, ${report.phasesReached} phases`;
-  }
-  const lines = [`FAIL [${formatViolationKind(v.kind)}] ${v.rule}: ${v.message}`];
-  if (v.seedIndex > 0) {
-    lines.push(`  seed #${v.seedIndex}`);
-  }
-  if (
-    report.statesExplored > 0 ||
-    report.transitionsExplored > 0 ||
-    report.phasesReached > 0
-  ) {
-    lines.push(
-      `  explored: ${report.statesExplored} states, ${report.transitionsExplored} transitions, ${report.phasesReached} phases (${mode})`
-    );
-  }
-  if (!v.trace || v.trace.length === 0) {
-    lines.push("  trace: (initial state, 0 steps)");
-  } else {
-    const stepWord = v.trace.length === 1 ? "step" : "steps";
-    lines.push(`  trace (${v.trace.length} ${stepWord}):`);
-    for (let i = 0; i < v.trace.length; i++) {
-      lines.push(`    ${i + 1}. ${canonicalize(v.trace[i])}`);
-    }
-  }
-  return lines.join("\n");
+  return report.formatPretty();
 }
 
 function assertVerified(report, options) {

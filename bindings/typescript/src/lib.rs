@@ -13,24 +13,62 @@ use spectre::Machine;
 use spectre::concurrency::check_lock_order as spectre_check_lock_order;
 use spectre::verify::{
     DEFAULT_AUTO_MAX_STATES, DEFAULT_FUZZ_ITERATIONS, DEFAULT_FUZZ_MAX_STEPS, DEFAULT_FUZZ_SEED,
-    RuleSet, VerifyConfig, VerifyReport as SpectreVerifyReport, Violation, ViolationKind,
-    shrink_trace, verify_from_seeds as spectre_verify_from_seeds,
+    LintWarning, RuleSet, TraceStep, VerifyConfig, VerifyReport as SpectreVerifyReport, Violation,
+    ViolationKind, shrink_trace, verify_from_seeds as spectre_verify_from_seeds,
 };
 
 const JS_ERROR_MSG: &str = "js_callback_error";
 const BFS_BATCH_SIZE: usize = 256;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct JsVal(u32);
+const KIND_STATE: u32 = 0;
+const KIND_EVENT: u32 = 1;
+const KIND_EFFECT: u32 = 2;
+const KIND_PHASE: u32 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct JsState(u32);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct JsEvent(u32);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct JsEffect(u32);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct JsPhase(u32);
+
+impl std::fmt::Debug for JsState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&call_describe(KIND_STATE, self.0))
+    }
+}
+
+impl std::fmt::Debug for JsEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&call_describe(KIND_EVENT, self.0))
+    }
+}
+
+impl std::fmt::Debug for JsEffect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&call_describe(KIND_EFFECT, self.0))
+    }
+}
+
+impl std::fmt::Debug for JsPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&call_describe(KIND_PHASE, self.0))
+    }
+}
 
 struct JsMachine;
 
 impl Machine for JsMachine {
-    type State = JsVal;
-    type Event = JsVal;
-    type Effect = JsVal;
+    type State = JsState;
+    type Event = JsEvent;
+    type Effect = JsEffect;
     type Ctx = ();
-    type Phase = JsVal;
+    type Phase = JsPhase;
 
     fn transition(
         state: &Self::State,
@@ -95,10 +133,10 @@ impl DenseSet {
 struct BfsNode {
     seed_idx: usize,
     depth: usize,
-    parent: Option<(usize, JsVal)>,
+    parent: Option<(usize, JsEvent)>,
 }
 
-fn reconstruct_trace(nodes: &[BfsNode], mut idx: usize, last_event: JsVal) -> Vec<JsVal> {
+fn reconstruct_trace(nodes: &[BfsNode], mut idx: usize, last_event: JsEvent) -> Vec<JsEvent> {
     let mut trace = Vec::with_capacity(nodes[idx].depth + 1);
     trace.push(last_event);
     while let Some((parent_idx, event)) = nodes[idx].parent {
@@ -107,6 +145,41 @@ fn reconstruct_trace(nodes: &[BfsNode], mut idx: usize, last_event: JsVal) -> Ve
     }
     trace.reverse();
     trace
+}
+
+fn build_trace_steps_js(
+    initial_state: &JsState,
+    trace: &[JsEvent],
+    kind: ViolationKind,
+) -> Vec<TraceStep<JsMachine>> {
+    let mut steps = Vec::with_capacity(trace.len());
+    let mut current = *initial_state;
+    let last_idx = trace.len().saturating_sub(1);
+
+    for (idx, &event) in trace.iter().enumerate() {
+        let is_blocked_pre = idx == last_idx && kind == ViolationKind::PreCondition;
+        if is_blocked_pre {
+            steps.push(TraceStep {
+                step: idx + 1,
+                event,
+                prev_state: current,
+                next_state: current,
+                effects: Vec::new(),
+            });
+        } else {
+            let (next, effects) = call_transition(&current, &event);
+            steps.push(TraceStep {
+                step: idx + 1,
+                event,
+                prev_state: current,
+                next_state: next,
+                effects,
+            });
+            current = next;
+        }
+    }
+
+    steps
 }
 
 fn parse_violation_kind(kind: &str) -> ViolationKind {
@@ -122,6 +195,7 @@ struct Runtime {
     transition: JsFunction,
     events: JsFunction,
     phase: JsFunction,
+    describe: Option<JsFunction>,
     is_terminal: Option<JsFunction>,
     held: Option<JsFunction>,
     requested: Option<JsFunction>,
@@ -164,7 +238,7 @@ fn take_runtime_error() -> Option<Error> {
     RUNTIME.with(|cell| cell.borrow_mut().as_mut().and_then(|rt| rt.error.take()))
 }
 
-fn js_unknown_to_u32_vec(val: JsUnknown, label: &str) -> Result<Vec<JsVal>> {
+fn js_unknown_to_u32_vec(val: JsUnknown, label: &str) -> Result<Vec<u32>> {
     if !val.is_array()? {
         return Err(Error::new(
             Status::InvalidArg,
@@ -182,7 +256,7 @@ fn js_unknown_to_u32_vec(val: JsUnknown, label: &str) -> Result<Vec<JsVal>> {
                 format!("{label} callback array element {idx} must be a number"),
             ));
         }
-        out.push(JsVal(elem.coerce_to_number()?.get_uint32()?));
+        out.push(elem.coerce_to_number()?.get_uint32()?);
     }
     Ok(out)
 }
@@ -237,7 +311,35 @@ fn eval_rule_result(res: JsUnknown, rule_name: &str) -> Result<Option<String>> {
     }
 }
 
-fn call_transition(state: &JsVal, event: &JsVal) -> (JsVal, Vec<JsVal>) {
+fn call_describe(kind: u32, id: u32) -> String {
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return format!("#{id}");
+        };
+        if rt.error.is_some() {
+            return format!("#{id}");
+        }
+        let Some(func) = rt.describe.as_ref() else {
+            return format!("#{id}");
+        };
+        let res = (|| -> Result<String> {
+            let js_kind = rt.env.create_uint32(kind)?.into_unknown();
+            let js_id = rt.env.create_uint32(id)?.into_unknown();
+            let out = func.call(None, &[js_kind, js_id])?;
+            out.coerce_to_string()?.into_utf8()?.into_owned()
+        })();
+        match res {
+            Ok(s) => s,
+            Err(err) => {
+                rt.error = Some(err);
+                format!("#{id}")
+            }
+        }
+    })
+}
+
+fn call_transition(state: &JsState, event: &JsEvent) -> (JsState, Vec<JsEffect>) {
     RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(rt) = borrow.as_mut() else {
@@ -247,7 +349,7 @@ fn call_transition(state: &JsVal, event: &JsVal) -> (JsVal, Vec<JsVal>) {
             return (*state, Vec::new());
         }
 
-        let res = (|| -> Result<(JsVal, Vec<JsVal>)> {
+        let res = (|| -> Result<(JsState, Vec<JsEffect>)> {
             let js_state = rt.env.create_uint32(state.0)?.into_unknown();
             let js_event = rt.env.create_uint32(event.0)?.into_unknown();
             let out = rt.transition.call(None, &[js_state, js_event])?;
@@ -272,9 +374,12 @@ fn call_transition(state: &JsVal, event: &JsVal) -> (JsVal, Vec<JsVal>) {
                     "transition nextState id must be a number",
                 ));
             }
-            let next_state = JsVal(next_raw.coerce_to_number()?.get_uint32()?);
+            let next_state = JsState(next_raw.coerce_to_number()?.get_uint32()?);
             let effects_raw: JsUnknown = tuple.get_element(1)?;
-            let effects = js_unknown_to_u32_vec(effects_raw, "transition effects")?;
+            let effects = js_unknown_to_u32_vec(effects_raw, "transition effects")?
+                .into_iter()
+                .map(JsEffect)
+                .collect();
             Ok((next_state, effects))
         })();
 
@@ -288,7 +393,7 @@ fn call_transition(state: &JsVal, event: &JsVal) -> (JsVal, Vec<JsVal>) {
     })
 }
 
-fn call_events(state: &JsVal) -> Vec<JsVal> {
+fn call_events(state: &JsState) -> Vec<JsEvent> {
     RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(rt) = borrow.as_mut() else {
@@ -298,10 +403,13 @@ fn call_events(state: &JsVal) -> Vec<JsVal> {
             return Vec::new();
         }
 
-        let res = (|| -> Result<Vec<JsVal>> {
+        let res = (|| -> Result<Vec<JsEvent>> {
             let js_state = rt.env.create_uint32(state.0)?.into_unknown();
             let out = rt.events.call(None, &[js_state])?;
-            js_unknown_to_u32_vec(out, "events")
+            Ok(js_unknown_to_u32_vec(out, "events")?
+                .into_iter()
+                .map(JsEvent)
+                .collect())
         })();
 
         match res {
@@ -314,17 +422,17 @@ fn call_events(state: &JsVal) -> Vec<JsVal> {
     })
 }
 
-fn call_phase(state: &JsVal) -> JsVal {
+fn call_phase(state: &JsState) -> JsPhase {
     RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(rt) = borrow.as_mut() else {
-            return JsVal(0);
+            return JsPhase(0);
         };
         if rt.error.is_some() {
-            return JsVal(0);
+            return JsPhase(0);
         }
 
-        let res = (|| -> Result<JsVal> {
+        let res = (|| -> Result<JsPhase> {
             let js_state = rt.env.create_uint32(state.0)?.into_unknown();
             let out = rt.phase.call(None, &[js_state])?;
             if out.get_type()? != ValueType::Number {
@@ -333,20 +441,20 @@ fn call_phase(state: &JsVal) -> JsVal {
                     "phase callback must return an integer id",
                 ));
             }
-            Ok(JsVal(out.coerce_to_number()?.get_uint32()?))
+            Ok(JsPhase(out.coerce_to_number()?.get_uint32()?))
         })();
 
         match res {
             Ok(phase) => phase,
             Err(err) => {
                 rt.error = Some(err);
-                JsVal(0)
+                JsPhase(0)
             }
         }
     })
 }
 
-fn call_is_terminal(state: &JsVal) -> bool {
+fn call_is_terminal(state: &JsState) -> bool {
     RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(rt) = borrow.as_mut() else {
@@ -375,7 +483,7 @@ fn call_is_terminal(state: &JsVal) -> bool {
     })
 }
 
-fn call_resource_fn(state: &JsVal, event: &JsVal, is_held: bool) -> Vec<String> {
+fn call_resource_fn(state: &JsState, event: &JsEvent, is_held: bool) -> Vec<String> {
     RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(rt) = borrow.as_mut() else {
@@ -410,7 +518,7 @@ fn call_resource_fn(state: &JsVal, event: &JsVal, is_held: bool) -> Vec<String> 
     })
 }
 
-fn call_invariant(idx: usize, rule_name: &str, state: &JsVal) -> std::result::Result<(), String> {
+fn call_invariant(idx: usize, rule_name: &str, state: &JsState) -> std::result::Result<(), String> {
     RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(rt) = borrow.as_mut() else {
@@ -438,8 +546,8 @@ fn call_invariant(idx: usize, rule_name: &str, state: &JsVal) -> std::result::Re
 fn call_pre(
     idx: usize,
     rule_name: &str,
-    state: &JsVal,
-    event: &JsVal,
+    state: &JsState,
+    event: &JsEvent,
 ) -> std::result::Result<(), String> {
     RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -469,10 +577,10 @@ fn call_pre(
 fn call_post(
     idx: usize,
     rule_name: &str,
-    prev: &JsVal,
-    event: &JsVal,
-    next: &JsVal,
-    effects: &[JsVal],
+    prev: &JsState,
+    event: &JsEvent,
+    next: &JsState,
+    effects: &[JsEffect],
 ) -> std::result::Result<(), String> {
     RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -526,7 +634,7 @@ fn build_ruleset(
     for (idx, entry) in invariants.unwrap_or_default().into_iter().enumerate() {
         let rule_name = entry.name.clone();
         inv_fns.push(entry.check);
-        rules = rules.invariant(entry.name, move |state: &JsVal| {
+        rules = rules.invariant(entry.name, move |state: &JsState| {
             call_invariant(idx, &rule_name, state)
         });
     }
@@ -534,7 +642,7 @@ fn build_ruleset(
     for (idx, entry) in pre.unwrap_or_default().into_iter().enumerate() {
         let rule_name = entry.name.clone();
         pre_fns.push(entry.check);
-        rules = rules.pre(entry.name, move |state: &JsVal, event: &JsVal| {
+        rules = rules.pre(entry.name, move |state: &JsState, event: &JsEvent| {
             call_pre(idx, &rule_name, state, event)
         });
     }
@@ -544,7 +652,7 @@ fn build_ruleset(
         post_fns.push(entry.check);
         rules = rules.post(
             entry.name,
-            move |prev: &JsVal, event: &JsVal, next: &JsVal, effects: &[JsVal]| {
+            move |prev: &JsState, event: &JsEvent, next: &JsState, effects: &[JsEffect]| {
                 call_post(idx, &rule_name, prev, event, next, effects)
             },
         );
@@ -568,40 +676,143 @@ fn kind_to_string(kind: ViolationKind) -> String {
     }
 }
 
+fn apply_post_lints(
+    env: Env,
+    report: &mut SpectreVerifyReport<JsMachine>,
+    require_phases: Option<Vec<u32>>,
+    warn_dead_ends: Option<bool>,
+    lints: Option<Vec<JsRuleEntry>>,
+) -> Result<()> {
+    if !report.is_ok() {
+        return Ok(());
+    }
+
+    if let Some(expected_ids) = require_phases {
+        let expected: Vec<JsPhase> = expected_ids.into_iter().map(JsPhase).collect();
+        let missing = report.missing_phases(&expected);
+        if !missing.is_empty() {
+            report.lints.push(LintWarning {
+                rule: "require_phases".to_owned(),
+                message: format!("unreachable phase(s): {missing:?}"),
+            });
+            if let Some(err) = take_runtime_error() {
+                return Err(err);
+            }
+        }
+    }
+
+    if warn_dead_ends == Some(true) && report.dead_end_states > 0 {
+        report.lints.push(LintWarning {
+            rule: "warn_dead_ends".to_owned(),
+            message: format!(
+                "{} non-terminal dead-end state(s) with no progress transitions",
+                report.dead_end_states
+            ),
+        });
+    }
+
+    if let Some(lint_entries) = lints
+        && !lint_entries.is_empty()
+    {
+        let mut js_report = env.create_object()?;
+        js_report.set_named_property("ok", true)?;
+        js_report.set_named_property("statesExplored", report.states_explored as u32)?;
+        js_report.set_named_property("transitionsExplored", report.transitions_checked as u32)?;
+        js_report.set_named_property("phasesReached", report.phases_covered as u32)?;
+        js_report.set_named_property("exhaustive", report.exhaustive)?;
+        js_report.set_named_property("deadEndStates", report.dead_end_states as u32)?;
+        let mut js_phases = env.create_array_with_length(report.reached_phases.len())?;
+        for (idx, phase) in report.reached_phases.iter().enumerate() {
+            js_phases.set_element(idx as u32, env.create_uint32(phase.0)?)?;
+        }
+        js_report.set_named_property("reachedPhaseIds", js_phases)?;
+        for entry in lint_entries {
+            let out = entry.check.call(None, &[&js_report])?;
+            if let Some(message) = eval_rule_result(out, &entry.name)? {
+                report.lints.push(LintWarning {
+                    rule: entry.name,
+                    message,
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn finalize_verify_result(
+    env: Env,
     result: std::result::Result<
-        spectre::verify::VerifyReport<JsMachine>,
+        SpectreVerifyReport<JsMachine>,
         spectre::verify::Violation<JsMachine>,
     >,
+    require_phases: Option<Vec<u32>>,
+    warn_dead_ends: Option<bool>,
+    lints: Option<Vec<JsRuleEntry>>,
 ) -> Result<JsVerifyReport> {
     if let Some(err) = take_runtime_error() {
         return Err(err);
     }
 
-    match result {
-        Ok(report) => Ok(JsVerifyReport {
-            ok: true,
-            states_explored: report.states_explored as u32,
-            transitions_explored: report.transitions_checked as u32,
-            phases_reached: report.phases_covered as u32,
-            exhaustive: report.exhaustive,
-            violation: None,
-        }),
-        Err(violation) => Ok(JsVerifyReport {
-            ok: false,
-            states_explored: 0,
-            transitions_explored: 0,
-            phases_reached: 0,
-            exhaustive: false,
-            violation: Some(JsViolation {
-                kind: kind_to_string(violation.kind),
-                rule: violation.rule,
-                message: violation.message,
-                trace: violation.trace.into_iter().map(|v| v.0).collect(),
-                seed_index: violation.seed_index as u32,
-            }),
-        }),
+    let mut report = SpectreVerifyReport::from_result(result);
+    apply_post_lints(env, &mut report, require_phases, warn_dead_ends, lints)?;
+
+    let pretty = report.format_pretty();
+    let compact = report.format_compact();
+    let json = report.format_json();
+    if let Some(err) = take_runtime_error() {
+        return Err(err);
     }
+
+    let ok = report.is_ok();
+    let has_lints = report.has_lints();
+    let js_lints = report
+        .lints
+        .into_iter()
+        .map(|w| JsLintWarning {
+            rule: w.rule,
+            message: w.message,
+        })
+        .collect();
+    let reached_phases = report.reached_phases.into_iter().map(|p| p.0).collect();
+    let violation = report.violation.map(|v| JsViolation {
+        kind: kind_to_string(v.kind),
+        rule: v.rule,
+        message: v.message,
+        trace: v.trace.into_iter().map(|e| e.0).collect(),
+        seed_index: v.seed_index as u32,
+        steps: v
+            .steps
+            .into_iter()
+            .map(|s| JsTraceStep {
+                step: s.step as u32,
+                event: s.event.0,
+                prev_state: s.prev_state.0,
+                next_state: s.next_state.0,
+                effects: s.effects.into_iter().map(|fx| fx.0).collect(),
+            })
+            .collect(),
+        shrunk_from: v.shrunk_from.map(|n| n as u32),
+        fuzz_repro: v
+            .fuzz_repro
+            .map(|(iters, max_steps, seed)| vec![iters as f64, max_steps as f64, seed as f64]),
+    });
+
+    Ok(JsVerifyReport {
+        ok,
+        states_explored: report.states_explored as u32,
+        transitions_explored: report.transitions_checked as u32,
+        phases_reached: report.phases_covered as u32,
+        exhaustive: report.exhaustive,
+        violation,
+        lints: js_lints,
+        reached_phases,
+        dead_end_states: report.dead_end_states as u32,
+        has_lints,
+        pretty,
+        compact,
+        json,
+    })
 }
 
 #[napi(object)]
@@ -624,6 +835,7 @@ pub struct JsVerifyOptions {
     pub events: JsFunction,
     pub phase: JsFunction,
     pub expand_batch: JsFunction,
+    pub describe: Option<JsFunction>,
     pub invariants: Option<Vec<JsRuleEntry>>,
     pub pre: Option<Vec<JsRuleEntry>>,
     pub post: Option<Vec<JsRuleEntry>>,
@@ -631,6 +843,9 @@ pub struct JsVerifyOptions {
     pub max_states: Option<u32>,
     pub max_depth: Option<u32>,
     pub fuzz: Option<JsFuzzOptions>,
+    pub require_phases: Option<Vec<u32>>,
+    pub warn_dead_ends: Option<bool>,
+    pub lints: Option<Vec<JsRuleEntry>>,
 }
 
 #[napi(object)]
@@ -645,12 +860,30 @@ pub struct JsLockOrderOptions {
 }
 
 #[napi(object)]
+pub struct JsTraceStep {
+    pub step: u32,
+    pub event: u32,
+    pub prev_state: u32,
+    pub next_state: u32,
+    pub effects: Vec<u32>,
+}
+
+#[napi(object)]
+pub struct JsLintWarning {
+    pub rule: String,
+    pub message: String,
+}
+
+#[napi(object)]
 pub struct JsViolation {
     pub kind: String,
     pub rule: String,
     pub message: String,
     pub trace: Vec<u32>,
     pub seed_index: u32,
+    pub steps: Vec<JsTraceStep>,
+    pub shrunk_from: Option<u32>,
+    pub fuzz_repro: Option<Vec<f64>>,
 }
 
 #[napi(object)]
@@ -661,6 +894,13 @@ pub struct JsVerifyReport {
     pub phases_reached: u32,
     pub exhaustive: bool,
     pub violation: Option<JsViolation>,
+    pub lints: Vec<JsLintWarning>,
+    pub reached_phases: Vec<u32>,
+    pub dead_end_states: u32,
+    pub has_lints: bool,
+    pub pretty: String,
+    pub compact: String,
+    pub json: String,
 }
 
 #[napi(object)]
@@ -674,7 +914,7 @@ pub struct JsLockOrderResult {
 
 fn run_batched_bfs(
     env: Env,
-    seeds: &[JsVal],
+    seeds: &[JsState],
     rules: &RuleSet<JsMachine>,
     expand_batch: &JsFunction,
     max_states: usize,
@@ -704,8 +944,9 @@ fn run_batched_bfs(
     let initial_cap = max_states.min(4096);
     let mut visited = DenseSet::with_capacity(initial_cap);
     let mut phases = DenseSet::with_capacity(64);
+    let mut reached_phases: Vec<JsPhase> = Vec::with_capacity(16);
     let mut nodes: Vec<BfsNode> = Vec::with_capacity(initial_cap);
-    let mut queue: VecDeque<(usize, JsVal)> = VecDeque::with_capacity(initial_cap.min(1024));
+    let mut queue: VecDeque<(usize, JsState)> = VecDeque::with_capacity(initial_cap.min(1024));
     let mut exhaustive = true;
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
@@ -715,7 +956,9 @@ fn run_batched_bfs(
                 if let Some(err) = take_runtime_error() {
                     return Err(err);
                 }
-                phases.insert(p.0);
+                if phases.insert(p.0) {
+                    reached_phases.push(p);
+                }
                 let node_idx = nodes.len();
                 nodes.push(BfsNode {
                     seed_idx,
@@ -731,8 +974,10 @@ fn run_batched_bfs(
 
     let mut states_explored = 0usize;
     let mut transitions_checked = 0usize;
+    let mut dead_end_states = 0usize;
     let mut batch_nodes: Vec<usize> = Vec::with_capacity(BFS_BATCH_SIZE);
     let mut batch_state_ids: Vec<u32> = Vec::with_capacity(BFS_BATCH_SIZE);
+    let mut batch_has_progress: Vec<bool> = Vec::with_capacity(BFS_BATCH_SIZE);
 
     while !queue.is_empty() {
         // Handle any front states already at max_depth.
@@ -790,6 +1035,8 @@ fn run_batched_bfs(
 
         if out.is_typedarray()? {
             states_explored += batch_nodes.len();
+            batch_has_progress.clear();
+            batch_has_progress.resize(batch_nodes.len(), false);
             let ta = JsTypedArray::try_from(out)?;
             let ta_val = ta.into_value()?;
             let data: &[u32] = ta_val.as_ref();
@@ -798,9 +1045,12 @@ fn run_batched_bfs(
                 data.as_chunks::<4>().0
             {
                 let batch_idx = batch_idx_u32 as usize;
-                let event_id = JsVal(event_id_u32);
-                let next_id = JsVal(next_id_u32);
+                let event_id = JsEvent(event_id_u32);
+                let next_id = JsState(next_id_u32);
                 transitions_checked += 1;
+                if next_id_u32 != batch_state_ids[batch_idx] {
+                    batch_has_progress[batch_idx] = true;
+                }
 
                 let parent_node_idx = batch_nodes[batch_idx];
                 let parent_seed_idx = nodes[parent_node_idx].seed_idx;
@@ -808,7 +1058,9 @@ fn run_batched_bfs(
 
                 if visited.len() < max_states {
                     if visited.insert(next_id.0) {
-                        phases.insert(next_phase_id);
+                        if phases.insert(next_phase_id) {
+                            reached_phases.push(JsPhase(next_phase_id));
+                        }
                         let next_idx = nodes.len();
                         nodes.push(BfsNode {
                             seed_idx: parent_seed_idx,
@@ -818,14 +1070,28 @@ fn run_batched_bfs(
                         queue.push_back((next_idx, next_id));
                     }
                 } else if !visited.contains(next_id.0) {
-                    phases.insert(next_phase_id);
+                    if phases.insert(next_phase_id) {
+                        reached_phases.push(JsPhase(next_phase_id));
+                    }
                     exhaustive = false;
+                }
+            }
+
+            for (i, &has_progress) in batch_has_progress.iter().enumerate() {
+                if !has_progress {
+                    let is_term = call_is_terminal(&JsState(batch_state_ids[i]));
+                    if let Some(err) = take_runtime_error() {
+                        return Err(err);
+                    }
+                    if !is_term {
+                        dead_end_states += 1;
+                    }
                 }
             }
         } else {
             let obj: JsObject = out.coerce_to_object()?;
             let batch_idx = obj.get_named_property::<u32>("batchIdx")? as usize;
-            let event_id = JsVal(obj.get_named_property::<u32>("eventId")?);
+            let event_id = JsEvent(obj.get_named_property::<u32>("eventId")?);
             let kind_str: String = obj.get_named_property("kind")?;
             let rule: String = obj.get_named_property("rule")?;
             let message: String = obj.get_named_property("message")?;
@@ -833,12 +1099,13 @@ fn run_batched_bfs(
             let parent_node_idx = batch_nodes[batch_idx];
             let seed_idx = nodes[parent_node_idx].seed_idx;
             let trace = reconstruct_trace(&nodes, parent_node_idx, event_id);
+            let orig_len = trace.len();
             let raw_violation = Violation::<JsMachine> {
                 kind: parse_violation_kind(&kind_str),
                 rule,
                 message,
                 trace: trace.clone(),
-                state: Box::new(JsVal(batch_state_ids[batch_idx])),
+                state: Box::new(JsState(batch_state_ids[batch_idx])),
                 seed_index: seed_idx,
                 steps: Vec::new(),
                 shrunk_from: None,
@@ -847,6 +1114,10 @@ fn run_batched_bfs(
             let mut shrunk =
                 shrink_trace(rules, &seeds[seed_idx], &trace, &()).unwrap_or(raw_violation);
             shrunk.seed_index = seed_idx;
+            if shrunk.trace.len() < orig_len {
+                shrunk.shrunk_from = Some(orig_len);
+            }
+            shrunk.steps = build_trace_steps_js(&seeds[seed_idx], &shrunk.trace, shrunk.kind);
             if let Some(err) = take_runtime_error() {
                 return Err(err);
             }
@@ -857,9 +1128,12 @@ fn run_batched_bfs(
     Ok(Ok(SpectreVerifyReport {
         states_explored,
         transitions_checked,
-        phases_covered: phases.len(),
+        phases_covered: reached_phases.len(),
         exhaustive,
-        ..SpectreVerifyReport::default()
+        reached_phases,
+        dead_end_states,
+        lints: Vec::new(),
+        violation: None,
     }))
 }
 
@@ -887,13 +1161,17 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         )
     });
 
-    let seeds: Vec<JsVal> = opts.seeds.into_iter().map(JsVal).collect();
+    let seeds: Vec<JsState> = opts.seeds.into_iter().map(JsState).collect();
     let expand_batch = opts.expand_batch;
+    let require_phases = opts.require_phases;
+    let warn_dead_ends = opts.warn_dead_ends;
+    let lints = opts.lints;
     let _guard = RuntimeGuard::install(Runtime {
         env,
         transition: opts.transition,
         events: opts.events,
         phase: opts.phase,
+        describe: opts.describe,
         is_terminal: opts.is_terminal,
         held: None,
         requested: None,
@@ -932,31 +1210,43 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                     call_events,
                     VerifyConfig::fuzz(iterations, max_steps, rng_seed),
                 )
-                .map(|fuzz_report| SpectreVerifyReport {
-                    states_explored: bfs_report.states_explored + fuzz_report.states_explored,
-                    transitions_checked: bfs_report.transitions_checked
-                        + fuzz_report.transitions_checked,
-                    phases_covered: bfs_report.phases_covered.max(fuzz_report.phases_covered),
-                    exhaustive: false,
-                    ..SpectreVerifyReport::default()
+                .map(|fuzz_report| {
+                    let mut merged_phases = bfs_report.reached_phases;
+                    for p in fuzz_report.reached_phases {
+                        if !merged_phases.contains(&p) {
+                            merged_phases.push(p);
+                        }
+                    }
+                    SpectreVerifyReport {
+                        states_explored: bfs_report.states_explored + fuzz_report.states_explored,
+                        transitions_checked: bfs_report.transitions_checked
+                            + fuzz_report.transitions_checked,
+                        phases_covered: merged_phases.len(),
+                        exhaustive: false,
+                        reached_phases: merged_phases,
+                        dead_end_states: bfs_report.dead_end_states,
+                        lints: Vec::new(),
+                        violation: None,
+                    }
                 }),
                 Err(violation) => Err(violation),
             }
         }
     };
-    finalize_verify_result(result)
+    finalize_verify_result(env, result, require_phases, warn_dead_ends, lints)
 }
 
 #[napi]
 pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLockOrderResult> {
     let max_states = opts.max_states.unwrap_or(10_000) as usize;
-    let init = JsVal(opts.init);
+    let init = JsState(opts.init);
 
     let _guard = RuntimeGuard::install(Runtime {
         env,
         transition: opts.transition,
         events: opts.events,
         phase: opts.phase,
+        describe: None,
         is_terminal: None,
         held: Some(opts.held),
         requested: Some(opts.requested),

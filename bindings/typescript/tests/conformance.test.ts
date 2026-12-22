@@ -8,7 +8,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { verify } from "../index";
+import { defineMachine, formatReport, verify } from "../index";
 
 interface ConformanceState {
   count: number;
@@ -115,5 +115,239 @@ describe("cross-language conformance", () => {
     expect(report.violation?.rule).toBe("max_count");
     expect(report.violation?.trace.length).toBe(3);
     expect(report.violation?.trace).toEqual(["inc", "inc", "inc"]);
+    expect(report.violation?.steps).toEqual([
+      {
+        step: 1,
+        event: "inc",
+        prevState: { count: 0, done: false },
+        nextState: { count: 1, done: false },
+        effects: [],
+      },
+      {
+        step: 2,
+        event: "inc",
+        prevState: { count: 1, done: false },
+        nextState: { count: 2, done: false },
+        effects: [],
+      },
+      {
+        step: 3,
+        event: "inc",
+        prevState: { count: 2, done: false },
+        nextState: { count: 3, done: false },
+        effects: [],
+      },
+    ]);
+  });
+});
+
+describe("diagnostics, formatters, and lints parity", () => {
+  test("violation.steps captures effects, prevState, nextState, and formatters render pretty/compact/json", () => {
+    interface JobState {
+      step: number;
+      status: "running" | "done";
+    }
+    type JobEvent = "work" | "finish" | "corrupt";
+    type JobEffect = { type: "log"; msg: string };
+
+    const report = verify<JobState, JobEvent, JobEffect, string>({
+      init: { step: 0, status: "running" },
+      transition: (s, ev) => {
+        if (s.status === "done" && ev === "corrupt") {
+          return [{ step: 0, status: "running" }, [{ type: "log", msg: 'bad"\\\n' }]];
+        }
+        if (s.status === "running" && ev === "work") {
+          return [{ step: s.step + 1, status: "running" }, [{ type: "log", msg: "work" }]];
+        }
+        if (s.status === "running" && ev === "finish") {
+          return [{ step: s.step, status: "done" }, [{ type: "log", msg: "done" }]];
+        }
+        return [s, []];
+      },
+      events: () => ["work", "finish", "corrupt"],
+      phase: (s) => s.status,
+      isTerminal: (s) => s.status === "done",
+      post: {
+        terminal_immutable: (prev, _ev, next, fx) =>
+          prev.status !== "done" || (next.status === prev.status && next.step === prev.step && fx.length === 0)
+            ? true
+            : "terminal state mutated or emitted effects",
+      },
+      maxStates: 50,
+      fuzz: false,
+    });
+
+    expect(report.ok).toBe(false);
+    expect(report.violation).toBeDefined();
+    const v = report.violation!;
+    expect(v.kind).toBe("PostCondition");
+    expect(v.rule).toBe("terminal_immutable");
+    expect(v.trace).toEqual(["finish", "corrupt"]);
+    expect(v.steps).toEqual([
+      {
+        step: 1,
+        event: "finish",
+        prevState: { step: 0, status: "running" },
+        nextState: { step: 0, status: "done" },
+        effects: [{ type: "log", msg: "done" }],
+      },
+      {
+        step: 2,
+        event: "corrupt",
+        prevState: { step: 0, status: "done" },
+        nextState: { step: 0, status: "running" },
+        effects: [{ type: "log", msg: 'bad"\\\n' }],
+      },
+    ]);
+
+    // Pretty formatter (and formatReport delegation)
+    const pretty = report.formatPretty();
+    expect(report.pretty).toBe(pretty);
+    expect(formatReport(report)).toBe(pretty);
+    expect(pretty).toContain("FAIL [post_condition] terminal_immutable:");
+    expect(pretty).toContain("diff: prev =");
+    expect(pretty).toContain("violated `terminal_immutable`");
+
+    // Compact formatter is single-line
+    const compact = report.formatCompact();
+    expect(report.compact).toBe(compact);
+    expect(compact).not.toContain("\n");
+    expect(compact).toContain("FAIL [post_condition] terminal_immutable:");
+    expect(compact).toContain("2 steps");
+
+    // JSON formatter produces valid escaped JSON
+    const jsonStr = report.formatJson();
+    expect(report.json).toBe(jsonStr);
+    const parsed = JSON.parse(jsonStr);
+    expect(parsed.ok).toBe(false);
+    expect(parsed.violation.kind).toBe("post_condition");
+    expect(parsed.violation.rule).toBe("terminal_immutable");
+    expect(parsed.violation.steps.length).toBe(2);
+    expect(parsed.violation.steps[1].effects.length).toBe(1);
+    expect(parsed.violation.steps[1].effects[0]).toContain("bad");
+  });
+
+  test("fuzzing violation populates fuzzRepro and shrunkFrom when trace shrinks", () => {
+    const report = verify({
+      init: { n: 0, armed: false },
+      transition: (s, ev: "noop" | "arm" | "boom") => {
+        if (ev === "noop") return [s, []];
+        if (ev === "arm") return [{ n: s.n + 1, armed: true }, []];
+        if (ev === "boom" && s.armed) return [{ n: -1, armed: true }, []];
+        return [s, []];
+      },
+      events: () => ["noop", "arm", "boom"],
+      phase: (s) => (s.n < 0 ? "bad" : s.armed ? "armed" : "idle"),
+      invariants: {
+        non_negative: (s) => (s.n >= 0 ? true : "n went negative"),
+      },
+      maxStates: 0,
+      fuzz: { iterations: 200, maxSteps: 20, rngSeed: 42 },
+    });
+
+    expect(report.ok).toBe(false);
+    const v = report.violation!;
+    expect(v.rule).toBe("non_negative");
+    expect(v.trace).toEqual(["arm", "boom"]);
+    expect(v.steps.length).toBe(2);
+    expect(v.fuzzRepro).toEqual([200, 20, 42]);
+    expect(v.shrunkFrom).toBeDefined();
+    expect(v.shrunkFrom!).toBeGreaterThan(v.trace.length);
+    expect(report.formatPretty()).toContain(
+      `shrunk from ${v.shrunkFrom} steps to ${v.trace.length}`
+    );
+    expect(report.formatCompact()).toContain(`shrunk from ${v.shrunkFrom}`);
+    expect(report.formatPretty()).toContain("reproduce: VerifyConfig::fuzz(200, 20, 0x2a)");
+    expect(report.formatCompact()).toContain("seed 0x2a");
+    const parsed = JSON.parse(report.formatJson());
+    expect(parsed.violation.fuzz_repro).toEqual({
+      iterations: 200,
+      max_steps: 20,
+      seed: "0x2a",
+    });
+  });
+
+  test("requirePhases, warnDeadEnds, missingPhases, hasLints, and custom lints on verify() and defineMachine()", () => {
+    type Phase = "Running" | "Stalled" | "Done" | "Aborted";
+    interface S {
+      phase: Phase;
+      retries: number;
+    }
+    type E = "retry" | "stall" | "finish";
+
+    const machine = defineMachine<S, E, never, Phase>({
+      transition: (s, ev) => {
+        if (s.phase === "Running" && ev === "retry" && s.retries < 2) {
+          return [{ phase: "Running", retries: s.retries + 1 }, []];
+        }
+        if (s.phase === "Running" && ev === "stall") {
+          return [{ phase: "Stalled", retries: s.retries }, []];
+        }
+        if (s.phase === "Running" && ev === "finish") {
+          return [{ phase: "Done", retries: s.retries }, []];
+        }
+        return [s, []];
+      },
+      events: (s) => (s.phase === "Stalled" ? ["retry"] : ["retry", "stall", "finish"]),
+      phase: (s) => s.phase,
+      isTerminal: (s) => s.phase === "Done" || s.phase === "Aborted",
+      invariants: {
+        retry_limit: (s) => s.retries <= 2,
+      },
+    });
+
+    const allPhases: Phase[] = ["Running", "Stalled", "Done", "Aborted"];
+    const report = machine.verify(
+      { phase: "Running", retries: 0 },
+      {
+        maxStates: 100,
+        fuzz: false,
+        requirePhases: allPhases,
+        warnDeadEnds: true,
+        lints: {
+          min_states: (r) =>
+            r.statesExplored >= 20
+              ? true
+              : `only ${r.statesExplored} states explored (expected >= 20)`,
+          passing_lint: () => true,
+        },
+      }
+    );
+
+    expect(report.ok).toBe(true);
+    expect(report.exhaustive).toBe(true);
+    expect(report.hasLints).toBe(true);
+    expect(report.deadEndStates).toBe(3); // Stalled with retries 0, 1, 2
+    expect(report.reachedPhases.sort()).toEqual(["Done", "Running", "Stalled"]);
+    expect(report.missingPhases(allPhases)).toEqual(["Aborted"]);
+
+    expect(report.lints.length).toBe(3);
+    expect(report.lints[0].rule).toBe("require_phases");
+    expect(report.lints[0].message).toContain("Aborted");
+    expect(report.lints[1].rule).toBe("warn_dead_ends");
+    expect(report.lints[1].message).toContain("3 non-terminal dead-end state(s)");
+    expect(report.lints[2]).toEqual({
+      rule: "min_states",
+      message: `only ${report.statesExplored} states explored (expected >= 20)`,
+    });
+
+    // Pretty, compact, and JSON all include the lints computed in Rust
+    const pretty = report.formatPretty();
+    expect(pretty).toContain("PASS (exhaustive):");
+    expect(pretty).toContain("warning [lint] require_phases:");
+    expect(pretty).toContain("warning [lint] warn_dead_ends:");
+    expect(pretty).toContain("warning [lint] min_states:");
+
+    const compact = report.formatCompact();
+    expect(compact).not.toContain("\n");
+    expect(compact).toContain("3 lint warning(s)");
+
+    const parsed = JSON.parse(report.formatJson());
+    expect(parsed.ok).toBe(true);
+    expect(parsed.exhaustive).toBe(true);
+    expect(parsed.dead_end_states).toBe(3);
+    expect(parsed.lints.length).toBe(3);
+    expect(parsed.lints[0].rule).toBe("require_phases");
+    expect(parsed.violation).toBeNull();
   });
 });
