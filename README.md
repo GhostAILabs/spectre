@@ -10,15 +10,15 @@ As agents write more code, proving strict rules keeps it tractable.
 
 **Good for**
 
-- "An order can never be charged twice." — even retries must obey this rule.
-- "A revoked user can never write." — every write path matters.
-- "Two workers never hold the same lock." — lock ownership is easy to check.
+- "An order can never be charged twice." — check every retry path, including timeouts after payment.
+- "A revoked user can never write." — a single write after revocation breaks the guarantee.
+- "Two workers never hold the same lock." — few enough states to check every worker interleaving.
 
 **Not good for**
 
-- "Make this layout feel cleaner." — taste is subjective.
-- "Map these JSON fields to a table." — no state transitions to check.
-- "Smooth out the physics curve." — intractable to prove exhaustively.
+- "Make this layout feel cleaner." — “cleaner” changes with feedback and has no pass/fail test.
+- "Map these JSON fields to a table." — explicit states add bookkeeping to a stateless transformation.
+- "Smooth out the physics curve." — continuous inputs make exhaustive enumeration impossible.
 
 ## Quickstart
 
