@@ -73,54 +73,7 @@ FAIL [invariant] retry_limit: too many retries
   state: Running(3)
 ```
 
-<details><summary>Full runnable example</summary>
-
-Add this dependency to `Cargo.toml`:
-
-```toml
-[dependencies]
-spectre = { package = "spectre-fsm", git = "https://github.com/GhostAILabs/spectre.git", rev = "231d502", features = ["verify"] }
-```
-
-Create `tests/job.rs`:
-
-```rust
-use spectre::{HasPhase, Machine, Phase};
-use spectre::verify::{Model, RuleSet, VerifyConfig, assert_verified};
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Phase)]
-enum Job { Running(u8), #[terminal] Done }
-#[derive(Clone, Debug)] enum Event { Retry, Finish }
-
-impl Machine for Job {
-    type State = Self; type Event = Event; type Phase = JobPhase;
-    type Effect = (); type Ctx = ();
-    fn phase(s: &Self) -> Self::Phase { s.phase() }
-    fn is_terminal(s: &Self) -> bool { s.is_terminal() }
-    fn transition(s: &Self, e: &Event, _: &()) -> (Self, Vec<()>) {
-        match (*s, e) {
-            (Job::Running(attempts), Event::Retry) if attempts < 2 =>
-                (Job::Running(attempts + 1), vec![]),
-            (_, Event::Finish) => (Job::Done, vec![]),
-            _ => (*s, vec![]),
-        }
-    }
-}
-
-#[test]
-fn check_retries() {
-    let rules = RuleSet::<Job>::new()
-        .invariant("retry_limit", |s| {
-            if matches!(s, Job::Running(3..)) { Err("too many retries") } else { Ok(()) }
-        })
-        .terminal_immutable();
-    let model = Model::new((), |_| vec![Event::Retry, Event::Finish], rules);
-    assert_verified!(model.verify(&Job::Running(0), VerifyConfig::exhaustive(100)), exhaustive);
-}
-```
-
-Run `cargo test --test job`.
-
-</details>
+See complete runnable examples in [Rust](examples/rust/payment_saga/), [Python](examples/python/payment_saga/), and [TypeScript](examples/typescript/payment_saga/) (or browse [all examples](examples/)).
 
 ### Capabilities
 
