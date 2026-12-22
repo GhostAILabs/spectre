@@ -89,11 +89,25 @@ See complete runnable examples in [Rust](examples/rust/payment_saga/), [Python](
 
 ## Features
 
-- **Verification** — exhaustive BFS and coverage-guided fuzzing, single-threaded or parallel (`verify_parallel`), with automatic trace shrinking.
-- **Debugging** — step through checked transitions with `Runner` and reproduce counterexamples with `replay()`.
-- **Concurrency** — detect circular lock-order deadlocks with `check_lock_order` and check whether exploration was exhaustive.
-- **Production runtime** — zero-dependency `Driver` (plus optional `TokioDriver` and Python `AsyncioDriver`); leave the `verify` feature off in release builds.
-- **Diagrams** — export reachable phase graphs to Mermaid, Graphviz DOT, or LaTeX via `PhaseGraph`.
+- **Verification** — Run exhaustive breadth-first search (BFS) or deterministic fuzzing on one thread or in parallel (`verify_parallel`). Scope rules with `in_phase`, `on_enter`, `on_exit`, and `on_transition`. Check that every reachable state has a path to a terminal state with `can_always_reach_terminal`. Spectre automatically shrinks failing traces.
+- **Diagnostics & lints** — All Rust reports support `format_pretty()`, `format_compact()`, and `format_json()`. Inspect state diffs for each `TraceStep`, step through transitions with `Runner`, or reproduce failures with `replay()`. Get advisory warnings for missed phases (`require_phases(Phase::ALL)`), dead ends (`warn_dead_ends`), or custom checks (`lint`).
+- **Symbolic proofs / SMT** (Rust, `smt` feature) — Prove bounds such as `0 <= orders <= 1_000_000_000` by induction without enumerating every value. The pure-Rust solver checks boundaries and refines intervals. It can send unresolved queries to `z3` or `cvc5` via SMT-LIB2. Set the time limit with `SmtConfig::timeout_ms`.
+- **Concurrency** — Detect circular lock-order deadlocks with `check_lock_order`. `LockOrderReport` tells you whether the search was exhaustive.
+- **Production runtime & diagrams** — Run machines with the zero-dependency `Driver`, optional `TokioDriver`, or Python’s `AsyncioDriver`. Disable `verify` to remove all verification overhead. Export a `PhaseGraph` to Mermaid, Graphviz DOT, or LaTeX.
+
+## Performance
+
+Throughput from one release build of `v0.0.1-alpha.1`:
+
+| Workload | Mode | Throughput |
+| --- | --- | ---: |
+| `large_100k` | Exhaustive BFS | 10,160,356 transitions/s |
+| `large_100k_parallel` | Parallel BFS | 6,956,372 transitions/s |
+| `fuzz_stress` | Deterministic fuzzing | 28,144,165 transitions/s |
+| `fuzz_stress_parallel` | Parallel fuzzing | 38,107,101 transitions/s |
+| `order_cap_1e9` (valid) | SMT proof | 3,613 proofs/s |
+
+Reproduce with `cargo run --release -p spectre-bench --bin bench --features smt`. Production builds with `default-features = false` and `verify` off compile out the verifier entirely, with zero runtime overhead.
 
 ## Language Support
 
@@ -107,7 +121,21 @@ All three languages use the same compiled Rust verifier core.
 
 ## Docs & Examples
 
-- [Writing proofs](docs/guide.md) · [Working with coding agents](docs/agents.md)
-- [Payment saga](examples/rust/payment_saga/payment_saga.rs) · [Authentication and RBAC](examples/rust/auth_rbac/auth_rbac.rs)
-- [Distributed lock](examples/rust/distributed_lock/distributed_lock.rs) · [HTTP server](examples/rust/http_server/http_server.rs)
-- [Apache-2.0 license](LICENSE)
+**Guides**
+
+- [Writing proofs](docs/guide.md)
+- [Working with coding agents](docs/agents.md)
+
+**Examples**
+
+| Example | Rust | Python | TypeScript |
+| --- | --- | --- | --- |
+| Payment Saga | [Rust](examples/rust/payment_saga/payment_saga.rs) | [Python](examples/python/payment_saga/payment_saga.py) | [TypeScript](examples/typescript/payment_saga/payment_saga.ts) |
+| Auth & RBAC | [Rust](examples/rust/auth_rbac/auth_rbac.rs) | [Python](examples/python/auth_rbac/auth_rbac.py) | [TypeScript](examples/typescript/auth_rbac/auth_rbac.ts) |
+| Distributed Lock | [Rust](examples/rust/distributed_lock/distributed_lock.rs) | [Python](examples/python/distributed_lock/distributed_lock.py) | [TypeScript](examples/typescript/distributed_lock/distributed_lock.ts) |
+| HTTP Server | [Rust](examples/rust/http_server/http_server.rs) | — | — |
+| SMT Order Cap (`smt` feature) | [Rust](examples/rust/smt_order_cap/smt_order_cap.rs) | — | — |
+
+[Browse all examples](examples/)
+
+[Apache-2.0 license](LICENSE)
