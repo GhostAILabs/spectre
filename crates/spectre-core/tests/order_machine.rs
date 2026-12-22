@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use spectre_core::{Machine, ProofSuite};
+use spectre_core::Machine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum OrderPhase {
@@ -314,47 +314,4 @@ fn phases_are_hashable() {
     .collect();
 
     assert_eq!(phases.len(), 5);
-}
-
-#[test]
-fn order_machine_proofs_hold_exhaustively() {
-    let ctx = OrderCtx { max_attempts: 2 };
-    let suite = ProofSuite::<OrderMachine>::new()
-        .invariant("nonzero_amount_when_paid", |state| match state {
-            OrderState::Paid {
-                amount_cents: 0, ..
-            } => Err("paid order has zero amount"),
-            _ => Ok(()),
-        })
-        .post_condition("terminal_states_immutable", |old, _ev, next, effects| {
-            if OrderMachine::is_terminal(old) && (next != old || !effects.is_empty()) {
-                return Err("terminal state mutated or emitted effects");
-            }
-            Ok(())
-        });
-
-    let report = suite
-        .verify_bfs(
-            OrderState::Draft { amount_cents: 1500 },
-            |_state| {
-                vec![
-                    OrderEvent::Submit,
-                    OrderEvent::ChargeOk {
-                        receipt_id: "r1".into(),
-                    },
-                    OrderEvent::ChargeFailed {
-                        error: "declined".into(),
-                    },
-                    OrderEvent::Retry,
-                    OrderEvent::Cancel,
-                ]
-            },
-            &ctx,
-            100,
-        )
-        .expect("order machine proofs should pass");
-
-    assert!(report.exhaustive);
-    assert!(report.states_explored > 1);
-    assert!(report.transitions_checked > 0);
 }

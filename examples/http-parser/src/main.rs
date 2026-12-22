@@ -1,4 +1,4 @@
-use http_parser::{HttpCtx, HttpEffect, HttpStreamParser, verify_parser_proofs};
+use http_parser::{HttpCtx, HttpEffect, HttpStreamParser, verify_parser_bfs, verify_parser_hybrid};
 
 fn parse_and_print(label: &str, raw: &[u8], chunk_size: usize) {
     let ctx = HttpCtx {
@@ -44,12 +44,32 @@ fn main() {
     let smuggling_req = b"POST /admin HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nworld";
     parse_and_print("CL+TE smuggling attempt", smuggling_req, 16);
 
-    println!("=== Proof Verification (verify_bfs) ===");
-    match verify_parser_proofs() {
+    println!("=== Exhaustive BFS Verification ===");
+    match verify_parser_bfs() {
         Ok(report) => {
             println!(
-                "PASS: {} states explored, {} transitions checked, exhaustive={}",
-                report.states_explored, report.transitions_checked, report.exhaustive
+                "PASS: {} states, {} transitions, {} phases, exhaustive={}",
+                report.states_explored,
+                report.transitions_checked,
+                report.phases_covered,
+                report.exhaustive
+            );
+        }
+        Err(violation) => {
+            eprintln!("FAIL: {violation}");
+            std::process::exit(1);
+        }
+    }
+
+    println!("=== Hybrid Verification (BFS + Seeded Fuzz) ===");
+    match verify_parser_hybrid(0x5EED_0001) {
+        Ok(report) => {
+            println!(
+                "PASS: {} states, {} transitions, {} phases, exhaustive={}",
+                report.states_explored,
+                report.transitions_checked,
+                report.phases_covered,
+                report.exhaustive
             );
         }
         Err(violation) => {

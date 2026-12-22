@@ -1,8 +1,6 @@
-use core::fmt;
-use core::hash::Hash;
-use std::collections::{HashSet, VecDeque};
+use spectre_core::Machine;
 
-use crate::Machine;
+use crate::report::{Violation, ViolationKind};
 
 /// Function type for a state invariant check.
 pub type InvariantFn<M> = fn(&<M as Machine>::State) -> Result<(), &'static str>;
@@ -43,99 +41,21 @@ pub struct PostCondition<M: Machine> {
     pub check: PostConditionFn<M>,
 }
 
-/// Category of proof rule that failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViolationKind {
-    Invariant,
-    PreCondition,
-    PostCondition,
-}
-
-/// Counterexample returned when a proof rule fails.
-pub struct Violation<M: Machine> {
-    pub kind: ViolationKind,
-    pub rule: &'static str,
-    pub message: &'static str,
-    pub trace: Vec<M::Event>,
-    pub state: Box<M::State>,
-}
-
-impl<M: Machine> Clone for Violation<M> {
-    fn clone(&self) -> Self {
-        Self {
-            kind: self.kind,
-            rule: self.rule,
-            message: self.message,
-            trace: self.trace.clone(),
-            state: self.state.clone(),
-        }
-    }
-}
-
-impl<M: Machine> fmt::Debug for Violation<M>
-where
-    M::State: fmt::Debug,
-    M::Event: fmt::Debug,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Violation")
-            .field("kind", &self.kind)
-            .field("rule", &self.rule)
-            .field("message", &self.message)
-            .field("trace", &self.trace)
-            .field("state", &self.state)
-            .finish()
-    }
-}
-
-impl<M: Machine> fmt::Display for Violation<M>
-where
-    M::State: fmt::Debug,
-    M::Event: fmt::Debug,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{:?} `{}` failed: {} (trace len: {}, state: {:?})",
-            self.kind,
-            self.rule,
-            self.message,
-            self.trace.len(),
-            self.state
-        )
-    }
-}
-
-impl<M: Machine> std::error::Error for Violation<M>
-where
-    M::State: fmt::Debug,
-    M::Event: fmt::Debug,
-{
-}
-
-/// Summary returned by [`ProofSuite::verify_bfs`] when all rules hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProofReport {
-    pub states_explored: usize,
-    pub transitions_checked: usize,
-    pub exhaustive: bool,
-}
-
 /// Collection of invariants, pre-conditions, and post-conditions for a [`Machine`].
-pub struct ProofSuite<M: Machine> {
+pub struct RuleSet<M: Machine> {
     pub invariants: Vec<Invariant<M>>,
     pub pre_conditions: Vec<PreCondition<M>>,
     pub post_conditions: Vec<PostCondition<M>>,
 }
 
-impl<M: Machine> Default for ProofSuite<M> {
+impl<M: Machine> Default for RuleSet<M> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<M: Machine> ProofSuite<M> {
-    /// Create an empty proof suite.
+impl<M: Machine> RuleSet<M> {
+    /// Create an empty rule set.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -223,72 +143,28 @@ impl<M: Machine> ProofSuite<M> {
         Ok((next, effects))
     }
 
-    /// Explore reachable states from `init` using bounded breadth-first search.
+    /// Replay `trace` from `init`, checking invariants and every step.
     ///
-    /// Checks all invariants on `init` and runs [`Self::check_step`] on every
-    /// generated `(state, event)` pair up to `max_states` unique states.
-    pub fn verify_bfs<F>(
+    /// On failure, returns the [`Violation`] with the exact prefix trace that triggered it.
+    pub fn check_trace(
         &self,
-        init: M::State,
-        events: F,
+        init: &M::State,
+        trace: &[M::Event],
         ctx: &M::Ctx,
-        max_states: usize,
-    ) -> Result<ProofReport, Violation<M>>
-    where
-        M::State: Hash,
-        F: Fn(&M::State) -> Vec<M::Event>,
-    {
-        self.check_invariants(&init)?;
+    ) -> Result<M::State, Violation<M>> {
+        self.check_invariants(init)?;
 
-        if max_states == 0 {
-            return Ok(ProofReport {
-                states_explored: 0,
-                transitions_checked: 0,
-                exhaustive: false,
-            });
-        }
-
-        let mut visited: HashSet<M::State> = HashSet::new();
-        let mut queue: VecDeque<(M::State, Vec<M::Event>)> = VecDeque::new();
-        visited.insert(init.clone());
-        queue.push_back((init, Vec::new()));
-
-        let mut states_explored = 0usize;
-        let mut transitions_checked = 0usize;
-        let mut exhaustive = true;
-
-        while let Some((state, trace)) = queue.pop_front() {
-            states_explored += 1;
-
-            for event in events(&state) {
-                let (next, _effects) = match self.check_step(&state, &event, ctx) {
-                    Ok(res) => res,
-                    Err(mut violation) => {
-                        let mut full_trace = trace.clone();
-                        full_trace.push(event);
-                        violation.trace = full_trace;
-                        return Err(violation);
-                    }
-                };
-                transitions_checked += 1;
-
-                if !visited.contains(&next) {
-                    if visited.len() >= max_states {
-                        exhaustive = false;
-                    } else {
-                        visited.insert(next.clone());
-                        let mut next_trace = trace.clone();
-                        next_trace.push(event);
-                        queue.push_back((next, next_trace));
-                    }
+        let mut state = init.clone();
+        for (idx, event) in trace.iter().enumerate() {
+            match self.check_step(&state, event, ctx) {
+                Ok((next, _)) => state = next,
+                Err(mut violation) => {
+                    violation.trace = trace[..=idx].to_vec();
+                    return Err(violation);
                 }
             }
         }
 
-        Ok(ProofReport {
-            states_explored,
-            transitions_checked,
-            exhaustive,
-        })
+        Ok(state)
     }
 }

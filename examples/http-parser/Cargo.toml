@@ -8,3 +8,4 @@ publish = false
 
 [dependencies]
 spectre-core = { path = "../../crates/spectre-core" }
+spectre-verify = { path = "../../crates/spectre-verify" }

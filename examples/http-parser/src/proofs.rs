@@ -1,12 +1,16 @@
-use spectre_core::{Machine, ProofReport, ProofSuite, Violation};
+use spectre_core::Machine;
+use spectre_verify::{
+    BfsConfig, FuzzConfig, HybridConfig, RuleSet, VerifyReport, Violation, verify_bfs, verify_fuzz,
+    verify_hybrid,
+};
 
 use crate::machine::HttpParser;
 use crate::types::{HttpCtx, HttpEffect, HttpEvent, HttpPhase, HttpState};
 
-/// Build the full [`ProofSuite`] for [`HttpParser`].
+/// Build the full [`RuleSet`] for [`HttpParser`].
 #[must_use]
-pub fn proof_suite() -> ProofSuite<HttpParser> {
-    ProofSuite::<HttpParser>::new()
+pub fn rule_set() -> RuleSet<HttpParser> {
+    RuleSet::<HttpParser>::new()
         // Invariants
         .invariant("body_within_content_length", |state| {
             if state.body.len() > state.max_body_bytes {
@@ -98,7 +102,7 @@ pub fn proof_suite() -> ProofSuite<HttpParser> {
         )
 }
 
-/// Generate a representative set of HTTP parser events for BFS verification.
+/// Bounded HTTP parser event grammar for exhaustive BFS verification.
 #[must_use]
 pub fn bfs_events(state: &HttpState) -> Vec<HttpEvent> {
     match state.phase {
@@ -138,13 +142,101 @@ pub fn bfs_events(state: &HttpState) -> Vec<HttpEvent> {
     }
 }
 
+/// Richer HTTP parser event grammar for seeded coverage-guided fuzzing.
+#[must_use]
+pub fn fuzz_events(state: &HttpState) -> Vec<HttpEvent> {
+    match state.phase {
+        HttpPhase::RequestLine => vec![
+            HttpEvent::Line("GET /hello HTTP/1.1".into()),
+            HttpEvent::Line("POST /api/v1/items HTTP/1.1".into()),
+            HttpEvent::Line("PUT /resource/42 HTTP/1.1".into()),
+            HttpEvent::Line("DELETE /tmp HTTP/1.1".into()),
+            HttpEvent::Line("GET /legacy HTTP/1.0".into()),
+            HttpEvent::Line("BAD REQUEST".into()),
+            HttpEvent::Line(String::new()),
+            HttpEvent::EndHeaders,
+            HttpEvent::BodyChunk(b"early".to_vec()),
+            HttpEvent::Eof,
+        ],
+        HttpPhase::Headers => vec![
+            HttpEvent::Line("Host: example.com".into()),
+            HttpEvent::Line("User-Agent: spectre-fuzz/0.1".into()),
+            HttpEvent::Line("Accept: application/json".into()),
+            HttpEvent::Line("X-Request-Id: abc-123".into()),
+            HttpEvent::Line("Content-Length: 0".into()),
+            HttpEvent::Line("Content-Length: 5".into()),
+            HttpEvent::Line("Content-Length: 12".into()),
+            HttpEvent::Line("Content-Length: 32".into()),
+            HttpEvent::Line("Content-Length: 999".into()),
+            HttpEvent::Line("Content-Length: not-a-number".into()),
+            HttpEvent::Line("Transfer-Encoding: chunked".into()),
+            HttpEvent::Line("MalformedHeader".into()),
+            HttpEvent::Line(": missing-name".into()),
+            HttpEvent::EndHeaders,
+            HttpEvent::BodyChunk(b"premature".to_vec()),
+            HttpEvent::Eof,
+        ],
+        HttpPhase::Body => vec![
+            HttpEvent::BodyChunk(b"a".to_vec()),
+            HttpEvent::BodyChunk(b"hello".to_vec()),
+            HttpEvent::BodyChunk(b"1234567".to_vec()),
+            HttpEvent::BodyChunk(b"0123456789abcdef".to_vec()),
+            HttpEvent::BodyChunk(b"oversized-body-chunk-exceeding-limit-32bytes".to_vec()),
+            HttpEvent::Line("Unexpected: line".into()),
+            HttpEvent::EndHeaders,
+            HttpEvent::Eof,
+        ],
+        HttpPhase::Complete | HttpPhase::Error => vec![
+            HttpEvent::Line("GET /again HTTP/1.1".into()),
+            HttpEvent::EndHeaders,
+            HttpEvent::BodyChunk(b"trailing".to_vec()),
+            HttpEvent::Eof,
+        ],
+    }
+}
+
 /// Run exhaustive bounded BFS verification over [`HttpParser`].
-pub fn verify_parser_proofs() -> Result<ProofReport, Violation<HttpParser>> {
+pub fn verify_parser_bfs() -> Result<VerifyReport, Violation<HttpParser>> {
     let ctx = HttpCtx {
         max_headers: 3,
         max_body_bytes: 4,
     };
     let init = HttpState::new(&ctx);
 
-    proof_suite().verify_bfs(init, bfs_events, &ctx, 10_000)
+    verify_bfs(&rule_set(), init, bfs_events, &ctx, BfsConfig::new(10_000))
+}
+
+/// Run deterministic seeded coverage-guided fuzzing over [`HttpParser`].
+pub fn verify_parser_fuzz(seed: u64) -> Result<VerifyReport, Violation<HttpParser>> {
+    let ctx = HttpCtx {
+        max_headers: 8,
+        max_body_bytes: 32,
+    };
+    let init = HttpState::new(&ctx);
+    let config = FuzzConfig {
+        seed,
+        iterations: 500,
+        max_steps: 24,
+    };
+
+    verify_fuzz(&rule_set(), init, fuzz_events, &ctx, config)
+}
+
+/// Run hybrid verification (bounded BFS + seeded coverage-guided fuzzing) over [`HttpParser`].
+pub fn verify_parser_hybrid(seed: u64) -> Result<VerifyReport, Violation<HttpParser>> {
+    let ctx = HttpCtx {
+        max_headers: 8,
+        max_body_bytes: 32,
+    };
+    let init = HttpState::new(&ctx);
+    let config = HybridConfig {
+        bfs: BfsConfig::new(200),
+        fuzz: FuzzConfig {
+            seed,
+            iterations: 500,
+            max_steps: 24,
+        },
+    };
+
+    verify_hybrid(&rule_set(), init, fuzz_events, &ctx, config)
 }

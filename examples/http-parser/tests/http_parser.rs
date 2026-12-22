@@ -1,8 +1,9 @@
 use http_parser::{
     HttpCtx, HttpEffect, HttpEvent, HttpParser, HttpPhase, HttpState, HttpStreamParser,
-    proof_suite, verify_parser_proofs,
+    fuzz_events, rule_set, verify_parser_bfs, verify_parser_fuzz, verify_parser_hybrid,
 };
 use spectre_core::Machine;
+use spectre_verify::{BfsConfig, FuzzConfig, HybridConfig, ViolationKind, verify_hybrid};
 
 #[test]
 fn parses_valid_get_request_incrementally() {
@@ -83,20 +84,20 @@ fn enforces_header_and_body_limits() {
         max_headers: 2,
         max_body_bytes: 4,
     };
-    let suite = proof_suite();
+    let rules = rule_set();
 
     // Exceed max_headers
     let state = HttpState::new(&ctx);
-    let (state, _) = suite
+    let (state, _) = rules
         .check_step(&state, &HttpEvent::Line("GET / HTTP/1.1".into()), &ctx)
         .unwrap();
-    let (state, _) = suite
+    let (state, _) = rules
         .check_step(&state, &HttpEvent::Line("Host: a".into()), &ctx)
         .unwrap();
-    let (state, _) = suite
+    let (state, _) = rules
         .check_step(&state, &HttpEvent::Line("X-One: 1".into()), &ctx)
         .unwrap();
-    let (state, fx) = suite
+    let (state, fx) = rules
         .check_step(&state, &HttpEvent::Line("X-Two: 2".into()), &ctx)
         .unwrap();
     assert_eq!(state.phase, HttpPhase::Error);
@@ -104,10 +105,10 @@ fn enforces_header_and_body_limits() {
 
     // Exceed max_body_bytes via Content-Length
     let state = HttpState::new(&ctx);
-    let (state, _) = suite
+    let (state, _) = rules
         .check_step(&state, &HttpEvent::Line("POST / HTTP/1.1".into()), &ctx)
         .unwrap();
-    let (state, fx) = suite
+    let (state, fx) = rules
         .check_step(&state, &HttpEvent::Line("Content-Length: 5".into()), &ctx)
         .unwrap();
     assert_eq!(state.phase, HttpPhase::Error);
@@ -115,9 +116,72 @@ fn enforces_header_and_body_limits() {
 }
 
 #[test]
-fn http_parser_proofs_verified_exhaustively() {
-    let report = verify_parser_proofs().expect("all HTTP parser proofs must hold");
+fn http_parser_verified_exhaustively_with_bfs() {
+    let report = verify_parser_bfs().expect("all HTTP parser rules must hold under BFS");
     assert!(report.exhaustive, "BFS should exhaust bounded state space");
+    assert_eq!(report.phases_covered, 5);
     assert!(report.states_explored > 50);
     assert!(report.transitions_checked > 200);
+}
+
+#[test]
+fn http_parser_verified_with_seeded_fuzz_and_hybrid() {
+    let fuzz_report =
+        verify_parser_fuzz(0x1234_5678).expect("all HTTP parser rules must hold under fuzzing");
+    assert!(!fuzz_report.exhaustive);
+    assert_eq!(fuzz_report.phases_covered, 5);
+    assert!(fuzz_report.transitions_checked > 500);
+
+    let hybrid_report =
+        verify_parser_hybrid(0x1234_5678).expect("all HTTP parser rules must hold under hybrid");
+    assert!(!hybrid_report.exhaustive);
+    assert_eq!(hybrid_report.phases_covered, 5);
+    assert!(hybrid_report.transitions_checked > fuzz_report.transitions_checked);
+}
+
+#[test]
+fn catches_violated_invariant_and_returns_shrunk_counterexample() {
+    let ctx = HttpCtx {
+        max_headers: 8,
+        max_body_bytes: 32,
+    };
+    let init = HttpState::new(&ctx);
+
+    // Deliberately add an invariant that rejects completed requests with a non-empty body
+    let broken_rules = rule_set().invariant("no_completed_body_bug", |state| {
+        if state.phase == HttpPhase::Complete && !state.body.is_empty() {
+            return Err("completed request unexpectedly has a body");
+        }
+        Ok(())
+    });
+
+    // Small BFS cap forces discovery in the fuzz phase, followed by automatic trace shrinking
+    let cfg = HybridConfig {
+        bfs: BfsConfig::new(5),
+        fuzz: FuzzConfig {
+            seed: 7,
+            iterations: 2_000,
+            max_steps: 24,
+        },
+    };
+
+    let violation = verify_hybrid(&broken_rules, init.clone(), fuzz_events, &ctx, cfg)
+        .expect_err("broken invariant must be caught");
+
+    assert_eq!(violation.kind, ViolationKind::Invariant);
+    assert_eq!(violation.rule, "no_completed_body_bug");
+    assert!(
+        broken_rules
+            .check_trace(&init, &violation.trace, &ctx)
+            .is_err()
+    );
+    // Verify the returned counterexample is 1-minimal (removing any single event stops the failure)
+    for i in 0..violation.trace.len() {
+        let mut shorter = violation.trace.clone();
+        shorter.remove(i);
+        assert!(
+            broken_rules.check_trace(&init, &shorter, &ctx).is_ok(),
+            "trace should be 1-minimal, but removing index {i} still failed"
+        );
+    }
 }
