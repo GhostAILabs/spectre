@@ -4,9 +4,9 @@ use std::collections::VecDeque;
 use crate::Machine;
 
 use super::super::SeededRunResult;
-use super::super::report::VerifyReport;
+use super::super::report::{VerifyReport, Violation, ViolationKind};
 use super::super::rules::RuleSet;
-use super::fxhash::FxHashSet;
+use super::fxhash::{FxHashMap, FxHashSet};
 
 /// Configuration for bounded breadth-first search verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +38,105 @@ pub(crate) fn reconstruct_trace<E: Clone>(
     }
     trace.reverse();
     trace
+}
+
+pub(crate) fn reconstruct_trace_to_node<E: Clone>(nodes: &[BfsNode<E>], mut idx: usize) -> Vec<E> {
+    let mut trace = Vec::with_capacity(nodes[idx].depth);
+    while let Some((parent_idx, ref event)) = nodes[idx].parent {
+        trace.push(event.clone());
+        idx = parent_idx;
+    }
+    trace.reverse();
+    trace
+}
+
+pub(crate) fn replay_state<M: Machine>(
+    seed: &M::State,
+    ctx: &M::Ctx,
+    trace: &[M::Event],
+) -> M::State {
+    let mut state = seed.clone();
+    for event in trace {
+        let (next, _effects) = M::transition(&state, event, ctx);
+        state = next;
+    }
+    state
+}
+
+pub(crate) fn compute_can_reach(
+    num_nodes: usize,
+    rev_edges: &[Vec<usize>],
+    terminal_nodes: &[usize],
+) -> Vec<bool> {
+    let mut can_reach = vec![false; num_nodes];
+    let mut queue = VecDeque::with_capacity(terminal_nodes.len());
+    for &idx in terminal_nodes {
+        if !can_reach[idx] {
+            can_reach[idx] = true;
+            queue.push_back(idx);
+        }
+    }
+    while let Some(dst) = queue.pop_front() {
+        for &src in &rev_edges[dst] {
+            if !can_reach[src] {
+                can_reach[src] = true;
+                queue.push_back(src);
+            }
+        }
+    }
+    can_reach
+}
+
+pub(crate) fn find_non_reaching_state(
+    num_nodes: usize,
+    rev_edges: &[Vec<usize>],
+    terminal_nodes: &[usize],
+) -> Option<usize> {
+    compute_can_reach(num_nodes, rev_edges, terminal_nodes)
+        .into_iter()
+        .position(|ok| !ok)
+}
+
+pub(crate) fn make_liveness_violation<M: Machine>(
+    seed_idx: usize,
+    trace: Vec<M::Event>,
+    state: M::State,
+) -> Violation<M> {
+    Violation {
+        kind: ViolationKind::Liveness,
+        rule: "can_always_reach_terminal".to_owned(),
+        message: "state cannot reach any terminal state (livelock or dead-end cycle)".to_owned(),
+        trace,
+        state: Box::new(state),
+        seed_index: seed_idx,
+        steps: Vec::new(),
+        shrunk_from: None,
+        fuzz_repro: None,
+    }
+}
+
+/// Zero-overhead visited table: uses a plain `FxHashSet` unless liveness checking
+/// requires mapping each visited state to its node identifier.
+pub(crate) enum VisitedTable<S, Id> {
+    Set(FxHashSet<S>),
+    Map(FxHashMap<S, Id>),
+}
+
+impl<S, Id> VisitedTable<S, Id> {
+    pub(crate) fn with_capacity(cap: usize, track_ids: bool) -> Self {
+        if track_ids {
+            Self::Map(FxHashMap::with_capacity_and_hasher(cap, Default::default()))
+        } else {
+            Self::Set(FxHashSet::with_capacity_and_hasher(cap, Default::default()))
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Set(set) => set.len(),
+            Self::Map(map) => map.len(),
+        }
+    }
 }
 
 /// Multi-seed bounded BFS helper returning the set of reached phases on success,
@@ -75,28 +174,60 @@ where
         return Ok((VerifyReport::default(), FxHashSet::default()));
     }
 
+    let check_liveness = rules.check_can_always_reach_terminal;
     let initial_cap = config.max_states.min(4096);
-    let mut visited: FxHashSet<M::State> =
-        FxHashSet::with_capacity_and_hasher(initial_cap, Default::default());
+    let mut visited: VisitedTable<M::State, usize> =
+        VisitedTable::with_capacity(initial_cap, check_liveness);
     let mut phases: FxHashSet<M::Phase> = FxHashSet::default();
     let mut nodes: Vec<BfsNode<M::Event>> = Vec::with_capacity(initial_cap);
     let mut queue: VecDeque<(usize, M::State)> = VecDeque::with_capacity(initial_cap.min(1024));
+    let mut rev_edges: Vec<Vec<usize>> = if check_liveness {
+        Vec::with_capacity(initial_cap)
+    } else {
+        Vec::new()
+    };
+    let mut terminal_nodes: Vec<usize> = Vec::new();
     let mut exhaustive = true;
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
-        if visited.len() < config.max_states {
-            if visited.insert(seed.clone()) {
-                phases.insert(M::phase(seed));
-                let node_idx = nodes.len();
-                nodes.push(BfsNode {
-                    seed_idx,
-                    depth: 0,
-                    parent: None,
-                });
-                queue.push_back((node_idx, seed.clone()));
+        match &mut visited {
+            VisitedTable::Set(set) => {
+                if set.len() < config.max_states {
+                    if set.insert(seed.clone()) {
+                        phases.insert(M::phase(seed));
+                        let node_idx = nodes.len();
+                        nodes.push(BfsNode {
+                            seed_idx,
+                            depth: 0,
+                            parent: None,
+                        });
+                        queue.push_back((node_idx, seed.clone()));
+                    }
+                } else if !set.contains(seed) {
+                    exhaustive = false;
+                }
             }
-        } else if !visited.contains(seed) {
-            exhaustive = false;
+            VisitedTable::Map(map) => {
+                if !map.contains_key(seed) {
+                    if map.len() < config.max_states {
+                        let node_idx = nodes.len();
+                        map.insert(seed.clone(), node_idx);
+                        phases.insert(M::phase(seed));
+                        nodes.push(BfsNode {
+                            seed_idx,
+                            depth: 0,
+                            parent: None,
+                        });
+                        rev_edges.push(Vec::new());
+                        if M::is_terminal(seed) {
+                            terminal_nodes.push(node_idx);
+                        }
+                        queue.push_back((node_idx, seed.clone()));
+                    } else {
+                        exhaustive = false;
+                    }
+                }
+            }
         }
     }
 
@@ -133,26 +264,67 @@ where
                 has_progress = true;
             }
 
-            if visited.len() < config.max_states {
-                if visited.insert(next.clone()) {
-                    phases.insert(M::phase(&next));
-                    let next_idx = nodes.len();
-                    nodes.push(BfsNode {
-                        seed_idx: node_seed_idx,
-                        depth: node_depth + 1,
-                        parent: Some((node_idx, event)),
-                    });
-                    queue.push_back((next_idx, next));
+            match &mut visited {
+                VisitedTable::Set(set) => {
+                    if set.len() < config.max_states {
+                        if set.insert(next.clone()) {
+                            phases.insert(M::phase(&next));
+                            let next_idx = nodes.len();
+                            nodes.push(BfsNode {
+                                seed_idx: node_seed_idx,
+                                depth: node_depth + 1,
+                                parent: Some((node_idx, event)),
+                            });
+                            queue.push_back((next_idx, next));
+                        }
+                    } else if !set.contains(&next) {
+                        phases.insert(M::phase(&next));
+                        exhaustive = false;
+                    }
                 }
-            } else if !visited.contains(&next) {
-                phases.insert(M::phase(&next));
-                exhaustive = false;
+                VisitedTable::Map(map) => {
+                    if let Some(&dst_idx) = map.get(&next) {
+                        if dst_idx != node_idx {
+                            rev_edges[dst_idx].push(node_idx);
+                        }
+                    } else if map.len() < config.max_states {
+                        let next_idx = nodes.len();
+                        map.insert(next.clone(), next_idx);
+                        phases.insert(M::phase(&next));
+                        nodes.push(BfsNode {
+                            seed_idx: node_seed_idx,
+                            depth: node_depth + 1,
+                            parent: Some((node_idx, event)),
+                        });
+                        rev_edges.push(vec![node_idx]);
+                        if M::is_terminal(&next) {
+                            terminal_nodes.push(next_idx);
+                        }
+                        queue.push_back((next_idx, next));
+                    } else {
+                        phases.insert(M::phase(&next));
+                        exhaustive = false;
+                    }
+                }
             }
         }
 
         if !is_terminal && !has_progress {
             dead_end_states += 1;
         }
+    }
+
+    if check_liveness
+        && exhaustive
+        && let Some(bad_idx) = find_non_reaching_state(nodes.len(), &rev_edges, &terminal_nodes)
+    {
+        let seed_idx = nodes[bad_idx].seed_idx;
+        let trace = reconstruct_trace_to_node(&nodes, bad_idx);
+        let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
+        return Err((
+            seed_idx,
+            make_liveness_violation(seed_idx, trace, bad_state),
+        ));
     }
 
     let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();

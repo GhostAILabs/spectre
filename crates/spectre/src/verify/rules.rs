@@ -70,6 +70,7 @@ pub struct RuleSet<M: Machine> {
     pub(crate) pre_conditions: Vec<PreCondition<M>>,
     pub(crate) post_conditions: Vec<PostCondition<M>>,
     pub(crate) lints: Vec<LintRule<M>>,
+    pub(crate) check_can_always_reach_terminal: bool,
 }
 
 impl<M: Machine> Default for RuleSet<M> {
@@ -87,6 +88,7 @@ impl<M: Machine> RuleSet<M> {
             pre_conditions: Vec::new(),
             post_conditions: Vec::new(),
             lints: Vec::new(),
+            check_can_always_reach_terminal: false,
         }
     }
 
@@ -174,6 +176,100 @@ impl<M: Machine> RuleSet<M> {
         })
     }
 
+    /// Add a phase-scoped state invariant that runs `f(state)` whenever `M::phase(state) == phase`.
+    #[must_use]
+    pub fn in_phase<F>(self, phase: M::Phase, name: impl Into<String>, f: F) -> Self
+    where
+        M::Phase: PartialEq + Send + Sync + 'static,
+        F: Fn(&M::State) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.invariant(name.into(), move |state| {
+            if M::phase(state) == phase {
+                f(state)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Add a phase-scoped post-condition that runs `f(prev, ev, next, fx)` whenever
+    /// the machine enters `phase` (`M::phase(prev) != phase && M::phase(next) == phase`).
+    #[must_use]
+    pub fn on_enter<F>(self, phase: M::Phase, name: impl Into<String>, f: F) -> Self
+    where
+        M::Phase: PartialEq + Send + Sync + 'static,
+        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.post(name.into(), move |prev, ev, next, fx| {
+            if M::phase(prev) != phase && M::phase(next) == phase {
+                f(prev, ev, next, fx)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Add a phase-scoped post-condition that runs `f(prev, ev, next, fx)` whenever
+    /// the machine exits `phase` (`M::phase(prev) == phase && M::phase(next) != phase`).
+    #[must_use]
+    pub fn on_exit<F>(self, phase: M::Phase, name: impl Into<String>, f: F) -> Self
+    where
+        M::Phase: PartialEq + Send + Sync + 'static,
+        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.post(name.into(), move |prev, ev, next, fx| {
+            if M::phase(prev) == phase && M::phase(next) != phase {
+                f(prev, ev, next, fx)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Add a phase-scoped post-condition that runs `f(prev, ev, next, fx)` whenever
+    /// the machine transitions from `from` to `to` (`M::phase(prev) == from && M::phase(next) == to`).
+    #[must_use]
+    pub fn on_transition<F>(
+        self,
+        from: M::Phase,
+        to: M::Phase,
+        name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        M::Phase: PartialEq + Send + Sync + 'static,
+        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.post(name.into(), move |prev, ev, next, fx| {
+            if M::phase(prev) == from && M::phase(next) == to {
+                f(prev, ev, next, fx)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Require that every reachable state can reach at least one terminal state
+    /// (`M::is_terminal(s) == true`).
+    ///
+    /// Checked via reverse-BFS after exhaustive BFS completes with no safety violation.
+    /// When exploration is not exhaustive (bounded cap hit or fuzz mode), emits an
+    /// advisory [`LintWarning`] instead of a false failure.
+    #[must_use]
+    pub fn can_always_reach_terminal(mut self) -> Self {
+        self.check_can_always_reach_terminal = true;
+        self
+    }
+
     /// Add an advisory lint hook evaluated on a passing [`VerifyReport`].
     #[must_use]
     pub fn lint(
@@ -223,10 +319,20 @@ impl<M: Machine> RuleSet<M> {
 
     /// Evaluate all registered lint hooks on `report` when `report.is_ok()`.
     pub(crate) fn run_lints(&self, report: &mut VerifyReport<M>) {
-        if !report.is_ok() || self.lints.is_empty() {
+        if !report.is_ok() {
+            return;
+        }
+        let liveness_skipped = self.check_can_always_reach_terminal && !report.exhaustive;
+        if self.lints.is_empty() && !liveness_skipped {
             return;
         }
         let mut warnings = Vec::new();
+        if liveness_skipped {
+            warnings.push(LintWarning {
+                rule: "can_always_reach_terminal".to_owned(),
+                message: "skipped because exploration was not exhaustive".to_owned(),
+            });
+        }
         for lint in &self.lints {
             if let Err(message) = (lint.check)(report) {
                 warnings.push(LintWarning {

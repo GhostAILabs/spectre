@@ -57,6 +57,24 @@ For common rules, chain these helpers on `RuleSet`:
 - `.terminal_immutable()` checks that events in a terminal state leave it unchanged and emit nothing. Keep generating events there.
 - `.forbid_phase(name, phase)` rejects that phase even in the initial state.
 - `.allow_phase_transitions(name, allow)` calls `allow(old_phase, next_phase)` on every step. Return `true` for permitted pairs, including valid stays in the same phase.
+- `.in_phase(phase, name, |s| ...)` checks a state invariant only while `M::phase(s) == phase`.
+- `.on_enter(phase, name, |prev, ev, next, fx| ...)` and `.on_exit(phase, name, ...)` check post-conditions specifically when entering or leaving `phase`.
+- `.on_transition(from, to, name, |prev, ev, next, fx| ...)` checks a post-condition only on `from -> to` phase transitions.
+- `.can_always_reach_terminal()` runs a reverse-BFS after exhaustive BFS to prove every reachable state can reach a terminal state (catching livelocks and dead-end cycles as `ViolationKind::Liveness`, and emitting an advisory lint if exploration was not exhaustive).
+
+```rust
+let rules = RuleSet::<PaymentMachine>::new()
+    .in_phase(PaymentPhase::Refunding, "pending_nonzero", |s| {
+        ensure(s.pending > 0, "Refunding must track a pending amount".into())
+    })
+    .on_enter(PaymentPhase::Refunded, "emits_receipt", |_prev, _ev, _next, fx| {
+        ensure(!fx.is_empty(), "entering Refunded must emit receipt".into())
+    })
+    .on_transition(PaymentPhase::Captured, PaymentPhase::Refunding, "valid_req", |_prev, _ev, next, _fx| {
+        ensure(next.pending <= next.captured, "pending exceeds captured".into())
+    })
+    .can_always_reach_terminal();
+```
 
 ### [Python](../examples/python/payment_saga/payment_saga.py)
 

@@ -186,6 +186,7 @@ fn parse_violation_kind(kind: &str) -> ViolationKind {
     match kind {
         "PreCondition" => ViolationKind::PreCondition,
         "PostCondition" => ViolationKind::PostCondition,
+        "Liveness" => ViolationKind::Liveness,
         _ => ViolationKind::Invariant,
     }
 }
@@ -673,6 +674,7 @@ fn kind_to_string(kind: ViolationKind) -> String {
         ViolationKind::Invariant => "Invariant".to_owned(),
         ViolationKind::PreCondition => "PreCondition".to_owned(),
         ViolationKind::PostCondition => "PostCondition".to_owned(),
+        ViolationKind::Liveness => "Liveness".to_owned(),
     }
 }
 

@@ -278,7 +278,11 @@ fn finalize_violation<M: Machine>(
 ) -> Violation<M> {
     let orig_len = violation.trace.len();
     let fuzz_repro = violation.fuzz_repro;
-    let mut shrunk = shrink_trace(rules, seed, &violation.trace, ctx).unwrap_or(violation);
+    let mut shrunk = if violation.kind == ViolationKind::Liveness {
+        violation
+    } else {
+        shrink_trace(rules, seed, &violation.trace, ctx).unwrap_or(violation)
+    };
     shrunk.seed_index = seed_idx;
     shrunk.fuzz_repro = fuzz_repro;
     if shrunk.trace.len() < orig_len {

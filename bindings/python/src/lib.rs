@@ -1085,6 +1085,7 @@ fn violation_kind_str(kind: ViolationKind) -> &'static str {
         ViolationKind::Invariant => "invariant",
         ViolationKind::PreCondition => "pre_condition",
         ViolationKind::PostCondition => "post_condition",
+        ViolationKind::Liveness => "liveness",
     }
 }
 
@@ -1753,6 +1754,7 @@ fn parse_violation_kind_py(kind: &str) -> ViolationKind {
     match kind {
         "pre_condition" => ViolationKind::PreCondition,
         "post_condition" => ViolationKind::PostCondition,
+        "liveness" => ViolationKind::Liveness,
         _ => ViolationKind::Invariant,
     }
 }

@@ -8,6 +8,7 @@ pub enum ViolationKind {
     Invariant,
     PreCondition,
     PostCondition,
+    Liveness,
 }
 
 impl ViolationKind {
@@ -18,6 +19,7 @@ impl ViolationKind {
             Self::Invariant => "invariant",
             Self::PreCondition => "pre_condition",
             Self::PostCondition => "post_condition",
+            Self::Liveness => "liveness",
         }
     }
 }
@@ -145,7 +147,7 @@ pub struct LintWarning {
 
 /// Counterexample returned when a verification rule fails.
 pub struct Violation<M: Machine> {
-    /// Category of rule that failed (invariant, pre-condition, or post-condition).
+    /// Category of rule that failed (invariant, pre-condition, post-condition, or liveness).
     pub kind: ViolationKind,
     /// Name of the failing rule.
     pub rule: String,

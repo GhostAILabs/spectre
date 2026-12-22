@@ -332,3 +332,311 @@ fn format_pretty_compact_and_json_on_invariant_postcondition_and_fuzz_failures()
     let shrunk_json = shrunk_report.format_json();
     assert!(shrunk_json.contains("\"shrunk_from\":11"));
 }
+
+#[test]
+fn phase_scoped_rules_in_phase_on_enter_on_exit_and_on_transition() {
+    let clean_ctx = JobCtx::default();
+
+    // All four phase-scoped helpers pass on the clean machine.
+    let passing_rules = RuleSet::<JobMachine>::new()
+        .in_phase(JobPhase::Running, "running_retry_cap", |s| {
+            ensure(
+                matches!(s, Job::Running(n) if *n <= 2),
+                "retry count exceeded 2".to_owned(),
+            )
+        })
+        .on_enter(JobPhase::Done, "done_emits_log", |_prev, _ev, _next, fx| {
+            ensure(
+                fx.contains(&JobEffect::Log("done")),
+                "entering Done must emit done log".to_owned(),
+            )
+        })
+        .on_exit(
+            JobPhase::Running,
+            "exit_running_to_done",
+            |_prev, _ev, next, _fx| {
+                ensure(
+                    matches!(next, Job::Done),
+                    "exiting Running must go to Done".to_owned(),
+                )
+            },
+        )
+        .on_transition(
+            JobPhase::Running,
+            JobPhase::Done,
+            "finish_event_required",
+            |_prev, ev, _next, _fx| {
+                ensure(
+                    *ev == JobEvent::Finish,
+                    "Running -> Done must be triggered by Finish".to_owned(),
+                )
+            },
+        );
+
+    let report = verify(
+        &Job::Running(0),
+        &clean_ctx,
+        &passing_rules,
+        job_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect("phase-scoped rules must pass on clean machine");
+    assert!(report.exhaustive);
+
+    let par_report = verify_parallel(
+        &Job::Running(0),
+        &clean_ctx,
+        &passing_rules,
+        job_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect("parallel phase-scoped rules must pass on clean machine");
+    assert_eq!(report, par_report);
+
+    // 1. in_phase catches violation in Running phase only.
+    let retry_bug_ctx = JobCtx {
+        allow_retry_bug: true,
+        ..JobCtx::default()
+    };
+    let v_in_phase = verify(
+        &Job::Running(0),
+        &retry_bug_ctx,
+        &passing_rules,
+        job_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect_err("in_phase must catch Running(3)");
+    assert_eq!(v_in_phase.kind, ViolationKind::Invariant);
+    assert_eq!(v_in_phase.rule, "running_retry_cap");
+
+    // 2. on_enter catches entering Done when expectation fails (and does not fire on Done -> Done).
+    let bad_enter_rules = RuleSet::<JobMachine>::new().on_enter(
+        JobPhase::Done,
+        "done_no_effects",
+        |_prev, _ev, _next, fx| {
+            ensure(
+                fx.is_empty(),
+                "expected no effects on entering Done".to_owned(),
+            )
+        },
+    );
+    let v_enter = verify(
+        &Job::Running(0),
+        &clean_ctx,
+        &bad_enter_rules,
+        job_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect_err("on_enter must catch entering Done with effects");
+    assert_eq!(v_enter.kind, ViolationKind::PostCondition);
+    assert_eq!(v_enter.rule, "done_no_effects");
+
+    // 3. on_exit catches exiting Running into Stalled.
+    let stall_ctx = JobCtx {
+        allow_stall: true,
+        ..JobCtx::default()
+    };
+    let v_exit = verify(
+        &Job::Running(0),
+        &stall_ctx,
+        &passing_rules,
+        job_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect_err("on_exit must catch Running -> Stalled");
+    assert_eq!(v_exit.kind, ViolationKind::PostCondition);
+    assert_eq!(v_exit.rule, "exit_running_to_done");
+
+    // 4. on_transition catches Running -> Stalled specifically.
+    let transition_rules = RuleSet::<JobMachine>::new().on_transition(
+        JobPhase::Running,
+        JobPhase::Stalled,
+        "forbid_running_to_stalled",
+        |_prev, _ev, _next, _fx| Err("Running -> Stalled is forbidden".to_owned()),
+    );
+    let v_trans = verify(
+        &Job::Running(0),
+        &stall_ctx,
+        &transition_rules,
+        job_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect_err("on_transition must catch Running -> Stalled");
+    assert_eq!(v_trans.kind, ViolationKind::PostCondition);
+    assert_eq!(v_trans.rule, "forbid_running_to_stalled");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Phase)]
+enum LivelockState {
+    Start,
+    LoopA,
+    LoopB,
+    #[terminal]
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LivelockEvent {
+    Finish,
+    EnterLoop,
+    Ping,
+    Pong,
+}
+
+struct LivelockMachine;
+
+impl Machine for LivelockMachine {
+    type State = LivelockState;
+    type Event = LivelockEvent;
+    type Effect = ();
+    type Ctx = bool; // true => allow entering the A <-> B livelock cycle
+    type Phase = LivelockStatePhase;
+
+    fn phase(state: &Self::State) -> Self::Phase {
+        state.phase()
+    }
+
+    fn is_terminal(state: &Self::State) -> bool {
+        state.is_terminal()
+    }
+
+    fn transition(
+        state: &Self::State,
+        event: &Self::Event,
+        allow_cycle: &Self::Ctx,
+    ) -> (Self::State, Vec<Self::Effect>) {
+        match (*state, *event) {
+            (LivelockState::Start, LivelockEvent::Finish) => (LivelockState::Done, vec![]),
+            (LivelockState::Start, LivelockEvent::EnterLoop) if *allow_cycle => {
+                (LivelockState::LoopA, vec![])
+            }
+            (LivelockState::LoopA, LivelockEvent::Ping) => (LivelockState::LoopB, vec![]),
+            (LivelockState::LoopB, LivelockEvent::Pong) => (LivelockState::LoopA, vec![]),
+            _ => (*state, vec![]),
+        }
+    }
+}
+
+fn livelock_events(state: &LivelockState) -> Vec<LivelockEvent> {
+    match state {
+        LivelockState::Start => vec![LivelockEvent::Finish, LivelockEvent::EnterLoop],
+        LivelockState::LoopA => vec![LivelockEvent::Ping],
+        LivelockState::LoopB => vec![LivelockEvent::Pong],
+        LivelockState::Done => vec![],
+    }
+}
+
+#[test]
+fn can_always_reach_terminal_passes_catches_livelock_and_warns_when_non_exhaustive() {
+    let rules = RuleSet::<LivelockMachine>::new().can_always_reach_terminal();
+
+    // 1. Clean machine (no cycle): passes exhaustively with no lints.
+    let ok_seq = verify(
+        &LivelockState::Start,
+        &false,
+        &rules,
+        livelock_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect("clean machine must pass can_always_reach_terminal");
+    assert!(ok_seq.exhaustive);
+    assert!(!ok_seq.has_lints());
+
+    let ok_par = verify_parallel(
+        &LivelockState::Start,
+        &false,
+        &rules,
+        livelock_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect("parallel clean machine must pass can_always_reach_terminal");
+    assert_eq!(ok_seq, ok_par);
+
+    // 2. 2-state non-terminal livelock cycle (LoopA <-> LoopB): caught by both verify() & verify_parallel().
+    for (label, res) in [
+        (
+            "sequential",
+            verify(
+                &LivelockState::Start,
+                &true,
+                &rules,
+                livelock_events,
+                VerifyConfig::exhaustive(100),
+            ),
+        ),
+        (
+            "parallel",
+            verify_parallel(
+                &LivelockState::Start,
+                &true,
+                &rules,
+                livelock_events,
+                VerifyConfig::exhaustive(100),
+            ),
+        ),
+    ] {
+        let violation = res.expect_err(&format!("{label}: must catch A <-> B livelock"));
+        assert_eq!(violation.kind, ViolationKind::Liveness, "{label}");
+        assert_eq!(violation.rule, "can_always_reach_terminal", "{label}");
+        assert_eq!(
+            violation.message, "state cannot reach any terminal state (livelock or dead-end cycle)",
+            "{label}"
+        );
+        assert_eq!(*violation.state, LivelockState::LoopA, "{label}");
+        assert_eq!(violation.trace, vec![LivelockEvent::EnterLoop], "{label}");
+        assert_eq!(violation.steps.len(), 1, "{label}");
+        assert_eq!(violation.steps[0].prev_state, LivelockState::Start);
+        assert_eq!(violation.steps[0].next_state, LivelockState::LoopA);
+
+        let pretty = violation.format_pretty();
+        assert!(
+            pretty.contains("FAIL [liveness] can_always_reach_terminal:"),
+            "{label}: unexpected pretty:\n{pretty}"
+        );
+        let compact = violation.format_compact();
+        assert!(
+            compact.starts_with("FAIL [liveness] can_always_reach_terminal:"),
+            "{label}: unexpected compact: {compact}"
+        );
+        let json = violation.format_json();
+        assert!(
+            json.contains("\"kind\":\"liveness\""),
+            "{label}: unexpected json: {json}"
+        );
+    }
+
+    // 3. Non-exhaustive exploration (bounded max_states or fuzz): no false failure, advisory lint emitted.
+    let bounded_report = verify(
+        &LivelockState::Start,
+        &true,
+        &rules,
+        livelock_events,
+        VerifyConfig::exhaustive(2),
+    )
+    .expect("bounded non-exhaustive BFS must not emit false liveness failure");
+    assert!(!bounded_report.exhaustive);
+    assert_eq!(
+        bounded_report.lints,
+        vec![LintWarning {
+            rule: "can_always_reach_terminal".to_owned(),
+            message: "skipped because exploration was not exhaustive".to_owned(),
+        }]
+    );
+
+    let fuzz_report = verify(
+        &LivelockState::Start,
+        &true,
+        &rules,
+        livelock_events,
+        VerifyConfig::fuzz(20, 8, 0x1234),
+    )
+    .expect("fuzz mode must not emit false liveness failure");
+    assert!(!fuzz_report.exhaustive);
+    assert_eq!(
+        fuzz_report.lints,
+        vec![LintWarning {
+            rule: "can_always_reach_terminal".to_owned(),
+            message: "skipped because exploration was not exhaustive".to_owned(),
+        }]
+    );
+}

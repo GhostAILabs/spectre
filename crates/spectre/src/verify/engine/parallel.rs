@@ -8,7 +8,10 @@ use crate::Machine;
 use super::super::SeededRunResult;
 use super::super::report::{VerifyReport, Violation, ViolationKind};
 use super::super::rules::RuleSet;
-use super::bfs::{BfsConfig, BfsNode, reconstruct_trace};
+use super::bfs::{
+    BfsConfig, BfsNode, VisitedTable, compute_can_reach, find_non_reaching_state,
+    make_liveness_violation, reconstruct_trace, reconstruct_trace_to_node, replay_state,
+};
 use super::fuzz::{FuzzOptions, run_fuzz_iteration};
 use super::fxhash::{FxHashSet, FxHasher};
 
@@ -45,6 +48,14 @@ struct ShardedNode<E> {
     parent: ShardedParent<E>,
 }
 
+/// Canonical node identifier across the inline prefix arena and sharded worker arenas,
+/// used only when liveness checking is enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeRef {
+    Prefix(usize),
+    Shard(usize, usize),
+}
+
 fn reconstruct_sharded_trace<E: Clone>(
     prefix_nodes: &[BfsNode<E>],
     all_nodes: &[Vec<ShardedNode<E>>],
@@ -54,6 +65,33 @@ fn reconstruct_sharded_trace<E: Clone>(
 ) -> Vec<E> {
     let mut trace = Vec::with_capacity(all_nodes[shard][idx].depth + 1);
     trace.push(last_event);
+    loop {
+        match all_nodes[shard][idx].parent {
+            ShardedParent::Shard(parent_shard, parent_idx, ref event) => {
+                trace.push(event.clone());
+                shard = parent_shard;
+                idx = parent_idx;
+            }
+            ShardedParent::Prefix(mut prefix_idx) => {
+                while let Some((parent_idx, ref event)) = prefix_nodes[prefix_idx].parent {
+                    trace.push(event.clone());
+                    prefix_idx = parent_idx;
+                }
+                break;
+            }
+        }
+    }
+    trace.reverse();
+    trace
+}
+
+fn reconstruct_sharded_trace_to_node<E: Clone>(
+    prefix_nodes: &[BfsNode<E>],
+    all_nodes: &[Vec<ShardedNode<E>>],
+    mut shard: usize,
+    mut idx: usize,
+) -> Vec<E> {
+    let mut trace = Vec::with_capacity(all_nodes[shard][idx].depth);
     loop {
         match all_nodes[shard][idx].parent {
             ShardedParent::Shard(parent_shard, parent_idx, ref event) => {
@@ -230,6 +268,8 @@ struct BfsWorkerOutput<M: Machine> {
     dead_end_states: usize,
     phases: FxHashSet<M::Phase>,
     nodes: Vec<ShardedNode<M::Event>>,
+    edges: Vec<(usize, usize, NodeRef)>,
+    terminal_nodes: Vec<usize>,
     violation: Option<(usize, M::Event, RawViolation<M>)>,
 }
 
@@ -277,29 +317,61 @@ where
         return Ok((VerifyReport::default(), FxHashSet::default()));
     }
 
+    let check_liveness = rules.check_can_always_reach_terminal;
     let max_threads = worker_count();
     let initial_cap = config.max_states.min(4096);
-    let mut visited: FxHashSet<M::State> =
-        FxHashSet::with_capacity_and_hasher(initial_cap, Default::default());
+    let mut visited: VisitedTable<M::State, usize> =
+        VisitedTable::with_capacity(initial_cap, check_liveness);
     let mut phases: FxHashSet<M::Phase> = FxHashSet::default();
     let mut prefix_nodes: Vec<BfsNode<M::Event>> = Vec::with_capacity(initial_cap.min(1024));
+    let mut prefix_rev_edges: Vec<Vec<usize>> = if check_liveness {
+        Vec::with_capacity(initial_cap.min(1024))
+    } else {
+        Vec::new()
+    };
+    let mut prefix_terminal: Vec<usize> = Vec::new();
     let mut frontier: Vec<(usize, M::State)> = Vec::with_capacity(initial_cap.min(512));
     let mut exhaustive_inline = true;
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
-        if visited.len() < config.max_states {
-            if visited.insert(seed.clone()) {
-                phases.insert(M::phase(seed));
-                let node_idx = prefix_nodes.len();
-                prefix_nodes.push(BfsNode {
-                    seed_idx,
-                    depth: 0,
-                    parent: None,
-                });
-                frontier.push((node_idx, seed.clone()));
+        match &mut visited {
+            VisitedTable::Set(set) => {
+                if set.len() < config.max_states {
+                    if set.insert(seed.clone()) {
+                        phases.insert(M::phase(seed));
+                        let node_idx = prefix_nodes.len();
+                        prefix_nodes.push(BfsNode {
+                            seed_idx,
+                            depth: 0,
+                            parent: None,
+                        });
+                        frontier.push((node_idx, seed.clone()));
+                    }
+                } else if !set.contains(seed) {
+                    exhaustive_inline = false;
+                }
             }
-        } else if !visited.contains(seed) {
-            exhaustive_inline = false;
+            VisitedTable::Map(map) => {
+                if !map.contains_key(seed) {
+                    if map.len() < config.max_states {
+                        let node_idx = prefix_nodes.len();
+                        map.insert(seed.clone(), node_idx);
+                        phases.insert(M::phase(seed));
+                        prefix_nodes.push(BfsNode {
+                            seed_idx,
+                            depth: 0,
+                            parent: None,
+                        });
+                        prefix_rev_edges.push(Vec::new());
+                        if M::is_terminal(seed) {
+                            prefix_terminal.push(node_idx);
+                        }
+                        frontier.push((node_idx, seed.clone()));
+                    } else {
+                        exhaustive_inline = false;
+                    }
+                }
+            }
         }
     }
 
@@ -340,20 +412,48 @@ where
                     has_progress = true;
                 }
 
-                if visited.len() < config.max_states {
-                    if visited.insert(next.clone()) {
-                        phases.insert(M::phase(&next));
-                        let next_idx = prefix_nodes.len();
-                        prefix_nodes.push(BfsNode {
-                            seed_idx: node_seed_idx,
-                            depth: current_depth + 1,
-                            parent: Some((node_idx, event)),
-                        });
-                        next_frontier.push((next_idx, next));
+                match &mut visited {
+                    VisitedTable::Set(set) => {
+                        if set.len() < config.max_states {
+                            if set.insert(next.clone()) {
+                                phases.insert(M::phase(&next));
+                                let next_idx = prefix_nodes.len();
+                                prefix_nodes.push(BfsNode {
+                                    seed_idx: node_seed_idx,
+                                    depth: current_depth + 1,
+                                    parent: Some((node_idx, event)),
+                                });
+                                next_frontier.push((next_idx, next));
+                            }
+                        } else if !set.contains(&next) {
+                            phases.insert(M::phase(&next));
+                            exhaustive_inline = false;
+                        }
                     }
-                } else if !visited.contains(&next) {
-                    phases.insert(M::phase(&next));
-                    exhaustive_inline = false;
+                    VisitedTable::Map(map) => {
+                        if let Some(&dst_idx) = map.get(&next) {
+                            if dst_idx != node_idx {
+                                prefix_rev_edges[dst_idx].push(node_idx);
+                            }
+                        } else if map.len() < config.max_states {
+                            let next_idx = prefix_nodes.len();
+                            map.insert(next.clone(), next_idx);
+                            phases.insert(M::phase(&next));
+                            prefix_nodes.push(BfsNode {
+                                seed_idx: node_seed_idx,
+                                depth: current_depth + 1,
+                                parent: Some((node_idx, event)),
+                            });
+                            prefix_rev_edges.push(vec![node_idx]);
+                            if M::is_terminal(&next) {
+                                prefix_terminal.push(next_idx);
+                            }
+                            next_frontier.push((next_idx, next));
+                        } else {
+                            phases.insert(M::phase(&next));
+                            exhaustive_inline = false;
+                        }
+                    }
                 }
             }
             if !is_terminal && !has_progress {
@@ -366,6 +466,20 @@ where
     }
 
     if frontier.is_empty() {
+        if check_liveness
+            && exhaustive_inline
+            && let Some(bad_idx) =
+                find_non_reaching_state(prefix_nodes.len(), &prefix_rev_edges, &prefix_terminal)
+        {
+            let seed_idx = prefix_nodes[bad_idx].seed_idx;
+            let trace = reconstruct_trace_to_node(&prefix_nodes, bad_idx);
+            let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
+            return Err((
+                seed_idx,
+                make_liveness_violation(seed_idx, trace, bad_state),
+            ));
+        }
+
         let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
         return Ok((
             VerifyReport {
@@ -389,12 +503,26 @@ where
     let handoff_depth = current_depth;
 
     let shard_cap = (config.max_states / workers).clamp(64, 4096);
-    let mut visited_shards: Vec<FxHashSet<M::State>> = (0..workers)
-        .map(|_| FxHashSet::with_capacity_and_hasher(shard_cap, Default::default()))
+    let mut visited_shards: Vec<VisitedTable<M::State, NodeRef>> = (0..workers)
+        .map(|_| VisitedTable::with_capacity(shard_cap, check_liveness))
         .collect();
-    for state in visited {
-        let s = shard_index(&state, workers);
-        visited_shards[s].insert(state);
+    match visited {
+        VisitedTable::Set(set) => {
+            for state in set {
+                let s = shard_index(&state, workers);
+                if let VisitedTable::Set(shard_set) = &mut visited_shards[s] {
+                    shard_set.insert(state);
+                }
+            }
+        }
+        VisitedTable::Map(map) => {
+            for (state, prefix_idx) in map {
+                let s = shard_index(&state, workers);
+                if let VisitedTable::Map(shard_map) = &mut visited_shards[s] {
+                    shard_map.insert(state, NodeRef::Prefix(prefix_idx));
+                }
+            }
+        }
     }
 
     let mut frontier_shards: Vec<Vec<(usize, usize, M::State)>> =
@@ -434,6 +562,8 @@ where
                     let mut wave_guard = barrier_ref.guard();
                     let mut my_phases: FxHashSet<M::Phase> = FxHashSet::default();
                     let mut nodes: Vec<ShardedNode<M::Event>> = Vec::with_capacity(shard_cap);
+                    let mut my_edges: Vec<(usize, usize, NodeRef)> = Vec::new();
+                    let mut my_terminal_nodes: Vec<usize> = Vec::new();
                     let mut my_frontier: Vec<(usize, M::State)> =
                         Vec::with_capacity(my_frontier_seeds.len().max(64));
 
@@ -599,8 +729,18 @@ where
                                 if panicked_ref.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                if my_visited.contains(&next) {
-                                    continue;
+                                match &mut my_visited {
+                                    VisitedTable::Set(set) => {
+                                        if set.contains(&next) {
+                                            continue;
+                                        }
+                                    }
+                                    VisitedTable::Map(map) => {
+                                        if let Some(&dst_ref) = map.get(&next) {
+                                            my_edges.push((parent_shard, parent_idx, dst_ref));
+                                            continue;
+                                        }
+                                    }
                                 }
 
                                 if local_quota == 0 {
@@ -627,9 +767,21 @@ where
 
                                 if local_quota > 0 {
                                     local_quota -= 1;
-                                    my_visited.insert(next.clone());
-                                    my_phases.insert(M::phase(&next));
                                     let next_idx = nodes.len();
+                                    match &mut my_visited {
+                                        VisitedTable::Set(set) => {
+                                            set.insert(next.clone());
+                                        }
+                                        VisitedTable::Map(map) => {
+                                            let dst_ref = NodeRef::Shard(worker_id, next_idx);
+                                            map.insert(next.clone(), dst_ref);
+                                            my_edges.push((parent_shard, parent_idx, dst_ref));
+                                            if M::is_terminal(&next) {
+                                                my_terminal_nodes.push(next_idx);
+                                            }
+                                        }
+                                    }
+                                    my_phases.insert(M::phase(&next));
                                     nodes.push(ShardedNode {
                                         seed_idx,
                                         depth: depth + 1,
@@ -685,6 +837,8 @@ where
                         dead_end_states: local_dead_end_states,
                         phases: my_phases,
                         nodes,
+                        edges: my_edges,
+                        terminal_nodes: my_terminal_nodes,
                         violation: my_violation,
                     }
                 })
@@ -728,14 +882,105 @@ where
         return Err((seed_idx, violation));
     }
 
-    let extra_phase_hint: usize = outputs.iter().map(|out| out.phases.len()).sum();
-    phases.reserve(extra_phase_hint);
+    let is_exhaustive = exhaustive.load(Ordering::Relaxed);
 
-    for out in outputs {
-        states_explored += out.states_explored;
-        transitions_checked += out.transitions_checked;
-        dead_end_states += out.dead_end_states;
-        phases.extend(out.phases);
+    if check_liveness && is_exhaustive {
+        let mut all_nodes: Vec<Vec<ShardedNode<M::Event>>> = Vec::with_capacity(outputs.len());
+        let mut all_edges: Vec<Vec<(usize, usize, NodeRef)>> = Vec::with_capacity(outputs.len());
+        let mut all_terminals: Vec<Vec<usize>> = Vec::with_capacity(outputs.len());
+
+        let extra_phase_hint: usize = outputs.iter().map(|out| out.phases.len()).sum();
+        phases.reserve(extra_phase_hint);
+
+        for out in outputs {
+            states_explored += out.states_explored;
+            transitions_checked += out.transitions_checked;
+            dead_end_states += out.dead_end_states;
+            phases.extend(out.phases);
+            all_nodes.push(out.nodes);
+            all_edges.push(out.edges);
+            all_terminals.push(out.terminal_nodes);
+        }
+
+        let mut global_depth: Vec<usize> = prefix_nodes.iter().map(|n| n.depth).collect();
+        let mut global_origin: Vec<NodeRef> =
+            (0..prefix_nodes.len()).map(NodeRef::Prefix).collect();
+        let mut shard_to_global: Vec<Vec<usize>> = Vec::with_capacity(all_nodes.len());
+
+        for (shard_id, shard_nodes) in all_nodes.iter().enumerate() {
+            let mut mapping = Vec::with_capacity(shard_nodes.len());
+            for (local_idx, node) in shard_nodes.iter().enumerate() {
+                match node.parent {
+                    ShardedParent::Prefix(prefix_idx) => mapping.push(prefix_idx),
+                    ShardedParent::Shard(_, _, _) => {
+                        let gid = global_depth.len();
+                        global_depth.push(node.depth);
+                        global_origin.push(NodeRef::Shard(shard_id, local_idx));
+                        mapping.push(gid);
+                    }
+                }
+            }
+            shard_to_global.push(mapping);
+        }
+
+        let total_nodes = global_depth.len();
+        let mut rev_edges = prefix_rev_edges;
+        rev_edges.resize_with(total_nodes, Vec::new);
+
+        for shard_edges in &all_edges {
+            for &(parent_shard, parent_idx, dst_ref) in shard_edges {
+                let src_gid = shard_to_global[parent_shard][parent_idx];
+                let dst_gid = match dst_ref {
+                    NodeRef::Prefix(p) => p,
+                    NodeRef::Shard(s, i) => shard_to_global[s][i],
+                };
+                if src_gid != dst_gid {
+                    rev_edges[dst_gid].push(src_gid);
+                }
+            }
+        }
+
+        let mut terminal_nodes = prefix_terminal;
+        for (shard_id, shard_terms) in all_terminals.iter().enumerate() {
+            for &local_idx in shard_terms {
+                terminal_nodes.push(shard_to_global[shard_id][local_idx]);
+            }
+        }
+
+        let can_reach = compute_can_reach(total_nodes, &rev_edges, &terminal_nodes);
+        if let Some(bad_gid) = can_reach
+            .iter()
+            .enumerate()
+            .filter(|&(_, &ok)| !ok)
+            .min_by_key(|&(gid, _)| (global_depth[gid], gid))
+            .map(|(gid, _)| gid)
+        {
+            let (seed_idx, trace) = match global_origin[bad_gid] {
+                NodeRef::Prefix(p) => (
+                    prefix_nodes[p].seed_idx,
+                    reconstruct_trace_to_node(&prefix_nodes, p),
+                ),
+                NodeRef::Shard(s, i) => (
+                    all_nodes[s][i].seed_idx,
+                    reconstruct_sharded_trace_to_node(&prefix_nodes, &all_nodes, s, i),
+                ),
+            };
+            let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
+            return Err((
+                seed_idx,
+                make_liveness_violation(seed_idx, trace, bad_state),
+            ));
+        }
+    } else {
+        let extra_phase_hint: usize = outputs.iter().map(|out| out.phases.len()).sum();
+        phases.reserve(extra_phase_hint);
+
+        for out in outputs {
+            states_explored += out.states_explored;
+            transitions_checked += out.transitions_checked;
+            dead_end_states += out.dead_end_states;
+            phases.extend(out.phases);
+        }
     }
 
     let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
@@ -743,7 +988,7 @@ where
         states_explored,
         transitions_checked,
         phases_covered: reached_phases.len(),
-        exhaustive: exhaustive.load(Ordering::Relaxed),
+        exhaustive: is_exhaustive,
         reached_phases,
         dead_end_states,
         lints: Vec::new(),

@@ -18,7 +18,7 @@ Both `TokioDriver` and `AsyncioDriver` support `on_tick` for periodic events. In
 
 ## Define one model for verification and regression tests
 
-- Rust: `Model::new(ctx, events, rules)`. Prefer `RuleSet` helpers over custom checks: `.terminal_immutable()` forbids changes and effects after termination, `.forbid_phase(name, phase)` excludes a phase, and `.allow_phase_transitions(name, allow)` checks each phase pair.
+- Rust: `Model::new(ctx, events, rules)`. Prefer `RuleSet` helpers over custom checks: `.terminal_immutable()` forbids changes and effects after termination, `.forbid_phase(name, phase)` excludes a phase, `.allow_phase_transitions(name, allow)` checks each phase pair, `.in_phase` / `.on_enter` / `.on_exit` / `.on_transition` scope invariants and post-conditions to specific phases or phase transitions, and `.can_always_reach_terminal()` proves every reachable state can reach a terminal state on exhaustive BFS (catching livelock cycles as `ViolationKind::Liveness`, or emitting an advisory lint when non-exhaustive).
 - Python: `spectre.Model(transition, events, phase, invariants=..., post=...)`.
 - TypeScript: `defineMachine({ transition, events, phase, invariants, post })`.
 
