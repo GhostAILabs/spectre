@@ -40,3 +40,64 @@ jobs:
 
       - name: Test full workspace (--all-features)
         run: cargo test --workspace --all-features
+
+  python:
+    name: Python Bindings (spectre-py)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/spectre-py -> target
+
+      - name: Format & Clippy (spectre-py)
+        run: |
+          cargo fmt --manifest-path crates/spectre-py/Cargo.toml -- --check
+          cargo clippy --manifest-path crates/spectre-py/Cargo.toml -- -D warnings
+
+      - name: Build & test spectre-py
+        run: |
+          cargo build --manifest-path crates/spectre-py/Cargo.toml
+          cp crates/spectre-py/target/debug/libspectre_py.so crates/spectre-py/target/debug/spectre_py.so
+          PYTHONPATH=crates/spectre-py/target/debug python3 -m unittest discover -s crates/spectre-py/tests -v
+
+  typescript:
+    name: TypeScript / Node / Bun Bindings (spectre-js)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/spectre-js -> target
+
+      - name: Format & Clippy (spectre-js)
+        run: |
+          cargo fmt --manifest-path crates/spectre-js/Cargo.toml -- --check
+          cargo clippy --manifest-path crates/spectre-js/Cargo.toml -- -D warnings
+
+      - name: Build & test spectre-js (Bun + Node)
+        run: |
+          cargo build --manifest-path crates/spectre-js/Cargo.toml
+          cp crates/spectre-js/target/debug/libspectre_js.so crates/spectre-js/spectre_js.node
+          (cd crates/spectre-js && bun test)
+          node -e "const s = require('./crates/spectre-js'); const r = s.verifyBfs({ init: 0, transition: (st, ev) => [st + ev, []], events: (st) => st < 2 ? [1] : [], phase: (st) => String(st) }); if (!r.ok) process.exit(1);"

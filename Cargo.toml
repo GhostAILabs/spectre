@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/*", "examples"]
+exclude = ["crates/spectre-py", "crates/spectre-js"]
 resolver = "2"
 
 [workspace.package]
