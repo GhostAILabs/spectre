@@ -1,6 +1,6 @@
 use core::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Barrier, Mutex};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 
 use crate::Machine;
@@ -75,10 +75,103 @@ fn reconstruct_sharded_trace<E: Clone>(
     trace
 }
 
+struct BarrierState {
+    count: usize,
+    generation: usize,
+    poisoned: bool,
+}
+
+/// Panic-safe reusable barrier for level-synchronous parallel BFS waves.
+///
+/// Unlike [`std::sync::Barrier`], any worker that exits early or unwinds poisons
+/// the barrier via [`WaveGuard`], waking all waiting peers immediately instead of
+/// deadlocking.
+struct WaveBarrier {
+    total: usize,
+    state: Mutex<BarrierState>,
+    cvar: Condvar,
+}
+
+impl WaveBarrier {
+    fn new(total: usize) -> Self {
+        debug_assert!(total > 0, "WaveBarrier requires at least one participant");
+        Self {
+            total,
+            state: Mutex::new(BarrierState {
+                count: 0,
+                generation: 0,
+                poisoned: false,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    /// Wait until all workers arrive at this wave boundary.
+    ///
+    /// Returns `true` if all workers arrived cleanly, or `false` immediately if
+    /// any worker has poisoned/cancelled the barrier.
+    fn wait(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.poisoned {
+            return false;
+        }
+        let generation = state.generation;
+        state.count += 1;
+        if state.count >= self.total {
+            state.count = 0;
+            state.generation = generation.wrapping_add(1);
+            self.cvar.notify_all();
+            true
+        } else {
+            while !state.poisoned && state.generation == generation {
+                state = self.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            !state.poisoned
+        }
+    }
+
+    /// Poison the barrier and immediately wake all waiting workers.
+    fn poison(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.poisoned {
+            state.poisoned = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    fn guard(&self) -> WaveGuard<'_> {
+        WaveGuard {
+            barrier: self,
+            armed: true,
+        }
+    }
+}
+
+/// RAII guard that poisons a [`WaveBarrier`] on drop unless explicitly disarmed.
+struct WaveGuard<'a> {
+    barrier: &'a WaveBarrier,
+    armed: bool,
+}
+
+impl WaveGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WaveGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.barrier.poison();
+        }
+    }
+}
+
 fn record_panic(
     panic_payload: &Mutex<Option<Box<dyn std::any::Any + Send>>>,
     panicked: &AtomicBool,
     abort: &AtomicBool,
+    barrier: &WaveBarrier,
     payload: Box<dyn std::any::Any + Send>,
 ) {
     let mut slot = panic_payload.lock().unwrap_or_else(|e| e.into_inner());
@@ -88,6 +181,7 @@ fn record_panic(
     drop(slot);
     panicked.store(true, Ordering::Release);
     abort.store(true, Ordering::Release);
+    barrier.poison();
 }
 
 struct BfsWorkerOutput<M: Machine> {
@@ -267,7 +361,7 @@ where
     }
 
     let inboxes: Vec<Mutex<InboxBatch<M>>> = (0..workers).map(|_| Mutex::new(Vec::new())).collect();
-    let barrier = Barrier::new(workers);
+    let barrier = WaveBarrier::new(workers);
     let violation_found = AtomicBool::new(false);
     let panicked = AtomicBool::new(false);
     let panic_payload: Mutex<Option<Box<dyn std::any::Any + Send>>> = Mutex::new(None);
@@ -292,6 +386,7 @@ where
                 let level_counts_ref = &level_counts;
 
                 scope.spawn(move || {
+                    let mut wave_guard = barrier_ref.guard();
                     let mut my_phases: FxHashSet<M::Phase> = FxHashSet::default();
                     let mut nodes: Vec<ShardedNode<M::Event>> = Vec::with_capacity(shard_cap);
                     let mut my_frontier: Vec<(usize, M::State)> =
@@ -336,6 +431,7 @@ where
                                         panic_payload_ref,
                                         panicked_ref,
                                         violation_ref,
+                                        barrier_ref,
                                         payload,
                                     );
                                 }
@@ -383,7 +479,13 @@ where
                         }));
 
                         if let Err(payload) = phase1 {
-                            record_panic(panic_payload_ref, panicked_ref, violation_ref, payload);
+                            record_panic(
+                                panic_payload_ref,
+                                panicked_ref,
+                                violation_ref,
+                                barrier_ref,
+                                payload,
+                            );
                         }
 
                         if !violation_ref.load(Ordering::Relaxed)
@@ -404,7 +506,9 @@ where
                         }
 
                         // Synchronize end of Phase 1 before draining inboxes.
-                        barrier_ref.wait();
+                        if !barrier_ref.wait() {
+                            break;
+                        }
 
                         if violation_ref.load(Ordering::Acquire)
                             || panicked_ref.load(Ordering::Acquire)
@@ -487,7 +591,13 @@ where
                         }));
 
                         if let Err(payload) = phase2 {
-                            record_panic(panic_payload_ref, panicked_ref, violation_ref, payload);
+                            record_panic(
+                                panic_payload_ref,
+                                panicked_ref,
+                                violation_ref,
+                                barrier_ref,
+                                payload,
+                            );
                         }
 
                         if !panicked_ref.load(Ordering::Relaxed) && !my_frontier.is_empty() {
@@ -496,13 +606,17 @@ where
                         }
 
                         // Synchronize end of Phase 2 so level_counts[(depth + 1) & 1] is final.
-                        barrier_ref.wait();
+                        if !barrier_ref.wait() {
+                            break;
+                        }
 
                         if panicked_ref.load(Ordering::Acquire) {
                             break;
                         }
                         depth += 1;
                     }
+
+                    wave_guard.disarm();
 
                     BfsWorkerOutput {
                         states_explored: local_states_explored,

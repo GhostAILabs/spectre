@@ -32,10 +32,11 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-      - name: Check rustdoc (default & --all-features)
+      - name: Check rustdoc (feature matrix)
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: |
+          cargo doc --no-deps -p spectre-fsm --no-default-features
           cargo doc --no-deps -p spectre-fsm
           cargo doc --no-deps -p spectre-fsm --all-features
 
@@ -45,8 +46,69 @@ jobs:
       - name: Test default features (derive without verify)
         run: cargo test -p spectre-fsm
 
-      - name: Test full workspace (--all-features)
+      - name: Test full workspace (--all-features, incl. conformance & api_surface)
         run: cargo test --workspace --all-features
+
+  packaging:
+    name: Packaging & Manifest Sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify manifest version sync
+        run: |
+          python3 - <<'PY'
+          import json
+          import re
+          import tomllib
+          from pathlib import Path
+
+          def resolve_cargo_version(path: str, workspace_ver: str) -> str:
+              data = tomllib.loads(Path(path).read_text())
+              pkg = data["package"]
+              ver = pkg["version"]
+              if isinstance(ver, dict) and ver.get("workspace") is True:
+                  return workspace_ver
+              return str(ver)
+
+          def semver_to_pep440(v: str) -> str:
+              v = re.sub(r"-alpha\.(\d+)$", r"a\1", v)
+              v = re.sub(r"-beta\.(\d+)$", r"b\1", v)
+              v = re.sub(r"-rc\.(\d+)$", r"rc\1", v)
+              return v
+
+          root = tomllib.loads(Path("Cargo.toml").read_text())
+          ws_ver = root["workspace"]["package"]["version"]
+          spectre_ver = resolve_cargo_version("crates/spectre/Cargo.toml", ws_ver)
+          macros_ver = resolve_cargo_version("crates/spectre-macros/Cargo.toml", ws_ver)
+          spectre_toml = tomllib.loads(Path("crates/spectre/Cargo.toml").read_text())
+          macros_dep_ver = spectre_toml["dependencies"]["spectre-macros"]["version"]
+          ts_ver = json.loads(Path("bindings/typescript/package.json").read_text())["version"]
+          py_ver = tomllib.loads(Path("bindings/python/pyproject.toml").read_text())["project"]["version"]
+          expected_py = semver_to_pep440(ws_ver)
+
+          assert spectre_ver == ws_ver, f"crates/spectre version {spectre_ver} != {ws_ver}"
+          assert macros_ver == ws_ver, f"crates/spectre-macros version {macros_ver} != {ws_ver}"
+          assert macros_dep_ver == ws_ver, f"spectre-macros dep version {macros_dep_ver} != {ws_ver}"
+          assert ts_ver == ws_ver, f"bindings/typescript version {ts_ver} != {ws_ver}"
+          assert py_ver == expected_py, f"bindings/python version {py_ver} != {expected_py}"
+          print(f"Manifest versions synced: rust/ts={ws_ver}, python={py_ver}")
+          PY
+
+      - name: Verify cargo package (spectre-macros) & npm pack dry-run
+        run: |
+          cargo package --list -p spectre-macros | grep -qx "LICENSE"
+          (cd bindings/typescript && npm pack --dry-run)
 
   python:
     name: Python Bindings (spectre-py)

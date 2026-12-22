@@ -85,8 +85,16 @@ impl From<Mode> for VerifyConfig {
 
 impl VerifyConfig {
     /// Create a BFS-only ([`Mode::Exhaustive`]) configuration with the given state cap.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `max_states == 0`.
     #[must_use]
     pub const fn exhaustive(max_states: usize) -> Self {
+        assert!(
+            max_states > 0,
+            "VerifyConfig::exhaustive requires max_states > 0"
+        );
         Self {
             mode: Mode::Exhaustive { max_states },
             max_depth: None,
@@ -94,8 +102,14 @@ impl VerifyConfig {
     }
 
     /// Create a fuzz-only ([`Mode::Fuzz`]) configuration.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `iterations == 0` or `max_steps == 0`.
     #[must_use]
     pub const fn fuzz(iterations: usize, max_steps: usize, rng_seed: u64) -> Self {
+        assert!(iterations > 0, "VerifyConfig::fuzz requires iterations > 0");
+        assert!(max_steps > 0, "VerifyConfig::fuzz requires max_steps > 0");
         Self {
             mode: Mode::Fuzz {
                 iterations,
@@ -114,6 +128,55 @@ impl VerifyConfig {
     }
 }
 
+/// Resolved execution plan derived from [`VerifyConfig`], eliminating ambiguous
+/// or half-ignored mode combinations during dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifyPlan {
+    Exhaustive {
+        max_states: usize,
+        max_depth: Option<usize>,
+    },
+    Fuzz {
+        iterations: usize,
+        max_steps: usize,
+        seed: u64,
+    },
+    Auto {
+        bfs_max_states: usize,
+        bfs_max_depth: Option<usize>,
+        fuzz_iterations: usize,
+        fuzz_max_steps: usize,
+        fuzz_seed: u64,
+    },
+}
+
+impl From<VerifyConfig> for VerifyPlan {
+    fn from(config: VerifyConfig) -> Self {
+        match config.mode {
+            Mode::Exhaustive { max_states } => Self::Exhaustive {
+                max_states,
+                max_depth: config.max_depth,
+            },
+            Mode::Fuzz {
+                iterations,
+                max_steps,
+                rng_seed,
+            } => Self::Fuzz {
+                iterations,
+                max_steps,
+                seed: rng_seed,
+            },
+            Mode::Auto => Self::Auto {
+                bfs_max_states: DEFAULT_AUTO_MAX_STATES,
+                bfs_max_depth: config.max_depth,
+                fuzz_iterations: DEFAULT_FUZZ_ITERATIONS,
+                fuzz_max_steps: DEFAULT_FUZZ_MAX_STEPS,
+                fuzz_seed: DEFAULT_FUZZ_SEED,
+            },
+        }
+    }
+}
+
 fn dispatch_verify_mode<M: Machine>(
     seeds_empty: bool,
     config: VerifyConfig,
@@ -121,36 +184,45 @@ fn dispatch_verify_mode<M: Machine>(
     run_fuzz: impl FnOnce(FuzzOptions) -> SeededRunResult<M>,
     shrink: impl Fn(usize, Violation<M>) -> Violation<M>,
 ) -> Result<VerifyReport, Violation<M>> {
-    match config.mode {
-        Mode::Exhaustive { max_states } => {
+    match VerifyPlan::from(config) {
+        VerifyPlan::Exhaustive {
+            max_states,
+            max_depth,
+        } => {
             let bfs_cfg = BfsConfig {
                 max_states,
-                max_depth: config.max_depth,
+                max_depth,
             };
             match run_bfs(bfs_cfg) {
                 Ok((report, _phases)) => Ok(report),
                 Err((seed_idx, violation)) => Err(shrink(seed_idx, violation)),
             }
         }
-        Mode::Fuzz {
+        VerifyPlan::Fuzz {
             iterations,
             max_steps,
-            rng_seed,
+            seed,
         } => {
             let fuzz_opts = FuzzOptions {
                 iterations,
                 max_steps,
-                rng_seed,
+                rng_seed: seed,
             };
             match run_fuzz(fuzz_opts) {
                 Ok((report, _phases)) => Ok(report),
                 Err((seed_idx, violation)) => Err(shrink(seed_idx, violation)),
             }
         }
-        Mode::Auto => {
+        VerifyPlan::Auto {
+            bfs_max_states,
+            bfs_max_depth,
+            fuzz_iterations,
+            fuzz_max_steps,
+            fuzz_seed,
+        } => {
             let bfs_cfg = BfsConfig {
-                max_states: DEFAULT_AUTO_MAX_STATES,
-                max_depth: config.max_depth,
+                max_states: bfs_max_states,
+                max_depth: bfs_max_depth,
             };
             let (bfs_report, bfs_phases) = match run_bfs(bfs_cfg) {
                 Ok(res) => res,
@@ -161,7 +233,12 @@ fn dispatch_verify_mode<M: Machine>(
                 return Ok(bfs_report);
             }
 
-            let (fuzz_report, fuzz_phases) = match run_fuzz(FuzzOptions::default()) {
+            let fuzz_opts = FuzzOptions {
+                iterations: fuzz_iterations,
+                max_steps: fuzz_max_steps,
+                rng_seed: fuzz_seed,
+            };
+            let (fuzz_report, fuzz_phases) = match run_fuzz(fuzz_opts) {
                 Ok(res) => res,
                 Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
             };
