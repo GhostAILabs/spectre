@@ -8,11 +8,18 @@ Spectre exposes state machine utilities for production code with formal verifica
 
 Coding agents write more code than you can review line by line. Checking formal proofs over small state machines lets you trust the behaviors that matter.
 
+**Good fit:**
+
 - Retries and idempotency
-- Permissions and access control
-- Locks and coordination
-- Parsers and protocols
+- Access control
+- Locks and protocols
 - Multi-step workflows
+
+**Not a good fit:**
+
+- Stateless CRUD or glue code
+- UI layout and rendering
+- Continuous simulations
 
 ## Quickstart
 
