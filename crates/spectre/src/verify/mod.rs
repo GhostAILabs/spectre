@@ -5,15 +5,15 @@ mod rules;
 mod shrink;
 
 use core::hash::Hash;
-use std::collections::HashSet;
 
 use crate::Machine;
+use crate::fxhash::FxHashSet;
 
 use bfs::BfsConfig;
 use fuzz::FuzzOptions;
 
 pub(crate) type SeededRunResult<M> =
-    Result<(VerifyReport, HashSet<<M as Machine>::Phase>), (usize, Violation<M>)>;
+    Result<(VerifyReport, FxHashSet<<M as Machine>::Phase>), (usize, Violation<M>)>;
 
 pub use report::{VerifyReport, Violation, ViolationKind};
 pub use rules::{

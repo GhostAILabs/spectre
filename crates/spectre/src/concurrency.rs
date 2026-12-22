@@ -2,9 +2,10 @@
 
 use core::fmt;
 use core::hash::Hash;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::Machine;
+use crate::fxhash::FxHashSet;
 
 /// Directed resource acquisition cycle (e.g. `[A, B, A]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,8 +142,10 @@ where
         return Ok(graph);
     }
 
-    let mut visited: HashSet<M::State> = HashSet::new();
-    let mut queue: VecDeque<M::State> = VecDeque::new();
+    let initial_cap = max_states.min(4096);
+    let mut visited: FxHashSet<M::State> =
+        FxHashSet::with_capacity_and_hasher(initial_cap, Default::default());
+    let mut queue: VecDeque<M::State> = VecDeque::with_capacity(initial_cap.min(1024));
 
     visited.insert(init.clone());
     queue.push_back(init.clone());
@@ -160,8 +163,7 @@ where
             }
 
             let (next, _effects) = M::transition(&state, &event, ctx);
-            if !visited.contains(&next) && visited.len() < max_states {
-                visited.insert(next.clone());
+            if visited.len() < max_states && visited.insert(next.clone()) {
                 queue.push_back(next);
             }
         }

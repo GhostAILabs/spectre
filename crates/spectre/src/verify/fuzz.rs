@@ -1,6 +1,7 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use crate::Machine;
+use crate::fxhash::FxHashSet;
 
 use super::SeededRunResult;
 use super::report::VerifyReport;
@@ -71,7 +72,7 @@ where
                 phases_covered: 0,
                 exhaustive: false,
             },
-            HashSet::new(),
+            FxHashSet::default(),
         ));
     }
 
@@ -82,37 +83,44 @@ where
     }
 
     let mut rng = SplitMix64::new(config.rng_seed);
-    let mut phases: HashSet<M::Phase> = HashSet::new();
-    let mut edges: HashSet<(M::Phase, M::Phase)> = HashSet::new();
+    let mut phases: FxHashSet<M::Phase> = FxHashSet::default();
+    let mut edges: FxHashSet<(M::Phase, M::Phase)> = FxHashSet::default();
     let mut corpus: Vec<(usize, M::State, Vec<M::Event>)> = Vec::with_capacity(seeds.len());
     for (seed_idx, seed) in seeds.iter().enumerate() {
         phases.insert(M::phase(seed));
         corpus.push((seed_idx, seed.clone(), Vec::new()));
     }
     let mut priority: VecDeque<usize> = VecDeque::new();
+    let mut trace: Vec<M::Event> = Vec::with_capacity(config.max_steps);
 
     let mut states_explored = seeds.len();
     let mut transitions_checked = 0usize;
 
     for _ in 0..config.iterations {
-        let (seed_idx, mut state, mut trace) = if let Some(idx) = priority.pop_front() {
-            corpus[idx].clone()
+        trace.clear();
+        let (seed_idx, mut state) = if let Some(idx) = priority.pop_front() {
+            let (s_idx, ref st, ref tr) = corpus[idx];
+            trace.extend_from_slice(tr);
+            (s_idx, st.clone())
         } else if rng.gen_index(5) == 0 {
             let s_idx = rng.gen_index(seeds.len());
-            (s_idx, seeds[s_idx].clone(), Vec::new())
+            (s_idx, seeds[s_idx].clone())
         } else {
             let idx = rng.gen_index(corpus.len());
-            corpus[idx].clone()
+            let (s_idx, ref st, ref tr) = corpus[idx];
+            trace.extend_from_slice(tr);
+            (s_idx, st.clone())
         };
 
+        let mut state_phase = M::phase(&state);
+
         for _ in 0..config.max_steps {
-            let candidates = events(&state);
+            let mut candidates = events(&state);
             if candidates.is_empty() {
                 break;
             }
 
-            let event = candidates[rng.gen_index(candidates.len())].clone();
-            let prev_phase = M::phase(&state);
+            let event = candidates.swap_remove(rng.gen_index(candidates.len()));
 
             let (next, _effects) = match rules.check_step(&state, &event, ctx) {
                 Ok(res) => res,
@@ -128,13 +136,18 @@ where
 
             let next_phase = M::phase(&next);
             let new_phase = phases.insert(next_phase.clone());
-            let new_edge = edges.insert((prev_phase, next_phase));
+            let prev_phase = core::mem::replace(&mut state_phase, next_phase.clone());
+            let new_edge = if corpus.len() < MAX_CORPUS_SIZE {
+                edges.insert((prev_phase, next_phase))
+            } else {
+                false
+            };
 
             trace.push(event);
             state = next;
 
-            if (new_phase || new_edge) && !M::is_terminal(&state) && corpus.len() < MAX_CORPUS_SIZE
-            {
+            let terminal = M::is_terminal(&state);
+            if (new_phase || new_edge) && !terminal && corpus.len() < MAX_CORPUS_SIZE {
                 let idx = corpus.len();
                 corpus.push((seed_idx, state.clone(), trace.clone()));
                 for _ in 0..4 {
@@ -142,7 +155,7 @@ where
                 }
             }
 
-            if M::is_terminal(&state) && rng.gen_index(4) != 0 {
+            if terminal && rng.gen_index(4) != 0 {
                 break;
             }
         }

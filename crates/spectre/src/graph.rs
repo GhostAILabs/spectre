@@ -2,9 +2,10 @@
 
 use core::fmt::{self, Write as _};
 use core::hash::Hash;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::Machine;
+use crate::fxhash::FxHashSet;
 
 /// Maximum number of distinct event labels rendered on a single edge before summarizing.
 const MAX_EDGE_LABELS: usize = 4;
@@ -81,8 +82,10 @@ impl<P> PhaseGraph<P> {
             };
         }
 
-        let mut visited: HashSet<M::State> = HashSet::new();
-        let mut queue: VecDeque<M::State> = VecDeque::new();
+        let initial_cap = max_states.min(4096);
+        let mut visited: FxHashSet<M::State> =
+            FxHashSet::with_capacity_and_hasher(initial_cap, Default::default());
+        let mut queue: VecDeque<M::State> = VecDeque::with_capacity(initial_cap.min(1024));
         visited.insert(init.clone());
         queue.push_back(init.clone());
 
@@ -109,8 +112,7 @@ impl<P> PhaseGraph<P> {
                         .insert(label);
                 }
 
-                if !visited.contains(&next) && visited.len() < max_states {
-                    visited.insert(next.clone());
+                if visited.len() < max_states && visited.insert(next.clone()) {
                     queue.push_back(next);
                 }
             }
@@ -330,7 +332,7 @@ fn build_mermaid_ids<'a, P: Ord>(
     label_map: &BTreeMap<&'a P, String>,
 ) -> BTreeMap<&'a P, String> {
     let mut ids = BTreeMap::new();
-    let mut used = HashSet::new();
+    let mut used = FxHashSet::default();
     for phase in phases {
         let label = &label_map[phase];
         let base: String = label

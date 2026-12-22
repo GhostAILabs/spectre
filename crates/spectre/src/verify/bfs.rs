@@ -1,7 +1,8 @@
 use core::hash::Hash;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use crate::Machine;
+use crate::fxhash::FxHashSet;
 
 use super::SeededRunResult;
 use super::report::VerifyReport;
@@ -14,6 +15,25 @@ pub(crate) struct BfsConfig {
     pub(crate) max_states: usize,
     /// Optional maximum trace depth to explore.
     pub(crate) max_depth: Option<usize>,
+}
+
+/// Compact parent-pointer node stored in the BFS arena so the happy path avoids
+/// cloning `Vec<M::Event>` traces for every queued state.
+struct BfsNode<E> {
+    seed_idx: usize,
+    depth: usize,
+    parent: Option<(usize, E)>,
+}
+
+fn reconstruct_trace<E: Clone>(nodes: &[BfsNode<E>], mut idx: usize, last_event: E) -> Vec<E> {
+    let mut trace = Vec::with_capacity(nodes[idx].depth + 1);
+    trace.push(last_event);
+    while let Some((parent_idx, ref event)) = nodes[idx].parent {
+        trace.push(event.clone());
+        idx = parent_idx;
+    }
+    trace.reverse();
+    trace
 }
 
 /// Multi-seed bounded BFS helper returning the set of reached phases on success,
@@ -38,7 +58,7 @@ where
                 phases_covered: 0,
                 exhaustive: true,
             },
-            HashSet::new(),
+            FxHashSet::default(),
         ));
     }
 
@@ -56,34 +76,44 @@ where
                 phases_covered: 0,
                 exhaustive: false,
             },
-            HashSet::new(),
+            FxHashSet::default(),
         ));
     }
 
-    let mut visited: HashSet<M::State> = HashSet::new();
-    let mut phases: HashSet<M::Phase> = HashSet::new();
-    let mut queue: VecDeque<(usize, M::State, Vec<M::Event>)> = VecDeque::new();
+    let initial_cap = config.max_states.min(4096);
+    let mut visited: FxHashSet<M::State> =
+        FxHashSet::with_capacity_and_hasher(initial_cap, Default::default());
+    let mut phases: FxHashSet<M::Phase> = FxHashSet::default();
+    let mut nodes: Vec<BfsNode<M::Event>> = Vec::with_capacity(initial_cap);
+    let mut queue: VecDeque<(usize, M::State)> = VecDeque::with_capacity(initial_cap.min(1024));
     let mut exhaustive = true;
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
-        if !visited.contains(seed) {
-            if visited.len() >= config.max_states {
-                exhaustive = false;
-            } else {
-                visited.insert(seed.clone());
+        if visited.len() < config.max_states {
+            if visited.insert(seed.clone()) {
                 phases.insert(M::phase(seed));
-                queue.push_back((seed_idx, seed.clone(), Vec::new()));
+                let node_idx = nodes.len();
+                nodes.push(BfsNode {
+                    seed_idx,
+                    depth: 0,
+                    parent: None,
+                });
+                queue.push_back((node_idx, seed.clone()));
             }
+        } else if !visited.contains(seed) {
+            exhaustive = false;
         }
     }
 
     let mut states_explored = 0usize;
     let mut transitions_checked = 0usize;
 
-    while let Some((seed_idx, state, trace)) = queue.pop_front() {
+    while let Some((node_idx, state)) = queue.pop_front() {
         states_explored += 1;
+        let node_seed_idx = nodes[node_idx].seed_idx;
+        let node_depth = nodes[node_idx].depth;
 
-        if config.max_depth.is_some_and(|limit| trace.len() >= limit) {
+        if config.max_depth.is_some_and(|limit| node_depth >= limit) {
             if !events(&state).is_empty() {
                 exhaustive = false;
             }
@@ -94,24 +124,26 @@ where
             let (next, _effects) = match rules.check_step(&state, &event, ctx) {
                 Ok(res) => res,
                 Err(mut violation) => {
-                    let mut full_trace = trace.clone();
-                    full_trace.push(event);
-                    violation.trace = full_trace;
-                    return Err((seed_idx, violation));
+                    violation.trace = reconstruct_trace(&nodes, node_idx, event);
+                    return Err((node_seed_idx, violation));
                 }
             };
             transitions_checked += 1;
-            phases.insert(M::phase(&next));
 
-            if !visited.contains(&next) {
-                if visited.len() >= config.max_states {
-                    exhaustive = false;
-                } else {
-                    visited.insert(next.clone());
-                    let mut next_trace = trace.clone();
-                    next_trace.push(event);
-                    queue.push_back((seed_idx, next, next_trace));
+            if visited.len() < config.max_states {
+                if visited.insert(next.clone()) {
+                    phases.insert(M::phase(&next));
+                    let next_idx = nodes.len();
+                    nodes.push(BfsNode {
+                        seed_idx: node_seed_idx,
+                        depth: node_depth + 1,
+                        parent: Some((node_idx, event)),
+                    });
+                    queue.push_back((next_idx, next));
                 }
+            } else if !visited.contains(&next) {
+                phases.insert(M::phase(&next));
+                exhaustive = false;
             }
         }
     }

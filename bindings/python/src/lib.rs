@@ -1,10 +1,12 @@
 //! In-process Python bindings for [`spectre::verify`].
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use spectre::Machine;
 use spectre::concurrency::check_lock_order as spectre_check_lock_order;
 use spectre::verify::{
@@ -13,9 +15,132 @@ use spectre::verify::{
     Violation as SpectreViolation, ViolationKind, verify_from_seeds as spectre_verify_from_seeds,
 };
 
-/// Canonical JSON string representing a deterministic, hashable Python value.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct CanonicalJson(String);
+/// Interned identifier for a canonicalized Python value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct InternedVal(usize);
+
+fn write_json_str(s: &str, out: &mut String) {
+    out.push('"');
+    if !s.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+        out.push_str(s);
+        out.push('"');
+        return;
+    }
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Write a deterministic canonical JSON representation of `obj` directly into `out`,
+/// avoiding per-call Python `json.dumps` FFI overhead for common native Python types.
+fn canonicalize_py(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    out: &mut String,
+    json_dumps: &Py<PyAny>,
+) -> PyResult<()> {
+    if obj.is_none() {
+        out.push_str("null");
+        return Ok(());
+    }
+    if let Ok(b) = obj.cast::<PyBool>() {
+        out.push_str(if b.is_true() { "true" } else { "false" });
+        return Ok(());
+    }
+    if obj.is_instance_of::<PyInt>() {
+        if let Ok(v) = obj.extract::<i64>() {
+            let _ = write!(out, "{v}");
+        } else {
+            let s = obj.str()?;
+            out.push_str(&s.to_cow()?);
+        }
+        return Ok(());
+    }
+    if let Ok(f) = obj.cast::<PyFloat>() {
+        let v = f.value();
+        if v == 0.0 {
+            out.push_str("0.0");
+        } else if v.is_finite() {
+            let _ = write!(out, "{v:?}");
+        } else if v.is_nan() {
+            out.push_str("NaN");
+        } else if v.is_sign_positive() {
+            out.push_str("Infinity");
+        } else {
+            out.push_str("-Infinity");
+        }
+        return Ok(());
+    }
+    if let Ok(s) = obj.cast::<PyString>() {
+        write_json_str(&s.to_cow()?, out);
+        return Ok(());
+    }
+    if let Ok(list) = obj.cast::<PyList>() {
+        out.push('[');
+        for (idx, item) in list.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            canonicalize_py(py, &item, out, json_dumps)?;
+        }
+        out.push(']');
+        return Ok(());
+    }
+    if let Ok(tuple) = obj.cast::<PyTuple>() {
+        out.push('[');
+        for (idx, item) in tuple.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            canonicalize_py(py, &item, out, json_dumps)?;
+        }
+        out.push(']');
+        return Ok(());
+    }
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        let mut entries = Vec::with_capacity(dict.len());
+        let mut all_str_keys = true;
+        for (k, v) in dict.iter() {
+            if let Ok(ks) = k.cast::<PyString>() {
+                entries.push((ks.to_cow()?.into_owned(), v));
+            } else {
+                all_str_keys = false;
+                break;
+            }
+        }
+        if all_str_keys {
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            out.push('{');
+            for (idx, (k, v)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_str(k, out);
+                out.push(':');
+                canonicalize_py(py, v, out, json_dumps)?;
+            }
+            out.push('}');
+            return Ok(());
+        }
+    }
+
+    let dumped: String = json_dumps.bind(py).call1((obj,))?.extract()?;
+    out.push_str(&dumped);
+    Ok(())
+}
 
 struct NamedRule {
     name: String,
@@ -24,10 +149,12 @@ struct NamedRule {
 
 struct PyVerifyContext {
     json_dumps: Py<PyAny>,
-    json_loads: Py<PyAny>,
     transition: Py<PyAny>,
     phase: Py<PyAny>,
     is_terminal: Option<Py<PyAny>>,
+    key_to_id: HashMap<String, usize>,
+    id_to_py: Vec<Py<PyAny>>,
+    scratch: String,
     py_err: Option<PyErr>,
 }
 
@@ -47,7 +174,6 @@ impl PyVerifyContext {
         let json_mod = py.import("json")?;
         let functools_mod = py.import("functools")?;
         let dumps_fn = json_mod.getattr("dumps")?;
-        let loads_fn = json_mod.getattr("loads")?;
 
         let kwargs = PyDict::new(py);
         kwargs.set_item("sort_keys", true)?;
@@ -58,21 +184,30 @@ impl PyVerifyContext {
 
         Ok(Self {
             json_dumps: json_dumps.unbind(),
-            json_loads: loads_fn.unbind(),
             transition: transition.unbind(),
             phase: phase.unbind(),
             is_terminal: is_terminal.map(Bound::unbind),
+            key_to_id: HashMap::new(),
+            id_to_py: Vec::new(),
+            scratch: String::with_capacity(128),
             py_err: None,
         })
     }
 
-    fn dump_py(&self, py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<CanonicalJson> {
-        let s: String = self.json_dumps.bind(py).call1((obj,))?.extract()?;
-        Ok(CanonicalJson(s))
+    fn intern_py(&mut self, py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<InternedVal> {
+        self.scratch.clear();
+        canonicalize_py(py, obj, &mut self.scratch, &self.json_dumps)?;
+        if let Some(&id) = self.key_to_id.get(&self.scratch) {
+            return Ok(InternedVal(id));
+        }
+        let id = self.id_to_py.len();
+        self.key_to_id.insert(self.scratch.clone(), id);
+        self.id_to_py.push(obj.clone().unbind());
+        Ok(InternedVal(id))
     }
 
-    fn load_py<'py>(&self, py: Python<'py>, val: &CanonicalJson) -> PyResult<Bound<'py, PyAny>> {
-        self.json_loads.bind(py).call1((&val.0,))
+    fn get_py(&self, py: Python<'_>, val: InternedVal) -> Py<PyAny> {
+        self.id_to_py[val.0].clone_ref(py)
     }
 }
 
@@ -133,43 +268,36 @@ fn record_py_err(err: PyErr) {
     });
 }
 
-fn clone_json_helpers(py: Python<'_>) -> Option<(Py<PyAny>, Py<PyAny>)> {
+fn lookup_py(py: Python<'_>, val: InternedVal) -> Option<Py<PyAny>> {
     ACTIVE_CTX.with(|slot| {
         let borrow = slot.borrow();
         let ctx = borrow.as_ref()?;
         if ctx.py_err.is_some() {
             return None;
         }
-        Some((ctx.json_dumps.clone_ref(py), ctx.json_loads.clone_ref(py)))
+        Some(ctx.get_py(py, val))
     })
 }
 
-fn dump_with(
-    py: Python<'_>,
-    json_dumps: &Py<PyAny>,
-    obj: &Bound<'_, PyAny>,
-) -> PyResult<CanonicalJson> {
-    let s: String = json_dumps.bind(py).call1((obj,))?.extract()?;
-    Ok(CanonicalJson(s))
-}
-
-fn load_with<'py>(
-    py: Python<'py>,
-    json_loads: &Py<PyAny>,
-    val: &CanonicalJson,
-) -> PyResult<Bound<'py, PyAny>> {
-    json_loads.bind(py).call1((&val.0,))
+fn intern_in_active_ctx(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<InternedVal> {
+    ACTIVE_CTX.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let ctx = borrow
+            .as_mut()
+            .ok_or_else(|| PyRuntimeError::new_err("Internal spectre_py context missing"))?;
+        ctx.intern_py(py, obj)
+    })
 }
 
 /// Spectre [`Machine`] adapter backed by the active thread-local Python callbacks.
 struct PyMachine;
 
 impl Machine for PyMachine {
-    type State = CanonicalJson;
-    type Event = CanonicalJson;
-    type Effect = CanonicalJson;
+    type State = InternedVal;
+    type Event = InternedVal;
+    type Effect = InternedVal;
     type Ctx = ();
-    type Phase = CanonicalJson;
+    type Phase = InternedVal;
 
     fn transition(
         state: &Self::State,
@@ -177,24 +305,22 @@ impl Machine for PyMachine {
         _ctx: &Self::Ctx,
     ) -> (Self::State, Vec<Self::Effect>) {
         Python::attach(|py| {
-            let Some((json_dumps, json_loads, transition_fn)) = ACTIVE_CTX.with(|slot| {
+            let Some((transition_fn, py_state, py_event)) = ACTIVE_CTX.with(|slot| {
                 let borrow = slot.borrow();
                 let ctx = borrow.as_ref()?;
                 if ctx.py_err.is_some() {
                     return None;
                 }
                 Some((
-                    ctx.json_dumps.clone_ref(py),
-                    ctx.json_loads.clone_ref(py),
                     ctx.transition.clone_ref(py),
+                    ctx.get_py(py, *state),
+                    ctx.get_py(py, *event),
                 ))
             }) else {
-                return (state.clone(), Vec::new());
+                return (*state, Vec::new());
             };
 
-            let result = (|| -> PyResult<(CanonicalJson, Vec<CanonicalJson>)> {
-                let py_state = load_with(py, &json_loads, state)?;
-                let py_event = load_with(py, &json_loads, event)?;
+            let result = (|| -> PyResult<(InternedVal, Vec<InternedVal>)> {
                 let out = transition_fn.bind(py).call1((py_state, py_event))?;
                 let tuple = out.cast::<PyTuple>().map_err(|_| {
                     PyTypeError::new_err(
@@ -208,19 +334,25 @@ impl Machine for PyMachine {
                 }
                 let next_py = tuple.get_item(0)?;
                 let effects_py = tuple.get_item(1)?;
-                let next = dump_with(py, &json_dumps, &next_py)?;
-                let mut effects = Vec::new();
-                for item in effects_py.try_iter()? {
-                    effects.push(dump_with(py, &json_dumps, &item?)?);
-                }
-                Ok((next, effects))
+                ACTIVE_CTX.with(|slot| {
+                    let mut borrow = slot.borrow_mut();
+                    let ctx = borrow.as_mut().ok_or_else(|| {
+                        PyRuntimeError::new_err("Internal spectre_py context missing")
+                    })?;
+                    let next = ctx.intern_py(py, &next_py)?;
+                    let mut effects = Vec::new();
+                    for item in effects_py.try_iter()? {
+                        effects.push(ctx.intern_py(py, &item?)?);
+                    }
+                    Ok((next, effects))
+                })
             })();
 
             match result {
                 Ok(pair) => pair,
                 Err(err) => {
                     record_py_err(err);
-                    (state.clone(), Vec::new())
+                    (*state, Vec::new())
                 }
             }
         })
@@ -228,32 +360,27 @@ impl Machine for PyMachine {
 
     fn phase(state: &Self::State) -> Self::Phase {
         Python::attach(|py| {
-            let Some((json_dumps, json_loads, phase_fn)) = ACTIVE_CTX.with(|slot| {
+            let Some((phase_fn, py_state)) = ACTIVE_CTX.with(|slot| {
                 let borrow = slot.borrow();
                 let ctx = borrow.as_ref()?;
                 if ctx.py_err.is_some() {
                     return None;
                 }
-                Some((
-                    ctx.json_dumps.clone_ref(py),
-                    ctx.json_loads.clone_ref(py),
-                    ctx.phase.clone_ref(py),
-                ))
+                Some((ctx.phase.clone_ref(py), ctx.get_py(py, *state)))
             }) else {
-                return CanonicalJson("null".to_owned());
+                return InternedVal(0);
             };
 
-            let result = (|| -> PyResult<CanonicalJson> {
-                let py_state = load_with(py, &json_loads, state)?;
+            let result = (|| -> PyResult<InternedVal> {
                 let py_phase = phase_fn.bind(py).call1((py_state,))?;
-                dump_with(py, &json_dumps, &py_phase)
+                intern_in_active_ctx(py, &py_phase)
             })();
 
             match result {
                 Ok(p) => p,
                 Err(err) => {
                     record_py_err(err);
-                    CanonicalJson("null".to_owned())
+                    InternedVal(0)
                 }
             }
         })
@@ -261,22 +388,21 @@ impl Machine for PyMachine {
 
     fn is_terminal(state: &Self::State) -> bool {
         Python::attach(|py| {
-            let Some((json_loads, is_terminal_fn)) = ACTIVE_CTX.with(|slot| {
+            let Some((is_terminal_fn, py_state)) = ACTIVE_CTX.with(|slot| {
                 let borrow = slot.borrow();
                 let ctx = borrow.as_ref()?;
                 if ctx.py_err.is_some() {
                     return None;
                 }
                 let cb = ctx.is_terminal.as_ref()?;
-                Some((ctx.json_loads.clone_ref(py), cb.clone_ref(py)))
+                Some((cb.clone_ref(py), ctx.get_py(py, *state)))
             }) else {
                 return false;
             };
 
-            let result = (|| -> PyResult<bool> {
-                let py_state = load_with(py, &json_loads, state)?;
-                is_terminal_fn.bind(py).call1((py_state,))?.is_truthy()
-            })();
+            let result =
+                (|| -> PyResult<bool> { is_terminal_fn.bind(py).call1((py_state,))?.is_truthy() })(
+                );
 
             match result {
                 Ok(flag) => flag,
@@ -406,16 +532,15 @@ fn build_ruleset(
     for rule in inv_rules {
         let rule_name = rule.name.clone();
         let cb = rule.callback;
-        rules = rules.invariant(rule.name, move |state: &CanonicalJson| {
+        rules = rules.invariant(rule.name, move |state: &InternedVal| {
             if has_py_err() {
                 return Err("__py_exception__".to_owned());
             }
             Python::attach(|py| {
-                let Some((_, json_loads)) = clone_json_helpers(py) else {
+                let Some(py_state) = lookup_py(py, *state) else {
                     return Ok(());
                 };
                 let res = (|| -> PyResult<Result<(), String>> {
-                    let py_state = load_with(py, &json_loads, state)?;
                     let out = cb.bind(py).call1((py_state,))?;
                     interpret_rule_result(&rule_name, &out)
                 })();
@@ -435,17 +560,22 @@ fn build_ruleset(
         let cb = rule.callback;
         rules = rules.pre(
             rule.name,
-            move |state: &CanonicalJson, event: &CanonicalJson| {
+            move |state: &InternedVal, event: &InternedVal| {
                 if has_py_err() {
                     return Err("__py_exception__".to_owned());
                 }
                 Python::attach(|py| {
-                    let Some((_, json_loads)) = clone_json_helpers(py) else {
+                    let Some((py_state, py_event)) = ACTIVE_CTX.with(|slot| {
+                        let borrow = slot.borrow();
+                        let ctx = borrow.as_ref()?;
+                        if ctx.py_err.is_some() {
+                            return None;
+                        }
+                        Some((ctx.get_py(py, *state), ctx.get_py(py, *event)))
+                    }) else {
                         return Ok(());
                     };
                     let res = (|| -> PyResult<Result<(), String>> {
-                        let py_state = load_with(py, &json_loads, state)?;
-                        let py_event = load_with(py, &json_loads, event)?;
                         let out = cb.bind(py).call1((py_state, py_event))?;
                         interpret_rule_result(&rule_name, &out)
                     })();
@@ -466,25 +596,35 @@ fn build_ruleset(
         let cb = rule.callback;
         rules = rules.post(
             rule.name,
-            move |prev: &CanonicalJson,
-                  event: &CanonicalJson,
-                  next: &CanonicalJson,
-                  effects: &[CanonicalJson]| {
+            move |prev: &InternedVal,
+                  event: &InternedVal,
+                  next: &InternedVal,
+                  effects: &[InternedVal]| {
                 if has_py_err() {
                     return Err("__py_exception__".to_owned());
                 }
                 Python::attach(|py| {
-                    let Some((_, json_loads)) = clone_json_helpers(py) else {
+                    let Some((py_prev, py_event, py_next, py_effects_vec)) =
+                        ACTIVE_CTX.with(|slot| {
+                            let borrow = slot.borrow();
+                            let ctx = borrow.as_ref()?;
+                            if ctx.py_err.is_some() {
+                                return None;
+                            }
+                            let fx: Vec<Py<PyAny>> =
+                                effects.iter().map(|eff| ctx.get_py(py, *eff)).collect();
+                            Some((
+                                ctx.get_py(py, *prev),
+                                ctx.get_py(py, *event),
+                                ctx.get_py(py, *next),
+                                fx,
+                            ))
+                        })
+                    else {
                         return Ok(());
                     };
                     let res = (|| -> PyResult<Result<(), String>> {
-                        let py_prev = load_with(py, &json_loads, prev)?;
-                        let py_event = load_with(py, &json_loads, event)?;
-                        let py_next = load_with(py, &json_loads, next)?;
-                        let py_effects = PyList::empty(py);
-                        for eff in effects {
-                            py_effects.append(load_with(py, &json_loads, eff)?)?;
-                        }
+                        let py_effects = PyList::new(py, py_effects_vec)?;
                         let out = cb
                             .bind(py)
                             .call1((py_prev, py_event, py_next, py_effects))?;
@@ -505,20 +645,25 @@ fn build_ruleset(
     rules
 }
 
-fn make_events_callback(events_fn: Py<PyAny>) -> impl Fn(&CanonicalJson) -> Vec<CanonicalJson> {
-    move |state: &CanonicalJson| {
+fn make_events_callback(events_fn: Py<PyAny>) -> impl Fn(&InternedVal) -> Vec<InternedVal> {
+    move |state: &InternedVal| {
         Python::attach(|py| {
-            let Some((json_dumps, json_loads)) = clone_json_helpers(py) else {
+            let Some(py_state) = lookup_py(py, *state) else {
                 return Vec::new();
             };
-            let res = (|| -> PyResult<Vec<CanonicalJson>> {
-                let py_state = load_with(py, &json_loads, state)?;
+            let res = (|| -> PyResult<Vec<InternedVal>> {
                 let iterable = events_fn.bind(py).call1((py_state,))?;
-                let mut out = Vec::new();
-                for item in iterable.try_iter()? {
-                    out.push(dump_with(py, &json_dumps, &item?)?);
-                }
-                Ok(out)
+                ACTIVE_CTX.with(|slot| {
+                    let mut borrow = slot.borrow_mut();
+                    let ctx = borrow.as_mut().ok_or_else(|| {
+                        PyRuntimeError::new_err("Internal spectre_py context missing")
+                    })?;
+                    let mut out = Vec::new();
+                    for item in iterable.try_iter()? {
+                        out.push(ctx.intern_py(py, &item?)?);
+                    }
+                    Ok(out)
+                })
             })();
             match res {
                 Ok(evs) => evs,
@@ -749,7 +894,7 @@ fn finalize_verify_result(
         Err(violation) => {
             let py_trace = PyList::empty(py);
             for ev in &violation.trace {
-                py_trace.append(ctx.load_py(py, ev)?)?;
+                py_trace.append(ctx.get_py(py, *ev))?;
             }
             let py_violation = Py::new(
                 py,
@@ -818,19 +963,19 @@ fn verify(
     let post_rules = parse_rules(post, "post")?;
     let rules = build_ruleset(inv_rules, pre_rules, post_rules);
 
-    let ctx = PyVerifyContext::new(py, transition, phase, is_terminal)?;
+    let mut ctx = PyVerifyContext::new(py, transition, phase, is_terminal)?;
 
     let mut seed_states = Vec::new();
     if let Some(init_obj) = init
         && !init_obj.is_none()
     {
-        seed_states.push(ctx.dump_py(py, &init_obj)?);
+        seed_states.push(ctx.intern_py(py, &init_obj)?);
     }
     if let Some(seeds_obj) = seeds
         && !seeds_obj.is_none()
     {
         for item in seeds_obj.try_iter()? {
-            seed_states.push(ctx.dump_py(py, &item?)?);
+            seed_states.push(ctx.intern_py(py, &item?)?);
         }
     }
     if seed_states.is_empty() {
@@ -937,8 +1082,8 @@ fn check_lock_order(
     ensure_callable(&held, "held")?;
     ensure_callable(&requested, "requested")?;
 
-    let ctx = PyVerifyContext::new(py, transition, phase, None)?;
-    let init_state = ctx.dump_py(py, &init)?;
+    let mut ctx = PyVerifyContext::new(py, transition, phase, None)?;
+    let init_state = ctx.intern_py(py, &init)?;
     let guard = ContextGuard::install(ctx)?;
 
     let events_cb = make_events_callback(events.unbind());
@@ -946,14 +1091,19 @@ fn check_lock_order(
     let req_fn = requested.unbind();
 
     let make_resource_cb = |cb: Py<PyAny>| {
-        move |state: &CanonicalJson, event: &CanonicalJson| -> Vec<String> {
+        move |state: &InternedVal, event: &InternedVal| -> Vec<String> {
             Python::attach(|py| {
-                let Some((_, json_loads)) = clone_json_helpers(py) else {
+                let Some((py_state, py_event)) = ACTIVE_CTX.with(|slot| {
+                    let borrow = slot.borrow();
+                    let ctx = borrow.as_ref()?;
+                    if ctx.py_err.is_some() {
+                        return None;
+                    }
+                    Some((ctx.get_py(py, *state), ctx.get_py(py, *event)))
+                }) else {
                     return Vec::new();
                 };
                 let res = (|| -> PyResult<Vec<String>> {
-                    let py_state = load_with(py, &json_loads, state)?;
-                    let py_event = load_with(py, &json_loads, event)?;
                     let iterable = cb.bind(py).call1((py_state, py_event))?;
                     let mut out = Vec::new();
                     for item in iterable.try_iter()? {

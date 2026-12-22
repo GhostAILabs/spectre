@@ -14,8 +14,8 @@ use spectre::verify::{
 
 const JS_ERROR_MSG: &str = "js_callback_error";
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct JsVal(String);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct JsVal(u32);
 
 struct JsMachine;
 
@@ -134,6 +134,29 @@ fn take_runtime_error() -> Option<Error> {
     RUNTIME.with(|cell| cell.borrow_mut().as_mut().and_then(|rt| rt.error.take()))
 }
 
+fn js_unknown_to_u32_vec(val: JsUnknown, label: &str) -> Result<Vec<JsVal>> {
+    if !val.is_array()? {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!("{label} callback must return an array of integer ids"),
+        ));
+    }
+    let arr: JsObject = val.coerce_to_object()?;
+    let len = arr.get_array_length()?;
+    let mut out = Vec::with_capacity(len as usize);
+    for idx in 0..len {
+        let elem: JsUnknown = arr.get_element(idx)?;
+        if elem.get_type()? != ValueType::Number {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!("{label} callback array element {idx} must be a number"),
+            ));
+        }
+        out.push(JsVal(elem.coerce_to_number()?.get_uint32()?));
+    }
+    Ok(out)
+}
+
 fn js_unknown_to_string_vec(val: JsUnknown, label: &str) -> Result<Vec<String>> {
     if !val.is_array()? {
         return Err(Error::new(
@@ -188,16 +211,16 @@ fn call_transition(state: &JsVal, event: &JsVal) -> (JsVal, Vec<JsVal>) {
     RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(rt) = borrow.as_mut() else {
-            return (state.clone(), Vec::new());
+            return (*state, Vec::new());
         };
         if rt.error.is_some() {
-            return (state.clone(), Vec::new());
+            return (*state, Vec::new());
         }
 
         let res = (|| -> Result<(JsVal, Vec<JsVal>)> {
             let _scope = HandleScope::open(rt.env)?;
-            let js_state = rt.env.create_string(&state.0)?.into_unknown();
-            let js_event = rt.env.create_string(&event.0)?.into_unknown();
+            let js_state = rt.env.create_uint32(state.0)?.into_unknown();
+            let js_event = rt.env.create_uint32(event.0)?.into_unknown();
             let out = rt.transition.call(None, &[js_state, js_event])?;
             if !out.is_array()? {
                 return Err(Error::new(
@@ -214,18 +237,15 @@ fn call_transition(state: &JsVal, event: &JsVal) -> (JsVal, Vec<JsVal>) {
                 ));
             }
             let next_raw: JsUnknown = tuple.get_element(0)?;
-            if next_raw.get_type()? != ValueType::String {
+            if next_raw.get_type()? != ValueType::Number {
                 return Err(Error::new(
                     Status::InvalidArg,
-                    "transition nextState must be a string",
+                    "transition nextState id must be a number",
                 ));
             }
-            let next_state = JsVal(next_raw.coerce_to_string()?.into_utf8()?.into_owned()?);
+            let next_state = JsVal(next_raw.coerce_to_number()?.get_uint32()?);
             let effects_raw: JsUnknown = tuple.get_element(1)?;
-            let effects = js_unknown_to_string_vec(effects_raw, "transition effects")?
-                .into_iter()
-                .map(JsVal)
-                .collect();
+            let effects = js_unknown_to_u32_vec(effects_raw, "transition effects")?;
             Ok((next_state, effects))
         })();
 
@@ -233,7 +253,7 @@ fn call_transition(state: &JsVal, event: &JsVal) -> (JsVal, Vec<JsVal>) {
             Ok(pair) => pair,
             Err(err) => {
                 rt.error = Some(err);
-                (state.clone(), Vec::new())
+                (*state, Vec::new())
             }
         }
     })
@@ -251,12 +271,9 @@ fn call_events(state: &JsVal) -> Vec<JsVal> {
 
         let res = (|| -> Result<Vec<JsVal>> {
             let _scope = HandleScope::open(rt.env)?;
-            let js_state = rt.env.create_string(&state.0)?.into_unknown();
+            let js_state = rt.env.create_uint32(state.0)?.into_unknown();
             let out = rt.events.call(None, &[js_state])?;
-            Ok(js_unknown_to_string_vec(out, "events")?
-                .into_iter()
-                .map(JsVal)
-                .collect())
+            js_unknown_to_u32_vec(out, "events")
         })();
 
         match res {
@@ -273,30 +290,30 @@ fn call_phase(state: &JsVal) -> JsVal {
     RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(rt) = borrow.as_mut() else {
-            return JsVal(String::new());
+            return JsVal(0);
         };
         if rt.error.is_some() {
-            return JsVal(String::new());
+            return JsVal(0);
         }
 
         let res = (|| -> Result<JsVal> {
             let _scope = HandleScope::open(rt.env)?;
-            let js_state = rt.env.create_string(&state.0)?.into_unknown();
+            let js_state = rt.env.create_uint32(state.0)?.into_unknown();
             let out = rt.phase.call(None, &[js_state])?;
-            if out.get_type()? != ValueType::String {
+            if out.get_type()? != ValueType::Number {
                 return Err(Error::new(
                     Status::InvalidArg,
-                    "phase callback must return a string",
+                    "phase callback must return an integer id",
                 ));
             }
-            Ok(JsVal(out.coerce_to_string()?.into_utf8()?.into_owned()?))
+            Ok(JsVal(out.coerce_to_number()?.get_uint32()?))
         })();
 
         match res {
             Ok(phase) => phase,
             Err(err) => {
                 rt.error = Some(err);
-                JsVal(String::new())
+                JsVal(0)
             }
         }
     })
@@ -317,7 +334,7 @@ fn call_is_terminal(state: &JsVal) -> bool {
 
         let res = (|| -> Result<bool> {
             let _scope = HandleScope::open(rt.env)?;
-            let js_state = rt.env.create_string(&state.0)?.into_unknown();
+            let js_state = rt.env.create_uint32(state.0)?.into_unknown();
             let out = func.call(None, &[js_state])?;
             out.coerce_to_bool()?.get_value()
         })();
@@ -332,7 +349,7 @@ fn call_is_terminal(state: &JsVal) -> bool {
     })
 }
 
-fn call_resource_fn(state: &JsVal, event: &JsVal, is_held: bool) -> Vec<JsVal> {
+fn call_resource_fn(state: &JsVal, event: &JsVal, is_held: bool) -> Vec<String> {
     RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(rt) = borrow.as_mut() else {
@@ -350,15 +367,12 @@ fn call_resource_fn(state: &JsVal, event: &JsVal, is_held: bool) -> Vec<JsVal> {
             return Vec::new();
         };
 
-        let res = (|| -> Result<Vec<JsVal>> {
+        let res = (|| -> Result<Vec<String>> {
             let _scope = HandleScope::open(rt.env)?;
-            let js_state = rt.env.create_string(&state.0)?.into_unknown();
-            let js_event = rt.env.create_string(&event.0)?.into_unknown();
+            let js_state = rt.env.create_uint32(state.0)?.into_unknown();
+            let js_event = rt.env.create_uint32(event.0)?.into_unknown();
             let out = func.call(None, &[js_state, js_event])?;
-            Ok(js_unknown_to_string_vec(out, label)?
-                .into_iter()
-                .map(JsVal)
-                .collect())
+            js_unknown_to_string_vec(out, label)
         })();
 
         match res {
@@ -388,7 +402,7 @@ fn build_ruleset(
             }
             let res = (|| -> Result<Option<String>> {
                 let _scope = HandleScope::open(env)?;
-                let js_state = env.create_string(&state.0)?.into_unknown();
+                let js_state = env.create_uint32(state.0)?.into_unknown();
                 let out = func.call(None, &[js_state])?;
                 eval_rule_result(out, &rule_name)
             })();
@@ -412,8 +426,8 @@ fn build_ruleset(
             }
             let res = (|| -> Result<Option<String>> {
                 let _scope = HandleScope::open(env)?;
-                let js_state = env.create_string(&state.0)?.into_unknown();
-                let js_event = env.create_string(&event.0)?.into_unknown();
+                let js_state = env.create_uint32(state.0)?.into_unknown();
+                let js_event = env.create_uint32(event.0)?.into_unknown();
                 let out = func.call(None, &[js_state, js_event])?;
                 eval_rule_result(out, &rule_name)
             })();
@@ -439,12 +453,12 @@ fn build_ruleset(
                 }
                 let res = (|| -> Result<Option<String>> {
                     let _scope = HandleScope::open(env)?;
-                    let js_prev = env.create_string(&prev.0)?.into_unknown();
-                    let js_event = env.create_string(&event.0)?.into_unknown();
-                    let js_next = env.create_string(&next.0)?.into_unknown();
+                    let js_prev = env.create_uint32(prev.0)?.into_unknown();
+                    let js_event = env.create_uint32(event.0)?.into_unknown();
+                    let js_next = env.create_uint32(next.0)?.into_unknown();
                     let mut js_effects = env.create_array_with_length(effects.len())?;
                     for (idx, fx) in effects.iter().enumerate() {
-                        js_effects.set_element(idx as u32, env.create_string(&fx.0)?)?;
+                        js_effects.set_element(idx as u32, env.create_uint32(fx.0)?)?;
                     }
                     let out = func.call(
                         None,
@@ -525,7 +539,7 @@ pub struct JsFuzzOptions {
 
 #[napi(object)]
 pub struct JsVerifyOptions {
-    pub seeds: Vec<String>,
+    pub seeds: Vec<u32>,
     pub transition: JsFunction,
     pub events: JsFunction,
     pub phase: JsFunction,
@@ -540,7 +554,7 @@ pub struct JsVerifyOptions {
 
 #[napi(object)]
 pub struct JsLockOrderOptions {
-    pub init: String,
+    pub init: u32,
     pub transition: JsFunction,
     pub events: JsFunction,
     pub phase: JsFunction,
@@ -554,7 +568,7 @@ pub struct JsViolation {
     pub kind: String,
     pub rule: String,
     pub message: String,
-    pub trace: Vec<String>,
+    pub trace: Vec<u32>,
 }
 
 #[napi(object)]
@@ -694,7 +708,7 @@ pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLock
         error: None,
     })?;
 
-    let result = spectre_check_lock_order::<JsMachine, JsVal, _, _, _>(
+    let result = spectre_check_lock_order::<JsMachine, String, _, _, _>(
         &init,
         &(),
         call_events,
@@ -711,7 +725,7 @@ pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLock
         Ok(graph) => {
             let edges = graph
                 .edges()
-                .map(|(held, req)| vec![held.0.clone(), req.0.clone()])
+                .map(|(held, req)| vec![held.clone(), req.clone()])
                 .collect();
             Ok(JsLockOrderResult {
                 ok: true,
@@ -722,7 +736,7 @@ pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLock
         Err(cycle) => Ok(JsLockOrderResult {
             ok: false,
             edges: None,
-            cycle: Some(cycle.path.into_iter().map(|r| r.0).collect()),
+            cycle: Some(cycle.path),
         }),
     }
 }

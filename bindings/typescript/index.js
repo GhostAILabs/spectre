@@ -56,7 +56,7 @@ function canonicalize(value) {
     if (Number.isNaN(value)) return '{"__spectre_num":"NaN"}';
     if (value === Infinity) return '{"__spectre_num":"Infinity"}';
     if (value === -Infinity) return '{"__spectre_num":"-Infinity"}';
-    return JSON.stringify(value);
+    return String(value);
   }
   if (t === "bigint") {
     return `{"__spectre_bigint":${JSON.stringify(value.toString())}}`;
@@ -103,6 +103,37 @@ function canonicalize(value) {
   throw new TypeError(`Unsupported value type in spectre canonicalize: ${t}`);
 }
 
+const EMPTY_ARRAY = [];
+
+function createInterner() {
+  const byKey = new Map();
+  const byId = [];
+  return {
+    intern(value) {
+      const key = canonicalize(value);
+      let id = byKey.get(key);
+      if (id === undefined) {
+        id = byId.length;
+        byKey.set(key, id);
+        byId.push(value);
+      }
+      return id;
+    },
+    internKey(key) {
+      let id = byKey.get(key);
+      if (id === undefined) {
+        id = byId.length;
+        byKey.set(key, id);
+        byId.push(key);
+      }
+      return id;
+    },
+    get(id) {
+      return byId[id];
+    },
+  };
+}
+
 function intern(cache, value) {
   const key = canonicalize(value);
   if (!cache.has(key)) {
@@ -126,20 +157,21 @@ function normalizeRules(rules, wrap) {
 }
 
 function buildMachineBridge(opts) {
-  const states = new Map();
-  const events = new Map();
-  const effects = new Map();
+  const states = createInterner();
+  const events = createInterner();
+  const effects = createInterner();
+  const phases = createInterner();
 
   const seedKeys = [];
   if ("init" in opts && opts.init !== undefined) {
-    seedKeys.push(intern(states, opts.init));
+    seedKeys.push(states.intern(opts.init));
   }
   if (opts.seeds !== undefined) {
     if (!Array.isArray(opts.seeds)) {
       throw new TypeError("seeds must be an array of initial states");
     }
     for (const s of opts.seeds) {
-      seedKeys.push(intern(states, s));
+      seedKeys.push(states.intern(s));
     }
   }
   if (seedKeys.length === 0) {
@@ -147,9 +179,9 @@ function buildMachineBridge(opts) {
   }
   const initKey = seedKeys[0];
 
-  const transition = (stateKey, eventKey) => {
-    const state = states.get(stateKey);
-    const event = events.get(eventKey);
+  const transition = (stateId, eventId) => {
+    const state = states.get(stateId);
+    const event = events.get(eventId);
     const res = opts.transition(state, event);
     if (!Array.isArray(res) || res.length < 1) {
       throw new TypeError(
@@ -157,52 +189,62 @@ function buildMachineBridge(opts) {
       );
     }
     const nextState = res[0];
-    const fxList = res[1] === undefined ? [] : res[1];
+    const fxList = res[1] === undefined ? EMPTY_ARRAY : res[1];
     if (!Array.isArray(fxList)) {
       throw new TypeError(
         "transition(state, event) second tuple element (effects) must be an array"
       );
     }
-    const nextKey = intern(states, nextState);
-    const fxKeys = fxList.map((fx) => intern(effects, fx));
-    return [nextKey, fxKeys];
+    const nextId = states.intern(nextState);
+    const fxIds =
+      fxList.length === 0
+        ? EMPTY_ARRAY
+        : fxList.map((fx) => effects.intern(fx));
+    return [nextId, fxIds];
   };
 
-  const eventsFn = (stateKey) => {
-    const list = opts.events(states.get(stateKey));
+  const eventsFn = (stateId) => {
+    const list = opts.events(states.get(stateId));
     if (!Array.isArray(list)) {
       throw new TypeError("events(state) must return an array");
     }
-    return list.map((ev) => intern(events, ev));
+    const len = list.length;
+    if (len === 0) return EMPTY_ARRAY;
+    const out = new Array(len);
+    for (let i = 0; i < len; i++) {
+      out[i] = events.intern(list[i]);
+    }
+    return out;
   };
 
-  const phaseFn = (stateKey) => {
-    const p = opts.phase ? opts.phase(states.get(stateKey)) : "default";
-    return typeof p === "string" ? p : canonicalize(p);
+  const phaseFn = (stateId) => {
+    const p = opts.phase ? opts.phase(states.get(stateId)) : "default";
+    const key = typeof p === "string" ? p : canonicalize(p);
+    return phases.internKey(key);
   };
 
   const isTerminalFn = opts.isTerminal
-    ? (stateKey) => Boolean(opts.isTerminal(states.get(stateKey)))
+    ? (stateId) => Boolean(opts.isTerminal(states.get(stateId)))
     : undefined;
 
   const invariants = normalizeRules(
     opts.invariants,
-    (fn) => (stateKey) => fn(states.get(stateKey))
+    (fn) => (stateId) => fn(states.get(stateId))
   );
 
   const pre = normalizeRules(
     opts.pre,
-    (fn) => (stateKey, eventKey) => fn(states.get(stateKey), events.get(eventKey))
+    (fn) => (stateId, eventId) => fn(states.get(stateId), events.get(eventId))
   );
 
   const post = normalizeRules(
     opts.post,
-    (fn) => (prevKey, eventKey, nextKey, effectKeys) =>
+    (fn) => (prevId, eventId, nextId, effectIds) =>
       fn(
-        states.get(prevKey),
-        events.get(eventKey),
-        states.get(nextKey),
-        effectKeys.map((k) => effects.get(k))
+        states.get(prevId),
+        events.get(eventId),
+        states.get(nextId),
+        effectIds.map((id) => effects.get(id))
       )
   );
 
