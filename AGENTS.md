@@ -15,8 +15,8 @@
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test -p spectre --no-default-features
-cargo test -p spectre
+cargo test -p spectre-fsm --no-default-features
+cargo test -p spectre-fsm
 cargo test --workspace --all-features
 ```
 

@@ -33,10 +33,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Test minimal prod core (--no-default-features)
-        run: cargo test -p spectre --no-default-features
+        run: cargo test -p spectre-fsm --no-default-features
 
       - name: Test default features (derive without verify)
-        run: cargo test -p spectre
+        run: cargo test -p spectre-fsm
 
       - name: Test full workspace (--all-features)
         run: cargo test --workspace --all-features
