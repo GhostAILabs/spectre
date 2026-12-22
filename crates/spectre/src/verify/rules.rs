@@ -136,6 +136,43 @@ impl<M: Machine> RuleSet<M> {
         self.post(name, check)
     }
 
+    /// Add a post-condition enforcing that terminal states cannot mutate or emit effects.
+    #[must_use]
+    pub fn terminal_immutable(self) -> Self {
+        self.post("terminal_immutable", |old, _ev, next, fx| {
+            ensure(
+                !M::is_terminal(old) || (next == old && fx.is_empty()),
+                "terminal state mutated or emitted effects",
+            )
+        })
+    }
+
+    /// Add a state invariant forbidding the machine from reaching `phase`.
+    #[must_use]
+    pub fn forbid_phase(self, name: impl Into<Cow<'static, str>>, phase: M::Phase) -> Self
+    where
+        M::Phase: 'static,
+    {
+        self.invariant(name, move |state| {
+            ensure(M::phase(state) != phase, "reached forbidden phase")
+        })
+    }
+
+    /// Add a post-condition enforcing that every phase transition `(old_phase, next_phase)`
+    /// satisfies `allow`.
+    #[must_use]
+    pub fn allow_phase_transitions<F>(self, name: impl Into<Cow<'static, str>>, allow: F) -> Self
+    where
+        F: Fn(M::Phase, M::Phase) -> bool + 'static,
+    {
+        self.post(name, move |old, _ev, next, _fx| {
+            ensure(
+                allow(M::phase(old), M::phase(next)),
+                "disallowed phase transition",
+            )
+        })
+    }
+
     /// Check all state invariants on `state`.
     pub fn check_invariants(&self, state: &M::State) -> Result<(), Violation<M>> {
         for inv in &self.invariants {

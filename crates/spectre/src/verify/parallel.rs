@@ -11,7 +11,7 @@ use crate::fxhash::{FxHashSet, FxHasher};
 use super::bfs::{BfsConfig, BfsNode, reconstruct_trace};
 use super::fuzz::{FuzzOptions, MAX_CORPUS_SIZE, SplitMix64};
 use super::report::{VerifyReport, Violation, ViolationKind};
-use super::rules::StepOutput;
+use super::rules::{StepOutput, ensure};
 use super::shrink::shrink_trace_with;
 use super::{DEFAULT_AUTO_MAX_STATES, Mode, SeededRunResult, VerifyConfig};
 
@@ -20,15 +20,15 @@ const PARALLEL_MIN_FUZZ_ITERS: usize = 64;
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Thread-safe boxed closure type for a state invariant check.
-pub type ParallelInvariantFn<M> =
+type ParallelInvariantFn<M> =
     Box<dyn Fn(&<M as Machine>::State) -> Result<(), String> + Send + Sync>;
 
 /// Thread-safe boxed closure type for a transition pre-condition check.
-pub type ParallelPreConditionFn<M> =
+type ParallelPreConditionFn<M> =
     Box<dyn Fn(&<M as Machine>::State, &<M as Machine>::Event) -> Result<(), String> + Send + Sync>;
 
 /// Thread-safe boxed closure type for a transition post-condition check.
-pub type ParallelPostConditionFn<M> = Box<
+type ParallelPostConditionFn<M> = Box<
     dyn Fn(
             &<M as Machine>::State,
             &<M as Machine>::Event,
@@ -40,29 +40,29 @@ pub type ParallelPostConditionFn<M> = Box<
 >;
 
 /// Thread-safe state invariant that must hold for every reachable state.
-pub struct ParallelInvariant<M: Machine> {
-    pub name: Cow<'static, str>,
-    pub check: ParallelInvariantFn<M>,
+struct ParallelInvariant<M: Machine> {
+    name: Cow<'static, str>,
+    check: ParallelInvariantFn<M>,
 }
 
 /// Thread-safe pre-condition checked before a transition is executed.
-pub struct ParallelPreCondition<M: Machine> {
-    pub name: Cow<'static, str>,
-    pub check: ParallelPreConditionFn<M>,
+struct ParallelPreCondition<M: Machine> {
+    name: Cow<'static, str>,
+    check: ParallelPreConditionFn<M>,
 }
 
 /// Thread-safe post-condition checked after a transition produces `(next_state, effects)`.
-pub struct ParallelPostCondition<M: Machine> {
-    pub name: Cow<'static, str>,
-    pub check: ParallelPostConditionFn<M>,
+struct ParallelPostCondition<M: Machine> {
+    name: Cow<'static, str>,
+    check: ParallelPostConditionFn<M>,
 }
 
 /// Thread-safe collection of invariants, pre-conditions, and post-conditions for
 /// multi-threaded verification with [`verify_parallel`].
 pub struct ParallelRuleSet<M: Machine> {
-    pub invariants: Vec<ParallelInvariant<M>>,
-    pub pre_conditions: Vec<ParallelPreCondition<M>>,
-    pub post_conditions: Vec<ParallelPostCondition<M>>,
+    invariants: Vec<ParallelInvariant<M>>,
+    pre_conditions: Vec<ParallelPreCondition<M>>,
+    post_conditions: Vec<ParallelPostCondition<M>>,
 }
 
 impl<M: Machine> Default for ParallelRuleSet<M> {
@@ -150,6 +150,43 @@ impl<M: Machine> ParallelRuleSet<M> {
         E: Into<String>,
     {
         self.post(name, check)
+    }
+
+    /// Add a post-condition enforcing that terminal states cannot mutate or emit effects.
+    #[must_use]
+    pub fn terminal_immutable(self) -> Self {
+        self.post("terminal_immutable", |old, _ev, next, fx| {
+            ensure(
+                !M::is_terminal(old) || (next == old && fx.is_empty()),
+                "terminal state mutated or emitted effects",
+            )
+        })
+    }
+
+    /// Add a state invariant forbidding the machine from reaching `phase`.
+    #[must_use]
+    pub fn forbid_phase(self, name: impl Into<Cow<'static, str>>, phase: M::Phase) -> Self
+    where
+        M::Phase: Send + Sync + 'static,
+    {
+        self.invariant(name, move |state| {
+            ensure(M::phase(state) != phase, "reached forbidden phase")
+        })
+    }
+
+    /// Add a post-condition enforcing that every phase transition `(old_phase, next_phase)`
+    /// satisfies `allow`.
+    #[must_use]
+    pub fn allow_phase_transitions<F>(self, name: impl Into<Cow<'static, str>>, allow: F) -> Self
+    where
+        F: Fn(M::Phase, M::Phase) -> bool + Send + Sync + 'static,
+    {
+        self.post(name, move |old, _ev, next, _fx| {
+            ensure(
+                allow(M::phase(old), M::phase(next)),
+                "disallowed phase transition",
+            )
+        })
     }
 
     /// Check all state invariants on `state`.

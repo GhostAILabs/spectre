@@ -1266,3 +1266,264 @@ fn model_verify_seeds_graph_replay_and_runner() {
         ]
     );
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum HelperPhase {
+    Draft,
+    Active,
+    Done,
+    Corrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum HelperEvent {
+    Activate,
+    Finish,
+    Regress,
+    Corrupt,
+    PokeTerminal,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct HelperCtx {
+    mutate_terminal: bool,
+    emit_in_terminal: bool,
+    allow_corrupted: bool,
+    allow_regress: bool,
+}
+
+struct HelperMachine;
+
+impl Machine for HelperMachine {
+    type State = HelperPhase;
+    type Event = HelperEvent;
+    type Effect = &'static str;
+    type Ctx = HelperCtx;
+    type Phase = HelperPhase;
+
+    fn transition(
+        state: &Self::State,
+        event: &Self::Event,
+        ctx: &Self::Ctx,
+    ) -> (Self::State, Vec<Self::Effect>) {
+        match (*state, *event) {
+            (HelperPhase::Draft, HelperEvent::Activate) => (HelperPhase::Active, Vec::new()),
+            (HelperPhase::Active, HelperEvent::Finish) => (HelperPhase::Done, Vec::new()),
+            (HelperPhase::Active, HelperEvent::Regress) if ctx.allow_regress => {
+                (HelperPhase::Draft, Vec::new())
+            }
+            (HelperPhase::Active, HelperEvent::Corrupt) if ctx.allow_corrupted => {
+                (HelperPhase::Corrupted, Vec::new())
+            }
+            (HelperPhase::Done, HelperEvent::PokeTerminal) if ctx.mutate_terminal => {
+                (HelperPhase::Active, Vec::new())
+            }
+            (HelperPhase::Done, HelperEvent::PokeTerminal) if ctx.emit_in_terminal => {
+                (HelperPhase::Done, vec!["unexpected"])
+            }
+            _ => (*state, Vec::new()),
+        }
+    }
+
+    fn phase(state: &Self::State) -> Self::Phase {
+        *state
+    }
+
+    fn is_terminal(state: &Self::State) -> bool {
+        matches!(state, HelperPhase::Done)
+    }
+}
+
+fn helper_events(_state: &HelperPhase) -> Vec<HelperEvent> {
+    vec![
+        HelperEvent::Activate,
+        HelperEvent::Finish,
+        HelperEvent::Regress,
+        HelperEvent::Corrupt,
+        HelperEvent::PokeTerminal,
+    ]
+}
+
+#[test]
+fn ruleset_and_parallel_property_helpers() {
+    let rules = RuleSet::<HelperMachine>::new()
+        .terminal_immutable()
+        .forbid_phase("no_corrupted", HelperPhase::Corrupted)
+        .allow_phase_transitions("monotonic", |old, next| old <= next);
+
+    let par_rules = ParallelRuleSet::<HelperMachine>::new()
+        .terminal_immutable()
+        .forbid_phase("no_corrupted", HelperPhase::Corrupted)
+        .allow_phase_transitions("monotonic", |old, next| old <= next);
+
+    let cfg = VerifyConfig::exhaustive(100);
+    let clean_ctx = HelperCtx::default();
+
+    let seq_ok = verify(&HelperPhase::Draft, &clean_ctx, &rules, helper_events, cfg)
+        .expect("clean machine should pass all built-in helpers");
+    assert!(seq_ok.exhaustive);
+
+    let par_ok = verify_parallel(
+        &HelperPhase::Draft,
+        &clean_ctx,
+        &par_rules,
+        helper_events,
+        cfg,
+    )
+    .expect("clean machine should pass all parallel built-in helpers");
+    assert!(par_ok.exhaustive);
+
+    // terminal_immutable catches state mutation in terminal state
+    let mutate_ctx = HelperCtx {
+        mutate_terminal: true,
+        ..HelperCtx::default()
+    };
+    let v_seq = verify(&HelperPhase::Draft, &mutate_ctx, &rules, helper_events, cfg)
+        .expect_err("terminal mutation must fail");
+    assert_eq!(v_seq.kind, ViolationKind::PostCondition);
+    assert_eq!(v_seq.rule, "terminal_immutable");
+
+    let v_par = verify_parallel(
+        &HelperPhase::Draft,
+        &mutate_ctx,
+        &par_rules,
+        helper_events,
+        cfg,
+    )
+    .expect_err("parallel terminal mutation must fail");
+    assert_eq!(v_par.kind, ViolationKind::PostCondition);
+    assert_eq!(v_par.rule, "terminal_immutable");
+
+    // terminal_immutable catches effect emission in terminal state
+    let emit_ctx = HelperCtx {
+        emit_in_terminal: true,
+        ..HelperCtx::default()
+    };
+    let v_emit_seq = verify(&HelperPhase::Draft, &emit_ctx, &rules, helper_events, cfg)
+        .expect_err("terminal effect emission must fail");
+    assert_eq!(v_emit_seq.kind, ViolationKind::PostCondition);
+    assert_eq!(v_emit_seq.rule, "terminal_immutable");
+
+    let v_emit_par = verify_parallel(
+        &HelperPhase::Draft,
+        &emit_ctx,
+        &par_rules,
+        helper_events,
+        cfg,
+    )
+    .expect_err("parallel terminal effect emission must fail");
+    assert_eq!(v_emit_par.kind, ViolationKind::PostCondition);
+    assert_eq!(v_emit_par.rule, "terminal_immutable");
+
+    // forbid_phase catches reaching forbidden phase
+    let corrupt_ctx = HelperCtx {
+        allow_corrupted: true,
+        ..HelperCtx::default()
+    };
+    let v_corrupt_seq = verify(
+        &HelperPhase::Draft,
+        &corrupt_ctx,
+        &rules,
+        helper_events,
+        cfg,
+    )
+    .expect_err("forbidden phase must fail");
+    assert_eq!(v_corrupt_seq.kind, ViolationKind::Invariant);
+    assert_eq!(v_corrupt_seq.rule, "no_corrupted");
+
+    let v_corrupt_par = verify_parallel(
+        &HelperPhase::Draft,
+        &corrupt_ctx,
+        &par_rules,
+        helper_events,
+        cfg,
+    )
+    .expect_err("parallel forbidden phase must fail");
+    assert_eq!(v_corrupt_par.kind, ViolationKind::Invariant);
+    assert_eq!(v_corrupt_par.rule, "no_corrupted");
+
+    // allow_phase_transitions catches disallowed transition
+    let regress_ctx = HelperCtx {
+        allow_regress: true,
+        ..HelperCtx::default()
+    };
+    let v_regress_seq = verify(
+        &HelperPhase::Draft,
+        &regress_ctx,
+        &rules,
+        helper_events,
+        cfg,
+    )
+    .expect_err("disallowed phase transition must fail");
+    assert_eq!(v_regress_seq.kind, ViolationKind::PostCondition);
+    assert_eq!(v_regress_seq.rule, "monotonic");
+
+    let v_regress_par = verify_parallel(
+        &HelperPhase::Draft,
+        &regress_ctx,
+        &par_rules,
+        helper_events,
+        cfg,
+    )
+    .expect_err("parallel disallowed phase transition must fail");
+    assert_eq!(v_regress_par.kind, ViolationKind::PostCondition);
+    assert_eq!(v_regress_par.rule, "monotonic");
+}
+
+#[test]
+fn concurrency_check_lock_order_truncation_visibility() {
+    let init = init_vault();
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: false,
+    };
+
+    let held = |s: &VaultState, _e: &VaultEvent| match s.phase {
+        VaultPhase::Locked => vec!["door"],
+        VaultPhase::Unlocked => vec!["door", "ledger"],
+        VaultPhase::Alarm => vec![],
+    };
+    let req = |_s: &VaultState, e: &VaultEvent| match e {
+        VaultEvent::Deposit(_) | VaultEvent::Withdraw(_) => vec!["audit"],
+        _ => vec![],
+    };
+
+    let full = check_lock_order::<VaultMachine, &str, _, _, _>(
+        &init,
+        &ctx,
+        vault_events,
+        held,
+        req,
+        5_000,
+    )
+    .expect("acyclic lock order should succeed");
+    assert!(full.is_exhaustive());
+    assert!(full.states_explored() > 2);
+
+    // Exact saturation boundary is still exhaustive
+    let exact = check_lock_order::<VaultMachine, &str, _, _, _>(
+        &init,
+        &ctx,
+        vault_events,
+        held,
+        req,
+        full.states_explored(),
+    )
+    .expect("exact max_states boundary should succeed");
+    assert!(exact.is_exhaustive());
+    assert_eq!(exact.states_explored(), full.states_explored());
+
+    // Truncating below total reachable states marks graph non-exhaustive
+    let truncated =
+        check_lock_order::<VaultMachine, &str, _, _, _>(&init, &ctx, vault_events, held, req, 2)
+            .expect("truncated check_lock_order should still return Ok graph");
+    assert!(!truncated.is_exhaustive());
+    assert_eq!(truncated.states_explored(), 2);
+
+    // Zero budget explores 0 states and is non-exhaustive
+    let empty =
+        check_lock_order::<VaultMachine, &str, _, _, _>(&init, &ctx, vault_events, held, req, 0)
+            .expect("zero max_states should return empty graph");
+    assert!(!empty.is_exhaustive());
+    assert_eq!(empty.states_explored(), 0);
+}

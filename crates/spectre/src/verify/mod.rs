@@ -19,11 +19,7 @@ pub(crate) type SeededRunResult<M> =
 
 pub use crate::assert_verified;
 pub use model::{Model, Runner, StepOutcome};
-pub use parallel::{
-    ParallelInvariant, ParallelInvariantFn, ParallelPostCondition, ParallelPostConditionFn,
-    ParallelPreCondition, ParallelPreConditionFn, ParallelRuleSet, verify_parallel,
-    verify_parallel_from_seeds,
-};
+pub use parallel::{ParallelRuleSet, verify_parallel, verify_parallel_from_seeds};
 pub use report::{VerifyReport, Violation, ViolationKind};
 pub use rules::{
     Invariant, InvariantFn, PostCondition, PostConditionFn, PreCondition, PreConditionFn, RuleSet,

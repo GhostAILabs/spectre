@@ -31,6 +31,8 @@ impl<R: fmt::Debug> std::error::Error for Cycle<R> {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockOrderGraph<R> {
     adj: BTreeMap<R, BTreeSet<R>>,
+    states_explored: usize,
+    exhaustive: bool,
 }
 
 impl<R: Ord> Default for LockOrderGraph<R> {
@@ -45,6 +47,8 @@ impl<R: Ord> LockOrderGraph<R> {
     pub fn new() -> Self {
         Self {
             adj: BTreeMap::new(),
+            states_explored: 0,
+            exhaustive: true,
         }
     }
 
@@ -58,6 +62,19 @@ impl<R: Ord> LockOrderGraph<R> {
         self.adj
             .iter()
             .flat_map(|(from, targets)| targets.iter().map(move |to| (from, to)))
+    }
+
+    /// Number of unique states explored while building this graph via [`check_lock_order`].
+    #[must_use]
+    pub const fn states_explored(&self) -> usize {
+        self.states_explored
+    }
+
+    /// Returns `true` if [`check_lock_order`] saturated the reachable state space before
+    /// hitting `max_states`, or `false` if exploration was truncated.
+    #[must_use]
+    pub const fn is_exhaustive(&self) -> bool {
+        self.exhaustive
     }
 }
 
@@ -139,6 +156,7 @@ where
 {
     let mut graph = LockOrderGraph::new();
     if max_states == 0 {
+        graph.exhaustive = false;
         return Ok(graph);
     }
 
@@ -146,11 +164,14 @@ where
     let mut visited: FxHashSet<M::State> =
         FxHashSet::with_capacity_and_hasher(initial_cap, Default::default());
     let mut queue: VecDeque<M::State> = VecDeque::with_capacity(initial_cap.min(1024));
+    let mut exhaustive = true;
 
     visited.insert(init.clone());
     queue.push_back(init.clone());
 
+    let mut states_explored = 0usize;
     while let Some(state) = queue.pop_front() {
+        states_explored += 1;
         for event in events(&state) {
             let held_res = held(&state, &event);
             if !held_res.is_empty() {
@@ -163,12 +184,18 @@ where
             }
 
             let (next, _effects) = M::transition(&state, &event, ctx);
-            if visited.len() < max_states && visited.insert(next.clone()) {
-                queue.push_back(next);
+            if visited.len() < max_states {
+                if visited.insert(next.clone()) {
+                    queue.push_back(next);
+                }
+            } else if !visited.contains(&next) {
+                exhaustive = false;
             }
         }
     }
 
+    graph.states_explored = states_explored;
+    graph.exhaustive = exhaustive;
     graph.check_acyclic()?;
     Ok(graph)
 }

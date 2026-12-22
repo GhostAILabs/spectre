@@ -175,12 +175,7 @@ fn rule_set() -> RuleSet<PaymentMachine> {
                 "Charge effect emitted after payment already authorized or captured",
             )
         })
-        .post("terminal_immutable", |old, _ev, next, fx| {
-            ensure(
-                !PaymentMachine::is_terminal(old) || (next == old && fx.is_empty()),
-                "terminal payment mutated or emitted effects",
-            )
-        })
+        .terminal_immutable()
 }
 
 fn events_for(refunds: &[u64]) -> Vec<PaymentEvent> {
