@@ -1,0 +1,32 @@
+# Payment Saga (TypeScript)
+
+A payment can be cancelled before capture. After capture, partial refunds can repeat until the full amount is refunded.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Draft
+    Draft --> Cancelled: Cancel
+    Draft --> Authorizing: Submit
+    Authorizing --> Cancelled: ChargeFailed or Cancel
+    Authorizing --> Captured: ChargeSucceeded
+    Captured --> Refunding: RequestRefund
+    Refunding --> Captured: partial refund or failure
+    Refunding --> Refunded: remaining balance refunded
+```
+
+## What Spectre Proves
+
+- Only a `Draft` payment can emit `Charge`, and only once.
+- Pending and completed refunds together never exceed the captured amount. `Refunded` requires an exact match.
+- `Cancelled` and `Refunded` ignore further events and emit no effects.
+- `verify` finds a four-event counterexample to the deliberately false rule that `Refunded` is unreachable.
+
+## Run
+
+From the repository root on Linux:
+
+```bash
+cargo build --manifest-path bindings/typescript/Cargo.toml
+cp bindings/typescript/target/debug/libspectre_js.so bindings/typescript/spectre_js.node
+bun run examples/typescript/payment_saga/payment_saga.ts
+```

@@ -12,16 +12,16 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 
 [[bin]]
 name = "http-server"
-path = "http_server.rs"
+path = "http_server/http_server.rs"
 
 [[bin]]
 name = "auth-rbac"
-path = "auth_rbac.rs"
+path = "auth_rbac/auth_rbac.rs"
 
 [[bin]]
 name = "payment-saga"
-path = "payment_saga.rs"
+path = "payment_saga/payment_saga.rs"
 
 [[bin]]
 name = "distributed-lock"
-path = "distributed_lock.rs"
+path = "distributed_lock/distributed_lock.rs"

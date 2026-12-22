@@ -1,6 +1,6 @@
 /**
  * Distributed lock / lease state machine with monotonic fencing tokens
- * (TypeScript mirror of examples/rust/distributed_lock.rs).
+ * (TypeScript mirror of examples/rust/distributed_lock/distributed_lock.rs).
  *
  * Models lock acquisition, renewal, lease expiry, and fenced writes across workers,
  * proves mutual exclusion, strictly monotonic fencing tokens, and no stale writes,
@@ -14,7 +14,7 @@ import {
   defineMachine,
   type InvariantFn,
   type PostConditionFn,
-} from "../../bindings/typescript";
+} from "../../../bindings/typescript";
 
 type LockPhase = "Unlocked" | "Held";
 

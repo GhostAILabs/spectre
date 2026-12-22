@@ -1,4 +1,4 @@
-"""Payment and refund saga state machine (Python mirror of examples/rust/payment_saga.rs).
+"""Payment and refund saga state machine (Python mirror of examples/rust/payment_saga/payment_saga.rs).
 
 Models payment submission, authorization, capture, partial/full refunds, and cancellation,
 and proves no double-charge, no over-refund, exact full refund, and terminal immutability.
@@ -13,7 +13,7 @@ try:
     import spectre
 except ImportError:
     _py_dir = (
-        pathlib.Path(__file__).resolve().parents[2]
+        pathlib.Path(__file__).resolve().parents[3]
         / "bindings"
         / "python"
         / "python"

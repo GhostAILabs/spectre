@@ -1,13 +1,13 @@
 /**
  * Authentication, MFA, and RBAC admin-elevation state machine
- * (TypeScript mirror of examples/rust/auth_rbac.rs).
+ * (TypeScript mirror of examples/rust/auth_rbac/auth_rbac.rs).
  *
  * Models login, failed-attempt lockout, MFA verification, allowlisted admin elevation,
  * and session revocation, and proves no privilege escalation or unauthorized admin effects.
  */
 
 import assert from "node:assert/strict";
-import { verify, type InvariantFn, type PostConditionFn } from "../../bindings/typescript";
+import { verify, type InvariantFn, type PostConditionFn } from "../../../bindings/typescript";
 
 type AuthPhase = "Anonymous" | "Authenticated" | "AdminSession" | "Locked" | "Revoked";
 type Role = "Guest" | "Member" | "Admin";

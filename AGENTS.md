@@ -27,9 +27,9 @@ cargo clippy --manifest-path bindings/python/Cargo.toml -- -D warnings
 cargo build --manifest-path bindings/python/Cargo.toml
 cp bindings/python/target/debug/lib_native.so bindings/python/python/spectre/_native.so
 PYTHONPATH=bindings/python/python python3 -m unittest discover -s bindings/python/tests -v
-PYTHONPATH=bindings/python/python python3 examples/python/payment_saga.py
-PYTHONPATH=bindings/python/python python3 examples/python/auth_rbac.py
-PYTHONPATH=bindings/python/python python3 examples/python/distributed_lock.py
+PYTHONPATH=bindings/python/python python3 examples/python/payment_saga/payment_saga.py
+PYTHONPATH=bindings/python/python python3 examples/python/auth_rbac/auth_rbac.py
+PYTHONPATH=bindings/python/python python3 examples/python/distributed_lock/distributed_lock.py
 ```
 
 ### TypeScript / Bun / Node Bindings (`bindings/typescript`)
@@ -39,8 +39,8 @@ cargo clippy --manifest-path bindings/typescript/Cargo.toml -- -D warnings
 cargo build --manifest-path bindings/typescript/Cargo.toml
 cp bindings/typescript/target/debug/libspectre_js.so bindings/typescript/spectre_js.node
 (cd bindings/typescript && bun test)
-bun run examples/typescript/payment_saga.ts
-bun run examples/typescript/auth_rbac.ts
-bun run examples/typescript/distributed_lock.ts
+bun run examples/typescript/payment_saga/payment_saga.ts
+bun run examples/typescript/auth_rbac/auth_rbac.ts
+bun run examples/typescript/distributed_lock/distributed_lock.ts
 node -e "const s = require('./bindings/typescript'); const r = s.verify({ init: 0, transition: (st, ev) => [st + ev, []], events: (st) => st < 2 ? [1] : [], phase: (st) => String(st), fuzz: false }); if (!r.ok) process.exit(1);"
 ```

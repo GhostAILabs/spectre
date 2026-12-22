@@ -1,4 +1,4 @@
-"""Authentication, MFA, and RBAC admin-elevation state machine (Python mirror of examples/rust/auth_rbac.rs).
+"""Authentication, MFA, and RBAC admin-elevation state machine (Python mirror of examples/rust/auth_rbac/auth_rbac.rs).
 
 Models login, failed-attempt lockout, MFA verification, allowlisted admin elevation,
 and session revocation, and proves no privilege escalation or unauthorized admin effects.
@@ -13,7 +13,7 @@ try:
     import spectre
 except ImportError:
     _py_dir = (
-        pathlib.Path(__file__).resolve().parents[2]
+        pathlib.Path(__file__).resolve().parents[3]
         / "bindings"
         / "python"
         / "python"

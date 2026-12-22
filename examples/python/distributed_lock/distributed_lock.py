@@ -1,5 +1,5 @@
 """Distributed lock / lease state machine with monotonic fencing tokens
-(Python mirror of examples/rust/distributed_lock.rs).
+(Python mirror of examples/rust/distributed_lock/distributed_lock.rs).
 
 Models lock acquisition, renewal, lease expiry, and fenced writes across workers,
 proves mutual exclusion, strictly monotonic fencing tokens, and no stale writes,
@@ -16,7 +16,7 @@ try:
     import spectre
 except ImportError:
     _py_dir = (
-        pathlib.Path(__file__).resolve().parents[2]
+        pathlib.Path(__file__).resolve().parents[3]
         / "bindings"
         / "python"
         / "python"

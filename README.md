@@ -93,6 +93,6 @@ All three languages use the same compiled Rust verifier core.
 ## Docs & Examples
 
 - [Writing proofs](docs/guide.md) · [Working with coding agents](docs/agents.md)
-- [Payment saga](examples/rust/payment_saga.rs) · [Authentication and RBAC](examples/rust/auth_rbac.rs)
-- [Distributed lock](examples/rust/distributed_lock.rs) · [HTTP server](examples/rust/http_server.rs)
+- [Payment saga](examples/rust/payment_saga/payment_saga.rs) · [Authentication and RBAC](examples/rust/auth_rbac/auth_rbac.rs)
+- [Distributed lock](examples/rust/distributed_lock/distributed_lock.rs) · [HTTP server](examples/rust/http_server/http_server.rs)
 - [Apache-2.0 license](LICENSE)
