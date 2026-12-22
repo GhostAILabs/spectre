@@ -11,7 +11,7 @@ Keep persistence, retries and effect delivery in a thin I/O shell. Integration-t
 ## Define one model for verification and regression tests
 
 - Rust: `Model::new(ctx, events, rules)`. Prefer `RuleSet` helpers over custom checks: `.terminal_immutable()` forbids changes and effects after termination, `.forbid_phase(name, phase)` excludes a phase, and `.allow_phase_transitions(name, allow)` checks each phase pair.
-- Python: `spectre_py.Model(transition, events, phase, invariants=..., post=...)`.
+- Python: `spectre.Model(transition, events, phase, invariants=..., post=...)`.
 - TypeScript: `defineMachine({ transition, events, phase, invariants, post })`.
 
 Python and TypeScript accept a fixed event list or a callback. Reuse the same model when debugging so the rules cannot drift between tests.

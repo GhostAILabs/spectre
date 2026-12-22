@@ -107,7 +107,7 @@ const PAYMENT_EVENTS: PaymentEvent[] = [
   { type: "Void" },
 ];
 
-describe("@ghostailabs/spectre", () => {
+describe("spectre-fsm", () => {
   test("canonicalize produces identical keys regardless of property insertion order", () => {
     const a = { z: 1, a: { y: true, x: [1, -0, null] } };
     const b = { a: { x: [1, 0, null], y: true }, z: 1, ignored: undefined };

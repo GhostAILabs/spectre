@@ -7,21 +7,21 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-spectre = { path = "../crates/spectre", features = ["verify", "tokio"] }
+spectre = { path = "../../crates/spectre", features = ["verify", "tokio"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [[bin]]
 name = "http-server"
-path = "http_server/main.rs"
+path = "http_server.rs"
 
 [[bin]]
 name = "auth-rbac"
-path = "auth_rbac/auth_rbac.rs"
+path = "auth_rbac.rs"
 
 [[bin]]
 name = "payment-saga"
-path = "payment_saga/payment_saga.rs"
+path = "payment_saga.rs"
 
 [[bin]]
 name = "distributed-lock"
-path = "distributed_lock/distributed_lock.rs"
+path = "distributed_lock.rs"

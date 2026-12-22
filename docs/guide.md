@@ -31,7 +31,7 @@ Build one model for verification, replay and step-by-step tests. These snippets 
 
 Python and TypeScript accept a fixed event list or array, as shown below, or an `events(state)` callback. Use a callback to test boundaries that move with the balance.
 
-### [Rust](../examples/payment_saga/payment_saga.rs)
+### [Rust](../examples/rust/payment_saga.rs)
 
 ```rust
 use spectre::verify::{Model, assert_verified};
@@ -52,11 +52,11 @@ For common rules, chain these helpers on `RuleSet`:
 - `.forbid_phase(name, phase)` rejects that phase even in the initial state.
 - `.allow_phase_transitions(name, allow)` calls `allow(old_phase, next_phase)` on every step. Return `true` for permitted pairs, including valid stays in the same phase.
 
-### [Python](../examples/payment_saga/payment_saga.py)
+### [Python](../examples/python/payment_saga.py)
 
 ```python
 init = make_payment(100)
-model = spectre_py.Model(
+model = spectre.Model(
     transition, BFS_EVENTS, phase,
     is_terminal=is_terminal,
     invariants=INVARIANTS,
@@ -66,10 +66,10 @@ report = model.verify(init, max_states=10_000, fuzz=False)
 report.assert_ok(exhaustive=True)
 ```
 
-### [TypeScript](../examples/payment_saga/payment_saga.ts)
+### [TypeScript](../examples/typescript/payment_saga.ts)
 
 ```ts
-import { assertVerified, defineMachine } from "@ghostailabs/spectre";
+import { assertVerified, defineMachine } from "spectre-fsm";
 
 const init = makePayment(100);
 const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect>({

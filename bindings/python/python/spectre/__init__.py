@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable
 import inspect
 from typing import Any
 
-from .spectre_py import (
+from ._native import (
     FuzzOptions,
     Model,
     Runner,

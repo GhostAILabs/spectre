@@ -30,7 +30,7 @@ function loadNativeAddon() {
   }
 
   throw new Error(
-    "Failed to load native spectre_js addon. Run `cargo build --manifest-path bindings/typescript/Cargo.toml` first."
+    "Failed to load native spectre addon. Run `cargo build --manifest-path bindings/typescript/Cargo.toml` first."
   );
 }
 

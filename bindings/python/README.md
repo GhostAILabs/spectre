@@ -11,7 +11,7 @@ python -m pip install spectre-fsm
 A job can retry twice. Finishing the job must stop further retries.
 
 ```python
-import spectre_py
+import spectre
 
 
 def transition(job, event):
@@ -22,7 +22,7 @@ def transition(job, event):
     return job, []
 
 
-model = spectre_py.Model(
+model = spectre.Model(
     transition=transition,
     events=["retry", "finish"],
     phase=lambda job: "done" if job["done"] else "running",

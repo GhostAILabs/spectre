@@ -1,5 +1,5 @@
 /**
- * Payment and refund saga state machine (TypeScript mirror of examples/payment_saga.rs).
+ * Payment and refund saga state machine (TypeScript mirror of examples/rust/payment_saga.rs).
  *
  * Models payment submission, authorization, capture, partial/full refunds, and cancellation,
  * and proves no double-charge, no over-refund, exact full refund, and terminal immutability.

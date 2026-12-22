@@ -1,6 +1,6 @@
 /**
  * Authentication, MFA, and RBAC admin-elevation state machine
- * (TypeScript mirror of examples/auth_rbac.rs).
+ * (TypeScript mirror of examples/rust/auth_rbac.rs).
  *
  * Models login, failed-attempt lockout, MFA verification, allowlisted admin elevation,
  * and session revocation, and proves no privilege escalation or unauthorized admin effects.

@@ -1,5 +1,5 @@
 """Distributed lock / lease state machine with monotonic fencing tokens
-(Python mirror of examples/distributed_lock/distributed_lock.rs).
+(Python mirror of examples/rust/distributed_lock.rs).
 
 Models lock acquisition, renewal, lease expiry, and fenced writes across workers,
 proves mutual exclusion, strictly monotonic fencing tokens, and no stale writes,
@@ -13,13 +13,17 @@ import pathlib
 import sys
 
 try:
-    import spectre_py
+    import spectre
 except ImportError:
-    _py_root = pathlib.Path(__file__).resolve().parents[2] / "bindings" / "python"
-    for _dir in (_py_root / "target" / "debug", _py_root / "python"):
-        if _dir.exists():
-            sys.path.insert(0, str(_dir))
-    import spectre_py
+    _py_dir = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "bindings"
+        / "python"
+        / "python"
+    )
+    if _py_dir.exists():
+        sys.path.insert(0, str(_py_dir))
+    import spectre
 
 
 def make_lock_state(lease_ttl: int = 2) -> dict:
@@ -205,8 +209,8 @@ def make_lock_order_machine(reverse_worker2: bool):
 def main() -> None:
     print("=== Distributed Lock / Fencing Tokens (Python) ===")
 
-    # 1. Exhaustive BFS verification using spectre_py.Model
-    bfs_model = spectre_py.Model(
+    # 1. Exhaustive BFS verification using spectre.Model
+    bfs_model = spectre.Model(
         transition,
         bfs_events,
         phase,
@@ -226,7 +230,7 @@ def main() -> None:
     )
 
     # 2. Hybrid BFS + coverage-guided fuzzing
-    fuzz_model = spectre_py.Model(
+    fuzz_model = spectre.Model(
         transition,
         fuzz_events,
         phase,
@@ -246,7 +250,7 @@ def main() -> None:
     )
 
     # 3. Negative proof: deliberately broken post-condition is caught and shrunk to 2 steps
-    broken_model = spectre_py.Model(
+    broken_model = spectre.Model(
         transition,
         fuzz_events,
         phase,
@@ -274,13 +278,13 @@ def main() -> None:
     )
 
     # 4. Lock acquisition ordering: acyclic passes, reversed order catches deadlock cycle
-    acyclic = spectre_py.check_lock_order(
+    acyclic = spectre.check_lock_order(
         *make_lock_order_machine(reverse_worker2=False),
         max_states=1_000,
     )
     assert acyclic is None, f"expected acyclic lock order, got cycle {acyclic}"
 
-    cyclic = spectre_py.check_lock_order(
+    cyclic = spectre.check_lock_order(
         *make_lock_order_machine(reverse_worker2=True),
         max_states=1_000,
     )
@@ -311,7 +315,7 @@ async def run_asyncio_driver_demo() -> None:
         await queue.put({"type": "Write", "owner": 2, "token": 2})
         await queue.put(None)
 
-    driver = spectre_py.AsyncioDriver(
+    driver = spectre.AsyncioDriver(
         make_lock_state(lease_ttl=2),
         transition,
     ).on_tick(0.015, lambda: {"type": "Tick"})

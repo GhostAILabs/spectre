@@ -18,7 +18,8 @@ done
 # Load only these release artifacts, without replacing local development addons.
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-cp "$target/release/libspectre_py.$ext" "$stage/spectre_py.so"
+cp -r bindings/python/python/spectre "$stage/spectre"
+cp "$target/release/lib_native.$ext" "$stage/spectre/_native.so"
 cp "$target/release/libspectre_js.$ext" "$stage/spectre_js.node"
 cp bindings/typescript/{index.js,bench.ts} "$stage/"
 python_seconds=$(PYTHONPATH="$stage" python3 bindings/python/bench.py)

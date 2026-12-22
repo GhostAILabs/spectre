@@ -9,7 +9,7 @@ repository = "https://github.com/GhostAILabs/spectre"
 description = "In-process Python bindings for spectre state-machine verification."
 
 [lib]
-name = "spectre_py"
+name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]

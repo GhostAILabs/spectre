@@ -1,4 +1,4 @@
-"""Payment and refund saga state machine (Python mirror of examples/payment_saga.rs).
+"""Payment and refund saga state machine (Python mirror of examples/rust/payment_saga.rs).
 
 Models payment submission, authorization, capture, partial/full refunds, and cancellation,
 and proves no double-charge, no over-refund, exact full refund, and terminal immutability.
@@ -10,18 +10,17 @@ import pathlib
 import sys
 
 try:
-    import spectre_py
+    import spectre
 except ImportError:
-    _debug_dir = (
+    _py_dir = (
         pathlib.Path(__file__).resolve().parents[2]
         / "bindings"
         / "python"
-        / "target"
-        / "debug"
+        / "python"
     )
-    if _debug_dir.exists():
-        sys.path.insert(0, str(_debug_dir))
-    import spectre_py
+    if _py_dir.exists():
+        sys.path.insert(0, str(_py_dir))
+    import spectre
 
 TERMINAL_PHASES = frozenset({"Refunded", "Cancelled"})
 
@@ -134,7 +133,7 @@ def main() -> None:
     print("=== Payment & Refund Saga (Python) ===")
 
     # 1. Exhaustive BFS verification (fuzz=False)
-    bfs = spectre_py.verify(
+    bfs = spectre.verify(
         make_payment(100),
         transition=transition,
         events=lambda _s: BFS_EVENTS,
@@ -153,7 +152,7 @@ def main() -> None:
     )
 
     # 2. Hybrid BFS + coverage-guided fuzzing
-    hybrid = spectre_py.verify(
+    hybrid = spectre.verify(
         make_payment(100),
         transition=transition,
         events=lambda _s: FUZZ_EVENTS,
@@ -177,7 +176,7 @@ def main() -> None:
         "forbid_refunded_bug": lambda s: s["status"] != "Refunded"
         or "unexpectedly reached Refunded",
     }
-    neg = spectre_py.verify(
+    neg = spectre.verify(
         make_payment(100),
         transition=transition,
         events=lambda _s: FUZZ_EVENTS,

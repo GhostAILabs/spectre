@@ -2,7 +2,7 @@
 from statistics import median
 from time import perf_counter
 
-from spectre_py import verify
+from spectre import verify
 
 
 def transition(state, axis):

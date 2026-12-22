@@ -213,8 +213,8 @@ fn get_batch_helpers(py: Python<'_>) -> PyResult<&'static PyBatchHelpers> {
         let module = PyModule::from_code(
             py,
             BATCH_HELPERS_CODE,
-            c"spectre_py_batch.py",
-            c"spectre_py_batch",
+            c"spectre_batch.py",
+            c"spectre_batch",
         )?;
         Ok(PyBatchHelpers {
             expand_fast: module.getattr("expand_fast")?.unbind(),
@@ -536,11 +536,11 @@ impl ContextGuard {
     fn install(ctx: PyVerifyContext) -> PyResult<Self> {
         ACTIVE_CTX.with(|slot| {
             let mut borrow = slot.try_borrow_mut().map_err(|_| {
-                PyRuntimeError::new_err("Nested spectre_py verification calls are not supported")
+                PyRuntimeError::new_err("Nested spectre verification calls are not supported")
             })?;
             if borrow.is_some() {
                 return Err(PyRuntimeError::new_err(
-                    "Nested spectre_py verification calls are not supported",
+                    "Nested spectre verification calls are not supported",
                 ));
             }
             *borrow = Some(ctx);
@@ -597,7 +597,7 @@ fn intern_in_active_ctx(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Inte
         let mut borrow = slot.borrow_mut();
         let ctx = borrow
             .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err("Internal spectre_py context missing"))?;
+            .ok_or_else(|| PyRuntimeError::new_err("Internal spectre context missing"))?;
         ctx.intern_py(py, obj)
     })
 }
@@ -650,7 +650,7 @@ impl Machine for PyMachine {
                 ACTIVE_CTX.with(|slot| {
                     let mut borrow = slot.borrow_mut();
                     let ctx = borrow.as_mut().ok_or_else(|| {
-                        PyRuntimeError::new_err("Internal spectre_py context missing")
+                        PyRuntimeError::new_err("Internal spectre context missing")
                     })?;
                     let next = ctx.intern_py(py, &next_py)?;
                     let mut effects = Vec::new();
@@ -969,7 +969,7 @@ fn make_events_callback(events_fn: Py<PyAny>) -> impl Fn(&InternedVal) -> Vec<In
                 ACTIVE_CTX.with(|slot| {
                     let mut borrow = slot.borrow_mut();
                     let ctx = borrow.as_mut().ok_or_else(|| {
-                        PyRuntimeError::new_err("Internal spectre_py context missing")
+                        PyRuntimeError::new_err("Internal spectre context missing")
                     })?;
                     let mut out = Vec::new();
                     for item in iterable.try_iter()? {
@@ -1649,7 +1649,7 @@ fn verify_impl(
         );
         let ctx = guard
             .take_ctx()
-            .ok_or_else(|| PyRuntimeError::new_err("Internal spectre_py context missing"))?;
+            .ok_or_else(|| PyRuntimeError::new_err("Internal spectre context missing"))?;
         return finalize_verify_result(py, ctx, result);
     }
 
@@ -1699,7 +1699,7 @@ fn verify_impl(
             });
             let ctx = guard
                 .take_ctx()
-                .ok_or_else(|| PyRuntimeError::new_err("Internal spectre_py context missing"))?;
+                .ok_or_else(|| PyRuntimeError::new_err("Internal spectre context missing"))?;
             finalize_verify_result(py, ctx, result)
         }
         Err((seed_idx, raw_violation)) => {
@@ -1716,9 +1716,9 @@ fn verify_impl(
                     shrink_trace(&rules, &seed_states[seed_idx], &raw_violation.trace, &())
                         .unwrap_or(raw_violation);
                 shrunk.seed_index = seed_idx;
-                ctx = guard.take_ctx().ok_or_else(|| {
-                    PyRuntimeError::new_err("Internal spectre_py context missing")
-                })?;
+                ctx = guard
+                    .take_ctx()
+                    .ok_or_else(|| PyRuntimeError::new_err("Internal spectre context missing"))?;
                 Err(shrunk)
             };
             finalize_verify_result(py, ctx, shrunk_res)
@@ -2180,7 +2180,7 @@ fn check_lock_order(
 
     let mut ctx = guard
         .take_ctx()
-        .ok_or_else(|| PyRuntimeError::new_err("Internal spectre_py context missing"))?;
+        .ok_or_else(|| PyRuntimeError::new_err("Internal spectre context missing"))?;
     if let Some(err) = ctx.py_err.take() {
         return Err(err);
     }
@@ -2193,7 +2193,7 @@ fn check_lock_order(
 
 /// Native Python extension module exposing `spectre::verify` in-process.
 #[pymodule]
-fn spectre_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFuzzOptions>()?;
     m.add_class::<PyModel>()?;
     m.add_class::<PyRunner>()?;

@@ -1,4 +1,4 @@
-"""Authentication, MFA, and RBAC admin-elevation state machine (Python mirror of examples/auth_rbac.rs).
+"""Authentication, MFA, and RBAC admin-elevation state machine (Python mirror of examples/rust/auth_rbac.rs).
 
 Models login, failed-attempt lockout, MFA verification, allowlisted admin elevation,
 and session revocation, and proves no privilege escalation or unauthorized admin effects.
@@ -10,18 +10,17 @@ import pathlib
 import sys
 
 try:
-    import spectre_py
+    import spectre
 except ImportError:
-    _debug_dir = (
+    _py_dir = (
         pathlib.Path(__file__).resolve().parents[2]
         / "bindings"
         / "python"
-        / "target"
-        / "debug"
+        / "python"
     )
-    if _debug_dir.exists():
-        sys.path.insert(0, str(_debug_dir))
-    import spectre_py
+    if _py_dir.exists():
+        sys.path.insert(0, str(_py_dir))
+    import spectre
 
 TERMINAL_PHASES = frozenset({"Locked", "Revoked"})
 
@@ -191,7 +190,7 @@ def main() -> None:
     print("=== Auth / MFA / RBAC (Python) ===")
 
     # 1. Exhaustive BFS verification (fuzz=False)
-    bfs = spectre_py.verify(
+    bfs = spectre.verify(
         make_auth_state(3, ["alice"]),
         transition=transition,
         events=lambda _s: BFS_EVENTS,
@@ -210,7 +209,7 @@ def main() -> None:
     )
 
     # 2. Hybrid BFS + coverage-guided fuzzing
-    hybrid = spectre_py.verify(
+    hybrid = spectre.verify(
         make_auth_state(5, ["alice", "carol"]),
         transition=transition,
         events=lambda _s: FUZZ_EVENTS,
@@ -236,7 +235,7 @@ def main() -> None:
         )
         or "admin action unexpectedly executed",
     }
-    neg = spectre_py.verify(
+    neg = spectre.verify(
         make_auth_state(5, ["alice", "carol"]),
         transition=transition,
         events=lambda _s: FUZZ_EVENTS,
