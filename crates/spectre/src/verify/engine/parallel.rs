@@ -75,6 +75,21 @@ fn reconstruct_sharded_trace<E: Clone>(
     trace
 }
 
+fn record_panic(
+    panic_payload: &Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    panicked: &AtomicBool,
+    abort: &AtomicBool,
+    payload: Box<dyn std::any::Any + Send>,
+) {
+    let mut slot = panic_payload.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(payload);
+    }
+    drop(slot);
+    panicked.store(true, Ordering::Release);
+    abort.store(true, Ordering::Release);
+}
+
 struct BfsWorkerOutput<M: Machine> {
     states_explored: usize,
     transitions_checked: usize,
@@ -254,6 +269,8 @@ where
     let inboxes: Vec<Mutex<InboxBatch<M>>> = (0..workers).map(|_| Mutex::new(Vec::new())).collect();
     let barrier = Barrier::new(workers);
     let violation_found = AtomicBool::new(false);
+    let panicked = AtomicBool::new(false);
+    let panic_payload: Mutex<Option<Box<dyn std::any::Any + Send>>> = Mutex::new(None);
     let exhaustive = AtomicBool::new(exhaustive_inline);
     let total_visited = AtomicUsize::new(visited_count);
     let level_counts = [AtomicUsize::new(0), AtomicUsize::new(0)];
@@ -268,6 +285,8 @@ where
                 let inboxes_ref = &inboxes;
                 let barrier_ref = &barrier;
                 let violation_ref = &violation_found;
+                let panicked_ref = &panicked;
+                let panic_payload_ref = &panic_payload;
                 let exhaustive_ref = &exhaustive;
                 let total_visited_ref = &total_visited;
                 let level_counts_ref = &level_counts;
@@ -303,52 +322,78 @@ where
 
                         if config.max_depth.is_some_and(|limit| depth >= limit) {
                             local_states_explored += my_frontier.len();
-                            if my_frontier
-                                .iter()
-                                .any(|(_, state)| !events(state).is_empty())
-                            {
-                                exhaustive_ref.store(false, Ordering::Relaxed);
+                            let depth_check =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    my_frontier
+                                        .iter()
+                                        .any(|(_, state)| !events(state).is_empty())
+                                }));
+                            match depth_check {
+                                Ok(true) => exhaustive_ref.store(false, Ordering::Relaxed),
+                                Ok(false) => {}
+                                Err(payload) => {
+                                    record_panic(
+                                        panic_payload_ref,
+                                        panicked_ref,
+                                        violation_ref,
+                                        payload,
+                                    );
+                                }
                             }
                             break;
                         }
 
                         // Phase 1: expand owned frontier slice lock-free and hash-partition outputs.
                         local_states_explored += my_frontier.len();
-                        for (node_idx, state) in my_frontier.drain(..) {
-                            if violation_ref.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let node_seed_idx = nodes[node_idx].seed_idx;
-                            for event in events(&state) {
-                                let (next, _effects) = match rules.check_step(&state, &event, ctx) {
-                                    Ok(res) => res,
-                                    Err(violation) => {
-                                        violation_ref.store(true, Ordering::Release);
-                                        my_violation = Some((node_idx, event, violation));
+                        let phase1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            for (node_idx, state) in my_frontier.drain(..) {
+                                if violation_ref.load(Ordering::Relaxed)
+                                    || panicked_ref.load(Ordering::Relaxed)
+                                {
+                                    break;
+                                }
+                                let node_seed_idx = nodes[node_idx].seed_idx;
+                                for event in events(&state) {
+                                    if panicked_ref.load(Ordering::Relaxed) {
                                         break;
                                     }
-                                };
-                                local_transitions_checked += 1;
-                                let target = shard_index(&next, workers);
-                                outboxes[target].push((
-                                    worker_id,
-                                    node_idx,
-                                    node_seed_idx,
-                                    event,
-                                    next,
-                                ));
+                                    let (next, _effects) =
+                                        match rules.check_step(&state, &event, ctx) {
+                                            Ok(res) => res,
+                                            Err(violation) => {
+                                                violation_ref.store(true, Ordering::Release);
+                                                my_violation = Some((node_idx, event, violation));
+                                                break;
+                                            }
+                                        };
+                                    local_transitions_checked += 1;
+                                    let target = shard_index(&next, workers);
+                                    outboxes[target].push((
+                                        worker_id,
+                                        node_idx,
+                                        node_seed_idx,
+                                        event,
+                                        next,
+                                    ));
+                                }
+                                if my_violation.is_some() {
+                                    break;
+                                }
                             }
-                            if my_violation.is_some() {
-                                break;
-                            }
+                        }));
+
+                        if let Err(payload) = phase1 {
+                            record_panic(panic_payload_ref, panicked_ref, violation_ref, payload);
                         }
 
-                        if !violation_ref.load(Ordering::Relaxed) {
+                        if !violation_ref.load(Ordering::Relaxed)
+                            && !panicked_ref.load(Ordering::Relaxed)
+                        {
                             for (target, batch) in outboxes.iter_mut().enumerate() {
                                 if !batch.is_empty() {
                                     inboxes_ref[target]
                                         .lock()
-                                        .expect("parallel BFS inbox poisoned")
+                                        .unwrap_or_else(|e| e.into_inner())
                                         .extend(batch.drain(..));
                                 }
                             }
@@ -361,7 +406,9 @@ where
                         // Synchronize end of Phase 1 before draining inboxes.
                         barrier_ref.wait();
 
-                        if violation_ref.load(Ordering::Acquire) {
+                        if violation_ref.load(Ordering::Acquire)
+                            || panicked_ref.load(Ordering::Acquire)
+                        {
                             break;
                         }
 
@@ -376,66 +423,84 @@ where
                             &mut incoming,
                             &mut *inboxes_ref[worker_id]
                                 .lock()
-                                .expect("parallel BFS inbox poisoned"),
+                                .unwrap_or_else(|e| e.into_inner()),
                         );
 
-                        let mut local_quota = 0usize;
-                        for (parent_shard, parent_idx, seed_idx, event, next) in incoming.drain(..)
-                        {
-                            if my_visited.contains(&next) {
-                                continue;
-                            }
+                        let phase2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let mut local_quota = 0usize;
+                            for (parent_shard, parent_idx, seed_idx, event, next) in
+                                incoming.drain(..)
+                            {
+                                if panicked_ref.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                if my_visited.contains(&next) {
+                                    continue;
+                                }
 
-                            if local_quota == 0 {
-                                local_quota = loop {
-                                    let cur = total_visited_ref.load(Ordering::Relaxed);
-                                    if cur >= config.max_states {
-                                        break 0;
-                                    }
-                                    let want =
-                                        ((config.max_states - cur) / (workers * 2)).clamp(1, 64);
-                                    if total_visited_ref
-                                        .compare_exchange_weak(
-                                            cur,
-                                            cur + want,
-                                            Ordering::Relaxed,
-                                            Ordering::Relaxed,
-                                        )
-                                        .is_ok()
-                                    {
-                                        break want;
-                                    }
-                                };
+                                if local_quota == 0 {
+                                    local_quota = loop {
+                                        let cur = total_visited_ref.load(Ordering::Relaxed);
+                                        if cur >= config.max_states {
+                                            break 0;
+                                        }
+                                        let want = ((config.max_states - cur) / (workers * 2))
+                                            .clamp(1, 64);
+                                        if total_visited_ref
+                                            .compare_exchange_weak(
+                                                cur,
+                                                cur + want,
+                                                Ordering::Relaxed,
+                                                Ordering::Relaxed,
+                                            )
+                                            .is_ok()
+                                        {
+                                            break want;
+                                        }
+                                    };
+                                }
+
+                                if local_quota > 0 {
+                                    local_quota -= 1;
+                                    my_visited.insert(next.clone());
+                                    my_phases.insert(M::phase(&next));
+                                    let next_idx = nodes.len();
+                                    nodes.push(ShardedNode {
+                                        seed_idx,
+                                        depth: depth + 1,
+                                        parent: ShardedParent::Shard(
+                                            parent_shard,
+                                            parent_idx,
+                                            event,
+                                        ),
+                                    });
+                                    my_frontier.push((next_idx, next));
+                                } else {
+                                    my_phases.insert(M::phase(&next));
+                                    exhaustive_ref.store(false, Ordering::Relaxed);
+                                }
                             }
 
                             if local_quota > 0 {
-                                local_quota -= 1;
-                                my_visited.insert(next.clone());
-                                my_phases.insert(M::phase(&next));
-                                let next_idx = nodes.len();
-                                nodes.push(ShardedNode {
-                                    seed_idx,
-                                    depth: depth + 1,
-                                    parent: ShardedParent::Shard(parent_shard, parent_idx, event),
-                                });
-                                my_frontier.push((next_idx, next));
-                            } else {
-                                my_phases.insert(M::phase(&next));
-                                exhaustive_ref.store(false, Ordering::Relaxed);
+                                total_visited_ref.fetch_sub(local_quota, Ordering::Relaxed);
                             }
+                        }));
+
+                        if let Err(payload) = phase2 {
+                            record_panic(panic_payload_ref, panicked_ref, violation_ref, payload);
                         }
 
-                        if local_quota > 0 {
-                            total_visited_ref.fetch_sub(local_quota, Ordering::Relaxed);
-                        }
-
-                        if !my_frontier.is_empty() {
+                        if !panicked_ref.load(Ordering::Relaxed) && !my_frontier.is_empty() {
                             level_counts_ref[(depth + 1) & 1]
                                 .fetch_add(my_frontier.len(), Ordering::Release);
                         }
 
                         // Synchronize end of Phase 2 so level_counts[(depth + 1) & 1] is final.
                         barrier_ref.wait();
+
+                        if panicked_ref.load(Ordering::Acquire) {
+                            break;
+                        }
                         depth += 1;
                     }
 
@@ -455,6 +520,13 @@ where
             .map(|handle| handle.join().expect("parallel BFS worker panicked"))
             .collect()
     });
+
+    if let Some(payload) = panic_payload
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+    {
+        std::panic::resume_unwind(payload);
+    }
 
     if outputs.iter().any(|out| out.violation.is_some()) {
         let mut all_nodes: Vec<Vec<ShardedNode<M::Event>>> =

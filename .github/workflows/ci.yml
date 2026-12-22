@@ -32,6 +32,13 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+      - name: Check rustdoc (default & --all-features)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc --no-deps -p spectre-fsm
+          cargo doc --no-deps -p spectre-fsm --all-features
+
       - name: Test minimal prod core (--no-default-features)
         run: cargo test -p spectre-fsm --no-default-features
 

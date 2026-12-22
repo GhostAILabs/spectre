@@ -372,3 +372,52 @@ fn parallel_verify_from_seeds_preserves_failing_seed_index() {
         assert_eq!(violation.trace, vec![VaultEvent::Deposit(4)]);
     }
 }
+
+struct WideFanout;
+
+impl Machine for WideFanout {
+    type State = u16;
+    type Event = u16;
+    type Effect = ();
+    type Ctx = ();
+    type Phase = u16;
+
+    fn transition(state: &u16, event: &u16, _ctx: &()) -> (u16, Vec<()>) {
+        if *state == 0 {
+            (*event, Vec::new())
+        } else {
+            (state.saturating_add(1000), Vec::new())
+        }
+    }
+
+    fn phase(state: &u16) -> u16 {
+        *state
+    }
+}
+
+#[test]
+#[should_panic(expected = "boom")]
+fn parallel_bfs_propagates_worker_panic_without_deadlock() {
+    // Depth 0 expands 0 -> 1..=300 (frontier of 300 >= 256), guaranteeing
+    // parallel worker handoff before depth 1 checks state 1200 and panics.
+    let rules = RuleSet::<WideFanout>::new().invariant("panic_on_target", |s| {
+        if *s == 1200 {
+            panic!("boom");
+        }
+        Ok::<(), &'static str>(())
+    });
+
+    let _ = verify_parallel::<WideFanout, _>(
+        &0,
+        &(),
+        &rules,
+        |s| {
+            if *s == 0 {
+                (1..=300).collect()
+            } else {
+                vec![0]
+            }
+        },
+        VerifyConfig::exhaustive(2_000),
+    );
+}

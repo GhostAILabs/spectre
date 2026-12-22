@@ -35,6 +35,10 @@ impl<M: Machine> TokioDriver<M> {
     where
         F: FnMut() -> M::Event + Send + 'static,
     {
+        assert!(
+            !interval.is_zero(),
+            "TokioDriver::on_tick interval must be non-zero"
+        );
         self.tick = Some((interval, Box::new(make_event)));
         self
     }
@@ -58,6 +62,7 @@ impl<M: Machine> TokioDriver<M> {
 
         if let Some((dur, mut make_event)) = self.tick.take() {
             let mut interval = tokio::time::interval(dur);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip the immediate first tick so the first event fires after `dur`.
             interval.tick().await;
 

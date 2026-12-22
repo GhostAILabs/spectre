@@ -10,8 +10,8 @@
 //! | Feature  | Default | Description |
 //! |----------|---------|-------------|
 //! | `derive` | Yes     | Re-exports `#[derive(Phase)]` from `spectre-macros`. |
-//! | `verify` | No      | Enables [`verify`], [`graph`], and [`concurrency`] model-checking modules. |
-//! | `tokio`  | No      | Enables [`TokioDriver`] for async Tokio event loops. |
+//! | `verify` | No      | Enables `verify`, `graph`, and `concurrency` model-checking modules. |
+//! | `tokio`  | No      | Enables `TokioDriver` for async Tokio event loops. |
 //!
 //! # Quick Example
 //!

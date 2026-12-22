@@ -7,7 +7,7 @@
 - **Bindings stay thin:** `bindings/python` (`spectre-py`) and `bindings/typescript` (`spectre-js`) should mirror `crates/spectre` cleanly without duplicating verifier logic.
 
 ## Protected Files
-- **Never edit `README.md`, `CONTRIBUTING.md`, or `docs/spec.md`** unless explicitly requested by the user.
+- **Never edit `README.md` or `CONTRIBUTING.md`** unless explicitly requested by the user.
 
 ## Verification Commands (Run Before Committing)
 

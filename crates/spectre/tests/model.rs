@@ -326,3 +326,65 @@ fn model_verify_seeds_graph_replay_and_runner() {
         ]
     );
 }
+
+#[cfg(feature = "derive")]
+#[test]
+fn derive_phase_supports_graph_to_mermaid() {
+    use spectre::{HasPhase, Phase};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash, Phase)]
+    enum Ticket {
+        Open,
+        InProgress {
+            owner: u8,
+        },
+        #[terminal]
+        Closed,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum TicketEvent {
+        Assign(u8),
+        Close,
+    }
+
+    struct TicketMachine;
+
+    impl Machine for TicketMachine {
+        type State = Ticket;
+        type Event = TicketEvent;
+        type Effect = ();
+        type Ctx = ();
+        type Phase = TicketPhase;
+
+        fn transition(state: &Ticket, event: &TicketEvent, _ctx: &()) -> (Ticket, Vec<()>) {
+            match (state, event) {
+                (Ticket::Open, TicketEvent::Assign(owner)) => {
+                    (Ticket::InProgress { owner: *owner }, Vec::new())
+                }
+                (Ticket::InProgress { .. }, TicketEvent::Close) => (Ticket::Closed, Vec::new()),
+                _ => (state.clone(), Vec::new()),
+            }
+        }
+
+        fn phase(state: &Ticket) -> TicketPhase {
+            HasPhase::phase(state)
+        }
+
+        fn is_terminal(state: &Ticket) -> bool {
+            HasPhase::is_terminal(state)
+        }
+    }
+
+    let model = Model::<TicketMachine, _>::new(
+        (),
+        |_| vec![TicketEvent::Assign(1), TicketEvent::Close],
+        RuleSet::new(),
+    );
+    let mermaid = model.graph(&Ticket::Open).to_mermaid();
+    assert!(mermaid.starts_with("stateDiagram-v2\n"));
+    assert!(mermaid.contains("[*] --> Open"));
+    assert!(mermaid.contains("Open --> InProgress"));
+    assert!(mermaid.contains("InProgress --> Closed"));
+    assert!(mermaid.contains("Closed --> [*]"));
+}

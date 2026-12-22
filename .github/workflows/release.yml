@@ -86,7 +86,11 @@ jobs:
 
           ref_type = os.environ.get("GITHUB_REF_TYPE", "")
           ref_name = os.environ.get("GITHUB_REF_NAME", "")
-          if ref_type == "tag" and ref_name.startswith("v"):
+          if ref_type != "tag" or not ref_name.startswith("v"):
+              errors.append(
+                  f"Release must run from a v* git tag (got ref_type={ref_type!r}, ref_name={ref_name!r})"
+              )
+          else:
               expected_tag = f"v{spectre_ver}"
               if ref_name != expected_tag:
                   errors.append(f"Git tag mismatch: tag={ref_name} vs expected {expected_tag}")
@@ -104,8 +108,8 @@ jobs:
               fh.write(f"npm_tag={npm_tag}\n")
           PY
 
-  publish-crates:
-    name: Publish to crates.io
+  verify:
+    name: Verify Rust, Python & TypeScript
     needs: preflight
     runs-on: ubuntu-latest
     steps:
@@ -113,10 +117,67 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Publish spectre-macros
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            bindings/python -> target
+            bindings/typescript -> target
+
+      - name: Test Rust (--no-default-features, default, --all-features)
+        run: |
+          cargo test -p spectre-fsm --no-default-features
+          cargo test -p spectre-fsm
+          cargo test --workspace --all-features
+
+      - name: Check rustdoc (-D warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc --no-deps -p spectre-fsm
+          cargo doc --no-deps -p spectre-fsm --all-features
+
+      - name: Build & test Python bindings
+        run: |
+          cargo build --manifest-path bindings/python/Cargo.toml
+          cp bindings/python/target/debug/lib_native.so bindings/python/python/spectre/_native.so
+          PYTHONPATH=bindings/python/python python3 -m unittest discover -s bindings/python/tests -v
+
+      - name: Build & test TypeScript bindings
+        run: |
+          cargo build --manifest-path bindings/typescript/Cargo.toml
+          cp bindings/typescript/target/debug/libspectre_js.so bindings/typescript/spectre_js.node
+          (cd bindings/typescript && bun test)
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: [preflight, verify]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Publish spectre-macros (skip if already published)
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p spectre-macros
+          CARGO_VERSION: ${{ needs.preflight.outputs.cargo_version }}
+        run: |
+          if curl -fsS -A "spectre-release-workflow" "https://crates.io/api/v1/crates/spectre-macros/${CARGO_VERSION}" >/dev/null 2>&1; then
+            echo "spectre-macros ${CARGO_VERSION} is already published on crates.io; skipping."
+          else
+            cargo publish -p spectre-macros
+          fi
 
       - name: Wait for spectre-macros on crates.io
         env:
@@ -133,18 +194,21 @@ jobs:
           echo "Timed out waiting for spectre-macros ${CARGO_VERSION} on crates.io" >&2
           exit 1
 
-      - name: Publish spectre-fsm
+      - name: Publish spectre-fsm (skip if already published)
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p spectre-fsm
+          CARGO_VERSION: ${{ needs.preflight.outputs.cargo_version }}
+        run: |
+          if curl -fsS -A "spectre-release-workflow" "https://crates.io/api/v1/crates/spectre-fsm/${CARGO_VERSION}" >/dev/null 2>&1; then
+            echo "spectre-fsm ${CARGO_VERSION} is already published on crates.io; skipping."
+          else
+            cargo publish -p spectre-fsm
+          fi
 
   publish-pypi:
     name: Publish to PyPI
-    needs: preflight
+    needs: [preflight, verify]
     runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -175,7 +239,7 @@ jobs:
 
   publish-npm:
     name: Publish to npm
-    needs: preflight
+    needs: [preflight, verify]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

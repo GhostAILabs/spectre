@@ -6,7 +6,7 @@ use syn::{Data, DeriveInput, Fields, Ident, Meta, parse_macro_input};
 /// Derives a companion fieldless phase enum and implements `spectre::HasPhase`.
 ///
 /// By default, an enum `Foo` generates `FooPhase` with the same visibility and
-/// `#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]`.
+/// `#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]`.
 ///
 /// # Attributes
 ///
@@ -140,7 +140,7 @@ fn expand_derive_phase(input: DeriveInput) -> syn::Result<TokenStream2> {
     };
 
     Ok(quote! {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #vis enum #phase_ident {
             #(#phase_variants,)*
         }

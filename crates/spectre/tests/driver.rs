@@ -307,4 +307,17 @@ mod tokio_tests {
         .unwrap_err();
         assert_eq!(err, "tokio boom");
     }
+
+    #[test]
+    #[should_panic(expected = "TokioDriver::on_tick interval must be non-zero")]
+    fn tokio_driver_on_tick_rejects_zero_duration() {
+        let _ = TokioDriver::<JobMachine>::new(
+            JobState {
+                count: 0,
+                done: false,
+            },
+            1,
+        )
+        .on_tick(Duration::ZERO, || JobEvent::Tick);
+    }
 }

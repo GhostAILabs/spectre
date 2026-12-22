@@ -6,6 +6,8 @@ Check a Python state machine with Spectre’s Rust verifier in the same process.
 pip install spectre-fsm==0.0.1a1
 ```
 
+Install `spectre-fsm` (the unrelated `spectre` package on PyPI is a different project).
+
 ## Quickstart
 
 A job can retry twice. Finishing the job must stop further retries.
