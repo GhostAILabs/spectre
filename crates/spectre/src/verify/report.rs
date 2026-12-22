@@ -1,6 +1,7 @@
 use core::fmt::{self, Write as _};
 
 use crate::Machine;
+pub(crate) use crate::fmt_util::write_json_str;
 
 /// Category of verification rule that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -767,26 +768,6 @@ fn format_violation_compact<M: Machine>(violation: &Violation<M>) -> String {
     }
     out.push(')');
     out
-}
-
-fn write_json_str(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 fn write_violation_json<M: Machine>(violation: &Violation<M>, out: &mut String)

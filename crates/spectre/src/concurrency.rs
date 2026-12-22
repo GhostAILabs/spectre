@@ -1,10 +1,11 @@
 //! Lock-order verification via directed resource acquisition graph cycle detection.
 
-use core::fmt;
+use core::fmt::{self, Write as _};
 use core::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::Machine;
+use crate::fmt_util::write_json_str;
 use crate::verify::engine::fxhash::FxHashSet;
 
 /// Directed resource acquisition cycle (e.g. `[A, B, A]`).
@@ -41,6 +42,27 @@ impl<R: Ord> Default for LockOrderGraph<R> {
     }
 }
 
+impl<R> LockOrderGraph<R> {
+    /// Total number of directed resource edges recorded in this graph.
+    #[must_use]
+    pub fn edge_count(&self) -> usize {
+        self.adj.values().map(BTreeSet::len).sum()
+    }
+
+    /// Number of unique states explored while building this graph via [`check_lock_order`].
+    #[must_use]
+    pub const fn states_explored(&self) -> usize {
+        self.states_explored
+    }
+
+    /// Returns `true` if [`check_lock_order`] saturated the reachable state space before
+    /// hitting `max_states`, or `false` if exploration was truncated.
+    #[must_use]
+    pub const fn is_exhaustive(&self) -> bool {
+        self.exhaustive
+    }
+}
+
 impl<R: Ord> LockOrderGraph<R> {
     /// Create an empty lock-order graph.
     #[must_use]
@@ -62,19 +84,6 @@ impl<R: Ord> LockOrderGraph<R> {
         self.adj
             .iter()
             .flat_map(|(from, targets)| targets.iter().map(move |to| (from, to)))
-    }
-
-    /// Number of unique states explored while building this graph via [`check_lock_order`].
-    #[must_use]
-    pub const fn states_explored(&self) -> usize {
-        self.states_explored
-    }
-
-    /// Returns `true` if [`check_lock_order`] saturated the reachable state space before
-    /// hitting `max_states`, or `false` if exploration was truncated.
-    #[must_use]
-    pub const fn is_exhaustive(&self) -> bool {
-        self.exhaustive
     }
 }
 
@@ -135,17 +144,189 @@ impl<R: Clone + Ord> LockOrderGraph<R> {
     }
 }
 
-/// Check lock acquisition ordering by walking reachable transitions via bounded BFS
-/// (up to `max_states`), recording every `(held -> requested)` resource edge, and
-/// verifying the resulting [`LockOrderGraph`] is acyclic.
-pub fn check_lock_order<M, R, FEvents, FHeld, FReq>(
+/// Unified verification report for lock-order cycle checking.
+///
+/// Shares the same diagnostic API (`format_pretty`, `format_compact`, `format_json`,
+/// and `Display`) as `VerifyReport` and `SmtReport`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockOrderReport<L> {
+    /// Directed resource acquisition graph captured during lock-order checking.
+    pub graph: Option<LockOrderGraph<L>>,
+    /// Detected deadlock cycle, if any.
+    pub cycle: Option<Cycle<L>>,
+    /// Number of unique states explored while building the lock-order graph.
+    pub states_explored: usize,
+    /// `true` if exploration saturated the reachable state space before hitting `max_states`.
+    pub exhaustive: bool,
+}
+
+impl<L> LockOrderReport<L> {
+    /// Returns `true` when no lock-order cycle was detected.
+    #[must_use]
+    pub const fn is_ok(&self) -> bool {
+        self.cycle.is_none()
+    }
+
+    /// Returns `true` if lock-order exploration saturated the reachable state space.
+    #[must_use]
+    pub const fn is_exhaustive(&self) -> bool {
+        self.exhaustive
+    }
+
+    /// Number of unique states explored during lock-order verification.
+    #[must_use]
+    pub const fn states_explored(&self) -> usize {
+        self.states_explored
+    }
+
+    /// Convert a `Result<LockOrderGraph<L>, Cycle<L>>` (such as the return value of
+    /// [`check_lock_order`]) into a unified [`LockOrderReport`].
+    #[must_use]
+    pub fn from_result(result: Result<LockOrderGraph<L>, Cycle<L>>) -> Self {
+        match result {
+            Ok(graph) => {
+                let states_explored = graph.states_explored();
+                let exhaustive = graph.is_exhaustive();
+                Self {
+                    graph: Some(graph),
+                    cycle: None,
+                    states_explored,
+                    exhaustive,
+                }
+            }
+            Err(cycle) => Self {
+                graph: None,
+                cycle: Some(cycle),
+                states_explored: 0,
+                exhaustive: false,
+            },
+        }
+    }
+
+    /// Render a `rustc`-style human-readable diagnostic for this lock-order report.
+    #[must_use]
+    pub fn format_pretty(&self) -> String
+    where
+        L: fmt::Debug,
+    {
+        let mode = if self.exhaustive {
+            "exhaustive"
+        } else {
+            "bounded"
+        };
+        if let Some(ref cycle) = self.cycle {
+            let mut out = format!("error[lock-order]: deadlock cycle detected\n  = cycle: {cycle}");
+            if self.states_explored > 0 {
+                let _ = write!(
+                    out,
+                    "\n  = note: {} states explored ({mode})",
+                    self.states_explored
+                );
+            }
+            return out;
+        }
+
+        let edges = self.graph.as_ref().map_or(0, LockOrderGraph::edge_count);
+        format!(
+            "ok[lock-order]: acyclic ({edges} edges, {} states explored, {mode})",
+            self.states_explored
+        )
+    }
+
+    /// Render a single-line compact CI summary for this lock-order report.
+    #[must_use]
+    pub fn format_compact(&self) -> String
+    where
+        L: fmt::Debug,
+    {
+        if let Some(ref cycle) = self.cycle {
+            return format!("FAIL [lock-order] deadlock cycle: {cycle}");
+        }
+
+        let mode = if self.exhaustive {
+            "exhaustive"
+        } else {
+            "bounded"
+        };
+        let edges = self.graph.as_ref().map_or(0, LockOrderGraph::edge_count);
+        format!(
+            "PASS [lock-order] acyclic ({edges} edges, {} states, {mode})",
+            self.states_explored
+        )
+    }
+
+    /// Render a valid, zero-dependency, properly escaped JSON summary of this report.
+    #[must_use]
+    pub fn format_json(&self) -> String
+    where
+        L: fmt::Debug,
+    {
+        let mut out = String::with_capacity(160);
+        let _ = write!(
+            out,
+            "{{\"ok\":{},\"exhaustive\":{},\"states_explored\":{},\"edges\":[",
+            self.is_ok(),
+            self.exhaustive,
+            self.states_explored
+        );
+        if let Some(ref graph) = self.graph {
+            let mut first = true;
+            for (from, targets) in &graph.adj {
+                for to in targets {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    out.push('[');
+                    let from_str = format!("{from:?}");
+                    write_json_str(&from_str, &mut out);
+                    out.push(',');
+                    let to_str = format!("{to:?}");
+                    write_json_str(&to_str, &mut out);
+                    out.push(']');
+                }
+            }
+        }
+        out.push_str("],\"cycle\":");
+        match self.cycle {
+            Some(ref cycle) => {
+                out.push('[');
+                for (idx, res) in cycle.path.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    let res_str = format!("{res:?}");
+                    write_json_str(&res_str, &mut out);
+                }
+                out.push(']');
+            }
+            None => out.push_str("null"),
+        }
+        out.push('}');
+        out
+    }
+}
+
+impl<L> From<Result<LockOrderGraph<L>, Cycle<L>>> for LockOrderReport<L> {
+    fn from(result: Result<LockOrderGraph<L>, Cycle<L>>) -> Self {
+        Self::from_result(result)
+    }
+}
+
+impl<L: fmt::Debug> fmt::Display for LockOrderReport<L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.format_pretty())
+    }
+}
+
+fn build_lock_order_graph<M, R, FEvents, FHeld, FReq>(
     init: &M::State,
     ctx: &M::Ctx,
     events: FEvents,
     held: FHeld,
     requested: FReq,
     max_states: usize,
-) -> Result<LockOrderGraph<R>, Cycle<R>>
+) -> LockOrderGraph<R>
 where
     M: Machine,
     M::State: Hash,
@@ -157,7 +338,7 @@ where
     let mut graph = LockOrderGraph::new();
     if max_states == 0 {
         graph.exhaustive = false;
-        return Ok(graph);
+        return graph;
     }
 
     let initial_cap = max_states.min(4096);
@@ -196,8 +377,63 @@ where
 
     graph.states_explored = states_explored;
     graph.exhaustive = exhaustive;
+    graph
+}
+
+/// Check lock acquisition ordering by walking reachable transitions via bounded BFS
+/// (up to `max_states`), recording every `(held -> requested)` resource edge, and
+/// verifying the resulting [`LockOrderGraph`] is acyclic.
+pub fn check_lock_order<M, R, FEvents, FHeld, FReq>(
+    init: &M::State,
+    ctx: &M::Ctx,
+    events: FEvents,
+    held: FHeld,
+    requested: FReq,
+    max_states: usize,
+) -> Result<LockOrderGraph<R>, Cycle<R>>
+where
+    M: Machine,
+    M::State: Hash,
+    R: Clone + Ord,
+    FEvents: Fn(&M::State) -> Vec<M::Event>,
+    FHeld: Fn(&M::State, &M::Event) -> Vec<R>,
+    FReq: Fn(&M::State, &M::Event) -> Vec<R>,
+{
+    let graph =
+        build_lock_order_graph::<M, R, _, _, _>(init, ctx, events, held, requested, max_states);
     graph.check_acyclic()?;
     Ok(graph)
+}
+
+/// Check lock acquisition ordering and return a unified [`LockOrderReport`] preserving
+/// `states_explored`, `exhaustive`, and the captured [`LockOrderGraph`] on both pass and fail.
+pub fn check_lock_order_report<M, R, FEvents, FHeld, FReq>(
+    init: &M::State,
+    ctx: &M::Ctx,
+    events: FEvents,
+    held: FHeld,
+    requested: FReq,
+    max_states: usize,
+) -> LockOrderReport<R>
+where
+    M: Machine,
+    M::State: Hash,
+    R: Clone + Ord,
+    FEvents: Fn(&M::State) -> Vec<M::Event>,
+    FHeld: Fn(&M::State, &M::Event) -> Vec<R>,
+    FReq: Fn(&M::State, &M::Event) -> Vec<R>,
+{
+    let graph =
+        build_lock_order_graph::<M, R, _, _, _>(init, ctx, events, held, requested, max_states);
+    let states_explored = graph.states_explored();
+    let exhaustive = graph.is_exhaustive();
+    let cycle = graph.check_acyclic().err();
+    LockOrderReport {
+        graph: Some(graph),
+        cycle,
+        states_explored,
+        exhaustive,
+    }
 }
 
 #[cfg(test)]

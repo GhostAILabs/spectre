@@ -174,6 +174,11 @@ Every counterexample populates `violation.steps` with `TraceStep` records (`step
 - **Rust & Python:** `format_pretty()` (human-readable multi-line trace with state diffs, also used by `Display` / `str()`), `format_compact()` (single-line summary for logs), and `format_json()` (structured JSON for tooling).
 - **TypeScript:** `formatPretty()`, `formatCompact()`, and `formatJson()`.
 
+> **Writing rules that pretty-print well:** Name rules in `snake_case` (e.g. `"refund_within_capture"`) so headers stay scannable in logs and JSON.
+> Include concrete offending values in `ensure(cond, format!("refunded {} > captured {}", s.refunded, s.captured))` rather than generic strings.
+> In Rust, `VerifyReport`, `SmtReport`, and `LockOrderReport` all share the exact same `.format_pretty()`, `.format_compact()`, `.format_json()`, and `Display` API.
+> Use `.format_compact()` for CI one-liners and `.format_json()` when piping diagnostics into tooling.
+
 To catch weak event generators or stuck states on passing runs, attach post-verification lints. Lints are **advisory warnings** — they are collected in `report.lints` and rendered by the formatters, and they do **not** fail `is_ok()` (`report.ok` in Python and TypeScript).
 
 - **Phase coverage (`require_phases` / `requirePhases`):** In Rust, `#[derive(Phase)]` generates a `MyPhase::ALL` constant listing every phase variant; pass it to `RuleSet::require_phases(MyPhase::ALL)` (or pass the expected phase list to `require_phases=...` in Python / `requirePhases: [...]` in TypeScript) to warn when any phase was not reached.

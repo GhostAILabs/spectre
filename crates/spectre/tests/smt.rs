@@ -506,3 +506,130 @@ printf 'sat\n(model\n  (define-fun x () Int (- 5))\n  (define-fun |y| () Int 15)
     let report = proof.verify(&cfg_unknown);
     assert!(report.is_unknown());
 }
+
+#[test]
+fn smt_report_unified_formatters_proved_counterexample_and_unknown() {
+    use spectre::smt::SmtReport;
+
+    // 1. Proved report
+    let orders = SymInt::var("orders");
+    let proved_proof = SmtProof::new()
+        .var("orders", 0, 1_000_000_000)
+        .init(orders.eq(0))
+        .invariant(
+            "orders_in_bounds",
+            orders.ge(0).and(orders.le(1_000_000_000)),
+        )
+        .transition_always(
+            "add_order",
+            [(
+                "orders",
+                SymInt::ite(orders.lt(1_000_000_000), &orders + 1, &orders),
+            )],
+        );
+    let proved = proved_proof.verify(&SmtConfig {
+        backend: SmtBackend::HeuristicOnly,
+        ..SmtConfig::default()
+    });
+    assert!(proved.is_proved());
+    let expected_proved_pretty = format!(
+        "ok[smt]: proved via interval-refinement ({} queries)",
+        proved.obligations_checked
+    );
+    assert_eq!(proved.format_pretty(), expected_proved_pretty);
+    assert_eq!(proved.to_string(), proved.format_pretty());
+    assert_eq!(
+        proved.format_compact(),
+        format!(
+            "PASS [smt] proved via interval-refinement ({} queries)",
+            proved.obligations_checked
+        )
+    );
+    assert_eq!(
+        proved.format_json(),
+        format!(
+            "{{\"status\":\"proved\",\"method\":\"interval-refinement\",\"queries_run\":{}}}",
+            proved.obligations_checked
+        )
+    );
+
+    // 2. Counterexample report (deterministic synthetic check + real boundary refuter check)
+    let buggy_proof = SmtProof::new()
+        .var("x", 0, 10)
+        .init(SymInt::var("x").eq(0))
+        .invariant("x_max", SymInt::var("x").le(10))
+        .transition_always("inc", [("x", SymInt::var("x") + 1)]);
+    let cex = buggy_proof.verify(&SmtConfig {
+        backend: SmtBackend::HeuristicOnly,
+        ..SmtConfig::default()
+    });
+    assert!(cex.is_counterexample());
+    let cex_pretty = cex.format_pretty();
+    assert_eq!(cex.to_string(), cex_pretty);
+    assert!(cex_pretty.starts_with("error[smt]: "));
+    assert!(cex_pretty.contains("\n  = phase: step:inc\n"));
+    assert!(cex_pretty.contains("\n  = method: heuristic-boundary\n"));
+    assert!(cex_pretty.contains("\n  = counterexample:\n      x = 10\n"));
+    assert!(cex_pretty.ends_with(&format!(
+        "\n  = note: {} queries run (step counterexamples witness failed induction)",
+        cex.obligations_checked
+    )));
+    assert!(
+        cex.format_compact().contains("FAIL [smt] ")
+            && cex
+                .format_compact()
+                .contains("(step:inc): x=10 [method=heuristic-boundary]")
+    );
+    let cex_json = cex.format_json();
+    assert!(cex_json.starts_with("{\"status\":\"counterexample\",\"phase\":\"step:inc\""));
+    assert!(cex_json.contains("\"values\":{\"x\":10}"));
+    assert!(cex_json.ends_with(&format!(",\"queries_run\":{}}}", cex.obligations_checked)));
+
+    // Multi-variable negative counterexample formatting
+    let multi_cex = SmtReport {
+        outcome: SmtOutcome::Counterexample {
+            phase: "step:transfer".to_string(),
+            invariant: "conservation".to_string(),
+            values: BTreeMap::from([("x".to_string(), -5_i128), ("y".to_string(), 15_i128)]),
+            method: "z3",
+        },
+        obligations_checked: 3,
+        elapsed_ms: 12,
+    };
+    assert_eq!(
+        multi_cex.format_pretty(),
+        "error[smt]: conservation\n  = phase: step:transfer\n  = method: z3\n  = counterexample:\n      x = -5\n      y = 15\n  = note: 3 queries run (step counterexamples witness failed induction)"
+    );
+    assert_eq!(
+        multi_cex.format_compact(),
+        "FAIL [smt] conservation (step:transfer): x=-5, y=15 [method=z3]"
+    );
+    assert_eq!(
+        multi_cex.format_json(),
+        "{\"status\":\"counterexample\",\"phase\":\"step:transfer\",\"invariant\":\"conservation\",\"method\":\"z3\",\"values\":{\"x\":-5,\"y\":15},\"queries_run\":3}"
+    );
+
+    // 3. Unknown report (including JSON escaping of quotes, backslashes, and newlines)
+    let unknown = SmtReport {
+        outcome: SmtOutcome::Unknown {
+            phase: "step:settle".to_string(),
+            invariant: "balance_ok".to_string(),
+            reason: "solver \"z3\" timed out\nafter \\5000ms".to_string(),
+        },
+        obligations_checked: 4,
+        elapsed_ms: 5000,
+    };
+    assert_eq!(
+        unknown.format_pretty(),
+        "warning[smt]: balance_ok\n  = phase: step:settle\n  = reason: solver \"z3\" timed out\nafter \\5000ms\n  = note: 4 queries run (simplify the proof, raise timeout_ms, or try VerifyConfig::fuzz)"
+    );
+    assert_eq!(unknown.to_string(), unknown.format_pretty());
+    assert_eq!(
+        unknown.format_compact(),
+        "UNKNOWN [smt] balance_ok (step:settle): solver \"z3\" timed out\nafter \\5000ms"
+    );
+    assert_eq!(
+        unknown.format_json(),
+        "{\"status\":\"unknown\",\"phase\":\"step:settle\",\"invariant\":\"balance_ok\",\"reason\":\"solver \\\"z3\\\" timed out\\nafter \\\\5000ms\",\"queries_run\":4}"
+    );
+}

@@ -32,8 +32,10 @@
 //! [`SmtOutcome::Unknown`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::io::{Read, Write};
+
+use crate::fmt_util::write_json_str;
 use std::ops::{Add, Mul, Neg, Sub};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -730,6 +732,140 @@ impl SmtReport {
     /// Returns `true` if verification ended inconclusively.
     pub fn is_unknown(&self) -> bool {
         matches!(self.outcome, SmtOutcome::Unknown { .. })
+    }
+
+    /// Render a `rustc`-style human-readable diagnostic for this SMT proof report.
+    #[must_use]
+    pub fn format_pretty(&self) -> String {
+        let queries = self.obligations_checked;
+        match &self.outcome {
+            SmtOutcome::Proved { method } => {
+                format!("ok[smt]: proved via {method} ({queries} queries)")
+            }
+            SmtOutcome::Counterexample {
+                phase,
+                invariant,
+                values,
+                method,
+            } => {
+                let mut out =
+                    format!("error[smt]: {invariant}\n  = phase: {phase}\n  = method: {method}");
+                if !values.is_empty() {
+                    out.push_str("\n  = counterexample:");
+                    for (var, val) in values {
+                        let _ = write!(out, "\n      {var} = {val}");
+                    }
+                }
+                let _ = write!(
+                    out,
+                    "\n  = note: {queries} queries run (step counterexamples witness failed induction)"
+                );
+                out
+            }
+            SmtOutcome::Unknown {
+                phase,
+                invariant,
+                reason,
+            } => {
+                format!(
+                    "warning[smt]: {invariant}\n  = phase: {phase}\n  = reason: {reason}\n  = note: {queries} queries run (simplify the proof, raise timeout_ms, or try VerifyConfig::fuzz)"
+                )
+            }
+        }
+    }
+
+    /// Render a single-line compact CI summary for this SMT proof report.
+    #[must_use]
+    pub fn format_compact(&self) -> String {
+        let queries = self.obligations_checked;
+        match &self.outcome {
+            SmtOutcome::Proved { method } => {
+                format!("PASS [smt] proved via {method} ({queries} queries)")
+            }
+            SmtOutcome::Counterexample {
+                phase,
+                invariant,
+                values,
+                method,
+            } => {
+                let mut out = format!("FAIL [smt] {invariant} ({phase})");
+                if !values.is_empty() {
+                    out.push_str(": ");
+                    for (idx, (var, val)) in values.iter().enumerate() {
+                        if idx > 0 {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(out, "{var}={val}");
+                    }
+                }
+                let _ = write!(out, " [method={method}]");
+                out
+            }
+            SmtOutcome::Unknown {
+                phase,
+                invariant,
+                reason,
+            } => {
+                format!("UNKNOWN [smt] {invariant} ({phase}): {reason}")
+            }
+        }
+    }
+
+    /// Render a valid, zero-dependency, properly escaped JSON summary of this report.
+    #[must_use]
+    pub fn format_json(&self) -> String {
+        let queries = self.obligations_checked;
+        let mut out = String::with_capacity(160);
+        out.push('{');
+        match &self.outcome {
+            SmtOutcome::Proved { method } => {
+                out.push_str("\"status\":\"proved\",\"method\":");
+                write_json_str(method, &mut out);
+                let _ = write!(out, ",\"queries_run\":{queries}}}");
+            }
+            SmtOutcome::Counterexample {
+                phase,
+                invariant,
+                values,
+                method,
+            } => {
+                out.push_str("\"status\":\"counterexample\",\"phase\":");
+                write_json_str(phase, &mut out);
+                out.push_str(",\"invariant\":");
+                write_json_str(invariant, &mut out);
+                out.push_str(",\"method\":");
+                write_json_str(method, &mut out);
+                out.push_str(",\"values\":{");
+                for (idx, (var, val)) in values.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_json_str(var, &mut out);
+                    let _ = write!(out, ":{val}");
+                }
+                let _ = write!(out, "}},\"queries_run\":{queries}}}");
+            }
+            SmtOutcome::Unknown {
+                phase,
+                invariant,
+                reason,
+            } => {
+                out.push_str("\"status\":\"unknown\",\"phase\":");
+                write_json_str(phase, &mut out);
+                out.push_str(",\"invariant\":");
+                write_json_str(invariant, &mut out);
+                out.push_str(",\"reason\":");
+                write_json_str(reason, &mut out);
+                let _ = write!(out, ",\"queries_run\":{queries}}}");
+            }
+        }
+        out
+    }
+}
+
+impl fmt::Display for SmtReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.format_pretty())
     }
 }
 

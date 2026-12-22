@@ -68,6 +68,9 @@ mod tokio_driver;
 #[cfg(feature = "tokio")]
 pub use tokio_driver::TokioDriver;
 
+#[cfg(any(feature = "verify", feature = "smt"))]
+pub(crate) mod fmt_util;
+
 #[cfg(feature = "verify")]
 pub mod concurrency;
 #[cfg(feature = "verify")]

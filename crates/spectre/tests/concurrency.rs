@@ -1,7 +1,9 @@
 #![cfg(feature = "verify")]
 
 use spectre::Machine;
-use spectre::concurrency::{LockOrderGraph, check_lock_order};
+use spectre::concurrency::{
+    LockOrderGraph, LockOrderReport, check_lock_order, check_lock_order_report,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum VaultPhase {
@@ -193,4 +195,122 @@ fn concurrency_check_lock_order_truncation_visibility() {
             .expect("zero max_states should return empty graph");
     assert!(!empty.is_exhaustive());
     assert_eq!(empty.states_explored(), 0);
+}
+
+#[test]
+fn concurrency_lock_order_report_unified_formatters() {
+    let init = init_vault();
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: false,
+    };
+
+    // 1. Passing exhaustive report via `check_lock_order_report`
+    let pass_report = check_lock_order_report::<VaultMachine, &str, _, _, _>(
+        &init,
+        &ctx,
+        vault_events,
+        |s, _ev| match s.phase {
+            VaultPhase::Unlocked => vec!["vault"],
+            _ => vec![],
+        },
+        |_s, ev| match ev {
+            VaultEvent::Deposit(_) | VaultEvent::Withdraw(_) => vec!["ledger"],
+            _ => vec![],
+        },
+        1_000,
+    );
+    assert!(pass_report.is_ok());
+    assert!(pass_report.is_exhaustive());
+    assert!(pass_report.states_explored() > 0);
+    let expected_pretty = format!(
+        "ok[lock-order]: acyclic (1 edges, {} states explored, exhaustive)",
+        pass_report.states_explored()
+    );
+    assert_eq!(pass_report.format_pretty(), expected_pretty);
+    assert_eq!(pass_report.to_string(), expected_pretty);
+    assert_eq!(
+        pass_report.format_compact(),
+        format!(
+            "PASS [lock-order] acyclic (1 edges, {} states, exhaustive)",
+            pass_report.states_explored()
+        )
+    );
+    assert_eq!(
+        pass_report.format_json(),
+        format!(
+            "{{\"ok\":true,\"exhaustive\":true,\"states_explored\":{},\"edges\":[[\"\\\"vault\\\"\",\"\\\"ledger\\\"\"]],\"cycle\":null}}",
+            pass_report.states_explored()
+        )
+    );
+
+    // 2. Failing deadlock cycle report via `check_lock_order_report`
+    let fail_report = check_lock_order_report::<VaultMachine, &str, _, _, _>(
+        &init,
+        &ctx,
+        vault_events,
+        |s, ev| match (s.phase, ev) {
+            (VaultPhase::Unlocked, VaultEvent::Deposit(_)) => vec!["vault"],
+            (VaultPhase::Unlocked, VaultEvent::Withdraw(_)) => vec!["ledger"],
+            _ => vec![],
+        },
+        |s, ev| match (s.phase, ev) {
+            (VaultPhase::Unlocked, VaultEvent::Deposit(_)) => vec!["ledger"],
+            (VaultPhase::Unlocked, VaultEvent::Withdraw(_)) => vec!["vault"],
+            _ => vec![],
+        },
+        1_000,
+    );
+    assert!(!fail_report.is_ok());
+    assert!(fail_report.is_exhaustive());
+    let fail_pretty = fail_report.format_pretty();
+    assert_eq!(fail_report.to_string(), fail_pretty);
+    assert_eq!(
+        fail_pretty,
+        format!(
+            "error[lock-order]: deadlock cycle detected\n  = cycle: \"ledger\" -> \"vault\" -> \"ledger\"\n  = note: {} states explored (exhaustive)",
+            fail_report.states_explored()
+        )
+    );
+    assert_eq!(
+        fail_report.format_compact(),
+        "FAIL [lock-order] deadlock cycle: \"ledger\" -> \"vault\" -> \"ledger\""
+    );
+    let fail_json = fail_report.format_json();
+    assert!(fail_json.starts_with(&format!(
+        "{{\"ok\":false,\"exhaustive\":true,\"states_explored\":{},\"edges\":[",
+        fail_report.states_explored()
+    )));
+    assert!(
+        fail_json
+            .ends_with(",\"cycle\":[\"\\\"ledger\\\"\",\"\\\"vault\\\"\",\"\\\"ledger\\\"\"]}")
+    );
+
+    // 3. `LockOrderReport::from_result` round-trips `Result<LockOrderGraph, Cycle>`
+    let res = check_lock_order::<VaultMachine, &str, _, _, _>(
+        &init,
+        &ctx,
+        vault_events,
+        |s, ev| match (s.phase, ev) {
+            (VaultPhase::Unlocked, VaultEvent::Deposit(_)) => vec!["vault"],
+            (VaultPhase::Unlocked, VaultEvent::Withdraw(_)) => vec!["ledger"],
+            _ => vec![],
+        },
+        |s, ev| match (s.phase, ev) {
+            (VaultPhase::Unlocked, VaultEvent::Deposit(_)) => vec!["ledger"],
+            (VaultPhase::Unlocked, VaultEvent::Withdraw(_)) => vec!["vault"],
+            _ => vec![],
+        },
+        1_000,
+    );
+    let from_err = LockOrderReport::from_result(res);
+    assert!(!from_err.is_ok());
+    assert_eq!(
+        from_err.format_pretty(),
+        "error[lock-order]: deadlock cycle detected\n  = cycle: \"ledger\" -> \"vault\" -> \"ledger\""
+    );
+    assert_eq!(
+        from_err.format_json(),
+        "{\"ok\":false,\"exhaustive\":false,\"states_explored\":0,\"edges\":[],\"cycle\":[\"\\\"ledger\\\"\",\"\\\"vault\\\"\",\"\\\"ledger\\\"\"]}"
+    );
 }
