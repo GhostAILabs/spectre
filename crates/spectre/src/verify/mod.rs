@@ -188,6 +188,8 @@ fn dispatch_verify_mode<M: Machine>(
     run_fuzz: impl FnOnce(FuzzOptions) -> SeededRunResult<M>,
     shrink: impl Fn(usize, Violation<M>) -> Violation<M>,
 ) -> Result<VerifyReport<M>, Violation<M>> {
+    rules.reset_run_trackers();
+
     let mut report = match VerifyPlan::from(config) {
         VerifyPlan::Exhaustive {
             max_states,
@@ -256,6 +258,7 @@ fn dispatch_verify_mode<M: Machine>(
                     exhaustive: false,
                     reached_phases,
                     dead_end_states: bfs_report.dead_end_states,
+                    max_branching: bfs_report.max_branching.max(fuzz_report.max_branching),
                     lints: Vec::new(),
                     violation: None,
                 }

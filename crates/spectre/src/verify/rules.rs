@@ -1,8 +1,11 @@
 use core::fmt;
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::Machine;
 
+use super::engine::fxhash::FxHashMap;
 use super::report::{LintWarning, VerifyReport, Violation, ViolationKind};
 
 /// Returns `Ok(())` when `cond` is true, or `Err(msg)` otherwise.
@@ -61,6 +64,15 @@ pub(crate) struct LintRule<M: Machine> {
     pub(crate) check: LintFn<M>,
 }
 
+/// Boxed closure type for formatting an event key for dead-event tracking.
+pub(crate) type EventFormatter<M> = Box<dyn Fn(&<M as Machine>::Event) -> String + Send + Sync>;
+
+/// Optional dead-event tracker attached only when [`RuleSet::warn_dead_events`] is enabled.
+pub(crate) struct DeadEventTracker<M: Machine> {
+    format_event: EventFormatter<M>,
+    seen: Mutex<FxHashMap<String, bool>>,
+}
+
 /// Collection of invariants, pre-conditions, post-conditions, and lint hooks for a [`Machine`].
 ///
 /// Rule closures are `Send + Sync`, so the same `RuleSet` works with both
@@ -71,6 +83,9 @@ pub struct RuleSet<M: Machine> {
     pub(crate) post_conditions: Vec<PostCondition<M>>,
     pub(crate) lints: Vec<LintRule<M>>,
     pub(crate) check_can_always_reach_terminal: bool,
+    pub(crate) phase_rule_hits: Vec<(Cow<'static, str>, Arc<AtomicBool>)>,
+    pub(crate) check_vacuous_rules: bool,
+    pub(crate) dead_event_tracker: Option<DeadEventTracker<M>>,
 }
 
 impl<M: Machine> Default for RuleSet<M> {
@@ -89,6 +104,9 @@ impl<M: Machine> RuleSet<M> {
             post_conditions: Vec::new(),
             lints: Vec::new(),
             check_can_always_reach_terminal: false,
+            phase_rule_hits: Vec::new(),
+            check_vacuous_rules: false,
+            dead_event_tracker: None,
         }
     }
 
@@ -178,14 +196,25 @@ impl<M: Machine> RuleSet<M> {
 
     /// Add a phase-scoped state invariant that runs `f(state)` whenever `M::phase(state) == phase`.
     #[must_use]
-    pub fn in_phase<F, E>(self, phase: M::Phase, name: impl Into<Cow<'static, str>>, f: F) -> Self
+    pub fn in_phase<F, E>(
+        mut self,
+        phase: M::Phase,
+        name: impl Into<Cow<'static, str>>,
+        f: F,
+    ) -> Self
     where
         M::Phase: PartialEq + Send + Sync + 'static,
         F: Fn(&M::State) -> Result<(), E> + Send + Sync + 'static,
         E: Into<String>,
     {
+        let name: Cow<'static, str> = name.into();
+        let hit = Arc::new(AtomicBool::new(false));
+        self.phase_rule_hits.push((name.clone(), Arc::clone(&hit)));
         self.invariant(name, move |state| {
             if M::phase(state) == phase {
+                if !hit.load(Ordering::Relaxed) {
+                    hit.store(true, Ordering::Relaxed);
+                }
                 f(state).map_err(Into::into)
             } else {
                 Ok(())
@@ -199,7 +228,12 @@ impl<M: Machine> RuleSet<M> {
     /// Excludes same-phase self-transitions; use [`Self::on_transition`] with `from == to`
     /// to check self-transitions.
     #[must_use]
-    pub fn on_enter<F, E>(self, phase: M::Phase, name: impl Into<Cow<'static, str>>, f: F) -> Self
+    pub fn on_enter<F, E>(
+        mut self,
+        phase: M::Phase,
+        name: impl Into<Cow<'static, str>>,
+        f: F,
+    ) -> Self
     where
         M::Phase: PartialEq + Send + Sync + 'static,
         F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), E>
@@ -208,8 +242,14 @@ impl<M: Machine> RuleSet<M> {
             + 'static,
         E: Into<String>,
     {
+        let name: Cow<'static, str> = name.into();
+        let hit = Arc::new(AtomicBool::new(false));
+        self.phase_rule_hits.push((name.clone(), Arc::clone(&hit)));
         self.post(name, move |prev, ev, next, fx| {
             if M::phase(prev) != phase && M::phase(next) == phase {
+                if !hit.load(Ordering::Relaxed) {
+                    hit.store(true, Ordering::Relaxed);
+                }
                 f(prev, ev, next, fx).map_err(Into::into)
             } else {
                 Ok(())
@@ -223,7 +263,12 @@ impl<M: Machine> RuleSet<M> {
     /// Excludes same-phase self-transitions; use [`Self::on_transition`] with `from == to`
     /// to check self-transitions.
     #[must_use]
-    pub fn on_exit<F, E>(self, phase: M::Phase, name: impl Into<Cow<'static, str>>, f: F) -> Self
+    pub fn on_exit<F, E>(
+        mut self,
+        phase: M::Phase,
+        name: impl Into<Cow<'static, str>>,
+        f: F,
+    ) -> Self
     where
         M::Phase: PartialEq + Send + Sync + 'static,
         F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), E>
@@ -232,8 +277,14 @@ impl<M: Machine> RuleSet<M> {
             + 'static,
         E: Into<String>,
     {
+        let name: Cow<'static, str> = name.into();
+        let hit = Arc::new(AtomicBool::new(false));
+        self.phase_rule_hits.push((name.clone(), Arc::clone(&hit)));
         self.post(name, move |prev, ev, next, fx| {
             if M::phase(prev) == phase && M::phase(next) != phase {
+                if !hit.load(Ordering::Relaxed) {
+                    hit.store(true, Ordering::Relaxed);
+                }
                 f(prev, ev, next, fx).map_err(Into::into)
             } else {
                 Ok(())
@@ -247,7 +298,7 @@ impl<M: Machine> RuleSet<M> {
     /// Includes same-phase self-transitions when `from == to`.
     #[must_use]
     pub fn on_transition<F, E>(
-        self,
+        mut self,
         from: M::Phase,
         to: M::Phase,
         name: impl Into<Cow<'static, str>>,
@@ -261,8 +312,14 @@ impl<M: Machine> RuleSet<M> {
             + 'static,
         E: Into<String>,
     {
+        let name: Cow<'static, str> = name.into();
+        let hit = Arc::new(AtomicBool::new(false));
+        self.phase_rule_hits.push((name.clone(), Arc::clone(&hit)));
         self.post(name, move |prev, ev, next, fx| {
             if M::phase(prev) == from && M::phase(next) == to {
+                if !hit.load(Ordering::Relaxed) {
+                    hit.store(true, Ordering::Relaxed);
+                }
                 f(prev, ev, next, fx).map_err(Into::into)
             } else {
                 Ok(())
@@ -329,13 +386,111 @@ impl<M: Machine> RuleSet<M> {
         })
     }
 
+    /// Add a lint hook warning if any phase-scoped rule ([`Self::in_phase`],
+    /// [`Self::on_enter`], [`Self::on_exit`], or [`Self::on_transition`]) was never
+    /// triggered during verification (0 hits).
+    #[must_use]
+    pub fn warn_vacuous_rules(mut self) -> Self {
+        self.check_vacuous_rules = true;
+        self
+    }
+
+    /// Add a lint hook warning if any explored state generated more than
+    /// `max_events_per_state` candidate events.
+    #[must_use]
+    pub fn warn_high_branching(self, max_events_per_state: usize) -> Self {
+        self.lint("high_branching", move |report| {
+            if report.max_branching > max_events_per_state {
+                Err(format!(
+                    "observed max branching factor {} exceeds threshold {}",
+                    report.max_branching, max_events_per_state
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Add a lint hook warning if any generated event was a 100% no-op across the
+    /// entire verification run (never mutated state and never emitted effects).
+    ///
+    /// Incurs zero overhead when disabled.
+    #[must_use]
+    pub fn warn_dead_events(mut self) -> Self
+    where
+        M::Event: fmt::Debug,
+    {
+        self.dead_event_tracker = Some(DeadEventTracker {
+            format_event: Box::new(|ev| format!("{ev:?}")),
+            seen: Mutex::new(FxHashMap::default()),
+        });
+        self
+    }
+
+    /// Reset per-run lint trackers before starting a verification run so reusing a
+    /// `RuleSet` across multiple runs is clean and thread-safe.
+    pub(crate) fn reset_run_trackers(&self) {
+        for (_name, hit) in &self.phase_rule_hits {
+            hit.store(false, Ordering::Relaxed);
+        }
+        if let Some(ref tracker) = self.dead_event_tracker {
+            tracker
+                .seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+    }
+
+    /// Returns `true` when dead-event tracking is enabled on this `RuleSet`.
+    #[inline]
+    pub(crate) fn tracks_dead_events(&self) -> bool {
+        self.dead_event_tracker.is_some()
+    }
+
+    /// Record a transition's event activity into a thread-local map (no-op when disabled).
+    #[inline]
+    pub(crate) fn record_dead_event_local(
+        &self,
+        local: &mut FxHashMap<String, bool>,
+        event: &M::Event,
+        active: bool,
+    ) {
+        if let Some(ref tracker) = self.dead_event_tracker {
+            let key = (tracker.format_event)(event);
+            local
+                .entry(key)
+                .and_modify(|was_active| *was_active |= active)
+                .or_insert(active);
+        }
+    }
+
+    /// Merge a thread-local dead-event activity map into the shared tracker.
+    pub(crate) fn merge_dead_events(&self, local: FxHashMap<String, bool>) {
+        if local.is_empty() {
+            return;
+        }
+        if let Some(ref tracker) = self.dead_event_tracker {
+            let mut seen = tracker.seen.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, active) in local {
+                seen.entry(key)
+                    .and_modify(|was_active| *was_active |= active)
+                    .or_insert(active);
+            }
+        }
+    }
+
     /// Evaluate all registered lint hooks on `report` when `report.is_ok()`.
     pub(crate) fn run_lints(&self, report: &mut VerifyReport<M>) {
         if !report.is_ok() {
             return;
         }
         let liveness_skipped = self.check_can_always_reach_terminal && !report.exhaustive;
-        if self.lints.is_empty() && !liveness_skipped {
+        if self.lints.is_empty()
+            && !liveness_skipped
+            && !self.check_vacuous_rules
+            && self.dead_event_tracker.is_none()
+        {
             return;
         }
         let mut warnings = Vec::new();
@@ -350,6 +505,37 @@ impl<M: Machine> RuleSet<M> {
                 warnings.push(LintWarning {
                     rule: lint.name.clone().into_owned(),
                     message,
+                });
+            }
+        }
+        if self.check_vacuous_rules {
+            for (rule_name, hit) in &self.phase_rule_hits {
+                if !hit.load(Ordering::Relaxed) {
+                    warnings.push(LintWarning {
+                        rule: "vacuous_rule".to_owned(),
+                        message: format!(
+                            "phase-scoped rule `{rule_name}` was never triggered (0 hits)"
+                        ),
+                    });
+                }
+            }
+        }
+        if let Some(ref tracker) = self.dead_event_tracker {
+            let seen = tracker.seen.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dead: Vec<String> = seen
+                .iter()
+                .filter(|&(_key, &active)| !active)
+                .map(|(key, _active)| key.clone())
+                .collect();
+            if !dead.is_empty() {
+                dead.sort();
+                warnings.push(LintWarning {
+                    rule: "dead_events".to_owned(),
+                    message: format!(
+                        "{} dead event(s) never mutated state or emitted effects: {}",
+                        dead.len(),
+                        dead.join(", ")
+                    ),
                 });
             }
         }

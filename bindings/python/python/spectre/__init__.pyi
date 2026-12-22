@@ -173,6 +173,9 @@ class VerifyReport:
     @property
     def dead_end_states(self) -> int: ...
 
+    @property
+    def max_branching(self) -> int: ...
+
     def has_lints(self) -> bool: ...
 
     def missing_phases(self, expected: Iterable[Any]) -> list[Any]: ...
@@ -271,6 +274,9 @@ class Model:
         on_exit: PhasePostCollection | None = None,
         on_transition: TransitionPostCollection | None = None,
         can_always_reach_terminal: bool = False,
+        warn_vacuous_rules: bool = False,
+        warn_high_branching: int | None = None,
+        warn_dead_events: bool = False,
     ) -> None: ...
 
     def in_phase(self, phase: Any, name: str, check: InvariantFn) -> Model: ...
@@ -289,6 +295,12 @@ class Model:
 
     def can_always_reach_terminal(self) -> Model: ...
 
+    def warn_vacuous_rules(self) -> Model: ...
+
+    def warn_high_branching(self, limit: int) -> Model: ...
+
+    def warn_dead_events(self) -> Model: ...
+
     def verify(
         self,
         init: Any = None,
@@ -299,6 +311,9 @@ class Model:
         fuzz: bool | FuzzOptions | FuzzConfigDict | None = True,
         require_phases: Iterable[Any] | None = None,
         warn_dead_ends: bool = False,
+        warn_vacuous_rules: bool | None = None,
+        warn_high_branching: int | None = None,
+        warn_dead_events: bool | None = None,
         lints: Mapping[str, LintFn]
         | Sequence[tuple[str, LintFn] | LintFn]
         | LintFn
@@ -342,6 +357,9 @@ def verify(
     fuzz: bool | FuzzOptions | FuzzConfigDict | None = True,
     require_phases: Iterable[Any] | None = None,
     warn_dead_ends: bool = False,
+    warn_vacuous_rules: bool = False,
+    warn_high_branching: int | None = None,
+    warn_dead_events: bool = False,
     lints: Mapping[str, LintFn]
     | Sequence[tuple[str, LintFn] | LintFn]
     | LintFn

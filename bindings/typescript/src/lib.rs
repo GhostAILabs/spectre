@@ -632,6 +632,9 @@ fn build_ruleset(
     on_exit: Option<Vec<JsPhaseRuleEntry>>,
     on_transition: Option<Vec<JsTransitionRuleEntry>>,
     can_always_reach_terminal: bool,
+    warn_vacuous_rules: bool,
+    warn_high_branching: Option<usize>,
+    warn_dead_events: bool,
 ) -> (RuleSet<JsMachine>, RuleCallbacks) {
     let mut rules = RuleSet::new();
     let mut inv_fns = Vec::new();
@@ -721,6 +724,18 @@ fn build_ruleset(
         rules = rules.can_always_reach_terminal();
     }
 
+    if warn_vacuous_rules {
+        rules = rules.warn_vacuous_rules();
+    }
+
+    if let Some(limit) = warn_high_branching {
+        rules = rules.warn_high_branching(limit);
+    }
+
+    if warn_dead_events {
+        rules = rules.warn_dead_events();
+    }
+
     (
         rules,
         RuleCallbacks {
@@ -785,6 +800,7 @@ fn apply_post_lints(
         js_report.set_named_property("phasesReached", report.phases_covered as u32)?;
         js_report.set_named_property("exhaustive", report.exhaustive)?;
         js_report.set_named_property("deadEndStates", report.dead_end_states as u32)?;
+        js_report.set_named_property("maxBranching", report.max_branching as u32)?;
         let mut js_phases = env.create_array_with_length(report.reached_phases.len())?;
         for (idx, phase) in report.reached_phases.iter().enumerate() {
             js_phases.set_element(idx as u32, env.create_uint32(phase.0)?)?;
@@ -872,6 +888,7 @@ fn finalize_verify_result(
         lints: js_lints,
         reached_phases,
         dead_end_states: report.dead_end_states as u32,
+        max_branching: report.max_branching as u32,
         has_lints,
         pretty,
         compact,
@@ -929,6 +946,9 @@ pub struct JsVerifyOptions {
     pub fuzz: Option<JsFuzzOptions>,
     pub require_phases: Option<Vec<u32>>,
     pub warn_dead_ends: Option<bool>,
+    pub warn_vacuous_rules: Option<bool>,
+    pub warn_high_branching: Option<u32>,
+    pub warn_dead_events: Option<bool>,
     pub lints: Option<Vec<JsRuleEntry>>,
 }
 
@@ -981,6 +1001,7 @@ pub struct JsVerifyReport {
     pub lints: Vec<JsLintWarning>,
     pub reached_phases: Vec<u32>,
     pub dead_end_states: u32,
+    pub max_branching: u32,
     pub has_lints: bool,
     pub pretty: String,
     pub compact: String,
@@ -1059,9 +1080,11 @@ fn run_batched_bfs(
     let mut states_explored = 0usize;
     let mut transitions_checked = 0usize;
     let mut dead_end_states = 0usize;
+    let mut max_branching = 0usize;
     let mut batch_nodes: Vec<usize> = Vec::with_capacity(BFS_BATCH_SIZE);
     let mut batch_state_ids: Vec<u32> = Vec::with_capacity(BFS_BATCH_SIZE);
     let mut batch_has_progress: Vec<bool> = Vec::with_capacity(BFS_BATCH_SIZE);
+    let mut batch_event_counts: Vec<usize> = Vec::with_capacity(BFS_BATCH_SIZE);
 
     while !queue.is_empty() {
         // Handle any front states already at max_depth.
@@ -1077,6 +1100,9 @@ fn run_batched_bfs(
                 let evs = call_events(&state);
                 if let Some(err) = take_runtime_error() {
                     return Err(err);
+                }
+                if evs.len() > max_branching {
+                    max_branching = evs.len();
                 }
                 if !evs.is_empty() {
                     exhaustive = false;
@@ -1121,6 +1147,8 @@ fn run_batched_bfs(
             states_explored += batch_nodes.len();
             batch_has_progress.clear();
             batch_has_progress.resize(batch_nodes.len(), false);
+            batch_event_counts.clear();
+            batch_event_counts.resize(batch_nodes.len(), 0);
             let ta = JsTypedArray::try_from(out)?;
             let ta_val = ta.into_value()?;
             let data: &[u32] = ta_val.as_ref();
@@ -1132,6 +1160,7 @@ fn run_batched_bfs(
                 let event_id = JsEvent(event_id_u32);
                 let next_id = JsState(next_id_u32);
                 transitions_checked += 1;
+                batch_event_counts[batch_idx] += 1;
                 if next_id_u32 != batch_state_ids[batch_idx] {
                     batch_has_progress[batch_idx] = true;
                 }
@@ -1158,6 +1187,12 @@ fn run_batched_bfs(
                         reached_phases.push(JsPhase(next_phase_id));
                     }
                     exhaustive = false;
+                }
+            }
+
+            for &count in &batch_event_counts {
+                if count > max_branching {
+                    max_branching = count;
                 }
             }
 
@@ -1216,6 +1251,7 @@ fn run_batched_bfs(
         exhaustive,
         reached_phases,
         dead_end_states,
+        max_branching,
         lints: Vec::new(),
         violation: None,
     }))
@@ -1230,11 +1266,18 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         ));
     }
     let can_always_reach_terminal = opts.can_always_reach_terminal == Some(true);
+    let warn_vacuous_rules = opts.warn_vacuous_rules == Some(true);
+    let warn_high_branching = opts.warn_high_branching.map(|v| v as usize);
+    let warn_dead_events = opts.warn_dead_events == Some(true);
     let has_phase_rules = opts.in_phase.as_ref().is_some_and(|v| !v.is_empty())
         || opts.on_enter.as_ref().is_some_and(|v| !v.is_empty())
         || opts.on_exit.as_ref().is_some_and(|v| !v.is_empty())
         || opts.on_transition.as_ref().is_some_and(|v| !v.is_empty());
-    let use_rust_bfs = can_always_reach_terminal || has_phase_rules;
+    let use_rust_bfs = can_always_reach_terminal
+        || has_phase_rules
+        || warn_vacuous_rules
+        || warn_high_branching.is_some()
+        || warn_dead_events;
 
     let (rules, rule_cbs) = build_ruleset(
         opts.invariants,
@@ -1245,6 +1288,9 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         opts.on_exit,
         opts.on_transition,
         can_always_reach_terminal,
+        warn_vacuous_rules,
+        warn_high_branching,
+        warn_dead_events,
     );
 
     let max_states = opts.max_states.map(|v| v as usize);
@@ -1341,11 +1387,28 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                     call_events,
                     VerifyConfig::fuzz(iterations, max_steps, rng_seed),
                 )
-                .map(|fuzz_report| {
+                .map(|mut fuzz_report| {
                     let mut merged_phases = bfs_report.reached_phases;
                     for p in fuzz_report.reached_phases {
                         if !merged_phases.contains(&p) {
                             merged_phases.push(p);
+                        }
+                    }
+                    let max_branching = bfs_report.max_branching.max(fuzz_report.max_branching);
+                    if bfs_report.max_branching > fuzz_report.max_branching
+                        && let Some(bfs_hb) = bfs_report
+                            .lints
+                            .into_iter()
+                            .find(|w| w.rule == "high_branching")
+                    {
+                        if let Some(existing) = fuzz_report
+                            .lints
+                            .iter_mut()
+                            .find(|w| w.rule == "high_branching")
+                        {
+                            *existing = bfs_hb;
+                        } else {
+                            fuzz_report.lints.push(bfs_hb);
                         }
                     }
                     SpectreVerifyReport {
@@ -1356,6 +1419,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                         exhaustive: false,
                         reached_phases: merged_phases,
                         dead_end_states: bfs_report.dead_end_states,
+                        max_branching,
                         lints: fuzz_report.lints,
                         violation: None,
                     }

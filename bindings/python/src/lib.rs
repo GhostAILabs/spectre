@@ -256,8 +256,25 @@ fn push_i64(v: i64, out: &mut String) {
 }
 
 /// Interned identifier for a canonicalized Python value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct InternedVal(usize);
+
+impl std::fmt::Debug for InternedVal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let formatted = Python::attach(|py| {
+            ACTIVE_CTX.with(|slot| {
+                let borrow = slot.try_borrow().ok()?;
+                let ctx = borrow.as_ref()?;
+                let obj = ctx.id_to_py.get(self.0)?;
+                obj.bind(py).repr().ok()?.extract::<String>().ok()
+            })
+        });
+        match formatted {
+            Some(s) => f.write_str(&s),
+            None => write!(f, "#{}", self.0),
+        }
+    }
+}
 
 fn write_json_str(s: &str, out: &mut String) {
     out.push('"');
@@ -1155,6 +1172,9 @@ fn build_ruleset(
     on_exit_rules: Vec<InternedPhaseRule>,
     on_transition_rules: Vec<InternedTransitionRule>,
     can_always_reach_terminal: bool,
+    warn_vacuous_rules: bool,
+    warn_high_branching: Option<usize>,
+    warn_dead_events: bool,
 ) -> RuleSet<PyMachine> {
     let mut rules = RuleSet::new();
 
@@ -1243,6 +1263,18 @@ fn build_ruleset(
 
     if can_always_reach_terminal {
         rules = rules.can_always_reach_terminal();
+    }
+
+    if warn_vacuous_rules {
+        rules = rules.warn_vacuous_rules();
+    }
+
+    if let Some(limit) = warn_high_branching {
+        rules = rules.warn_high_branching(limit);
+    }
+
+    if warn_dead_events {
+        rules = rules.warn_dead_events();
     }
 
     rules
@@ -1618,6 +1650,8 @@ pub struct PyVerifyReport {
     pub reached_phases: Py<PyList>,
     #[pyo3(get)]
     pub dead_end_states: usize,
+    #[pyo3(get)]
+    pub max_branching: usize,
     inner: SpectreVerifyReport<PyFormattedMachine>,
 }
 
@@ -1706,13 +1740,14 @@ impl PyVerifyReport {
 
     fn __repr__(&self) -> String {
         format!(
-            "VerifyReport(ok={}, states_explored={}, transitions_explored={}, phases_reached={}, exhaustive={}, dead_end_states={}, lints={}, violation={})",
+            "VerifyReport(ok={}, states_explored={}, transitions_explored={}, phases_reached={}, exhaustive={}, dead_end_states={}, max_branching={}, lints={}, violation={})",
             self.ok,
             self.states_explored,
             self.transitions_explored,
             self.phases_reached,
             self.exhaustive,
             self.dead_end_states,
+            self.max_branching,
             self.inner.lints.len(),
             if self.violation.is_some() {
                 "Violation(...)"
@@ -1751,6 +1786,7 @@ fn finalize_verify_result(
                 exhaustive: report.exhaustive,
                 reached_phases: Vec::new(),
                 dead_end_states: report.dead_end_states,
+                max_branching: report.max_branching,
                 lints: Vec::new(),
                 violation: None,
             };
@@ -1766,6 +1802,7 @@ fn finalize_verify_result(
                     lints: PyList::empty(py).unbind(),
                     reached_phases: py_reached_phases.unbind(),
                     dead_end_states: report.dead_end_states,
+                    max_branching: report.max_branching,
                     inner,
                 },
             )?;
@@ -1899,6 +1936,7 @@ fn finalize_verify_result(
                 exhaustive: false,
                 reached_phases: Vec::new(),
                 dead_end_states: 0,
+                max_branching: 0,
                 lints: Vec::new(),
                 violation: Some(fmt_violation),
             };
@@ -1914,6 +1952,7 @@ fn finalize_verify_result(
                     lints: PyList::empty(py).unbind(),
                     reached_phases: py_reached_phases.unbind(),
                     dead_end_states: 0,
+                    max_branching: 0,
                     inner,
                 },
             )
@@ -2088,6 +2127,7 @@ fn run_batched_bfs_py(
     let mut states_explored = 0usize;
     let mut transitions_checked = 0usize;
     let mut dead_end_states = 0usize;
+    let mut max_branching = 0usize;
     let mut batch_nodes: Vec<usize> = Vec::with_capacity(BFS_BATCH_SIZE);
     let mut batch_state_ids: Vec<InternedVal> = Vec::with_capacity(BFS_BATCH_SIZE);
     let mut new_phase_ids: Vec<InternedVal> = Vec::with_capacity(BFS_BATCH_SIZE * 2);
@@ -2104,7 +2144,15 @@ fn run_batched_bfs_py(
                 states_explored += 1;
                 let py_state = ctx.id_to_py[state.0].bind(py);
                 let iterable = events_fn.call1((py_state,))?;
-                if iterable.try_iter()?.next().transpose()?.is_some() {
+                let mut ev_count = 0usize;
+                for item in iterable.try_iter()? {
+                    item?;
+                    ev_count += 1;
+                }
+                if ev_count > max_branching {
+                    max_branching = ev_count;
+                }
+                if ev_count > 0 {
                     exhaustive = false;
                 }
             }
@@ -2197,6 +2245,9 @@ fn run_batched_bfs_py(
         let mut offset = 0usize;
         for (batch_idx, count_obj) in counts_list.iter().enumerate() {
             let count: usize = count_obj.extract()?;
+            if count > max_branching {
+                max_branching = count;
+            }
             let parent_node_idx = batch_nodes[batch_idx];
             let state_id = batch_state_ids[batch_idx];
             let parent_seed_idx = nodes[parent_node_idx].seed_idx;
@@ -2269,6 +2320,7 @@ fn run_batched_bfs_py(
         phases_covered: ctx.observed_phases.len(),
         exhaustive,
         dead_end_states,
+        max_branching,
         ..SpectreVerifyReport::default()
     }))
 }
@@ -2390,6 +2442,9 @@ fn verify_impl(
     fuzz: Py<PyAny>,
     require_phases: Option<Py<PyList>>,
     warn_dead_ends: bool,
+    warn_vacuous_rules: bool,
+    warn_high_branching: Option<usize>,
+    warn_dead_events: bool,
     lint_rules: Vec<NamedRule>,
 ) -> PyResult<Py<PyVerifyReport>> {
     ensure_callable(&events, "events")?;
@@ -2432,7 +2487,10 @@ fn verify_impl(
         || !in_phase_interned.is_empty()
         || !on_enter_interned.is_empty()
         || !on_exit_interned.is_empty()
-        || !on_transition_interned.is_empty();
+        || !on_transition_interned.is_empty()
+        || warn_vacuous_rules
+        || warn_high_branching.is_some()
+        || warn_dead_events;
 
     // Pure fuzz mode (max_states == 0 with fuzz enabled) skips BFS entirely.
     if let Some(f) = fuzz_opts
@@ -2447,6 +2505,9 @@ fn verify_impl(
             on_exit_interned,
             on_transition_interned,
             can_always_reach_terminal,
+            warn_vacuous_rules,
+            warn_high_branching,
+            warn_dead_events,
         );
         let guard = ContextGuard::install(ctx)?;
         let events_cb = make_events_callback(events.unbind());
@@ -2501,6 +2562,9 @@ fn verify_impl(
             on_exit_interned,
             on_transition_interned,
             can_always_reach_terminal,
+            warn_vacuous_rules,
+            warn_high_branching,
+            warn_dead_events,
         );
         let mut bfs_cfg = VerifyConfig::exhaustive(max_states);
         if let Some(limit) = max_depth {
@@ -2520,12 +2584,29 @@ fn verify_impl(
                     &events_cb,
                     VerifyConfig::fuzz(f.iterations, f.max_steps, f.rng_seed),
                 )
-                .map(|fuzz_report| {
+                .map(|mut fuzz_report| {
                     let union_phases = ACTIVE_CTX.with(|slot| {
                         slot.borrow()
                             .as_ref()
                             .map_or(bfs_report.phases_covered, |c| c.observed_phases.len())
                     });
+                    let max_branching = bfs_report.max_branching.max(fuzz_report.max_branching);
+                    if bfs_report.max_branching > fuzz_report.max_branching
+                        && let Some(bfs_hb) = bfs_report
+                            .lints
+                            .into_iter()
+                            .find(|w| w.rule == "high_branching")
+                    {
+                        if let Some(existing) = fuzz_report
+                            .lints
+                            .iter_mut()
+                            .find(|w| w.rule == "high_branching")
+                        {
+                            *existing = bfs_hb;
+                        } else {
+                            fuzz_report.lints.push(bfs_hb);
+                        }
+                    }
                     SpectreVerifyReport {
                         states_explored: bfs_report.states_explored + fuzz_report.states_explored,
                         transitions_checked: bfs_report.transitions_checked
@@ -2533,6 +2614,7 @@ fn verify_impl(
                         phases_covered: union_phases,
                         exhaustive: false,
                         dead_end_states: bfs_report.dead_end_states,
+                        max_branching,
                         lints: fuzz_report.lints,
                         ..SpectreVerifyReport::default()
                     }
@@ -2589,6 +2671,9 @@ fn verify_impl(
                 Vec::new(),
                 Vec::new(),
                 false,
+                false,
+                None,
+                false,
             );
             let guard = ContextGuard::install(ctx)?;
             let events_cb = make_events_callback(events.unbind());
@@ -2610,6 +2695,7 @@ fn verify_impl(
                 phases_covered: union_phases,
                 exhaustive: false,
                 dead_end_states: bfs_report.dead_end_states,
+                max_branching: bfs_report.max_branching.max(fuzz_report.max_branching),
                 lints: fuzz_report.lints,
                 ..SpectreVerifyReport::default()
             });
@@ -2643,6 +2729,9 @@ fn verify_impl(
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    false,
+                    false,
+                    None,
                     false,
                 );
                 let guard = ContextGuard::install(ctx)?;
@@ -2697,6 +2786,9 @@ fn verify_impl(
     fuzz=default_fuzz_arg(),
     require_phases=None,
     warn_dead_ends=false,
+    warn_vacuous_rules=false,
+    warn_high_branching=None,
+    warn_dead_events=false,
     lints=None,
 ))]
 fn verify(
@@ -2721,6 +2813,9 @@ fn verify(
     fuzz: Py<PyAny>,
     require_phases: Option<Bound<'_, PyAny>>,
     warn_dead_ends: bool,
+    warn_vacuous_rules: bool,
+    warn_high_branching: Option<usize>,
+    warn_dead_events: bool,
     lints: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyVerifyReport>> {
     let transition =
@@ -2755,6 +2850,9 @@ fn verify(
         fuzz,
         req_phases,
         warn_dead_ends,
+        warn_vacuous_rules,
+        warn_high_branching,
+        warn_dead_events,
         lint_rules,
     )
 }
@@ -3181,6 +3279,9 @@ pub struct PyModel {
     on_exit: Vec<PhaseRule>,
     on_transition: Vec<TransitionRule>,
     can_always_reach_terminal: bool,
+    warn_vacuous_rules: bool,
+    warn_high_branching: Option<usize>,
+    warn_dead_events: bool,
 }
 
 #[pymethods]
@@ -3202,6 +3303,9 @@ impl PyModel {
         on_exit=None,
         on_transition=None,
         can_always_reach_terminal=false,
+        warn_vacuous_rules=false,
+        warn_high_branching=None,
+        warn_dead_events=false,
     ))]
     fn new(
         py: Python<'_>,
@@ -3218,6 +3322,9 @@ impl PyModel {
         on_exit: Option<Bound<'_, PyAny>>,
         on_transition: Option<Bound<'_, PyAny>>,
         can_always_reach_terminal: bool,
+        warn_vacuous_rules: bool,
+        warn_high_branching: Option<usize>,
+        warn_dead_events: bool,
     ) -> PyResult<Self> {
         let events = events
             .filter(|e| !e.is_none())
@@ -3257,6 +3364,9 @@ impl PyModel {
             on_exit: on_exit_rules,
             on_transition: on_transition_rules,
             can_always_reach_terminal,
+            warn_vacuous_rules,
+            warn_high_branching,
+            warn_dead_events,
         })
     }
 
@@ -3327,6 +3437,21 @@ impl PyModel {
         slf
     }
 
+    fn warn_vacuous_rules<'py>(mut slf: PyRefMut<'py, Self>) -> PyRefMut<'py, Self> {
+        slf.warn_vacuous_rules = true;
+        slf
+    }
+
+    fn warn_high_branching<'py>(mut slf: PyRefMut<'py, Self>, limit: usize) -> PyRefMut<'py, Self> {
+        slf.warn_high_branching = Some(limit);
+        slf
+    }
+
+    fn warn_dead_events<'py>(mut slf: PyRefMut<'py, Self>) -> PyRefMut<'py, Self> {
+        slf.warn_dead_events = true;
+        slf
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         init=None,
@@ -3337,6 +3462,9 @@ impl PyModel {
         fuzz=default_fuzz_arg(),
         require_phases=None,
         warn_dead_ends=false,
+        warn_vacuous_rules=None,
+        warn_high_branching=None,
+        warn_dead_events=None,
         lints=None,
         can_always_reach_terminal=None,
     ))]
@@ -3350,6 +3478,9 @@ impl PyModel {
         fuzz: Py<PyAny>,
         require_phases: Option<Bound<'_, PyAny>>,
         warn_dead_ends: bool,
+        warn_vacuous_rules: Option<bool>,
+        warn_high_branching: Option<usize>,
+        warn_dead_events: Option<bool>,
         lints: Option<Bound<'_, PyAny>>,
         can_always_reach_terminal: Option<bool>,
     ) -> PyResult<Py<PyVerifyReport>> {
@@ -3376,6 +3507,9 @@ impl PyModel {
             fuzz,
             req_phases,
             warn_dead_ends,
+            warn_vacuous_rules.unwrap_or(self.warn_vacuous_rules),
+            warn_high_branching.or(self.warn_high_branching),
+            warn_dead_events.unwrap_or(self.warn_dead_events),
             lint_rules,
         )
     }

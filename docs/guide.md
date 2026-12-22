@@ -233,6 +233,9 @@ To catch weak event generators or stuck states on passing runs, attach post-veri
 
 - **Phase coverage (`require_phases` / `requirePhases`):** In Rust, `#[derive(Phase)]` generates a `MyPhase::ALL` constant listing every phase variant; pass it to `RuleSet::require_phases(MyPhase::ALL)` (or pass the expected phase list to `require_phases=...` in Python / `requirePhases: [...]` in TypeScript) to warn when any phase was not reached.
 - **Dead-end detection (`warn_dead_ends` / `warnDeadEnds`):** Warns when BFS finds non-terminal states with no progress transitions (no events or self-loops only).
+- **Vacuous phase rules (`warn_vacuous_rules` / `warnVacuousRules`):** Warns (`vacuous_rule`) if any phase-scoped rule (`in_phase`, `on_enter`, `on_exit`, `on_transition`) was never triggered (0 hits) during the run. Per-run hit trackers reset automatically before each verification so a `RuleSet` / `Model` can be safely reused across runs.
+- **High branching factor (`warn_high_branching(limit)` / `warnHighBranching`):** Tracks the maximum number of candidate events generated for any explored state (`report.max_branching` / `report.maxBranching`) and warns (`high_branching`) if it exceeds `limit`.
+- **Dead events (`warn_dead_events` / `warnDeadEvents`):** Warns (`dead_events`) if any generated event was a 100% no-op across the entire run (never mutated state and never emitted effects). Incurs zero overhead when disabled.
 - **Custom lints (`lint` / `lints`):** Register your own post-verification check with `RuleSet::lint(name, |report| ...)` in Rust, `lints={...}` in Python, or `lints: { ... }` in TypeScript.
 
 ## Check lock acquisition order

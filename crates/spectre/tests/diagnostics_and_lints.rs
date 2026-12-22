@@ -640,3 +640,315 @@ fn can_always_reach_terminal_passes_catches_livelock_and_warns_when_non_exhausti
         }]
     );
 }
+
+#[test]
+fn warn_vacuous_rules_detects_untriggered_phase_rules_and_resets_across_runs() {
+    // Rules targeting Running (reachable) and Stalled/Aborted (only reachable when allow_stall=true).
+    let rules = RuleSet::<JobMachine>::new()
+        .in_phase(JobPhase::Running, "running_inv", |_| Ok::<(), String>(()))
+        .in_phase(JobPhase::Stalled, "stalled_inv", |_| Ok::<(), String>(()))
+        .on_enter(JobPhase::Done, "enter_done", |_, _, _, _| {
+            Ok::<(), String>(())
+        })
+        .on_enter(JobPhase::Stalled, "enter_stalled", |_, _, _, _| {
+            Ok::<(), String>(())
+        })
+        .on_exit(JobPhase::Stalled, "exit_stalled", |_, _, _, _| {
+            Ok::<(), String>(())
+        })
+        .on_transition(
+            JobPhase::Stalled,
+            JobPhase::Aborted,
+            "stalled_to_aborted",
+            |_, _, _, _| Ok::<(), String>(()),
+        )
+        .warn_vacuous_rules();
+
+    // Run 1: allow_stall=true, allow_abort=true -> every phase-scoped rule triggers -> 0 lints!
+    let full_ctx = JobCtx {
+        allow_stall: true,
+        allow_abort: true,
+        ..JobCtx::default()
+    };
+    let clean_events = |s: &Job| match s {
+        Job::Stalled => vec![JobEvent::Finish],
+        _ => vec![JobEvent::Retry, JobEvent::Stall, JobEvent::Finish],
+    };
+    let clean_seq = verify(
+        &Job::Running(0),
+        &full_ctx,
+        &rules,
+        clean_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect("full run must pass");
+    assert!(!clean_seq.has_lints(), "lints: {:?}", clean_seq.lints);
+
+    let clean_par = verify_parallel(
+        &Job::Running(0),
+        &full_ctx,
+        &rules,
+        clean_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect("parallel full run must pass");
+    assert_eq!(clean_seq, clean_par);
+
+    // Run 2: REUSE the exact same RuleSet with default ctx (Stalled & Aborted unreachable).
+    // Trackers must reset so all 4 Stalled/Aborted rules are flagged as vacuous!
+    let restricted_ctx = JobCtx::default();
+    let vacuous_seq = verify(
+        &Job::Running(0),
+        &restricted_ctx,
+        &rules,
+        clean_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect("restricted run must pass");
+    assert_eq!(vacuous_seq.lints.len(), 4);
+    assert!(vacuous_seq.lints.iter().all(|w| w.rule == "vacuous_rule"));
+    let msgs: Vec<&str> = vacuous_seq
+        .lints
+        .iter()
+        .map(|w| w.message.as_str())
+        .collect();
+    assert!(msgs[0].contains("stalled_inv"));
+    assert!(msgs[1].contains("enter_stalled"));
+    assert!(msgs[2].contains("exit_stalled"));
+    assert!(msgs[3].contains("stalled_to_aborted"));
+
+    let pretty = vacuous_seq.format_pretty();
+    assert!(pretty.contains("warning [lint] vacuous_rule:"));
+    let compact = vacuous_seq.format_compact();
+    assert!(compact.contains("4 lint warning(s)"));
+    let json = vacuous_seq.format_json();
+    assert!(json.contains("\"rule\":\"vacuous_rule\""));
+
+    let vacuous_par = verify_parallel(
+        &Job::Running(0),
+        &restricted_ctx,
+        &rules,
+        clean_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect("parallel restricted run must pass");
+    assert_eq!(vacuous_seq, vacuous_par);
+
+    // Fuzz mode also detects vacuous rules cleanly.
+    let vacuous_fuzz = verify(
+        &Job::Running(0),
+        &restricted_ctx,
+        &rules,
+        clean_events,
+        VerifyConfig::fuzz(32, 16, 0xCAFE),
+    )
+    .expect("fuzz run must pass");
+    assert_eq!(vacuous_fuzz.lints.len(), 4);
+    assert!(vacuous_fuzz.lints.iter().all(|w| w.rule == "vacuous_rule"));
+}
+
+#[test]
+fn warn_high_branching_tracks_max_branching_across_bfs_fuzz_and_parallel() {
+    let ctx = JobCtx::default();
+
+    // job_events returns 4 events for Running/Done -> max_branching == 4.
+    let firing_rules = RuleSet::<JobMachine>::new().warn_high_branching(3);
+    let seq = verify(
+        &Job::Running(0),
+        &ctx,
+        &firing_rules,
+        job_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect("bfs must pass");
+    assert_eq!(seq.max_branching, 4);
+    assert_eq!(seq.lints.len(), 1);
+    assert_eq!(seq.lints[0].rule, "high_branching");
+    assert!(seq.lints[0].message.contains('4'));
+    assert!(seq.lints[0].message.contains('3'));
+
+    let pretty = seq.format_pretty();
+    assert!(pretty.contains("warning [lint] high_branching:"));
+    let compact = seq.format_compact();
+    assert!(compact.contains("1 lint warning(s)"));
+    let json = seq.format_json();
+    assert!(json.contains("\"max_branching\":4"));
+    assert!(json.contains("\"rule\":\"high_branching\""));
+
+    let par = verify_parallel(
+        &Job::Running(0),
+        &ctx,
+        &firing_rules,
+        job_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect("parallel bfs must pass");
+    assert_eq!(seq, par);
+
+    let fuzz_seq = verify(
+        &Job::Running(0),
+        &ctx,
+        &firing_rules,
+        job_events,
+        VerifyConfig::fuzz(32, 8, 0xBEEF),
+    )
+    .expect("fuzz must pass");
+    assert_eq!(fuzz_seq.max_branching, 4);
+    assert_eq!(fuzz_seq.lints.len(), 1);
+    assert_eq!(fuzz_seq.lints[0].rule, "high_branching");
+
+    let fuzz_par = verify_parallel(
+        &Job::Running(0),
+        &ctx,
+        &firing_rules,
+        job_events,
+        VerifyConfig::fuzz(80, 8, 0xBEEF),
+    )
+    .expect("parallel fuzz must pass");
+    assert_eq!(fuzz_par.max_branching, 4);
+    assert_eq!(fuzz_par.lints.len(), 1);
+    assert_eq!(fuzz_par.lints[0].rule, "high_branching");
+
+    // Threshold == observed (4 <= 4) -> clean pass with 0 lints.
+    let clean_rules = RuleSet::<JobMachine>::new().warn_high_branching(4);
+    let clean = verify(
+        &Job::Running(0),
+        &ctx,
+        &clean_rules,
+        job_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect("clean threshold must pass");
+    assert_eq!(clean.max_branching, 4);
+    assert!(!clean.has_lints());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct WideState(u16);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideEvent {
+    Branch(u8),
+    Ping,
+    DeadNoop,
+}
+
+struct WideMachine;
+
+impl Machine for WideMachine {
+    type State = WideState;
+    type Event = WideEvent;
+    type Effect = &'static str;
+    type Ctx = bool; // true => DeadNoop becomes active
+    type Phase = u8;
+
+    fn phase(state: &Self::State) -> Self::Phase {
+        (state.0 % 4) as u8
+    }
+
+    fn transition(
+        state: &Self::State,
+        event: &Self::Event,
+        ctx: &Self::Ctx,
+    ) -> (Self::State, Vec<Self::Effect>) {
+        match *event {
+            WideEvent::Branch(k) => {
+                let next = state.0.saturating_mul(2).saturating_add(u16::from(k));
+                if next < 256 {
+                    (WideState(next), vec![])
+                } else {
+                    (*state, vec![])
+                }
+            }
+            // Effect-only transition: state unchanged, but emits an effect -> NOT dead!
+            WideEvent::Ping => (*state, vec!["pong"]),
+            WideEvent::DeadNoop if *ctx => (*state, vec!["activated"]),
+            WideEvent::DeadNoop => (*state, vec![]),
+        }
+    }
+}
+
+#[test]
+fn warn_dead_events_detects_noop_events_in_seq_parallel_fuzz_and_reused_ruleset() {
+    let wide_events = |_s: &WideState| {
+        vec![
+            WideEvent::Branch(1),
+            WideEvent::Branch(2),
+            WideEvent::Ping,
+            WideEvent::DeadNoop,
+        ]
+    };
+
+    let rules = RuleSet::<WideMachine>::new().warn_dead_events();
+
+    // Run 1: DeadNoop is a 100% no-op; Ping is effect-only (NOT dead).
+    // Frontier reaches >128 states so verify_parallel exercises multi-threaded worker merging.
+    let seq = verify(
+        &WideState(1),
+        &false,
+        &rules,
+        wide_events,
+        VerifyConfig::exhaustive(500),
+    )
+    .expect("seq bfs must pass");
+    assert_eq!(seq.lints.len(), 1);
+    assert_eq!(seq.lints[0].rule, "dead_events");
+    assert!(seq.lints[0].message.contains("DeadNoop"));
+    assert!(!seq.lints[0].message.contains("Ping"));
+    assert!(!seq.lints[0].message.contains("Branch"));
+
+    let par = verify_parallel(
+        &WideState(1),
+        &false,
+        &rules,
+        wide_events,
+        VerifyConfig::exhaustive(500),
+    )
+    .expect("parallel bfs must pass");
+    assert_eq!(seq, par);
+
+    let fuzz_seq = verify(
+        &WideState(1),
+        &false,
+        &rules,
+        wide_events,
+        VerifyConfig::fuzz(40, 16, 0x1234),
+    )
+    .expect("seq fuzz must pass");
+    assert_eq!(fuzz_seq.lints.len(), 1);
+    assert_eq!(fuzz_seq.lints[0].rule, "dead_events");
+    assert!(fuzz_seq.lints[0].message.contains("DeadNoop"));
+
+    let fuzz_par = verify_parallel(
+        &WideState(1),
+        &false,
+        &rules,
+        wide_events,
+        VerifyConfig::fuzz(80, 16, 0x1234),
+    )
+    .expect("parallel fuzz must pass");
+    assert_eq!(fuzz_par.lints.len(), 1);
+    assert_eq!(fuzz_par.lints[0].rule, "dead_events");
+    assert!(fuzz_par.lints[0].message.contains("DeadNoop"));
+
+    // Run 2: REUSE the exact same RuleSet with ctx=true (DeadNoop now emits an effect) -> 0 lints!
+    let clean_seq = verify(
+        &WideState(1),
+        &true,
+        &rules,
+        wide_events,
+        VerifyConfig::exhaustive(500),
+    )
+    .expect("reused ruleset clean seq must pass");
+    assert!(!clean_seq.has_lints(), "lints: {:?}", clean_seq.lints);
+
+    let clean_par = verify_parallel(
+        &WideState(1),
+        &true,
+        &rules,
+        wide_events,
+        VerifyConfig::exhaustive(500),
+    )
+    .expect("reused ruleset clean par must pass");
+    assert_eq!(clean_seq, clean_par);
+}

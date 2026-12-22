@@ -234,6 +234,9 @@ where
     let mut states_explored = 0usize;
     let mut transitions_checked = 0usize;
     let mut dead_end_states = 0usize;
+    let mut max_branching = 0usize;
+    let track_dead_events = rules.tracks_dead_events();
+    let mut local_dead_events: FxHashMap<String, bool> = FxHashMap::default();
 
     while let Some((node_idx, state)) = queue.pop_front() {
         states_explored += 1;
@@ -241,7 +244,11 @@ where
         let node_depth = nodes[node_idx].depth;
 
         if config.max_depth.is_some_and(|limit| node_depth >= limit) {
-            if !events(&state).is_empty() {
+            let state_events = events(&state);
+            if state_events.len() > max_branching {
+                max_branching = state_events.len();
+            }
+            if !state_events.is_empty() {
                 exhaustive = false;
             }
             continue;
@@ -249,9 +256,13 @@ where
 
         let is_terminal = M::is_terminal(&state);
         let mut has_progress = false;
+        let state_events = events(&state);
+        if state_events.len() > max_branching {
+            max_branching = state_events.len();
+        }
 
-        for event in events(&state) {
-            let (next, _effects) = match rules.check_step(&state, &event, ctx) {
+        for event in state_events {
+            let (next, effects) = match rules.check_step(&state, &event, ctx) {
                 Ok(res) => res,
                 Err(mut violation) => {
                     violation.trace = reconstruct_trace(&nodes, node_idx, event);
@@ -260,8 +271,16 @@ where
                 }
             };
             transitions_checked += 1;
-            if next != state {
+            let state_changed = next != state;
+            if state_changed {
                 has_progress = true;
+            }
+            if track_dead_events {
+                rules.record_dead_event_local(
+                    &mut local_dead_events,
+                    &event,
+                    state_changed || !effects.is_empty(),
+                );
             }
 
             match &mut visited {
@@ -327,6 +346,10 @@ where
         ));
     }
 
+    if track_dead_events {
+        rules.merge_dead_events(local_dead_events);
+    }
+
     let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
     let report = VerifyReport {
         states_explored,
@@ -335,6 +358,7 @@ where
         exhaustive,
         reached_phases,
         dead_end_states,
+        max_branching,
         lints: Vec::new(),
         violation: None,
     };

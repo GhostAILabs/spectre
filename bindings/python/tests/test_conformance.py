@@ -677,6 +677,90 @@ class TestCrossLanguageConformance(unittest.TestCase):
         with self.assertRaises(ValueError):
             spectre.AsyncioDriver(init_state, on_draft, transitions=handlers, phase=p_phase)
 
+    def test_builtin_lints_vacuous_high_branching_and_dead_events(self):
+        def l_phase(s: str) -> str:
+            return s
+
+        def l_events(s: str) -> list[str]:
+            if s == "start":
+                return ["go", "ping", "noop"]
+            return ["noop"]
+
+        def l_transition(s: str, ev: str) -> tuple[str, list[str]]:
+            if s == "start" and ev == "go":
+                return "done", ["went"]
+            if s == "start" and ev == "ping":
+                return s, ["pong"]  # effect-only -> NOT dead
+            return s, []
+
+        # 1. All 3 lints firing via fluent Model builder.
+        model = (
+            spectre.Model(
+                l_transition,
+                l_events,
+                l_phase,
+                is_terminal=lambda s: s == "done",
+            )
+            .in_phase("start", "start_ok", lambda _s: True)
+            .in_phase("ghost", "ghost_never_reached", lambda _s: True)
+            .on_enter("ghost", "enter_ghost", lambda _p, _e, _n, _fx: True)
+            .warn_vacuous_rules()
+            .warn_high_branching(2)
+            .warn_dead_events()
+        )
+        rep = model.verify("start", fuzz=False)
+        self.assertTrue(rep.ok)
+        self.assertTrue(rep.exhaustive)
+        self.assertEqual(rep.max_branching, 3)
+        self.assertTrue(rep.has_lints())
+
+        rules = [w.rule for w in rep.lints]
+        self.assertIn("high_branching", rules)
+        self.assertIn("vacuous_rule", rules)
+        self.assertIn("dead_events", rules)
+
+        vacuous_msgs = [w.message for w in rep.lints if w.rule == "vacuous_rule"]
+        self.assertEqual(len(vacuous_msgs), 2)
+        self.assertTrue(any("ghost_never_reached" in m for m in vacuous_msgs))
+        self.assertTrue(any("enter_ghost" in m for m in vacuous_msgs))
+
+        dead_msg = next(w.message for w in rep.lints if w.rule == "dead_events")
+        self.assertIn("noop", dead_msg)
+        self.assertNotIn("ping", dead_msg)
+        self.assertNotIn("go", dead_msg)
+
+        parsed = json.loads(rep.format_json())
+        self.assertEqual(parsed["max_branching"], 3)
+
+        # 2. Clean-passing case via top-level verify() + constructor kwargs.
+        clean = spectre.verify(
+            init="start",
+            transition=l_transition,
+            events=lambda s: ["go", "ping"] if s == "start" else [],
+            phase=l_phase,
+            is_terminal=lambda s: s == "done",
+            in_phase=[("start", "start_ok", lambda _s: True)],
+            warn_vacuous_rules=True,
+            warn_high_branching=2,
+            warn_dead_events=True,
+            fuzz=False,
+        )
+        self.assertTrue(clean.ok)
+        self.assertEqual(clean.max_branching, 2)
+        self.assertFalse(clean.has_lints())
+
+        # 3. Default fast batched BFS also populates max_branching accurately.
+        fast_rep = spectre.verify(
+            init="start",
+            transition=l_transition,
+            events=l_events,
+            phase=l_phase,
+            is_terminal=lambda s: s == "done",
+            fuzz=False,
+        )
+        self.assertEqual(fast_rep.max_branching, 3)
+        self.assertFalse(fast_rep.has_lints())
+
 
 if __name__ == "__main__":
     unittest.main()

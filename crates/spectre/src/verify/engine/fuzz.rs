@@ -1,11 +1,11 @@
 use crate::Machine;
 
 use super::super::report::{VerifyReport, Violation};
-use super::super::rules::{RuleSet, StepOutput};
+use super::super::rules::RuleSet;
 use super::super::{
     DEFAULT_FUZZ_ITERATIONS, DEFAULT_FUZZ_MAX_STEPS, DEFAULT_FUZZ_SEED, SeededRunResult,
 };
-use super::fxhash::FxHashSet;
+use super::fxhash::{FxHashMap, FxHashSet};
 
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -65,41 +65,47 @@ pub(crate) fn iteration_seed(base_seed: u64, iteration: usize) -> u64 {
 
 /// Execute a single deterministic fuzzing iteration `iter_idx`.
 ///
-/// Returns `Ok((states_explored, transitions_checked))` or `Err((seed_idx, violation))`.
+/// Returns `Ok((states_explored, transitions_checked, max_branching))` or
+/// `Err((seed_idx, violation))`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_fuzz_iteration<M, F, S>(
+pub(crate) fn run_fuzz_iteration<M, F>(
     seeds: &[M::State],
     ctx: &M::Ctx,
-    check_step: &S,
+    rules: &RuleSet<M>,
     events: &F,
     config: FuzzOptions,
     iter_idx: usize,
     phases: &mut FxHashSet<M::Phase>,
     trace: &mut Vec<M::Event>,
-) -> Result<(usize, usize), (usize, Violation<M>)>
+    local_dead_events: &mut FxHashMap<String, bool>,
+) -> Result<(usize, usize, usize), (usize, Violation<M>)>
 where
     M: Machine,
     F: Fn(&M::State) -> Vec<M::Event>,
-    S: Fn(&M::State, &M::Event, &M::Ctx) -> Result<StepOutput<M>, Violation<M>>,
 {
     let mut rng = SplitMix64::new(iteration_seed(config.rng_seed, iter_idx));
     let seed_idx = iter_idx % seeds.len();
     let mut state = seeds[seed_idx].clone();
     trace.clear();
 
+    let track_dead_events = rules.tracks_dead_events();
     let mut states_explored = 0usize;
     let mut transitions_checked = 0usize;
+    let mut max_branching = 0usize;
 
     for _ in 0..config.max_steps {
         let mut candidates = events(&state);
+        if candidates.len() > max_branching {
+            max_branching = candidates.len();
+        }
         if candidates.is_empty() {
             break;
         }
 
         let event = candidates.swap_remove(rng.gen_index(candidates.len()));
 
-        let (next, _effects) = match check_step(&state, &event, ctx) {
+        let (next, effects) = match rules.check_step(&state, &event, ctx) {
             Ok(res) => res,
             Err(mut violation) => {
                 trace.push(event);
@@ -109,6 +115,14 @@ where
                 return Err((seed_idx, violation));
             }
         };
+
+        if track_dead_events {
+            rules.record_dead_event_local(
+                local_dead_events,
+                &event,
+                next != state || !effects.is_empty(),
+            );
+        }
 
         transitions_checked += 1;
         states_explored += 1;
@@ -121,7 +135,7 @@ where
         }
     }
 
-    Ok((states_explored, transitions_checked))
+    Ok((states_explored, transitions_checked, max_branching))
 }
 
 /// Multi-seed deterministic fuzzing helper returning reached phases
@@ -157,23 +171,30 @@ where
     let mut trace: Vec<M::Event> = Vec::with_capacity(config.max_steps);
     let mut local_states = 0usize;
     let mut transitions_checked = 0usize;
-
-    let check_step =
-        |state: &M::State, event: &M::Event, c: &M::Ctx| rules.check_step(state, event, c);
+    let mut max_branching = 0usize;
+    let mut local_dead_events: FxHashMap<String, bool> = FxHashMap::default();
 
     for iter_idx in 0..config.iterations {
-        let (st, tr) = run_fuzz_iteration(
+        let (st, tr, mb) = run_fuzz_iteration(
             seeds,
             ctx,
-            &check_step,
+            rules,
             &events,
             config,
             iter_idx,
             &mut phases,
             &mut trace,
+            &mut local_dead_events,
         )?;
         local_states += st;
         transitions_checked += tr;
+        if mb > max_branching {
+            max_branching = mb;
+        }
+    }
+
+    if rules.tracks_dead_events() {
+        rules.merge_dead_events(local_dead_events);
     }
 
     let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
@@ -184,6 +205,7 @@ where
         exhaustive: false,
         reached_phases,
         dead_end_states: 0,
+        max_branching,
         lints: Vec::new(),
         violation: None,
     };

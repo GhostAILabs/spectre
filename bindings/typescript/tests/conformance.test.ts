@@ -712,4 +712,86 @@ describe("diagnostics, formatters, and lints parity", () => {
       })
     ).toThrow(/not both/);
   });
+
+  test("built-in lints: warnVacuousRules, warnHighBranching, warnDeadEvents & maxBranching", () => {
+    type P = "start" | "done" | "ghost";
+    type E = "go" | "ping" | "noop";
+
+    const lPhase = (s: P): P => s;
+    const lEvents = (s: P): E[] => (s === "start" ? ["go", "ping", "noop"] : ["noop"]);
+    const lTransition = (s: P, ev: E): [P, string[]] => {
+      if (s === "start" && ev === "go") return ["done", ["went"]];
+      if (s === "start" && ev === "ping") return [s, ["pong"]]; // effect-only -> NOT dead
+      return [s, []];
+    };
+
+    // 1. All 3 lints firing via fluent defineMachine builder.
+    const model = defineMachine<P, E, string, P>({
+      transition: lTransition,
+      events: lEvents,
+      phase: lPhase,
+      isTerminal: (s) => s === "done",
+    })
+      .inPhase("start", "start_ok", () => true)
+      .inPhase("ghost", "ghost_never_reached", () => true)
+      .onEnter("ghost", "enter_ghost", () => true)
+      .warnVacuousRules()
+      .warnHighBranching(2)
+      .warnDeadEvents();
+
+    const rep = model.verify("start", { fuzz: false });
+    expect(rep.ok).toBe(true);
+    expect(rep.exhaustive).toBe(true);
+    expect(rep.maxBranching).toBe(3);
+    expect(rep.hasLints).toBe(true);
+
+    const rules = rep.lints.map((w) => w.rule);
+    expect(rules).toContain("high_branching");
+    expect(rules).toContain("vacuous_rule");
+    expect(rules).toContain("dead_events");
+
+    const vacuousMsgs = rep.lints
+      .filter((w) => w.rule === "vacuous_rule")
+      .map((w) => w.message);
+    expect(vacuousMsgs.length).toBe(2);
+    expect(vacuousMsgs.some((m) => m.includes("ghost_never_reached"))).toBe(true);
+    expect(vacuousMsgs.some((m) => m.includes("enter_ghost"))).toBe(true);
+
+    const deadMsg = rep.lints.find((w) => w.rule === "dead_events")!.message;
+    expect(deadMsg).toContain("noop");
+    expect(deadMsg).not.toContain("ping");
+    expect(deadMsg).not.toContain("go");
+
+    const parsed = JSON.parse(rep.formatJson());
+    expect(parsed.max_branching).toBe(3);
+
+    // 2. Clean-passing case via top-level verify().
+    const clean = verify<P, E, string, P>({
+      init: "start",
+      transition: lTransition,
+      events: (s) => (s === "start" ? ["go", "ping"] : []),
+      phase: lPhase,
+      isTerminal: (s) => s === "done",
+      inPhase: [{ phase: "start", name: "start_ok", check: () => true }],
+      warnVacuousRules: true,
+      warnHighBranching: 2,
+      warnDeadEvents: true,
+      fuzz: false,
+    });
+    expect(clean.ok).toBe(true);
+    expect(clean.maxBranching).toBe(2);
+    expect(clean.hasLints).toBe(false);
+
+    // 3. Default fast batched BFS also populates maxBranching accurately.
+    const fastRep = verify<P, E, string, P>({
+      init: "start",
+      transition: lTransition,
+      events: lEvents,
+      phase: lPhase,
+      isTerminal: (s) => s === "done",
+      fuzz: false,
+    });
+    expect(fastRep.maxBranching).toBe(3);
+    expect(fastRep.hasLints).toBe(false);
+  });
 });

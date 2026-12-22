@@ -13,7 +13,7 @@ use super::bfs::{
     make_liveness_violation, reconstruct_trace, reconstruct_trace_to_node, replay_state,
 };
 use super::fuzz::{FuzzOptions, run_fuzz_iteration};
-use super::fxhash::{FxHashSet, FxHasher};
+use super::fxhash::{FxHashMap, FxHashSet, FxHasher};
 
 const PARALLEL_MIN_FRONTIER: usize = 128;
 const PARALLEL_MIN_FUZZ_ITERS: usize = 64;
@@ -266,6 +266,8 @@ struct BfsWorkerOutput<M: Machine> {
     states_explored: usize,
     transitions_checked: usize,
     dead_end_states: usize,
+    max_branching: usize,
+    dead_events: FxHashMap<String, bool>,
     phases: FxHashSet<M::Phase>,
     nodes: Vec<ShardedNode<M::Event>>,
     edges: Vec<(usize, usize, NodeRef)>,
@@ -378,6 +380,9 @@ where
     let mut states_explored = 0usize;
     let mut transitions_checked = 0usize;
     let mut dead_end_states = 0usize;
+    let mut max_branching = 0usize;
+    let track_dead_events = rules.tracks_dead_events();
+    let mut inline_dead_events: FxHashMap<String, bool> = FxHashMap::default();
     let mut current_depth = 0usize;
 
     // Expand early / narrow BFS waves inline on the current thread so small machines
@@ -386,8 +391,14 @@ where
         states_explored += frontier.len();
 
         if config.max_depth.is_some_and(|limit| current_depth >= limit) {
-            if frontier.iter().any(|(_, state)| !events(state).is_empty()) {
-                exhaustive_inline = false;
+            for (_, state) in &frontier {
+                let n = events(state).len();
+                if n > max_branching {
+                    max_branching = n;
+                }
+                if n > 0 {
+                    exhaustive_inline = false;
+                }
             }
             frontier.clear();
             break;
@@ -398,8 +409,12 @@ where
             let node_seed_idx = prefix_nodes[node_idx].seed_idx;
             let is_terminal = M::is_terminal(&state);
             let mut has_progress = false;
-            for event in events(&state) {
-                let (next, _effects) = match rules.check_step(&state, &event, ctx) {
+            let state_events = events(&state);
+            if state_events.len() > max_branching {
+                max_branching = state_events.len();
+            }
+            for event in state_events {
+                let (next, effects) = match rules.check_step(&state, &event, ctx) {
                     Ok(res) => res,
                     Err(mut violation) => {
                         violation.trace = reconstruct_trace(&prefix_nodes, node_idx, event);
@@ -408,8 +423,16 @@ where
                     }
                 };
                 transitions_checked += 1;
-                if next != state {
+                let state_changed = next != state;
+                if state_changed {
                     has_progress = true;
+                }
+                if track_dead_events {
+                    rules.record_dead_event_local(
+                        &mut inline_dead_events,
+                        &event,
+                        state_changed || !effects.is_empty(),
+                    );
                 }
 
                 match &mut visited {
@@ -480,6 +503,10 @@ where
             ));
         }
 
+        if track_dead_events {
+            rules.merge_dead_events(inline_dead_events);
+        }
+
         let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
         return Ok((
             VerifyReport {
@@ -489,6 +516,7 @@ where
                 exhaustive: exhaustive_inline,
                 reached_phases,
                 dead_end_states,
+                max_branching,
                 lints: Vec::new(),
                 violation: None,
             },
@@ -583,6 +611,8 @@ where
                     let mut local_states_explored = 0usize;
                     let mut local_transitions_checked = 0usize;
                     let mut local_dead_end_states = 0usize;
+                    let mut local_max_branching = 0usize;
+                    let mut local_dead_events: FxHashMap<String, bool> = FxHashMap::default();
                     let mut depth = handoff_depth;
                     let mut my_violation: Option<(usize, M::Event, RawViolation<M>)> = None;
 
@@ -595,9 +625,17 @@ where
                             local_states_explored += my_frontier.len();
                             let depth_check =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    my_frontier
-                                        .iter()
-                                        .any(|(_, state)| !events(state).is_empty())
+                                    let mut has_more = false;
+                                    for (_, state) in &my_frontier {
+                                        let n = events(state).len();
+                                        if n > local_max_branching {
+                                            local_max_branching = n;
+                                        }
+                                        if n > 0 {
+                                            has_more = true;
+                                        }
+                                    }
+                                    has_more
                                 }));
                             match depth_check {
                                 Ok(true) => exhaustive_ref.store(false, Ordering::Relaxed),
@@ -627,11 +665,15 @@ where
                                 let node_seed_idx = nodes[node_idx].seed_idx;
                                 let is_terminal = M::is_terminal(&state);
                                 let mut has_progress = false;
-                                for event in events(&state) {
+                                let state_events = events(&state);
+                                if state_events.len() > local_max_branching {
+                                    local_max_branching = state_events.len();
+                                }
+                                for event in state_events {
                                     if panicked_ref.load(Ordering::Relaxed) {
                                         break;
                                     }
-                                    let (next, _effects) =
+                                    let (next, effects) =
                                         match rules.check_step(&state, &event, ctx) {
                                             Ok(res) => res,
                                             Err(violation) => {
@@ -645,8 +687,16 @@ where
                                             }
                                         };
                                     local_transitions_checked += 1;
-                                    if next != state {
+                                    let state_changed = next != state;
+                                    if state_changed {
                                         has_progress = true;
+                                    }
+                                    if track_dead_events {
+                                        rules.record_dead_event_local(
+                                            &mut local_dead_events,
+                                            &event,
+                                            state_changed || !effects.is_empty(),
+                                        );
                                     }
                                     let target = shard_index(&next, workers);
                                     outboxes[target].push((
@@ -835,6 +885,8 @@ where
                         states_explored: local_states_explored,
                         transitions_checked: local_transitions_checked,
                         dead_end_states: local_dead_end_states,
+                        max_branching: local_max_branching,
+                        dead_events: local_dead_events,
                         phases: my_phases,
                         nodes,
                         edges: my_edges,
@@ -892,10 +944,20 @@ where
         let extra_phase_hint: usize = outputs.iter().map(|out| out.phases.len()).sum();
         phases.reserve(extra_phase_hint);
 
+        if track_dead_events {
+            rules.merge_dead_events(inline_dead_events);
+        }
+
         for out in outputs {
             states_explored += out.states_explored;
             transitions_checked += out.transitions_checked;
             dead_end_states += out.dead_end_states;
+            if out.max_branching > max_branching {
+                max_branching = out.max_branching;
+            }
+            if track_dead_events {
+                rules.merge_dead_events(out.dead_events);
+            }
             phases.extend(out.phases);
             all_nodes.push(out.nodes);
             all_edges.push(out.edges);
@@ -975,10 +1037,20 @@ where
         let extra_phase_hint: usize = outputs.iter().map(|out| out.phases.len()).sum();
         phases.reserve(extra_phase_hint);
 
+        if track_dead_events {
+            rules.merge_dead_events(inline_dead_events);
+        }
+
         for out in outputs {
             states_explored += out.states_explored;
             transitions_checked += out.transitions_checked;
             dead_end_states += out.dead_end_states;
+            if out.max_branching > max_branching {
+                max_branching = out.max_branching;
+            }
+            if track_dead_events {
+                rules.merge_dead_events(out.dead_events);
+            }
             phases.extend(out.phases);
         }
     }
@@ -991,6 +1063,7 @@ where
         exhaustive: is_exhaustive,
         reached_phases,
         dead_end_states,
+        max_branching,
         lints: Vec::new(),
         violation: None,
     };
@@ -1039,6 +1112,7 @@ where
                 exhaustive: false,
                 reached_phases,
                 dead_end_states: 0,
+                max_branching: 0,
                 lints: Vec::new(),
                 violation: None,
             },
@@ -1047,26 +1121,34 @@ where
     }
 
     let max_threads = worker_count();
-    let check_step =
-        |state: &M::State, event: &M::Event, c: &M::Ctx| rules.check_step(state, event, c);
+    let track_dead_events = rules.tracks_dead_events();
 
     if config.iterations < PARALLEL_MIN_FUZZ_ITERS || max_threads <= 1 {
         let mut trace: Vec<M::Event> = Vec::with_capacity(config.max_steps);
         let mut local_states = 0usize;
         let mut local_transitions = 0usize;
+        let mut local_max_branching = 0usize;
+        let mut local_dead_events: FxHashMap<String, bool> = FxHashMap::default();
         for iter_idx in 0..config.iterations {
-            let (st, tr) = run_fuzz_iteration(
+            let (st, tr, mb) = run_fuzz_iteration(
                 seeds,
                 ctx,
-                &check_step,
+                rules,
                 events,
                 config,
                 iter_idx,
                 &mut phases,
                 &mut trace,
+                &mut local_dead_events,
             )?;
             local_states += st;
             local_transitions += tr;
+            if mb > local_max_branching {
+                local_max_branching = mb;
+            }
+        }
+        if track_dead_events {
+            rules.merge_dead_events(local_dead_events);
         }
         let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
         let report = VerifyReport {
@@ -1076,6 +1158,7 @@ where
             exhaustive: false,
             reached_phases,
             dead_end_states: 0,
+            max_branching: local_max_branching,
             lints: Vec::new(),
             violation: None,
         };
@@ -1088,7 +1171,15 @@ where
     let earliest_ref = &earliest_fail;
     let best_ref = &best_failure;
 
-    let worker_stats: Vec<(usize, usize, FxHashSet<M::Phase>)> = thread::scope(|scope| {
+    struct FuzzWorkerOutput<P> {
+        states: usize,
+        transitions: usize,
+        max_branching: usize,
+        phases: FxHashSet<P>,
+        dead_events: FxHashMap<String, bool>,
+    }
+
+    let worker_stats: Vec<FuzzWorkerOutput<M::Phase>> = thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|worker_id| {
                 scope.spawn(move || {
@@ -1096,6 +1187,8 @@ where
                     let mut trace: Vec<M::Event> = Vec::with_capacity(config.max_steps);
                     let mut local_states = 0usize;
                     let mut local_transitions = 0usize;
+                    let mut local_max_branching = 0usize;
+                    let mut local_dead_events: FxHashMap<String, bool> = FxHashMap::default();
 
                     for iter_idx in (worker_id..config.iterations).step_by(workers) {
                         if iter_idx >= earliest_ref.load(Ordering::Acquire) {
@@ -1104,16 +1197,20 @@ where
                         match run_fuzz_iteration(
                             seeds,
                             ctx,
-                            &check_step,
+                            rules,
                             events,
                             config,
                             iter_idx,
                             &mut local_phases,
                             &mut trace,
+                            &mut local_dead_events,
                         ) {
-                            Ok((st, tr)) => {
+                            Ok((st, tr, mb)) => {
                                 local_states += st;
                                 local_transitions += tr;
+                                if mb > local_max_branching {
+                                    local_max_branching = mb;
+                                }
                             }
                             Err((seed_idx, violation)) => {
                                 earliest_ref.fetch_min(iter_idx, Ordering::AcqRel);
@@ -1133,7 +1230,13 @@ where
                         }
                     }
 
-                    (local_states, local_transitions, local_phases)
+                    FuzzWorkerOutput {
+                        states: local_states,
+                        transitions: local_transitions,
+                        max_branching: local_max_branching,
+                        phases: local_phases,
+                        dead_events: local_dead_events,
+                    }
                 })
             })
             .collect();
@@ -1152,11 +1255,18 @@ where
 
     let mut states_explored = seeds.len();
     let mut transitions_checked = 0usize;
+    let mut max_branching = 0usize;
 
-    for (local_states, local_transitions, local_phases) in worker_stats {
-        states_explored += local_states;
-        transitions_checked += local_transitions;
-        phases.extend(local_phases);
+    for out in worker_stats {
+        states_explored += out.states;
+        transitions_checked += out.transitions;
+        if out.max_branching > max_branching {
+            max_branching = out.max_branching;
+        }
+        phases.extend(out.phases);
+        if track_dead_events {
+            rules.merge_dead_events(out.dead_events);
+        }
     }
 
     let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
@@ -1167,6 +1277,7 @@ where
         exhaustive: false,
         reached_phases,
         dead_end_states: 0,
+        max_branching,
         lints: Vec::new(),
         violation: None,
     };

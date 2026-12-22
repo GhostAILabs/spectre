@@ -113,6 +113,7 @@ export interface VerifyReport<
   lints: LintWarning[];
   reachedPhases: Phase[];
   deadEndStates: number;
+  maxBranching: number;
   hasLints: boolean;
   pretty: string;
   compact: string;
@@ -157,6 +158,9 @@ export interface VerifyOptions<
   fuzz?: boolean | FuzzOptions;
   requirePhases?: readonly Phase[];
   warnDeadEnds?: boolean;
+  warnVacuousRules?: boolean;
+  warnHighBranching?: number;
+  warnDeadEvents?: boolean;
   lints?: RuleCollection<LintFn<Event, State, Effect, Phase>>;
 }
 
@@ -255,6 +259,9 @@ export interface MachineSpec<
   isTerminal?: (state: State) => boolean;
   requirePhases?: readonly Phase[];
   warnDeadEnds?: boolean;
+  warnVacuousRules?: boolean;
+  warnHighBranching?: number;
+  warnDeadEvents?: boolean;
   lints?: RuleCollection<LintFn<Event, State, Effect, Phase>>;
 }
 
@@ -270,6 +277,9 @@ export interface ModelVerifyOptions<
   fuzz?: boolean | FuzzOptions;
   requirePhases?: readonly Phase[];
   warnDeadEnds?: boolean;
+  warnVacuousRules?: boolean;
+  warnHighBranching?: number;
+  warnDeadEvents?: boolean;
   canAlwaysReachTerminal?: boolean;
   lints?: RuleCollection<LintFn<Event, State, Effect, Phase>>;
 }
@@ -314,6 +324,9 @@ export interface MachineModel<
     check: PostConditionFn<State, Event, Effect>
   ): MachineModel<State, Event, Effect, Phase>;
   canAlwaysReachTerminal(): MachineModel<State, Event, Effect, Phase>;
+  warnVacuousRules(): MachineModel<State, Event, Effect, Phase>;
+  warnHighBranching(limit: number): MachineModel<State, Event, Effect, Phase>;
+  warnDeadEvents(): MachineModel<State, Event, Effect, Phase>;
   verify(
     init: State,
     options?: ModelVerifyOptions<State, Event, Effect, Phase>

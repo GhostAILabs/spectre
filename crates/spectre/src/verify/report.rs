@@ -361,6 +361,8 @@ pub struct VerifyReport<M: Machine> {
     pub reached_phases: Vec<M::Phase>,
     /// Number of non-terminal states whose outgoing events were empty or all self-loops.
     pub dead_end_states: usize,
+    /// Maximum number of candidate events returned by the event generator for any explored state.
+    pub max_branching: usize,
     /// Advisory lint warnings emitted after a passing verification.
     pub lints: Vec<LintWarning>,
     /// Optional counterexample when constructed from a failed verification result.
@@ -376,6 +378,7 @@ impl<M: Machine> Default for VerifyReport<M> {
             exhaustive: false,
             reached_phases: Vec::new(),
             dead_end_states: 0,
+            max_branching: 0,
             lints: Vec::new(),
             violation: None,
         }
@@ -391,6 +394,7 @@ impl<M: Machine> Clone for VerifyReport<M> {
             exhaustive: self.exhaustive,
             reached_phases: self.reached_phases.clone(),
             dead_end_states: self.dead_end_states,
+            max_branching: self.max_branching,
             lints: self.lints.clone(),
             violation: self.violation.clone(),
         }
@@ -423,6 +427,7 @@ impl<M: Machine> PartialEq for VerifyReport<M> {
             && self.phases_covered == other.phases_covered
             && self.exhaustive == other.exhaustive
             && self.dead_end_states == other.dead_end_states
+            && self.max_branching == other.max_branching
             && self.lints == other.lints
             && phases_eq
             && violation_eq
@@ -446,6 +451,7 @@ where
             .field("exhaustive", &self.exhaustive)
             .field("reached_phases", &self.reached_phases)
             .field("dead_end_states", &self.dead_end_states)
+            .field("max_branching", &self.max_branching)
             .field("lints", &self.lints)
             .field("violation", &self.violation)
             .finish()
@@ -597,13 +603,14 @@ impl<M: Machine> VerifyReport<M> {
         out.push('{');
         let _ = write!(
             out,
-            "\"ok\":{},\"exhaustive\":{},\"states_explored\":{},\"transitions_explored\":{},\"phases_covered\":{},\"dead_end_states\":{},\"lints\":[",
+            "\"ok\":{},\"exhaustive\":{},\"states_explored\":{},\"transitions_explored\":{},\"phases_covered\":{},\"dead_end_states\":{},\"max_branching\":{},\"lints\":[",
             self.is_ok(),
             self.exhaustive,
             self.states_explored,
             self.transitions_checked,
             self.phases_covered,
-            self.dead_end_states
+            self.dead_end_states,
+            self.max_branching
         );
         for (idx, lint) in self.lints.iter().enumerate() {
             if idx > 0 {

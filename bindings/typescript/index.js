@@ -583,6 +583,7 @@ function buildLintReportView(rawSnap, phases) {
     exhaustive: rawSnap.exhaustive,
     reachedPhases,
     deadEndStates: rawSnap.deadEndStates,
+    maxBranching: rawSnap.maxBranching,
     lints: [],
     hasLints: false,
     missingPhases: buildMissingPhasesFn(reachedPhases),
@@ -603,6 +604,7 @@ function hydrateReport(raw, bridge) {
     lints: raw.lints,
     reachedPhases,
     deadEndStates: raw.deadEndStates,
+    maxBranching: raw.maxBranching,
     hasLints: raw.hasLints,
     pretty,
     compact,
@@ -687,6 +689,9 @@ function verify(opts) {
       ? Array.from(opts.requirePhases, (p) => bridge.phases.intern(p))
       : undefined;
   const warnDeadEnds = opts.warnDeadEnds ? true : undefined;
+  const warnVacuousRules = opts.warnVacuousRules ? true : undefined;
+  const warnHighBranching = opts.warnHighBranching;
+  const warnDeadEvents = opts.warnDeadEvents ? true : undefined;
   const lints = normalizeRules(
     opts.lints,
     (fn) => (rawSnap) => fn(buildLintReportView(rawSnap, bridge.phases))
@@ -712,6 +717,9 @@ function verify(opts) {
     fuzz: normalizeFuzzOption(opts.fuzz),
     requirePhases,
     warnDeadEnds,
+    warnVacuousRules,
+    warnHighBranching,
+    warnDeadEvents,
     lints,
   });
   return hydrateReport(raw, bridge);
@@ -826,6 +834,9 @@ function defineMachine(spec) {
     ? spec.onTransition.slice()
     : [];
   let canAlwaysReachTerminalFlag = Boolean(spec.canAlwaysReachTerminal);
+  let warnVacuousRulesFlag = Boolean(spec.warnVacuousRules);
+  let warnHighBranchingLimit = spec.warnHighBranching;
+  let warnDeadEventsFlag = Boolean(spec.warnDeadEvents);
 
   const checkInvariants = (state, trace) => {
     if (rawInvariants !== null) {
@@ -997,6 +1008,18 @@ function defineMachine(spec) {
       canAlwaysReachTerminalFlag = true;
       return model;
     },
+    warnVacuousRules() {
+      warnVacuousRulesFlag = true;
+      return model;
+    },
+    warnHighBranching(limit) {
+      warnHighBranchingLimit = limit;
+      return model;
+    },
+    warnDeadEvents() {
+      warnDeadEventsFlag = true;
+      return model;
+    },
     verify(init, options) {
       return verify({
         ...spec,
@@ -1011,6 +1034,18 @@ function defineMachine(spec) {
           options && options.canAlwaysReachTerminal !== undefined
             ? options.canAlwaysReachTerminal
             : canAlwaysReachTerminalFlag,
+        warnVacuousRules:
+          options && options.warnVacuousRules !== undefined
+            ? options.warnVacuousRules
+            : warnVacuousRulesFlag,
+        warnHighBranching:
+          options && options.warnHighBranching !== undefined
+            ? options.warnHighBranching
+            : warnHighBranchingLimit,
+        warnDeadEvents:
+          options && options.warnDeadEvents !== undefined
+            ? options.warnDeadEvents
+            : warnDeadEventsFlag,
         init,
         ...(options || {}),
       });
