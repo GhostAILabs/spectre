@@ -6,12 +6,19 @@ Spectre exposes state machine utilities for production code with formal verifica
 
 ## Why?
 
-As agents write more code, Spectre trades some flexibility for explicit control flow.
+As agents write more code, proving strict rules keeps it tractable.
 
-- Model retry rules, not the HTTP client.
-- Model who can write, not how fields map.
-- Model lock ownership, not the worker loop.
-- Skip UI layout and continuous math.
+**Good for**
+
+- "An order can never be charged twice." — even retries must obey this rule.
+- "A revoked user can never write." — every write path matters.
+- "Two workers never hold the same lock." — lock ownership is easy to check.
+
+**Not good for**
+
+- "Make this layout feel cleaner." — taste is subjective.
+- "Map these JSON fields to a table." — no state transitions to check.
+- "Smooth out the physics curve." — continuous math, not discrete states.
 
 ## Quickstart
 
