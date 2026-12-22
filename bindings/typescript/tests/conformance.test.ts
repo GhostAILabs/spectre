@@ -350,4 +350,54 @@ describe("diagnostics, formatters, and lints parity", () => {
     expect(parsed.lints[0].rule).toBe("require_phases");
     expect(parsed.violation).toBeNull();
   });
+
+  test("fuzz validation rejects zero or negative iterations and maxSteps with RangeError", () => {
+    expect(() =>
+      verify({
+        init: INIT,
+        transition,
+        events,
+        phase,
+        isTerminal,
+        maxStates: 0,
+        fuzz: { iterations: 0 },
+      })
+    ).toThrow(RangeError);
+
+    expect(() =>
+      verify({
+        init: INIT,
+        transition,
+        events,
+        phase,
+        isTerminal,
+        maxStates: 0,
+        fuzz: { maxSteps: 0 },
+      })
+    ).toThrow(RangeError);
+
+    expect(() =>
+      verify({
+        init: INIT,
+        transition,
+        events,
+        phase,
+        isTerminal,
+        maxStates: 0,
+        fuzz: { iterations: -5 },
+      })
+    ).toThrow(RangeError);
+
+    expect(() =>
+      verify({
+        init: INIT,
+        transition,
+        events,
+        phase,
+        isTerminal,
+        maxStates: 0,
+        fuzz: { maxSteps: -1 },
+      })
+    ).toThrow(RangeError);
+  });
 });

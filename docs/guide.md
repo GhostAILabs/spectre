@@ -118,6 +118,19 @@ assert second == []
 
 In Rust, `run.step(ev).unwrap()` returns a `StepOutcome` with `state` and `effects`. TypeScript’s `run.step(ev)` returns the same fields. A failed rule leaves the runner at the last successful step.
 
+## Inspect traces, formatters, and advisory lints
+
+Every counterexample populates `violation.steps` with `TraceStep` records (`step`, `event`, `prev_state` / `prevState`, `next_state` / `nextState`, and `effects`), and both `VerifyReport` and `Violation` expose three formatters:
+
+- **Rust & Python:** `format_pretty()` (human-readable multi-line trace with state diffs, also used by `Display` / `str()`), `format_compact()` (single-line summary for logs), and `format_json()` (structured JSON for tooling).
+- **TypeScript:** `formatPretty()`, `formatCompact()`, and `formatJson()`.
+
+To catch weak event generators or stuck states on passing runs, attach post-verification lints. Lints are **advisory warnings** — they are collected in `report.lints` and rendered by the formatters, and they do **not** fail `is_ok()` (`report.ok` in Python and TypeScript).
+
+- **Phase coverage (`require_phases` / `requirePhases`):** In Rust, `#[derive(Phase)]` generates a `MyPhase::ALL` constant listing every phase variant; pass it to `RuleSet::require_phases(MyPhase::ALL)` (or pass the expected phase list to `require_phases=...` in Python / `requirePhases: [...]` in TypeScript) to warn when any phase was not reached.
+- **Dead-end detection (`warn_dead_ends` / `warnDeadEnds`):** Warns when BFS finds non-terminal states with no progress transitions (no events or self-loops only).
+- **Custom lints (`lint` / `lints`):** Register your own post-verification check with `RuleSet::lint(name, |report| ...)` in Rust, `lints={...}` in Python, or `lints: { ... }` in TypeScript.
+
 ## Check lock acquisition order
 
 Use `spectre::concurrency::check_lock_order` (`check_lock_order` in Python, `checkLockOrder` in TypeScript) to check for cycles in resource acquisition order. For each event, describe the resources the acting worker already holds with `held(state, event)` and those it may block on with `requested(state, event)`.

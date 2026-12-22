@@ -200,7 +200,7 @@ impl<M: Machine> RuleSet<M> {
             if missing.is_empty() {
                 Ok(())
             } else {
-                Err(format!("unreachable phase(s): {missing:?}"))
+                Err(format!("phase(s) not reached: {missing:?}"))
             }
         })
     }

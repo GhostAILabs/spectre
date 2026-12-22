@@ -328,6 +328,50 @@ class TestCrossLanguageConformance(unittest.TestCase):
         self.assertFalse(m_report.has_lints())
         self.assertEqual(m_report.lints, [])
 
+    def test_zero_fuzz_validation_raises_value_error(self):
+        self.assertEqual(spectre.FuzzOptions().iterations, 500)
+
+        with self.assertRaises(ValueError):
+            spectre.FuzzOptions(iterations=0)
+
+        with self.assertRaises(ValueError):
+            spectre.FuzzOptions(max_steps=0)
+
+        with self.assertRaises(ValueError):
+            spectre.verify(
+                init=INIT,
+                transition=transition,
+                events=events,
+                phase=phase,
+                is_terminal=is_terminal,
+                max_states=0,
+                fuzz={"iterations": 0},
+            )
+
+        with self.assertRaises(ValueError):
+            spectre.verify(
+                init=INIT,
+                transition=transition,
+                events=events,
+                phase=phase,
+                is_terminal=is_terminal,
+                max_states=0,
+                fuzz={"max_steps": 0},
+            )
+
+        mutated = spectre.FuzzOptions()
+        mutated.iterations = 0
+        with self.assertRaises(ValueError):
+            spectre.verify(
+                init=INIT,
+                transition=transition,
+                events=events,
+                phase=phase,
+                is_terminal=is_terminal,
+                max_states=0,
+                fuzz=mutated,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

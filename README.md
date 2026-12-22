@@ -32,12 +32,24 @@ Derive `Phase` for the job states and write a pure `transition` function that re
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Phase)]
 enum Job { Running(u8), #[terminal] Done }
 
-// Inside Machine::transition:
-match (*s, e) {
-    (Job::Running(attempts), Event::Retry) if attempts < 2 =>
-        (Job::Running(attempts + 1), vec![]),
-    (_, Event::Finish) => (Job::Done, vec![]),
-    _ => (*s, vec![]),
+impl Machine for Job {
+    type State = Job;
+    type Event = Event;
+    type Effect = ();
+    type Ctx = ();
+    type Phase = JobPhase;
+
+    fn transition(s: &Job, e: &Event, _ctx: &()) -> (Job, Vec<()>) {
+        match (*s, e) {
+            (Job::Running(attempts), Event::Retry) if attempts < 2 =>
+                (Job::Running(attempts + 1), vec![]),
+            (_, Event::Finish) => (Job::Done, vec![]),
+            _ => (*s, vec![]),
+        }
+    }
+
+    fn phase(s: &Self::State) -> Self::Phase { s.phase() }
+    fn is_terminal(s: &Self::State) -> bool { s.is_terminal() }
 }
 ```
 

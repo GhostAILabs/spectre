@@ -567,6 +567,22 @@ function normalizeFuzzOption(fuzz) {
     return undefined;
   }
   if (typeof fuzz === "object" && !Array.isArray(fuzz)) {
+    if (
+      fuzz.iterations !== undefined &&
+      (!Number.isInteger(fuzz.iterations) || fuzz.iterations < 1)
+    ) {
+      throw new RangeError(
+        `fuzz.iterations must be a finite integer >= 1 (got ${fuzz.iterations})`
+      );
+    }
+    if (
+      fuzz.maxSteps !== undefined &&
+      (!Number.isInteger(fuzz.maxSteps) || fuzz.maxSteps < 1)
+    ) {
+      throw new RangeError(
+        `fuzz.maxSteps must be a finite integer >= 1 (got ${fuzz.maxSteps})`
+      );
+    }
     return {
       iterations: fuzz.iterations,
       maxSteps: fuzz.maxSteps,

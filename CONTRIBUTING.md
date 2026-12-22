@@ -37,7 +37,7 @@ concrete use case.
 - `bindings/python/`, `bindings/typescript/` — native bindings and tests
 - `examples/` — runnable Rust, Python, and TypeScript examples
 - `benches/` — performance benchmarks
-- `docs/` — guides and specification
+- `docs/` — proof and agent guides
 
 ## Local checks
 

@@ -1312,13 +1312,19 @@ pub struct PyFuzzOptions {
 #[pymethods]
 impl PyFuzzOptions {
     #[new]
-    #[pyo3(signature = (*, iterations=200, max_steps=64, rng_seed=0x5EED_C0DE))]
-    fn new(iterations: usize, max_steps: usize, rng_seed: u64) -> Self {
-        Self {
+    #[pyo3(signature = (*, iterations=500, max_steps=64, rng_seed=0x5EED_C0DE))]
+    fn new(iterations: usize, max_steps: usize, rng_seed: u64) -> PyResult<Self> {
+        if iterations == 0 {
+            return Err(PyValueError::new_err("iterations must be >= 1"));
+        }
+        if max_steps == 0 {
+            return Err(PyValueError::new_err("max_steps must be >= 1"));
+        }
+        Ok(Self {
             iterations,
             max_steps,
             rng_seed,
-        }
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -1579,7 +1585,7 @@ fn finalize_verify_result(
                     let missing_repr: String = missing.repr()?.extract()?;
                     warnings.push(SpectreLintWarning {
                         rule: "require_phases".to_owned(),
-                        message: format!("unreachable phase(s): {missing_repr}"),
+                        message: format!("phase(s) not reached: {missing_repr}"),
                     });
                 }
             }
@@ -2120,6 +2126,14 @@ fn verify_impl(
 ) -> PyResult<Py<PyVerifyReport>> {
     ensure_callable(&events, "events")?;
     let fuzz_opts = parse_fuzz_option(Some(fuzz.into_bound(py)))?;
+    if let Some(f) = fuzz_opts {
+        if f.iterations == 0 {
+            return Err(PyValueError::new_err("fuzz iterations must be >= 1"));
+        }
+        if f.max_steps == 0 {
+            return Err(PyValueError::new_err("fuzz max_steps must be >= 1"));
+        }
+    }
 
     let mut ctx = PyVerifyContext::new(py, transition.clone(), phase.clone(), is_terminal)?;
 

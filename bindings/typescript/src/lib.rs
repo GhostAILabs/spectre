@@ -693,7 +693,7 @@ fn apply_post_lints(
         if !missing.is_empty() {
             report.lints.push(LintWarning {
                 rule: "require_phases".to_owned(),
-                message: format!("unreachable phase(s): {missing:?}"),
+                message: format!("phase(s) not reached: {missing:?}"),
             });
             if let Some(err) = take_runtime_error() {
                 return Err(err);
@@ -1160,6 +1160,14 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
             f.rng_seed.map(|v| v as u64).unwrap_or(DEFAULT_FUZZ_SEED),
         )
     });
+    if let Some((iterations, max_steps, _)) = fuzz_opts {
+        if iterations == 0 {
+            return Err(Error::from_reason("fuzz.iterations must be >= 1"));
+        }
+        if max_steps == 0 {
+            return Err(Error::from_reason("fuzz.maxSteps must be >= 1"));
+        }
+    }
 
     let seeds: Vec<JsState> = opts.seeds.into_iter().map(JsState).collect();
     let expand_batch = opts.expand_batch;

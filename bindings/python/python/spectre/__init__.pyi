@@ -35,7 +35,7 @@ class FuzzOptions:
     def __init__(
         self,
         *,
-        iterations: int = 200,
+        iterations: int = 500,
         max_steps: int = 64,
         rng_seed: int = 0x5EED_C0DE,
     ) -> None: ...

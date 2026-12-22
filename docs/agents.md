@@ -41,7 +41,13 @@ Start with a small finite model and breadth-first search. By default, fail the t
 | Python | `report = model.verify(init, fuzz=False)` | `report.assert_ok(exhaustive=True)` |
 | TypeScript | `const report = model.verify(init, { fuzz: false });` | `assertVerified(report, { exhaustive: true });` |
 
-Check that expected phases were reached; a generator that returns no events can finish immediately. In Rust, use `assert_verified!(result, &init, &ctx, exhaustive)` to include a replay on failure.
+Check that expected phases were reached; a generator that returns no events can finish immediately. Attach advisory lints to catch coverage gaps automatically:
+
+- **Phase coverage:** In Rust, `#[derive(Phase)]` generates `MyPhase::ALL` — pass it to `RuleSet::require_phases(MyPhase::ALL)`. Use `require_phases=[...]` in Python and `requirePhases: [...]` in TypeScript.
+- **Dead-end states:** Enable `.warn_dead_ends()` in Rust, `warn_dead_ends=True` in Python, or `warnDeadEnds: true` in TypeScript to flag non-terminal states with no progress transitions.
+- **Custom lints:** Use `RuleSet::lint(name, fn)` in Rust or `lints` in Python and TypeScript.
+
+Lints are **advisory warnings**: they populate `report.lints` and appear in formatted reports, and they do **not** fail `is_ok()` (`report.ok`). Inspect `report.has_lints()` (`report.hasLints` in TypeScript) if you want a test to fail on warnings. In Rust, use `assert_verified!(result, &init, &ctx, exhaustive)` to include a replay on failure.
 
 For a larger model, use `VerifyConfig::default()` (`Mode::Auto`, which saturates BFS up to 10,000 states and falls back to seeded fuzzing automatically) or configure fuzzing explicitly. To fuzz directly without running BFS first, set the BFS state cap to zero in Python and TypeScript. These examples use 500 iterations of up to 24 steps with seed 7:
 
@@ -53,11 +59,12 @@ Keep fuzz tests separate and omit the exhaustive assertion there. Increase the s
 
 ## Diagnose a failure
 
-1. Read `kind`, `rule`, `message` and `trace` from Rust’s `Err` or `report.violation` in Python and TypeScript. An empty trace can mean the starting state already violates an invariant.
-2. Select the failing start by `seed_index` (Rust and Python) or `seedIndex` (TypeScript). The index starts at zero. Count `init` first if supplied alongside `seeds`.
-3. Reproduce with `model.replay(&init, &trace)` in Rust or `model.replay(init, trace)` in Python and TypeScript.
-4. Start `model.runner(init)` and call `run.step(event)` for each event. Compare the old state, event, next state and effects. A failed step does not advance the runner.
-5. Check each event against `events(state)`. Shrinking can remove a step that enabled a later event. If the shortened path is impossible, reproduce the original search before changing production logic.
+1. Read `kind`, `rule`, `message`, `trace`, and `steps` from Rust’s `Err` or `report.violation` in Python and TypeScript. Each `TraceStep` in `steps` records `step`, `event`, `prev_state` / `prevState`, `next_state` / `nextState`, and `effects`. An empty trace can mean the starting state already violates an invariant.
+2. Render reports or violations with `format_pretty()`, `format_compact()`, or `format_json()` in Rust and Python (`formatPretty()`, `formatCompact()`, `formatJson()` in TypeScript) — use `format_json()` / `formatJson()` when feeding counterexamples into automated tooling.
+3. Select the failing start by `seed_index` (Rust and Python) or `seedIndex` (TypeScript). The index starts at zero. Count `init` first if supplied alongside `seeds`.
+4. Reproduce with `model.replay(&init, &trace)` in Rust or `model.replay(init, trace)` in Python and TypeScript.
+5. Start `model.runner(init)` and call `run.step(event)` for each event. Compare the old state, event, next state and effects. A failed step does not advance the runner.
+6. Check each event against `events(state)`. Shrinking can remove a step that enabled a later event. If the shortened path is impossible, reproduce the original search before changing production logic.
 
 Suppose `no_second_refund` fails starting from a captured 100-cent payment:
 

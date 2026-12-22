@@ -159,7 +159,7 @@ fn phase_all_and_missing_phases_and_lint_hooks() {
     let pretty = report.format_pretty();
     assert_eq!(report.to_string(), pretty);
     assert!(pretty.starts_with("PASS (exhaustive): "));
-    assert!(pretty.contains("warning [lint] require_phases: unreachable phase(s):"));
+    assert!(pretty.contains("warning [lint] require_phases: phase(s) not reached:"));
     assert!(pretty.contains("warning [lint] min_states: only "));
 
     // Compact is single-line with lint count
