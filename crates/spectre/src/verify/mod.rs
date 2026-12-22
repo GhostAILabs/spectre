@@ -1,5 +1,6 @@
 mod bfs;
 mod fuzz;
+mod model;
 mod parallel;
 mod report;
 mod rules;
@@ -17,6 +18,7 @@ pub(crate) type SeededRunResult<M> =
     Result<(VerifyReport, FxHashSet<<M as Machine>::Phase>), (usize, Violation<M>)>;
 
 pub use crate::assert_verified;
+pub use model::{Model, Runner, StepOutcome};
 pub use parallel::{
     ParallelInvariant, ParallelInvariantFn, ParallelPostCondition, ParallelPostConditionFn,
     ParallelPreCondition, ParallelPreConditionFn, ParallelRuleSet, verify_parallel,

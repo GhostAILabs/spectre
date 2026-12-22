@@ -111,3 +111,45 @@ export function assertVerified<Event>(
   report: VerifyReport<Event>,
   options?: AssertVerifiedOptions
 ): VerifyReport<Event>;
+
+export interface StepOutcome<State, Effect = unknown> {
+  state: State;
+  effects: Effect[];
+}
+
+export interface MachineSpec<State, Event, Effect = unknown> {
+  transition: (state: State, event: Event) => [State, Effect[]];
+  events: ((state: State) => Event[]) | readonly Event[];
+  phase: (state: State) => unknown;
+  invariants?: RuleCollection<InvariantFn<State>>;
+  pre?: RuleCollection<PreConditionFn<State, Event>>;
+  post?: RuleCollection<PostConditionFn<State, Event, Effect>>;
+  isTerminal?: (state: State) => boolean;
+}
+
+export interface ModelVerifyOptions<State> {
+  seeds?: State[];
+  maxStates?: number;
+  maxDepth?: number;
+  fuzz?: boolean | FuzzOptions;
+}
+
+export interface MachineRunner<State, Event, Effect = unknown> {
+  readonly state: State;
+  readonly phase: unknown;
+  readonly trace: Event[];
+  step(event: Event): StepOutcome<State, Effect>;
+}
+
+export interface MachineModel<State, Event, Effect = unknown> {
+  verify(
+    init: State,
+    options?: ModelVerifyOptions<State>
+  ): VerifyReport<Event>;
+  replay(init: State, trace: Iterable<Event>): StepOutcome<State, Effect>;
+  runner(init: State): MachineRunner<State, Event, Effect>;
+}
+
+export function defineMachine<State, Event, Effect = unknown>(
+  spec: MachineSpec<State, Event, Effect>
+): MachineModel<State, Event, Effect>;

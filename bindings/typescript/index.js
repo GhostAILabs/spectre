@@ -614,10 +614,153 @@ function assertVerified(report, options) {
   return report;
 }
 
+function formatRunnerViolation(kind, rule, message, trace) {
+  const lines = [`FAIL [${kind}] ${rule}: ${message}`];
+  if (trace.length === 0) {
+    lines.push("  trace: (initial state, 0 steps)");
+  } else {
+    const stepWord = trace.length === 1 ? "step" : "steps";
+    lines.push(`  trace (${trace.length} ${stepWord}):`);
+    for (let i = 0; i < trace.length; i++) {
+      lines.push(`    ${i + 1}. ${canonicalize(trace[i])}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function defineMachine(spec) {
+  if (!spec || typeof spec !== "object") {
+    throw new TypeError("defineMachine(spec) requires a machine specification object");
+  }
+  if (typeof spec.transition !== "function") {
+    throw new TypeError("defineMachine: transition must be a function");
+  }
+  if (typeof spec.phase !== "function") {
+    throw new TypeError("defineMachine: phase must be a function");
+  }
+  let eventsFn;
+  if (typeof spec.events === "function") {
+    eventsFn = spec.events;
+  } else if (Array.isArray(spec.events)) {
+    const staticEvents = spec.events.slice();
+    eventsFn = () => staticEvents;
+  } else {
+    throw new TypeError(
+      "defineMachine: events must be a function (state) => Event[] or an array of events"
+    );
+  }
+
+  const rawInvariants = normalizeRawRules(spec.invariants);
+  const rawPre = normalizeRawRules(spec.pre);
+  const rawPost = normalizeRawRules(spec.post);
+
+  const checkInvariants = (state, trace) => {
+    if (rawInvariants === null) return;
+    for (let i = 0; i < rawInvariants.length; i++) {
+      const rule = rawInvariants[i];
+      const msg = evalRuleJs(rule.check(state), rule.name);
+      if (msg !== null) {
+        throw new Error(formatRunnerViolation("invariant", rule.name, msg, trace));
+      }
+    }
+  };
+
+  const runner = (init) => {
+    let currentState = init;
+    const history = [];
+    checkInvariants(currentState, history);
+
+    return {
+      get state() {
+        return currentState;
+      },
+      get phase() {
+        return spec.phase(currentState);
+      },
+      get trace() {
+        return history.slice();
+      },
+      step(event) {
+        const failTrace = () => history.concat([event]);
+        if (rawPre !== null) {
+          for (let i = 0; i < rawPre.length; i++) {
+            const rule = rawPre[i];
+            const msg = evalRuleJs(rule.check(currentState, event), rule.name);
+            if (msg !== null) {
+              throw new Error(
+                formatRunnerViolation("pre_condition", rule.name, msg, failTrace())
+              );
+            }
+          }
+        }
+
+        const res = spec.transition(currentState, event);
+        if (!Array.isArray(res) || res.length < 1) {
+          throw new TypeError(
+            "transition(state, event) must return a tuple [nextState, effects]"
+          );
+        }
+        const nextState = res[0];
+        const fxList = res[1] === undefined ? [] : res[1];
+        if (!Array.isArray(fxList)) {
+          throw new TypeError(
+            "transition(state, event) second tuple element (effects) must be an array"
+          );
+        }
+
+        if (rawPost !== null) {
+          for (let i = 0; i < rawPost.length; i++) {
+            const rule = rawPost[i];
+            const msg = evalRuleJs(
+              rule.check(currentState, event, nextState, fxList),
+              rule.name
+            );
+            if (msg !== null) {
+              throw new Error(
+                formatRunnerViolation("post_condition", rule.name, msg, failTrace())
+              );
+            }
+          }
+        }
+
+        checkInvariants(nextState, failTrace());
+
+        currentState = nextState;
+        history.push(event);
+        return { state: nextState, effects: fxList };
+      },
+    };
+  };
+
+  return {
+    verify(init, options) {
+      return verify({
+        ...spec,
+        events: eventsFn,
+        init,
+        ...(options || {}),
+      });
+    },
+    runner,
+    replay(init, trace) {
+      const r = runner(init);
+      const effects = [];
+      for (const event of trace) {
+        const outcome = r.step(event);
+        for (let i = 0; i < outcome.effects.length; i++) {
+          effects.push(outcome.effects[i]);
+        }
+      }
+      return { state: r.state, effects };
+    },
+  };
+}
+
 module.exports = {
   verify,
   checkLockOrder,
   canonicalize,
   formatReport,
   assertVerified,
+  defineMachine,
 };

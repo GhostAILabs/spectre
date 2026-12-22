@@ -536,6 +536,138 @@ class TestSpectrePy(unittest.TestCase):
         self.assertIn("seed #1", msg)
         self.assertIn("trace (2 steps):", msg)
 
+    def test_model_runner_and_replay_with_callable_and_static_events(self):
+        # 1. Model with callable events
+        model = spectre_py.Model(
+            payment_transition,
+            payment_events,
+            payment_phase,
+            is_terminal=payment_is_terminal,
+            invariants={
+                "refunded_le_captured": lambda s: s["refunded"] <= s["captured"]
+                or "refunded exceeded captured",
+            },
+        )
+        report = model.verify(make_payment_init(100), fuzz=False).assert_ok(exhaustive=True)
+        self.assertEqual(report.phases_reached, 5)
+
+        # Model.replay accumulates effects across all replayed steps
+        final_state, effects = model.replay(
+            make_payment_init(100),
+            [
+                {"type": "authorize"},
+                {"type": "capture", "amount": 50},
+                {"type": "refund", "amount": 50},
+            ],
+        )
+        self.assertEqual(final_state["status"], "refunded")
+        self.assertEqual(len(effects), 3)
+        self.assertEqual(effects[0]["effect"], "hold_funds")
+        self.assertEqual(effects[1]["effect"], "settle_funds")
+        self.assertEqual(effects[2]["effect"], "issue_refund")
+
+        # Empty replay checks initial invariants and returns (init, [])
+        empty_state, empty_fx = model.replay(make_payment_init(100), [])
+        self.assertEqual(empty_state["status"], "pending")
+        self.assertEqual(empty_fx, [])
+
+        # 2. Model with static events list (and snapshot safety against caller mutation)
+        static_evs = ["inc", "dec"]
+        counter_model = spectre_py.Model(
+            lambda s, ev: (
+                {"n": min(s["n"] + 1, 3) if ev == "inc" else max(s["n"] - 1, 0)},
+                [ev],
+            ),
+            static_evs,
+            lambda s: s["n"],
+            invariants={"in_bounds": lambda s: 0 <= s["n"] <= 3 or "out of bounds"},
+        )
+        static_evs.clear()
+        counter_report = counter_model.verify({"n": 0}, fuzz=False).assert_ok(exhaustive=True)
+        self.assertEqual(counter_report.states_explored, 4)
+
+        # Static tuple also works; string is rejected
+        tuple_model = spectre_py.Model(
+            lambda s, ev: (s + ev if s + ev <= 2 else s, []),
+            (1,),
+            lambda s: s,
+        )
+        tuple_model.verify(0, fuzz=False).assert_ok(exhaustive=True)
+        with self.assertRaises(TypeError):
+            spectre_py.Model(lambda s, ev: (s, []), "not_a_list", lambda s: s)
+
+        # 3. Runner: checks initial invariants, steps, and leaves state unchanged on violation
+        buggy_model = spectre_py.Model(
+            buggy_payment_transition,
+            payment_events,
+            payment_phase,
+            invariants={
+                "refunded_le_captured": lambda s: s["refunded"] <= s["captured"]
+                or "refunded exceeded captured",
+            },
+            pre={
+                "positive_amount": lambda _s, ev: (
+                    ev.get("amount", 1) > 0 or "amount must be positive"
+                ),
+            },
+            post={
+                "capture_emits_effect": lambda _prev, ev, _nxt, fx: (
+                    ev["type"] != "capture" or len(fx) > 0 or "capture must emit effect"
+                ),
+            },
+        )
+
+        # Invalid initial state fails immediately
+        with self.assertRaisesRegex(AssertionError, r"FAIL \[invariant\] refunded_le_captured"):
+            buggy_model.runner({"status": "captured", "amount": 100, "captured": 10, "refunded": 20})
+
+        runner = buggy_model.runner(make_payment_init(100))
+        self.assertIsInstance(runner, spectre_py.Runner)
+        self.assertEqual(runner.phase, "pending")
+        self.assertEqual(runner.trace, [])
+
+        s1, fx1 = runner.step({"type": "authorize"})
+        self.assertEqual(s1["status"], "authorized")
+        self.assertEqual(len(fx1), 1)
+        s2, _fx2 = runner.step({"type": "capture", "amount": 50})
+        self.assertEqual(s2["captured"], 50)
+
+        # Trace property returns a defensive copy
+        trace_copy = runner.trace
+        trace_copy.append({"type": "tamper"})
+        self.assertEqual(len(runner.trace), 2)
+
+        # Pre-condition failure leaves state and trace unchanged
+        with self.assertRaisesRegex(AssertionError, r"FAIL \[pre_condition\] positive_amount"):
+            runner.step({"type": "refund", "amount": 0})
+        self.assertEqual(runner.state["refunded"], 0)
+        self.assertEqual(len(runner.trace), 2)
+
+        # Invariant failure leaves state and trace unchanged and reports full trace (3 steps)
+        with self.assertRaises(AssertionError) as inv_ctx:
+            runner.step({"type": "refund", "amount": 100})
+        self.assertIn("FAIL [invariant] refunded_le_captured: refunded exceeded captured", str(inv_ctx.exception))
+        self.assertIn("trace (3 steps):", str(inv_ctx.exception))
+        self.assertEqual(runner.state["refunded"], 0)
+        self.assertEqual(len(runner.trace), 2)
+
+        # Subsequent valid step succeeds from preserved state
+        s3, fx3 = runner.step({"type": "refund", "amount": 50})
+        self.assertEqual(s3["refunded"], 50)
+        self.assertEqual(len(fx3), 1)
+        self.assertEqual(len(runner.trace), 3)
+
+        # Replay fails on buggy trace with AssertionError
+        with self.assertRaisesRegex(AssertionError, r"FAIL \[invariant\] refunded_le_captured"):
+            buggy_model.replay(
+                make_payment_init(100),
+                [
+                    {"type": "authorize"},
+                    {"type": "capture", "amount": 50},
+                    {"type": "refund", "amount": 100},
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -89,6 +89,60 @@ class VerifyReport:
     def __str__(self) -> str: ...
 
 
+class Runner:
+    """Stateful, rule-checked runner created via `Model.runner(init)`."""
+
+    @property
+    def state(self) -> Any: ...
+
+    @property
+    def phase(self) -> Any: ...
+
+    @property
+    def trace(self) -> list[Any]: ...
+
+    def step(self, event: Any) -> tuple[Any, list[Any]]: ...
+
+
+class Model:
+    """Reusable state machine model bundling transition, events, phase, and rules."""
+
+    def __init__(
+        self,
+        transition: Callable[[Any, Any], tuple[Any, Iterable[Any]]],
+        events: Callable[[Any], Iterable[Any]] | Sequence[Any],
+        phase: Callable[[Any], Any],
+        *,
+        is_terminal: Callable[[Any], bool] | None = None,
+        invariants: Mapping[str, InvariantFn]
+        | Sequence[tuple[str, InvariantFn] | InvariantFn]
+        | InvariantFn
+        | None = None,
+        pre: Mapping[str, PreConditionFn]
+        | Sequence[tuple[str, PreConditionFn] | PreConditionFn]
+        | PreConditionFn
+        | None = None,
+        post: Mapping[str, PostConditionFn]
+        | Sequence[tuple[str, PostConditionFn] | PostConditionFn]
+        | PostConditionFn
+        | None = None,
+    ) -> None: ...
+
+    def verify(
+        self,
+        init: Any = None,
+        *,
+        seeds: Iterable[Any] | None = None,
+        max_states: int = 10_000,
+        max_depth: int | None = None,
+        fuzz: bool | FuzzOptions | FuzzConfigDict | None = True,
+    ) -> VerifyReport: ...
+
+    def runner(self, init: Any) -> Runner: ...
+
+    def replay(self, init: Any, trace: Iterable[Any]) -> tuple[Any, list[Any]]: ...
+
+
 def verify(
     init: Any = None,
     *,

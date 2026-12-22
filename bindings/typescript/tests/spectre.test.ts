@@ -3,6 +3,7 @@ import {
   assertVerified,
   canonicalize,
   checkLockOrder,
+  defineMachine,
   formatReport,
   verify,
 } from "../index";
@@ -551,5 +552,115 @@ describe("@ghostailabs/spectre", () => {
     expect(() => assertVerified(failReport)).toThrow(
       /FAIL \[invariant\] max_one: n exceeded 1[\s\S]*seed #1[\s\S]*trace \(2 steps\):/
     );
+  });
+
+  test("defineMachine supports static & dynamic events, verify, replay, and checked runner", () => {
+    // 1. Static events array (with snapshot safety against caller mutation)
+    const staticEvents: PaymentEvent[] = [...PAYMENT_EVENTS];
+    const paymentModel = defineMachine<PaymentState, PaymentEvent, PaymentEffect>({
+      transition: (s, ev) => paymentTransition(s, ev, false),
+      events: staticEvents,
+      phase: (s) => s.status,
+      isTerminal: (s) => s.status === "Refunded" || s.status === "Voided",
+      invariants: {
+        refunded_le_captured: (s) =>
+          s.refunded <= s.captured ? true : "refunded exceeded captured",
+      },
+    });
+    staticEvents.length = 0;
+
+    const report = assertVerified(paymentModel.verify(PAYMENT_INIT, { fuzz: false }), {
+      exhaustive: true,
+    });
+    expect(report.phasesReached).toBe(5);
+
+    // replay accumulates all effects across steps
+    const replayed = paymentModel.replay(PAYMENT_INIT, [
+      { type: "Authorize", amount: 10 },
+      { type: "Capture", amount: 10 },
+      { type: "Refund", amount: 10 },
+    ]);
+    expect(replayed.state.status).toBe("Refunded");
+    expect(replayed.effects.length).toBe(5);
+
+    // empty replay checks initial invariants and returns empty effects
+    const emptyReplay = paymentModel.replay(PAYMENT_INIT, []);
+    expect(emptyReplay.state).toEqual(PAYMENT_INIT);
+    expect(emptyReplay.effects).toEqual([]);
+
+    // 2. Dynamic events function + checked runner leaving state unchanged on failure
+    const buggyModel = defineMachine<PaymentState, PaymentEvent, PaymentEffect>({
+      transition: (s, ev) => paymentTransition(s, ev, true),
+      events: () => PAYMENT_EVENTS,
+      phase: (s) => s.status,
+      invariants: {
+        refunded_le_captured: (s) =>
+          s.refunded <= s.captured ? true : "refunded exceeded captured",
+      },
+      pre: {
+        non_negative_amount: (_s, ev) =>
+          !("amount" in ev) || ev.amount >= 0 ? true : "amount must be non-negative",
+      },
+      post: {
+        capture_emits_ledger: (_prev, ev, _next, fx) =>
+          ev.type !== "Capture" || fx.some((f) => f.type === "EmitLedger")
+            ? true
+            : "capture must emit ledger",
+      },
+    });
+
+    // Invalid initial state throws immediately
+    expect(() =>
+      buggyModel.runner({
+        status: "Captured",
+        authorized: 10,
+        captured: 10,
+        refunded: 20,
+      })
+    ).toThrow(/FAIL \[invariant\] refunded_le_captured/);
+
+    const runner = buggyModel.runner(PAYMENT_INIT);
+    expect(runner.phase).toBe("Draft");
+    expect(runner.trace).toEqual([]);
+
+    const step1 = runner.step({ type: "Authorize", amount: 10 });
+    expect(step1.state.status).toBe("Authorized");
+    expect(step1.effects.length).toBe(1);
+
+    const step2 = runner.step({ type: "Capture", amount: 10 });
+    expect(step2.state.captured).toBe(10);
+
+    // trace getter returns a defensive copy
+    const traceCopy = runner.trace;
+    traceCopy.push({ type: "Void" });
+    expect(runner.trace.length).toBe(2);
+
+    // Pre-condition failure leaves state & trace unchanged
+    expect(() => runner.step({ type: "Refund", amount: -5 })).toThrow(
+      /FAIL \[pre_condition\] non_negative_amount: amount must be non-negative/
+    );
+    expect(runner.state.refunded).toBe(0);
+    expect(runner.trace.length).toBe(2);
+
+    // Invariant failure leaves state & trace unchanged and includes failing event in trace
+    expect(() => runner.step({ type: "Refund", amount: 15 })).toThrow(
+      /FAIL \[invariant\] refunded_le_captured: refunded exceeded captured[\s\S]*trace \(3 steps\):/
+    );
+    expect(runner.state.refunded).toBe(0);
+    expect(runner.trace.length).toBe(2);
+
+    // Subsequent valid step still succeeds from preserved state
+    const step3 = runner.step({ type: "Refund", amount: 10 });
+    expect(step3.state.status).toBe("Refunded");
+    expect(runner.trace.length).toBe(3);
+
+    // replay throws on failing trace
+    expect(() =>
+      buggyModel.replay(PAYMENT_INIT, [
+        { type: "Authorize", amount: 10 },
+        { type: "Capture", amount: 10 },
+        { type: "Refund", amount: 15 },
+      ])
+    ).toThrow(/FAIL \[invariant\] refunded_le_captured/);
   });
 });

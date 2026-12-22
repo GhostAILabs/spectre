@@ -4,8 +4,8 @@ use spectre::Machine;
 use spectre::concurrency::{LockOrderGraph, check_lock_order};
 use spectre::graph::PhaseGraph;
 use spectre::verify::{
-    Mode, ParallelRuleSet, RuleSet, VerifyConfig, VerifyReport, ViolationKind, ensure,
-    shrink_trace, verify, verify_from_seeds, verify_parallel,
+    Mode, Model, ParallelRuleSet, RuleSet, Runner, StepOutcome, VerifyConfig, VerifyReport,
+    ViolationKind, ensure, shrink_trace, verify, verify_from_seeds, verify_parallel,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1059,5 +1059,210 @@ fn assert_verified_macro_passing_and_panicking_cases() {
             && replay_msg.contains("<-- violated here")
             && replay_msg.contains("effects:"),
         "unexpected replay panic message: {replay_msg}"
+    );
+}
+
+#[test]
+fn model_verify_seeds_graph_replay_and_runner() {
+    let init = VaultState {
+        phase: VaultPhase::Locked,
+        balance: 0,
+        failed_attempts: 0,
+    };
+
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: false,
+    };
+    let rules = vault_rules(&ctx);
+    let model = Model::new(ctx, vault_events, rules);
+
+    // Model::verify and Model::verify_from_seeds
+    let report = model
+        .verify(&init, VerifyConfig::exhaustive(500))
+        .expect("valid model should verify");
+    assert!(report.exhaustive);
+    assert_eq!(report.phases_covered, 3);
+
+    let seeded = model
+        .verify_from_seeds(
+            &[
+                init.clone(),
+                VaultState {
+                    phase: VaultPhase::Unlocked,
+                    balance: 5,
+                    failed_attempts: 0,
+                },
+            ],
+            VerifyConfig::exhaustive(500),
+        )
+        .expect("valid seeds should verify");
+    assert!(seeded.exhaustive);
+
+    // Model::graph and Model::graph_bounded
+    let graph = model.graph(&init);
+    assert_eq!(graph.initial, VaultPhase::Locked);
+    assert_eq!(graph.phases.len(), 3);
+    assert!(graph.terminals.contains(&VaultPhase::Alarm));
+
+    let bounded_graph = model.graph_bounded(&init, 1);
+    assert_eq!(bounded_graph.initial, VaultPhase::Locked);
+
+    // Model::replay (empty trace and multi-step trace)
+    let empty_out = model.replay(&init, &[]).expect("empty replay should pass");
+    assert_eq!(
+        empty_out,
+        StepOutcome {
+            state: init.clone(),
+            effects: Vec::new(),
+        }
+    );
+
+    let trace = vec![
+        VaultEvent::Unlock,
+        VaultEvent::Deposit(7),
+        VaultEvent::Withdraw(2),
+    ];
+    let replayed = model
+        .replay(&init, &trace)
+        .expect("valid trace should replay");
+    assert_eq!(replayed.state.phase, VaultPhase::Unlocked);
+    assert_eq!(replayed.state.balance, 5);
+
+    // Runner: initial invariant check fails immediately on invalid init
+    let bad_init = VaultState {
+        phase: VaultPhase::Unlocked,
+        balance: 99,
+        failed_attempts: 0,
+    };
+    let init_err = model
+        .runner(bad_init.clone())
+        .err()
+        .expect("runner must reject invalid initial state");
+    assert_eq!(init_err.kind, ViolationKind::Invariant);
+    assert!(init_err.trace.is_empty());
+
+    // Runner::new directly also checks initial invariants
+    let direct_ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: false,
+    };
+    let direct_rules = vault_rules(&direct_ctx);
+    assert!(Runner::new(bad_init, &direct_ctx, &direct_rules).is_err());
+
+    // Runner stepping & state-unchanged-on-failed-step (invariant, pre, post)
+    let buggy_ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: true,
+    };
+    let buggy_rules = vault_rules(&buggy_ctx)
+        .pre("no_zero_deposit", |_s, ev| {
+            ensure(!matches!(ev, VaultEvent::Deposit(0)), "deposit must be > 0")
+        })
+        .post("no_alarm_from_unlocked", |prev, _ev, next, _fx| {
+            ensure(
+                !(prev.phase == VaultPhase::Unlocked && next.phase == VaultPhase::Alarm),
+                "cannot jump directly to alarm",
+            )
+        });
+    let buggy_model = Model::new(buggy_ctx, vault_events, buggy_rules);
+
+    let mut runner = buggy_model
+        .runner(init.clone())
+        .expect("valid init should construct runner");
+    assert_eq!(runner.state(), &init);
+    assert_eq!(runner.phase(), VaultPhase::Locked);
+    assert!(runner.trace().is_empty());
+
+    let s1 = runner
+        .step(VaultEvent::Unlock)
+        .expect("unlock should succeed");
+    assert_eq!(s1.state.phase, VaultPhase::Unlocked);
+    assert_eq!(runner.phase(), VaultPhase::Unlocked);
+    assert_eq!(runner.trace(), &[VaultEvent::Unlock]);
+
+    let s2 = runner
+        .step(VaultEvent::Deposit(6))
+        .expect("deposit(6) should succeed");
+    assert_eq!(s2.state.balance, 6);
+    assert_eq!(
+        runner.trace(),
+        &[VaultEvent::Unlock, VaultEvent::Deposit(6)]
+    );
+
+    // Pre-condition violation leaves state & trace unchanged and includes failing event in trace
+    let pre_err = runner
+        .step(VaultEvent::Deposit(0))
+        .expect_err("deposit(0) should fail pre-condition");
+    assert_eq!(pre_err.kind, ViolationKind::PreCondition);
+    assert_eq!(pre_err.rule, "no_zero_deposit");
+    assert_eq!(
+        pre_err.trace,
+        vec![
+            VaultEvent::Unlock,
+            VaultEvent::Deposit(6),
+            VaultEvent::Deposit(0),
+        ]
+    );
+    assert_eq!(runner.state().balance, 6);
+    assert_eq!(
+        runner.trace(),
+        &[VaultEvent::Unlock, VaultEvent::Deposit(6)]
+    );
+
+    // Invariant violation leaves state & trace unchanged and includes failing event in trace
+    let inv_err = runner
+        .step(VaultEvent::Deposit(6))
+        .expect_err("deposit(6) again should exceed max_balance=10");
+    assert_eq!(inv_err.kind, ViolationKind::Invariant);
+    assert_eq!(inv_err.rule, "balance_bounded");
+    assert_eq!(
+        inv_err.trace,
+        vec![
+            VaultEvent::Unlock,
+            VaultEvent::Deposit(6),
+            VaultEvent::Deposit(6),
+        ]
+    );
+    assert_eq!(runner.state().balance, 6);
+    assert_eq!(
+        runner.trace(),
+        &[VaultEvent::Unlock, VaultEvent::Deposit(6)]
+    );
+
+    // Subsequent valid step still works cleanly from the preserved state
+    let s3 = runner
+        .step(VaultEvent::Withdraw(2))
+        .expect("withdraw(2) should succeed after failed steps");
+    assert_eq!(s3.state.balance, 4);
+    assert_eq!(
+        runner.trace(),
+        &[
+            VaultEvent::Unlock,
+            VaultEvent::Deposit(6),
+            VaultEvent::Withdraw(2),
+        ]
+    );
+
+    // Model::replay returns the exact failing prefix trace
+    let replay_err = buggy_model
+        .replay(
+            &init,
+            &[
+                VaultEvent::Unlock,
+                VaultEvent::Deposit(6),
+                VaultEvent::Deposit(6),
+                VaultEvent::Lock,
+            ],
+        )
+        .expect_err("buggy trace should fail during replay");
+    assert_eq!(replay_err.kind, ViolationKind::Invariant);
+    assert_eq!(
+        replay_err.trace,
+        vec![
+            VaultEvent::Unlock,
+            VaultEvent::Deposit(6),
+            VaultEvent::Deposit(6),
+        ]
     );
 }

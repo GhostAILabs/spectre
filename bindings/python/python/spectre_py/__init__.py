@@ -1,5 +1,7 @@
 from .spectre_py import (
     FuzzOptions,
+    Model,
+    Runner,
     VerifyReport,
     Violation,
     check_lock_order,
@@ -8,6 +10,8 @@ from .spectre_py import (
 
 __all__ = [
     "FuzzOptions",
+    "Model",
+    "Runner",
     "VerifyReport",
     "Violation",
     "check_lock_order",

@@ -11,7 +11,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 use pyo3::exceptions::{PyAssertionError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyModule, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyModule, PyString, PyTuple,
+};
 use spectre::Machine;
 use spectre::concurrency::check_lock_order as spectre_check_lock_order;
 use spectre::verify::{
@@ -1591,43 +1593,24 @@ fn default_fuzz_arg() -> Py<PyAny> {
 /// Verify a state machine from `init` and/or `seeds` using bounded BFS followed
 /// automatically by deterministic coverage-guided fuzzing (when `fuzz` is enabled
 /// and BFS hits its state/depth bound) and counterexample shrinking.
-#[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (
-    init=None,
-    *,
-    seeds=None,
-    transition,
-    events,
-    phase,
-    invariants=None,
-    pre=None,
-    post=None,
-    is_terminal=None,
-    max_states=10_000,
-    max_depth=None,
-    fuzz=default_fuzz_arg(),
-))]
-fn verify(
+fn verify_impl(
     py: Python<'_>,
     init: Option<Bound<'_, PyAny>>,
     seeds: Option<Bound<'_, PyAny>>,
     transition: Bound<'_, PyAny>,
     events: Bound<'_, PyAny>,
     phase: Bound<'_, PyAny>,
-    invariants: Option<Bound<'_, PyAny>>,
-    pre: Option<Bound<'_, PyAny>>,
-    post: Option<Bound<'_, PyAny>>,
     is_terminal: Option<Bound<'_, PyAny>>,
+    inv_rules: Vec<NamedRule>,
+    pre_rules: Vec<NamedRule>,
+    post_rules: Vec<NamedRule>,
     max_states: usize,
     max_depth: Option<usize>,
     fuzz: Py<PyAny>,
 ) -> PyResult<PyVerifyReport> {
     ensure_callable(&events, "events")?;
     let fuzz_opts = parse_fuzz_option(Some(fuzz.into_bound(py)))?;
-    let inv_rules = parse_rules(invariants, "invariants")?;
-    let pre_rules = parse_rules(pre, "pre")?;
-    let post_rules = parse_rules(post, "post")?;
 
     let mut ctx = PyVerifyContext::new(py, transition.clone(), phase.clone(), is_terminal)?;
 
@@ -1743,6 +1726,380 @@ fn verify(
     }
 }
 
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    init=None,
+    *,
+    seeds=None,
+    transition,
+    events,
+    phase,
+    invariants=None,
+    pre=None,
+    post=None,
+    is_terminal=None,
+    max_states=10_000,
+    max_depth=None,
+    fuzz=default_fuzz_arg(),
+))]
+fn verify(
+    py: Python<'_>,
+    init: Option<Bound<'_, PyAny>>,
+    seeds: Option<Bound<'_, PyAny>>,
+    transition: Bound<'_, PyAny>,
+    events: Bound<'_, PyAny>,
+    phase: Bound<'_, PyAny>,
+    invariants: Option<Bound<'_, PyAny>>,
+    pre: Option<Bound<'_, PyAny>>,
+    post: Option<Bound<'_, PyAny>>,
+    is_terminal: Option<Bound<'_, PyAny>>,
+    max_states: usize,
+    max_depth: Option<usize>,
+    fuzz: Py<PyAny>,
+) -> PyResult<PyVerifyReport> {
+    let inv_rules = parse_rules(invariants, "invariants")?;
+    let pre_rules = parse_rules(pre, "pre")?;
+    let post_rules = parse_rules(post, "post")?;
+    verify_impl(
+        py,
+        init,
+        seeds,
+        transition,
+        events,
+        phase,
+        is_terminal,
+        inv_rules,
+        pre_rules,
+        post_rules,
+        max_states,
+        max_depth,
+        fuzz,
+    )
+}
+
+#[pyclass]
+struct PyStaticEvents {
+    events: Py<PyList>,
+}
+
+#[pymethods]
+impl PyStaticEvents {
+    #[pyo3(signature = (_state))]
+    fn __call__(&self, py: Python<'_>, _state: &Bound<'_, PyAny>) -> Py<PyList> {
+        self.events.clone_ref(py)
+    }
+}
+
+fn normalize_events_arg(py: Python<'_>, events: Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    if events.is_callable() {
+        return Ok(events.unbind());
+    }
+    if events.is_instance_of::<PyString>()
+        || events.is_instance_of::<PyBytes>()
+        || events.is_instance_of::<PyByteArray>()
+    {
+        return Err(PyTypeError::new_err(
+            "events must be a callable or a sequence of events",
+        ));
+    }
+    let is_seq = events.is_instance_of::<PyList>() || events.is_instance_of::<PyTuple>() || {
+        let seq_abc = py.import("collections.abc")?.getattr("Sequence")?;
+        events.is_instance(&seq_abc)?
+    };
+    if !is_seq {
+        return Err(PyTypeError::new_err(
+            "events must be a callable or a sequence of events",
+        ));
+    }
+    let mut items = Vec::new();
+    for item in events.try_iter()? {
+        items.push(item?.unbind());
+    }
+    let list = PyList::new(py, items)?.unbind();
+    Ok(Py::new(py, PyStaticEvents { events: list })?.into_any())
+}
+
+fn format_runner_violation(
+    py: Python<'_>,
+    kind: &str,
+    rule: &str,
+    message: &str,
+    trace: &[Py<PyAny>],
+    failing_event: Option<&Bound<'_, PyAny>>,
+) -> PyResult<String> {
+    let total = trace.len() + usize::from(failing_event.is_some());
+    let mut out = format!("FAIL [{kind}] {rule}: {message}");
+    if total == 0 {
+        out.push_str("\n  trace: (initial state, 0 steps)");
+    } else {
+        let step_word = if total == 1 { "step" } else { "steps" };
+        let _ = write!(out, "\n  trace ({total} {step_word}):");
+        for (idx, item) in trace.iter().enumerate() {
+            let item_repr: String = item.bind(py).repr()?.extract()?;
+            let _ = write!(out, "\n    {}. {item_repr}", idx + 1);
+        }
+        if let Some(ev) = failing_event {
+            let ev_repr: String = ev.repr()?.extract()?;
+            let _ = write!(out, "\n    {total}. {ev_repr}");
+        }
+    }
+    Ok(out)
+}
+
+fn check_py_invariants(
+    py: Python<'_>,
+    invariants: &[NamedRule],
+    state: &Bound<'_, PyAny>,
+    trace: &[Py<PyAny>],
+    failing_event: Option<&Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    for rule in invariants {
+        let res = rule.callback.bind(py).call1((state,))?;
+        if let Err(msg) = interpret_rule_result(&rule.name, &res)? {
+            let formatted =
+                format_runner_violation(py, "invariant", &rule.name, &msg, trace, failing_event)?;
+            return Err(PyAssertionError::new_err(formatted));
+        }
+    }
+    Ok(())
+}
+
+/// Stateful, rule-checked runner created via `Model.runner(init)`.
+#[pyclass(name = "Runner")]
+pub struct PyRunner {
+    state: Py<PyAny>,
+    trace: Vec<Py<PyAny>>,
+    transition: Py<PyAny>,
+    phase: Py<PyAny>,
+    invariants: Vec<NamedRule>,
+    pre: Vec<NamedRule>,
+    post: Vec<NamedRule>,
+}
+
+impl PyRunner {
+    fn step_inner(
+        &mut self,
+        py: Python<'_>,
+        event: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Vec<Py<PyAny>>)> {
+        let cur_state = self.state.bind(py);
+        for rule in &self.pre {
+            let res = rule.callback.bind(py).call1((cur_state, event))?;
+            if let Err(msg) = interpret_rule_result(&rule.name, &res)? {
+                let formatted = format_runner_violation(
+                    py,
+                    "pre_condition",
+                    &rule.name,
+                    &msg,
+                    &self.trace,
+                    Some(event),
+                )?;
+                return Err(PyAssertionError::new_err(formatted));
+            }
+        }
+
+        let res = self.transition.bind(py).call1((cur_state, event))?;
+        let tuple = res.cast::<PyTuple>().map_err(|_| {
+            PyTypeError::new_err(
+                "transition(state, event) must return a (next_state, effects) 2-tuple",
+            )
+        })?;
+        if tuple.len() != 2 {
+            return Err(PyTypeError::new_err(
+                "transition(state, event) must return a (next_state, effects) 2-tuple",
+            ));
+        }
+        let next_state = tuple.get_item(0)?;
+        let effects_obj = tuple.get_item(1)?;
+        let mut effects_vec = Vec::new();
+        for item in effects_obj.try_iter()? {
+            effects_vec.push(item?.unbind());
+        }
+        let effects_list = PyList::new(py, effects_vec.iter().map(|e| e.clone_ref(py)))?;
+
+        for rule in &self.post {
+            let res =
+                rule.callback
+                    .bind(py)
+                    .call1((cur_state, event, &next_state, &effects_list))?;
+            if let Err(msg) = interpret_rule_result(&rule.name, &res)? {
+                let formatted = format_runner_violation(
+                    py,
+                    "post_condition",
+                    &rule.name,
+                    &msg,
+                    &self.trace,
+                    Some(event),
+                )?;
+                return Err(PyAssertionError::new_err(formatted));
+            }
+        }
+
+        check_py_invariants(py, &self.invariants, &next_state, &self.trace, Some(event))?;
+
+        let next_py = next_state.unbind();
+        self.state = next_py.clone_ref(py);
+        self.trace.push(event.clone().unbind());
+        Ok((next_py, effects_vec))
+    }
+}
+
+#[pymethods]
+impl PyRunner {
+    #[getter]
+    fn state(&self, py: Python<'_>) -> Py<PyAny> {
+        self.state.clone_ref(py)
+    }
+
+    #[getter]
+    fn phase(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(self.phase.bind(py).call1((self.state.bind(py),))?.unbind())
+    }
+
+    #[getter]
+    fn trace(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        Ok(PyList::new(py, self.trace.iter().map(|e| e.clone_ref(py)))?.unbind())
+    }
+
+    fn step(
+        &mut self,
+        py: Python<'_>,
+        event: Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Py<PyList>)> {
+        let (next_state, effects) = self.step_inner(py, &event)?;
+        let effects_list = PyList::new(py, effects)?.unbind();
+        Ok((next_state, effects_list))
+    }
+}
+
+/// Reusable state machine model bundling transition, events, phase, and rules.
+#[pyclass(name = "Model")]
+pub struct PyModel {
+    transition: Py<PyAny>,
+    events: Py<PyAny>,
+    phase: Py<PyAny>,
+    is_terminal: Option<Py<PyAny>>,
+    invariants: Vec<NamedRule>,
+    pre: Vec<NamedRule>,
+    post: Vec<NamedRule>,
+}
+
+#[pymethods]
+impl PyModel {
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        transition,
+        events,
+        phase,
+        *,
+        is_terminal=None,
+        invariants=None,
+        pre=None,
+        post=None,
+    ))]
+    fn new(
+        py: Python<'_>,
+        transition: Bound<'_, PyAny>,
+        events: Bound<'_, PyAny>,
+        phase: Bound<'_, PyAny>,
+        is_terminal: Option<Bound<'_, PyAny>>,
+        invariants: Option<Bound<'_, PyAny>>,
+        pre: Option<Bound<'_, PyAny>>,
+        post: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        ensure_callable(&transition, "transition")?;
+        ensure_callable(&phase, "phase")?;
+        let is_terminal = match is_terminal {
+            Some(cb) if !cb.is_none() => {
+                ensure_callable(&cb, "is_terminal")?;
+                Some(cb.unbind())
+            }
+            _ => None,
+        };
+        let events_cb = normalize_events_arg(py, events)?;
+        let inv_rules = parse_rules(invariants, "invariants")?;
+        let pre_rules = parse_rules(pre, "pre")?;
+        let post_rules = parse_rules(post, "post")?;
+
+        Ok(Self {
+            transition: transition.unbind(),
+            events: events_cb,
+            phase: phase.unbind(),
+            is_terminal,
+            invariants: inv_rules,
+            pre: pre_rules,
+            post: post_rules,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        init=None,
+        *,
+        seeds=None,
+        max_states=10_000,
+        max_depth=None,
+        fuzz=default_fuzz_arg(),
+    ))]
+    fn verify(
+        &self,
+        py: Python<'_>,
+        init: Option<Bound<'_, PyAny>>,
+        seeds: Option<Bound<'_, PyAny>>,
+        max_states: usize,
+        max_depth: Option<usize>,
+        fuzz: Py<PyAny>,
+    ) -> PyResult<PyVerifyReport> {
+        verify_impl(
+            py,
+            init,
+            seeds,
+            self.transition.bind(py).clone(),
+            self.events.bind(py).clone(),
+            self.phase.bind(py).clone(),
+            self.is_terminal.as_ref().map(|cb| cb.bind(py).clone()),
+            clone_named_rules(py, &self.invariants),
+            clone_named_rules(py, &self.pre),
+            clone_named_rules(py, &self.post),
+            max_states,
+            max_depth,
+            fuzz,
+        )
+    }
+
+    fn runner(&self, py: Python<'_>, init: Bound<'_, PyAny>) -> PyResult<PyRunner> {
+        check_py_invariants(py, &self.invariants, &init, &[], None)?;
+        Ok(PyRunner {
+            state: init.unbind(),
+            trace: Vec::new(),
+            transition: self.transition.clone_ref(py),
+            phase: self.phase.clone_ref(py),
+            invariants: clone_named_rules(py, &self.invariants),
+            pre: clone_named_rules(py, &self.pre),
+            post: clone_named_rules(py, &self.post),
+        })
+    }
+
+    fn replay(
+        &self,
+        py: Python<'_>,
+        init: Bound<'_, PyAny>,
+        trace: Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Py<PyList>)> {
+        let mut runner = self.runner(py, init)?;
+        let mut all_effects = Vec::new();
+        for item in trace.try_iter()? {
+            let event = item?;
+            let (_next, step_effects) = runner.step_inner(py, &event)?;
+            all_effects.extend(step_effects);
+        }
+        let effects_list = PyList::new(py, all_effects)?.unbind();
+        Ok((runner.state, effects_list))
+    }
+}
+
 /// Check lock acquisition ordering by walking reachable transitions via bounded BFS,
 /// building the directed resource lock-order graph (`held -> requested`), and checking
 /// for cycles. Returns `None` when acyclic, or the exact cycle path as `list[str]`.
@@ -1838,6 +2195,8 @@ fn check_lock_order(
 #[pymodule]
 fn spectre_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFuzzOptions>()?;
+    m.add_class::<PyModel>()?;
+    m.add_class::<PyRunner>()?;
     m.add_class::<PyVerifyReport>()?;
     m.add_class::<PyViolation>()?;
     m.add_function(wrap_pyfunction!(verify, m)?)?;
