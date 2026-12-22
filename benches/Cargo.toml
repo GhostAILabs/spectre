@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+smt = ["spectre/smt"]
+
 [dependencies]
 spectre = { package = "spectre-fsm", path = "../crates/spectre", features = ["verify"] }
 

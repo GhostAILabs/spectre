@@ -26,3 +26,13 @@ tokio = { version = "1", features = ["sync", "time", "macros", "rt"], optional =
 
 [package.metadata.docs.rs]
 all-features = true
+
+[[example]]
+name = "payment_saga"
+path = "../../examples/rust/payment_saga/payment_saga.rs"
+required-features = ["verify"]
+
+[[example]]
+name = "smt_order_cap"
+path = "../../examples/rust/smt_order_cap/smt_order_cap.rs"
+required-features = ["smt"]

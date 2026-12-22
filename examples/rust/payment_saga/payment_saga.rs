@@ -146,6 +146,15 @@ impl Machine for PaymentMachine {
 // Proofs & Event Generators
 // ---------------------------------------------------------------------------
 
+const ALL_PHASES: [PaymentPhase; 6] = [
+    PaymentPhase::Draft,
+    PaymentPhase::Authorizing,
+    PaymentPhase::Captured,
+    PaymentPhase::Refunding,
+    PaymentPhase::Refunded,
+    PaymentPhase::Cancelled,
+];
+
 fn rule_set() -> RuleSet<PaymentMachine> {
     RuleSet::<PaymentMachine>::new()
         .invariant("charges_at_most_once", |s| {
@@ -161,12 +170,44 @@ fn rule_set() -> RuleSet<PaymentMachine> {
                 "refunded or pending refund exceeds captured amount",
             )
         })
-        .invariant("refunded_is_exact", |s| {
+        .in_phase(PaymentPhase::Refunded, "refunded_is_exact", |s| {
             ensure(
-                s.phase() != PaymentPhase::Refunded || s.refunded_cents == s.captured_cents,
+                s.refunded_cents == s.captured_cents,
                 "Refunded phase reached without exact full refund",
             )
         })
+        .on_enter(
+            PaymentPhase::Authorizing,
+            "charge_emitted_once_on_authorize",
+            |old, _ev, next, fx| {
+                ensure(
+                    old.charges_emitted == 0 && next.charges_emitted == 1,
+                    "expected exactly one charge when entering Authorizing",
+                )?;
+                ensure(
+                    fx == [PaymentEffect::Charge {
+                        cents: old.amount_cents,
+                    }],
+                    "entering Authorizing must emit exact Charge effect",
+                )
+            },
+        )
+        .on_transition(
+            PaymentPhase::Captured,
+            PaymentPhase::Refunding,
+            "refund_effect_matches_pending",
+            |_old, _ev, next, fx| {
+                let PaymentStatus::Refunding { pending_cents } = next.status else {
+                    return Err("expected Refunding status");
+                };
+                ensure(
+                    fx == [PaymentEffect::Refund {
+                        cents: pending_cents,
+                    }],
+                    "Captured -> Refunding must emit matching Refund effect",
+                )
+            },
+        )
         .post("no_double_charge", |old, _ev, next, fx| {
             ensure(next.charges_emitted <= 1, "charges_emitted exceeded 1")?;
             let charged = fx.iter().any(|e| matches!(e, PaymentEffect::Charge { .. }));
@@ -176,6 +217,8 @@ fn rule_set() -> RuleSet<PaymentMachine> {
             )
         })
         .terminal_immutable()
+        .can_always_reach_terminal()
+        .require_phases(&ALL_PHASES)
 }
 
 fn events_for(refunds: &[u64]) -> Vec<PaymentEvent> {
@@ -193,7 +236,7 @@ fn events_for(refunds: &[u64]) -> Vec<PaymentEvent> {
 }
 
 fn bfs_events(_state: &PaymentState) -> Vec<PaymentEvent> {
-    events_for(&[0, 40, 60, 100, 150])
+    events_for(&[0, 20, 40, 60, 100, 150])
 }
 
 fn fuzz_events(_state: &PaymentState) -> Vec<PaymentEvent> {
@@ -231,13 +274,10 @@ fn verify_payment_hybrid(
 
 fn print_report(label: &str, res: Result<VerifyReport<PaymentMachine>, Violation<PaymentMachine>>) {
     let r = res.unwrap_or_else(|v| {
-        eprintln!("FAIL ({label}): {v}");
+        eprintln!("FAIL ({label}):\n{}", v.format_pretty());
         std::process::exit(1);
     });
-    println!(
-        "=== {label} ===\nPASS: {} states, {} transitions, {} phases, exhaustive={}",
-        r.states_explored, r.transitions_checked, r.phases_covered, r.exhaustive
-    );
+    println!("=== {label} ===\n{}", r.format_pretty());
 }
 
 fn main() {
@@ -365,6 +405,11 @@ mod tests {
         let report = verify_payment_bfs().expect("all payment-saga rules must hold under BFS");
         assert!(report.exhaustive, "BFS should exhaust bounded state space");
         assert_eq!(report.phases_covered, 6);
+        assert!(
+            report.lints.is_empty(),
+            "unexpected lints: {:?}",
+            report.lints
+        );
         assert!(report.states_explored >= 10);
         assert!(report.transitions_checked >= 100);
     }

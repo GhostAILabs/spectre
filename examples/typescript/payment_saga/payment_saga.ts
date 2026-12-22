@@ -10,7 +10,9 @@ import {
   assertVerified,
   verify,
   type InvariantFn,
+  type PhaseRule,
   type PostConditionFn,
+  type TransitionRule,
 } from "../../../bindings/typescript";
 
 type PaymentPhase =
@@ -20,6 +22,15 @@ type PaymentPhase =
   | "Refunding"
   | "Refunded"
   | "Cancelled";
+
+const ALL_PHASES: readonly PaymentPhase[] = [
+  "Draft",
+  "Authorizing",
+  "Captured",
+  "Refunding",
+  "Refunded",
+  "Cancelled",
+];
 
 interface PaymentState {
   status: PaymentPhase;
@@ -107,11 +118,51 @@ const INVARIANTS: Record<string, InvariantFn<PaymentState>> = {
   refund_never_exceeds_captured: (s) =>
     s.refundedCents + s.pendingCents <= s.capturedCents ||
     "refunded or pending refund exceeds captured amount",
-  refunded_is_exact: (s) =>
-    s.status !== "Refunded" ||
-    s.refundedCents === s.capturedCents ||
-    "Refunded phase reached without exact full refund",
 };
+
+const IN_PHASE: Array<PhaseRule<PaymentPhase, InvariantFn<PaymentState>>> = [
+  {
+    phase: "Refunded",
+    name: "refunded_is_exact",
+    check: (s) =>
+      s.refundedCents === s.capturedCents ||
+      "Refunded phase reached without exact full refund",
+  },
+];
+
+const ON_ENTER: Array<
+  PhaseRule<PaymentPhase, PostConditionFn<PaymentState, PaymentEvent, PaymentEffect>>
+> = [
+  {
+    phase: "Authorizing",
+    name: "charge_emitted_once_on_authorize",
+    check: (old, _ev, next, fx) =>
+      (old.chargesEmitted === 0 &&
+        next.chargesEmitted === 1 &&
+        fx.length === 1 &&
+        fx[0]?.type === "Charge" &&
+        fx[0].cents === old.amountCents) ||
+      "entering Authorizing must emit exact Charge effect once",
+  },
+];
+
+const ON_TRANSITION: Array<
+  TransitionRule<
+    PaymentPhase,
+    PostConditionFn<PaymentState, PaymentEvent, PaymentEffect>
+  >
+> = [
+  {
+    from: "Captured",
+    to: "Refunding",
+    name: "refund_effect_matches_pending",
+    check: (_old, _ev, next, fx) =>
+      (fx.length === 1 &&
+        fx[0]?.type === "Refund" &&
+        fx[0].cents === next.pendingCents) ||
+      "Captured -> Refunding must emit matching Refund effect",
+  },
+];
 
 const POST_CONDITIONS: Record<
   string,
@@ -140,53 +191,60 @@ function eventsFor(refunds: number[]): PaymentEvent[] {
   ];
 }
 
-const BFS_EVENTS = eventsFor([0, 40, 60, 100, 150]);
+const BFS_EVENTS = eventsFor([0, 20, 40, 60, 100, 150]);
 const FUZZ_EVENTS = eventsFor([0, 1, 15, 25, 40, 50, 60, 100, 200]);
 
 console.log("=== Payment & Refund Saga (TypeScript) ===");
 
-// 1. Exhaustive BFS verification (fuzz: false)
+// 1. Exhaustive BFS verification (fuzz: false) with liveness & phase coverage
 const bfs = assertVerified(
-  verify<PaymentState, PaymentEvent, PaymentEffect>({
+  verify<PaymentState, PaymentEvent, PaymentEffect, PaymentPhase>({
     init: makePayment(100),
     transition,
     events: () => BFS_EVENTS,
     phase: (s) => s.status,
     isTerminal,
     invariants: INVARIANTS,
+    inPhase: IN_PHASE,
+    onEnter: ON_ENTER,
+    onTransition: ON_TRANSITION,
     post: POST_CONDITIONS,
+    canAlwaysReachTerminal: true,
+    requirePhases: ALL_PHASES,
     maxStates: 10_000,
     fuzz: false,
   }),
   { exhaustive: true }
 );
 assert.equal(bfs.phasesReached, 6);
-console.log(
-  `PASS [Exhaustive BFS]: ${bfs.statesExplored} states, ${bfs.transitionsExplored} transitions, ${bfs.phasesReached} phases, exhaustive=${bfs.exhaustive}`
-);
+assert.equal(bfs.hasLints, false);
+console.log(`=== Exhaustive BFS ===\n${bfs.formatPretty()}`);
 
 // 2. Hybrid BFS + coverage-guided fuzzing
 const hybrid = assertVerified(
-  verify<PaymentState, PaymentEvent, PaymentEffect>({
+  verify<PaymentState, PaymentEvent, PaymentEffect, PaymentPhase>({
     init: makePayment(100),
     transition,
     events: () => FUZZ_EVENTS,
     phase: (s) => s.status,
     isTerminal,
     invariants: INVARIANTS,
+    inPhase: IN_PHASE,
+    onEnter: ON_ENTER,
+    onTransition: ON_TRANSITION,
     post: POST_CONDITIONS,
+    canAlwaysReachTerminal: true,
+    requirePhases: ALL_PHASES,
     maxStates: 8,
     fuzz: { iterations: 500, maxSteps: 24, rngSeed: 0x5eed1001 },
   })
 );
 assert.equal(hybrid.exhaustive, false);
 assert.equal(hybrid.phasesReached, 6);
-console.log(
-  `PASS [Hybrid BFS+Fuzz]: ${hybrid.statesExplored} states, ${hybrid.transitionsExplored} transitions, ${hybrid.phasesReached} phases, exhaustive=${hybrid.exhaustive}`
-);
+console.log(`=== Hybrid BFS+Fuzz ===\n${hybrid.formatPretty()}`);
 
 // 3. Negative proof: deliberately broken invariant is caught and shrunk to 4 steps
-const neg = verify<PaymentState, PaymentEvent, PaymentEffect>({
+const neg = verify<PaymentState, PaymentEvent, PaymentEffect, PaymentPhase>({
   init: makePayment(100),
   transition,
   events: () => FUZZ_EVENTS,
@@ -197,6 +255,9 @@ const neg = verify<PaymentState, PaymentEvent, PaymentEffect>({
     forbid_refunded_bug: (s) =>
       s.status !== "Refunded" || "unexpectedly reached Refunded",
   },
+  inPhase: IN_PHASE,
+  onEnter: ON_ENTER,
+  onTransition: ON_TRANSITION,
   post: POST_CONDITIONS,
   maxStates: 5,
   fuzz: { iterations: 2_000, maxSteps: 24, rngSeed: 42 },
@@ -207,5 +268,5 @@ assert.equal(neg.violation.kind, "Invariant");
 assert.equal(neg.violation.rule, "forbid_refunded_bug");
 assert.equal(neg.violation.trace.length, 4);
 console.log(
-  `PASS [Negative Proof]: caught ${neg.violation.kind} \`${neg.violation.rule}\` and shrunk trace to ${neg.violation.trace.length} steps: ${JSON.stringify(neg.violation.trace)}`
+  `=== Negative Proof (shrunk to ${neg.violation.trace.length} steps) ===\n${neg.formatPretty()}`
 );

@@ -22,6 +22,14 @@ except ImportError:
         sys.path.insert(0, str(_py_dir))
     import spectre
 
+ALL_PHASES = (
+    "Draft",
+    "Authorizing",
+    "Captured",
+    "Refunding",
+    "Refunded",
+    "Cancelled",
+)
 TERMINAL_PHASES = frozenset({"Refunded", "Cancelled"})
 
 
@@ -90,10 +98,35 @@ INVARIANTS = {
         s["refunded_cents"] + s["pending_cents"] <= s["captured_cents"]
     )
     or "refunded or pending refund exceeds captured amount",
-    "refunded_is_exact": lambda s: (
-        s["status"] != "Refunded" or s["refunded_cents"] == s["captured_cents"]
-    )
-    or "Refunded phase reached without exact full refund",
+}
+
+IN_PHASE = {
+    "Refunded": {
+        "refunded_is_exact": lambda s: (
+            s["refunded_cents"] == s["captured_cents"]
+        )
+        or "Refunded phase reached without exact full refund",
+    },
+}
+
+ON_ENTER = {
+    "Authorizing": {
+        "charge_emitted_once_on_authorize": lambda old, _ev, nxt, fx: (
+            old["charges_emitted"] == 0
+            and nxt["charges_emitted"] == 1
+            and fx == [{"type": "Charge", "cents": old["amount_cents"]}]
+        )
+        or "entering Authorizing must emit exact Charge effect once",
+    },
+}
+
+ON_TRANSITION = {
+    ("Captured", "Refunding"): {
+        "refund_effect_matches_pending": lambda _old, _ev, nxt, fx: (
+            fx == [{"type": "Refund", "cents": nxt["pending_cents"]}]
+        )
+        or "Captured -> Refunding must emit matching Refund effect",
+    },
 }
 
 POST_CONDITIONS = {
@@ -125,14 +158,14 @@ def events_for(refunds: list[int]) -> list[dict]:
     return evs
 
 
-BFS_EVENTS = events_for([0, 40, 60, 100, 150])
+BFS_EVENTS = events_for([0, 20, 40, 60, 100, 150])
 FUZZ_EVENTS = events_for([0, 1, 15, 25, 40, 50, 60, 100, 200])
 
 
 def main() -> None:
     print("=== Payment & Refund Saga (Python) ===")
 
-    # 1. Exhaustive BFS verification (fuzz=False)
+    # 1. Exhaustive BFS verification (fuzz=False) with liveness & phase coverage
     bfs = spectre.verify(
         make_payment(100),
         transition=transition,
@@ -140,16 +173,17 @@ def main() -> None:
         phase=phase,
         is_terminal=is_terminal,
         invariants=INVARIANTS,
+        in_phase=IN_PHASE,
+        on_enter=ON_ENTER,
+        on_transition=ON_TRANSITION,
         post=POST_CONDITIONS,
+        can_always_reach_terminal=True,
+        require_phases=ALL_PHASES,
         max_states=10_000,
         fuzz=False,
     ).assert_ok(exhaustive=True)
-    assert bfs.phases_reached == 6, bfs
-    print(
-        f"PASS [Exhaustive BFS]: {bfs.states_explored} states, "
-        f"{bfs.transitions_explored} transitions, {bfs.phases_reached} phases, "
-        f"exhaustive={bfs.exhaustive}"
-    )
+    assert bfs.phases_reached == 6 and not bfs.has_lints(), bfs
+    print(f"=== Exhaustive BFS ===\n{bfs.format_pretty()}")
 
     # 2. Hybrid BFS + coverage-guided fuzzing
     hybrid = spectre.verify(
@@ -159,16 +193,17 @@ def main() -> None:
         phase=phase,
         is_terminal=is_terminal,
         invariants=INVARIANTS,
+        in_phase=IN_PHASE,
+        on_enter=ON_ENTER,
+        on_transition=ON_TRANSITION,
         post=POST_CONDITIONS,
+        can_always_reach_terminal=True,
+        require_phases=ALL_PHASES,
         max_states=8,
         fuzz={"iterations": 500, "max_steps": 24, "rng_seed": 0x5EED_1001},
     ).assert_ok()
     assert not hybrid.exhaustive and hybrid.phases_reached == 6, hybrid
-    print(
-        f"PASS [Hybrid BFS+Fuzz]: {hybrid.states_explored} states, "
-        f"{hybrid.transitions_explored} transitions, {hybrid.phases_reached} phases, "
-        f"exhaustive={hybrid.exhaustive}"
-    )
+    print(f"=== Hybrid BFS+Fuzz ===\n{hybrid.format_pretty()}")
 
     # 3. Negative proof: deliberately broken invariant is caught and shrunk to 4 steps
     broken_invariants = {
@@ -183,6 +218,9 @@ def main() -> None:
         phase=phase,
         is_terminal=is_terminal,
         invariants=broken_invariants,
+        in_phase=IN_PHASE,
+        on_enter=ON_ENTER,
+        on_transition=ON_TRANSITION,
         post=POST_CONDITIONS,
         max_states=5,
         fuzz={"iterations": 2_000, "max_steps": 24, "rng_seed": 42},
@@ -191,10 +229,7 @@ def main() -> None:
     v = neg.violation
     assert v.kind == "invariant" and v.rule == "forbid_refunded_bug", v
     assert len(v.trace) == 4, f"expected minimal 4-step trace, got {v.trace}"
-    print(
-        f"PASS [Negative Proof]: caught {v.kind} `{v.rule}` and shrunk trace to "
-        f"{len(v.trace)} steps: {v.trace}"
-    )
+    print(f"=== Negative Proof (shrunk to {len(v.trace)} steps) ===\n{neg.format_pretty()}")
 
 
 if __name__ == "__main__":
