@@ -60,7 +60,7 @@ For common rules, chain these helpers on `RuleSet`:
 - `.in_phase(phase, name, |s| ...)` checks a state invariant only while `M::phase(s) == phase`.
 - `.on_enter(phase, name, |prev, ev, next, fx| ...)` and `.on_exit(phase, name, ...)` check post-conditions specifically when entering or leaving `phase` (excluding same-phase self-transitions).
 - `.on_transition(from, to, name, |prev, ev, next, fx| ...)` checks a post-condition only on `from -> to` phase transitions (including same-phase self-transitions when `from == to`).
-- `.can_always_reach_terminal()` runs a reverse-BFS after exhaustive BFS to check that every reachable state has some path to a terminal state (not that every execution necessarily terminates); unreachable terminal states are reported as `ViolationKind::Liveness`, and incomplete exploration produces an advisory lint rather than a proof.
+- `.can_always_reach_terminal()` runs a reverse-BFS after exhaustive BFS to check that every reachable state has some path to a terminal state (not that every execution necessarily terminates); reachable states from which no terminal state is reachable are reported as `ViolationKind::Liveness`, and incomplete exploration produces an advisory lint rather than a proof.
 
 ```rust
 let rules = RuleSet::<PaymentMachine>::new()
@@ -169,10 +169,10 @@ In Rust, `run.step(ev).unwrap()` returns a `StepOutcome` with `state` and `effec
 
 ## Inspect traces, formatters, and advisory lints
 
-Every counterexample populates `violation.steps` with `TraceStep` records (`step`, `event`, `prev_state` / `prevState`, `next_state` / `nextState`, and `effects`), and both `VerifyReport` and `Violation` expose three formatters:
+Every counterexample populates `violation.steps` with `TraceStep` records (`step`, `event`, `prev_state` / `prevState`, `next_state` / `nextState`, and `effects`), and `VerifyReport` (plus `Violation` in Rust and Python) exposes three formatters:
 
 - **Rust & Python:** `format_pretty()` (human-readable multi-line trace with state diffs, also used by `Display` / `str()`), `format_compact()` (single-line summary for logs), and `format_json()` (structured JSON for tooling).
-- **TypeScript:** `formatPretty()`, `formatCompact()`, and `formatJson()`.
+- **TypeScript (`VerifyReport`):** `formatPretty()`, `formatCompact()`, and `formatJson()`.
 
 > **Writing rules that pretty-print well:** Name rules in `snake_case` (e.g. `"refund_within_capture"`) so headers stay scannable in logs and JSON.
 > Include concrete offending values in `ensure(cond, format!("refunded {} > captured {}", s.refunded, s.captured))` rather than generic strings.

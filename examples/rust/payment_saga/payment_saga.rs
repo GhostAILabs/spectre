@@ -255,7 +255,7 @@ fn verify_payment_bfs() -> Result<VerifyReport<PaymentMachine>, Violation<Paymen
 }
 
 #[allow(clippy::result_large_err)]
-fn verify_payment_hybrid(
+fn verify_payment_fuzz(
     seed: u64,
 ) -> Result<VerifyReport<PaymentMachine>, Violation<PaymentMachine>> {
     let cfg = VerifyConfig::fuzz(500, 24, seed);
@@ -306,7 +306,7 @@ fn main() {
     }
     println!();
     print_report("Exhaustive BFS Verification", verify_payment_bfs());
-    print_report("Hybrid Verification", verify_payment_hybrid(0x5EED_1001));
+    print_report("Fuzz Verification", verify_payment_fuzz(0x5EED_1001));
 }
 
 // ---------------------------------------------------------------------------
@@ -415,9 +415,9 @@ mod tests {
     }
 
     #[test]
-    fn payment_saga_verified_with_hybrid() {
-        let report = verify_payment_hybrid(0xCAFE_BABE)
-            .expect("all payment-saga rules must hold under hybrid");
+    fn payment_saga_verified_with_fuzz() {
+        let report =
+            verify_payment_fuzz(0xCAFE_BABE).expect("all payment-saga rules must hold under fuzz");
         assert!(!report.exhaustive);
         assert_eq!(report.phases_covered, 6);
         assert!(report.transitions_checked > 500);
