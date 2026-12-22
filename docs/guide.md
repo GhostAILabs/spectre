@@ -168,6 +168,37 @@ In Python and TypeScript, check completeness on the lock-order result itself:
 
 If the search stopped early, raise `max_states` (`maxStates` in TypeScript) or simplify the model.
 
+## Symbolic / SMT Proofs (Optional `smt` Feature)
+
+Explicit-state BFS cannot enumerate a billion integer values like `0 <= orders <= 1_000_000_000`. Enable `features = ["smt"]` on `spectre-fsm` (still 100% pure Rust with zero external crate dependencies) to prove integer safety invariants by **mathematical induction** using `spectre::smt::SmtProof`:
+
+```rust
+use spectre::smt::{SmtConfig, SmtOutcome, SmtProof, SymBool, SymInt};
+
+let orders = SymInt::var("orders");
+let next_orders = SymInt::ite(
+    orders.lt(1_000_000_000_i128),
+    orders.clone() + SymInt::constant(1),
+    orders.clone(),
+);
+
+let proof = SmtProof::new()
+    .var("orders", 0, 1_000_000_000)
+    .init(orders.eq(0_i64))
+    .invariant("orders_in_bounds", orders.ge(0_i64).and(orders.le(1_000_000_000_i128)))
+    .transition("add_order", SymBool::constant(true), [("orders", next_orders)]);
+
+let report = proof.verify(&SmtConfig::default());
+assert!(matches!(report.outcome, SmtOutcome::Proved { .. }));
+```
+
+`SmtProof::verify` runs a 3-stage pipeline:
+1. **Boundary & heuristic refuter** (pure Rust, microseconds): probes variable bounds, AST constant neighborhoods (`c - 2..=c + 2`), and deterministic SplitMix64 samples to catch off-by-one bugs immediately.
+2. **Sound interval & guard-refinement prover** (pure Rust, microseconds): refines intervals from `init`, `invariant`, `guard`, and `ite` conditions to discharge bounded arithmetic proofs with zero external binaries.
+3. **External SMT-LIB2 subprocess** (`z3`, `cvc5`, or `SmtBackend::Custom`): only invoked if Stage 2 is inconclusive and `backend != SmtBackend::HeuristicOnly`, enforced by a strict wall-clock `SmtConfig::timeout_ms`.
+
+> **Runtime blowup disclaimer:** General SMT solving is NP-hard and can blow up in runtime on non-linear (`QF_NIA`) or deeply branching formulas. Always set a bounded `SmtConfig::timeout_ms` (default `5_000` ms) and fall back to randomized explicit-state testing with `VerifyConfig::fuzz(...)` whenever `SmtProof::verify` returns `SmtOutcome::Unknown`.
+
 ## Where to use Spectre
 
 Use it when the order of inputs matters:
