@@ -1,17 +1,13 @@
 use std::collections::HashSet;
 
-use spectre_core::Machine;
+#[cfg(feature = "derive")]
+use spectre_core::Phase;
+use spectre_core::{HasPhase, Machine};
+#[cfg(not(feature = "derive"))]
+use spectre_macros::Phase;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum OrderPhase {
-    Draft,
-    Charging,
-    Paid,
-    Failed,
-    Cancelled,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Phase)]
+#[phase(name = OrderPhase)]
 enum OrderState {
     Draft {
         amount_cents: u64,
@@ -20,6 +16,7 @@ enum OrderState {
         amount_cents: u64,
         attempt: u32,
     },
+    #[terminal]
     Paid {
         amount_cents: u64,
         receipt_id: String,
@@ -29,6 +26,7 @@ enum OrderState {
         attempts: u32,
         last_error: String,
     },
+    #[terminal]
     Cancelled,
 }
 
@@ -149,17 +147,11 @@ impl Machine for OrderMachine {
     }
 
     fn phase(state: &Self::State) -> Self::Phase {
-        match state {
-            OrderState::Draft { .. } => OrderPhase::Draft,
-            OrderState::Charging { .. } => OrderPhase::Charging,
-            OrderState::Paid { .. } => OrderPhase::Paid,
-            OrderState::Failed { .. } => OrderPhase::Failed,
-            OrderState::Cancelled => OrderPhase::Cancelled,
-        }
+        state.phase()
     }
 
     fn is_terminal(state: &Self::State) -> bool {
-        matches!(state, OrderState::Paid { .. } | OrderState::Cancelled)
+        state.is_terminal()
     }
 }
 

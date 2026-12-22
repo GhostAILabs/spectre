@@ -1,5 +1,19 @@
 use core::hash::Hash;
 
+/// Projects a state value onto a coarse, hashable phase and identifies terminal states.
+pub trait HasPhase {
+    /// Coarse, hashable phase representation.
+    type Phase: Clone + PartialEq + Eq + Hash;
+
+    /// Projects this state onto its coarse [`Self::Phase`].
+    fn phase(&self) -> Self::Phase;
+
+    /// Returns `true` when this state is terminal and no further progress is expected.
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
 /// Pure, deterministic state machine definition.
 ///
 /// Transitions take `(&State, &Event, &Ctx)` and return `(NextState, Vec<Effect>)`.

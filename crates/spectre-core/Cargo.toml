@@ -6,4 +6,11 @@ license.workspace = true
 repository.workspace = true
 description = "Core state-machine primitive for Spectre."
 
+[features]
+derive = ["dep:spectre-macros"]
+
 [dependencies]
+spectre-macros = { path = "../spectre-macros", optional = true }
+
+[dev-dependencies]
+spectre-macros = { path = "../spectre-macros" }
