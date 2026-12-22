@@ -295,8 +295,10 @@ impl HttpStreamParser {
     }
 }
 
-pub fn rule_set() -> RuleSet<HttpParser> {
+pub fn rule_set(ctx: &HttpCtx) -> RuleSet<HttpParser> {
     use HttpPhase::{Body, Complete, Error};
+    let max_headers = ctx.max_headers;
+    let max_body_bytes = ctx.max_body_bytes;
     RuleSet::<HttpParser>::new()
         .invariant("body_within_content_length", |s| {
             let n = s.request.body.len();
@@ -320,8 +322,8 @@ pub fn rule_set() -> RuleSet<HttpParser> {
             let exact = r.body.len() == s.content_length.unwrap_or(0);
             ensure(s.phase() != Complete || exact, "Complete body mismatch")
         })
-        .pre("ctx_bounds_consistent", |s, _, c| {
-            let ok = s.max_headers == c.max_headers && s.max_body_bytes == c.max_body_bytes;
+        .pre("ctx_bounds_consistent", move |s, _| {
+            let ok = s.max_headers == max_headers && s.max_body_bytes == max_body_bytes;
             ensure(ok, "state limits diverge from ctx")
         })
         .post("terminal_states_immutable", |old, _, next, fx| {
@@ -401,18 +403,12 @@ fn setup(h: usize, b: usize) -> (RuleSet<HttpParser>, HttpState, HttpCtx) {
         max_headers: h,
         max_body_bytes: b,
     };
-    (rule_set(), HttpState::new(&ctx), ctx)
+    (rule_set(&ctx), HttpState::new(&ctx), ctx)
 }
 
 pub fn verify_parser_bfs() -> Result<VerifyReport, Violation<HttpParser>> {
     let (r, init, ctx) = setup(3, 4);
-    verify(
-        &init,
-        &ctx,
-        &r,
-        bfs_events,
-        VerifyConfig::exhaustive(10_000),
-    )
+    verify(&init, &ctx, &r, bfs_events, VerifyConfig::bfs(10_000))
 }
 
 pub fn verify_parser_hybrid(seed: u64) -> Result<VerifyReport, Violation<HttpParser>> {

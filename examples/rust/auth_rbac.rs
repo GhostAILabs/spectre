@@ -167,8 +167,10 @@ impl Machine for AuthMachine {
     }
 }
 
-fn rule_set() -> RuleSet<AuthMachine> {
+fn rule_set(ctx: &AuthCtx) -> RuleSet<AuthMachine> {
     use AuthPhase::{AdminSession, Anonymous, Authenticated};
+    let max_failed_attempts = ctx.max_failed_attempts;
+    let admin_allowlist = ctx.admin_allowlist.clone();
     RuleSet::<AuthMachine>::new()
         .invariant("admin_session_requires_admin_role_and_mfa", |s| {
             let ok = s.phase() != AdminSession
@@ -184,9 +186,9 @@ fn rule_set() -> RuleSet<AuthMachine> {
                 || (s.role == Role::Guest && !s.mfa_verified() && s.user().is_none());
             ensure(ok, "Anonymous holds privilege")
         })
-        .pre("ctx_policy_consistent", |s, _, c| {
-            let ok = s.max_failed_attempts == c.max_failed_attempts
-                && s.admin_allowlist == c.admin_allowlist;
+        .pre("ctx_policy_consistent", move |s, _| {
+            let ok = s.max_failed_attempts == max_failed_attempts
+                && s.admin_allowlist == admin_allowlist;
             ensure(ok, "state policy diverges from ctx")
         })
         .post("no_unauthorized_admin_effect", |old, _, _, fx| {
@@ -242,18 +244,12 @@ fn setup(max_failed_attempts: u8, admins: &[&str]) -> (RuleSet<AuthMachine>, Aut
         max_failed_attempts,
         admin_allowlist: admins.iter().map(|s| (*s).into()).collect(),
     };
-    (rule_set(), AuthState::new(&ctx), ctx)
+    (rule_set(&ctx), AuthState::new(&ctx), ctx)
 }
 
 fn verify_auth_bfs() -> Result<VerifyReport, Violation<AuthMachine>> {
     let (r, init, ctx) = setup(3, &["alice"]);
-    verify(
-        &init,
-        &ctx,
-        &r,
-        bfs_events,
-        VerifyConfig::exhaustive(10_000),
-    )
+    verify(&init, &ctx, &r, bfs_events, VerifyConfig::bfs(10_000))
 }
 
 fn verify_auth_hybrid(seed: u64) -> Result<VerifyReport, Violation<AuthMachine>> {
@@ -459,7 +455,7 @@ mod tests {
             });
         let v = verify(&init, &ctx, &broken, fuzz_events, cfg).expect_err("must fail");
         assert_eq!(
-            (v.kind, v.rule, v.trace.len()),
+            (v.kind, v.rule.as_str(), v.trace.len()),
             (
                 ViolationKind::PostCondition,
                 "forbid_all_admin_actions_bug",

@@ -371,10 +371,10 @@ class TestSpectrePy(unittest.TestCase):
         self.assertEqual(post_report.violation.message, "missing audit effect")
         self.assertEqual(len(post_report.violation.trace), 1)
 
-    def test_check_deadlock_free_acyclic_and_cyclic(self):
+    def test_check_lock_order_acyclic_and_cyclic(self):
         # Acyclic: both workers acquire Accounts -> Ledger
         events_ok, trans_ok, held_ok, req_ok = make_lock_machine(reverse_w2=False)
-        cycle_ok = spectre_py.check_deadlock_free(
+        cycle_ok = spectre_py.check_lock_order(
             make_lock_init(),
             trans_ok,
             events_ok,
@@ -387,7 +387,7 @@ class TestSpectrePy(unittest.TestCase):
 
         # Cyclic: w1 acquires Accounts -> Ledger, w2 acquires Ledger -> Accounts
         events_bad, trans_bad, held_bad, req_bad = make_lock_machine(reverse_w2=True)
-        cycle_bad = spectre_py.check_deadlock_free(
+        cycle_bad = spectre_py.check_lock_order(
             make_lock_init(),
             trans_bad,
             events_bad,

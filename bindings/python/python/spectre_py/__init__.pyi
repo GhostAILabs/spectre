@@ -114,7 +114,7 @@ def verify(
     ...
 
 
-def check_deadlock_free(
+def check_lock_order(
     init: Any,
     transition: Callable[[Any, Any], tuple[Any, Iterable[Any]]],
     events: Callable[[Any], Iterable[Any]],

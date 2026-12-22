@@ -14,8 +14,8 @@ try:
 except ImportError:
     _debug_dir = (
         pathlib.Path(__file__).resolve().parents[2]
-        / "crates"
-        / "spectre-py"
+        / "bindings"
+        / "python"
         / "target"
         / "debug"
     )

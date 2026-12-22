@@ -14,7 +14,7 @@ crate-type = ["cdylib"]
 [dependencies]
 napi = { version = "2", default-features = false, features = ["napi8"] }
 napi-derive = "2"
-spectre = { path = "../spectre", features = ["verify"] }
+spectre = { path = "../../crates/spectre", features = ["verify"] }
 
 [build-dependencies]
 napi-build = "2"

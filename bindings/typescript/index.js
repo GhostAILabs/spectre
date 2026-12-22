@@ -30,7 +30,7 @@ function loadNativeAddon() {
   }
 
   throw new Error(
-    "Failed to load native spectre_js addon. Run `cargo build --manifest-path crates/spectre-js/Cargo.toml` first."
+    "Failed to load native spectre_js addon. Run `cargo build --manifest-path bindings/typescript/Cargo.toml` first."
   );
 }
 
@@ -278,7 +278,7 @@ function verify(opts) {
   return hydrateReport(raw, bridge.events);
 }
 
-function checkDeadlockFree(opts) {
+function checkLockOrder(opts) {
   const bridge = buildMachineBridge(opts);
   const resources = new Map();
 
@@ -301,7 +301,7 @@ function checkDeadlockFree(opts) {
     return list.map((r) => intern(resources, r));
   };
 
-  const raw = native.checkDeadlockFreeRaw({
+  const raw = native.checkLockOrderRaw({
     init: bridge.initKey,
     transition: bridge.transition,
     events: bridge.eventsFn,
@@ -369,7 +369,7 @@ function formatReport(report) {
 
 module.exports = {
   verify,
-  checkDeadlockFree,
+  checkLockOrder,
   canonicalize,
   formatReport,
 };

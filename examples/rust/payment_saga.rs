@@ -213,7 +213,7 @@ fn verify_payment_bfs() -> Result<VerifyReport, Violation<PaymentMachine>> {
         &PaymentCtx,
         &rule_set(),
         bfs_events,
-        VerifyConfig::exhaustive(10_000),
+        VerifyConfig::bfs(10_000),
     )
 }
 

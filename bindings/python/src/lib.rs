@@ -6,10 +6,10 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
 use spectre::Machine;
-use spectre::verify::concurrency::check_deadlock_free as spectre_check_deadlock_free;
+use spectre::verify::lock_order::check_lock_order as spectre_check_lock_order;
 use spectre::verify::{
-    FuzzOptions, InvariantFn, PostConditionFn, PreConditionFn, RuleSet, VerifyConfig,
-    Violation as SpectreViolation, ViolationKind, verify_from_seeds as spectre_verify_from_seeds,
+    FuzzOptions, RuleSet, VerifyConfig, Violation as SpectreViolation, ViolationKind,
+    verify_from_seeds as spectre_verify_from_seeds,
 };
 
 /// Canonical JSON string representing a deterministic, hashable Python value.
@@ -27,22 +27,15 @@ struct PyVerifyContext {
     transition: Py<PyAny>,
     phase: Py<PyAny>,
     is_terminal: Option<Py<PyAny>>,
-    invariants: Vec<NamedRule>,
-    pre: Vec<NamedRule>,
-    post: Vec<NamedRule>,
     py_err: Option<PyErr>,
 }
 
 impl PyVerifyContext {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         transition: Bound<'_, PyAny>,
         phase: Bound<'_, PyAny>,
         is_terminal: Option<Bound<'_, PyAny>>,
-        invariants: Vec<NamedRule>,
-        pre: Vec<NamedRule>,
-        post: Vec<NamedRule>,
     ) -> PyResult<Self> {
         ensure_callable(&transition, "transition")?;
         ensure_callable(&phase, "phase")?;
@@ -68,9 +61,6 @@ impl PyVerifyContext {
             transition: transition.unbind(),
             phase: phase.unbind(),
             is_terminal: is_terminal.map(Bound::unbind),
-            invariants,
-            pre,
-            post,
             py_err: None,
         })
     }
@@ -405,361 +395,113 @@ fn interpret_rule_result(
     )))
 }
 
-fn eval_invariant_idx(idx: usize, state: &CanonicalJson) -> Result<(), &'static str> {
-    if has_py_err() {
-        return Err("__py_exception__");
-    }
-    Python::attach(|py| {
-        let Some((json_loads, name, cb)) = ACTIVE_CTX.with(|slot| {
-            let borrow = slot.borrow();
-            let ctx = borrow.as_ref()?;
-            let rule = ctx.invariants.get(idx)?;
-            Some((
-                ctx.json_loads.clone_ref(py),
-                rule.name.clone(),
-                rule.callback.clone_ref(py),
-            ))
-        }) else {
-            return Ok(());
-        };
-
-        let res = (|| -> PyResult<Result<(), String>> {
-            let py_state = load_with(py, &json_loads, state)?;
-            let out = cb.bind(py).call1((py_state,))?;
-            interpret_rule_result(&name, &out)
-        })();
-
-        match res {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err("py_rule_failed"),
-            Err(err) => {
-                record_py_err(err);
-                Err("__py_exception__")
-            }
-        }
-    })
-}
-
-fn eval_pre_idx(
-    idx: usize,
-    state: &CanonicalJson,
-    event: &CanonicalJson,
-) -> Result<(), &'static str> {
-    if has_py_err() {
-        return Err("__py_exception__");
-    }
-    Python::attach(|py| {
-        let Some((json_loads, name, cb)) = ACTIVE_CTX.with(|slot| {
-            let borrow = slot.borrow();
-            let ctx = borrow.as_ref()?;
-            let rule = ctx.pre.get(idx)?;
-            Some((
-                ctx.json_loads.clone_ref(py),
-                rule.name.clone(),
-                rule.callback.clone_ref(py),
-            ))
-        }) else {
-            return Ok(());
-        };
-
-        let res = (|| -> PyResult<Result<(), String>> {
-            let py_state = load_with(py, &json_loads, state)?;
-            let py_event = load_with(py, &json_loads, event)?;
-            let out = cb.bind(py).call1((py_state, py_event))?;
-            interpret_rule_result(&name, &out)
-        })();
-
-        match res {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err("py_rule_failed"),
-            Err(err) => {
-                record_py_err(err);
-                Err("__py_exception__")
-            }
-        }
-    })
-}
-
-fn eval_post_idx(
-    idx: usize,
-    prev: &CanonicalJson,
-    event: &CanonicalJson,
-    next: &CanonicalJson,
-    effects: &[CanonicalJson],
-) -> Result<(), &'static str> {
-    if has_py_err() {
-        return Err("__py_exception__");
-    }
-    Python::attach(|py| {
-        let Some((json_loads, name, cb)) = ACTIVE_CTX.with(|slot| {
-            let borrow = slot.borrow();
-            let ctx = borrow.as_ref()?;
-            let rule = ctx.post.get(idx)?;
-            Some((
-                ctx.json_loads.clone_ref(py),
-                rule.name.clone(),
-                rule.callback.clone_ref(py),
-            ))
-        }) else {
-            return Ok(());
-        };
-
-        let res = (|| -> PyResult<Result<(), String>> {
-            let py_prev = load_with(py, &json_loads, prev)?;
-            let py_event = load_with(py, &json_loads, event)?;
-            let py_next = load_with(py, &json_loads, next)?;
-            let py_effects = PyList::empty(py);
-            for eff in effects {
-                py_effects.append(load_with(py, &json_loads, eff)?)?;
-            }
-            let out = cb
-                .bind(py)
-                .call1((py_prev, py_event, py_next, py_effects))?;
-            interpret_rule_result(&name, &out)
-        })();
-
-        match res {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err("py_rule_failed"),
-            Err(err) => {
-                record_py_err(err);
-                Err("__py_exception__")
-            }
-        }
-    })
-}
-
-const MAX_STATIC_SLOTS: usize = 32;
-
-macro_rules! define_rule_slots {
-    ($($idx:literal => ($inv:ident, $pre:ident, $post:ident, $name:literal)),* $(,)?) => {
-        const SLOT_NAMES: [&str; MAX_STATIC_SLOTS] = [$($name),*];
-
-        $(
-            fn $inv(state: &CanonicalJson) -> Result<(), &'static str> {
-                eval_invariant_idx($idx, state)
-            }
-            fn $pre(state: &CanonicalJson, event: &CanonicalJson, _ctx: &()) -> Result<(), &'static str> {
-                eval_pre_idx($idx, state, event)
-            }
-            fn $post(
-                prev: &CanonicalJson,
-                event: &CanonicalJson,
-                next: &CanonicalJson,
-                effects: &[CanonicalJson],
-            ) -> Result<(), &'static str> {
-                eval_post_idx($idx, prev, event, next, effects)
-            }
-        )*
-
-        const INV_SLOTS: [InvariantFn<PyMachine>; MAX_STATIC_SLOTS] = [$($inv),*];
-        const PRE_SLOTS: [PreConditionFn<PyMachine>; MAX_STATIC_SLOTS] = [$($pre),*];
-        const POST_SLOTS: [PostConditionFn<PyMachine>; MAX_STATIC_SLOTS] = [$($post),*];
-    };
-}
-
-define_rule_slots!(
-    0  => (inv_0,  pre_0,  post_0,  "0"),
-    1  => (inv_1,  pre_1,  post_1,  "1"),
-    2  => (inv_2,  pre_2,  post_2,  "2"),
-    3  => (inv_3,  pre_3,  post_3,  "3"),
-    4  => (inv_4,  pre_4,  post_4,  "4"),
-    5  => (inv_5,  pre_5,  post_5,  "5"),
-    6  => (inv_6,  pre_6,  post_6,  "6"),
-    7  => (inv_7,  pre_7,  post_7,  "7"),
-    8  => (inv_8,  pre_8,  post_8,  "8"),
-    9  => (inv_9,  pre_9,  post_9,  "9"),
-    10 => (inv_10, pre_10, post_10, "10"),
-    11 => (inv_11, pre_11, post_11, "11"),
-    12 => (inv_12, pre_12, post_12, "12"),
-    13 => (inv_13, pre_13, post_13, "13"),
-    14 => (inv_14, pre_14, post_14, "14"),
-    15 => (inv_15, pre_15, post_15, "15"),
-    16 => (inv_16, pre_16, post_16, "16"),
-    17 => (inv_17, pre_17, post_17, "17"),
-    18 => (inv_18, pre_18, post_18, "18"),
-    19 => (inv_19, pre_19, post_19, "19"),
-    20 => (inv_20, pre_20, post_20, "20"),
-    21 => (inv_21, pre_21, post_21, "21"),
-    22 => (inv_22, pre_22, post_22, "22"),
-    23 => (inv_23, pre_23, post_23, "23"),
-    24 => (inv_24, pre_24, post_24, "24"),
-    25 => (inv_25, pre_25, post_25, "25"),
-    26 => (inv_26, pre_26, post_26, "26"),
-    27 => (inv_27, pre_27, post_27, "27"),
-    28 => (inv_28, pre_28, post_28, "28"),
-    29 => (inv_29, pre_29, post_29, "29"),
-    30 => (inv_30, pre_30, post_30, "30"),
-    31 => (inv_31, pre_31, post_31, "31"),
-);
-
-fn inv_overflow(state: &CanonicalJson) -> Result<(), &'static str> {
-    let total = ACTIVE_CTX.with(|slot| slot.borrow().as_ref().map_or(0, |c| c.invariants.len()));
-    for idx in MAX_STATIC_SLOTS..total {
-        eval_invariant_idx(idx, state)?;
-    }
-    Ok(())
-}
-
-fn pre_overflow(
-    state: &CanonicalJson,
-    event: &CanonicalJson,
-    _ctx: &(),
-) -> Result<(), &'static str> {
-    let total = ACTIVE_CTX.with(|slot| slot.borrow().as_ref().map_or(0, |c| c.pre.len()));
-    for idx in MAX_STATIC_SLOTS..total {
-        eval_pre_idx(idx, state, event)?;
-    }
-    Ok(())
-}
-
-fn post_overflow(
-    prev: &CanonicalJson,
-    event: &CanonicalJson,
-    next: &CanonicalJson,
-    effects: &[CanonicalJson],
-) -> Result<(), &'static str> {
-    let total = ACTIVE_CTX.with(|slot| slot.borrow().as_ref().map_or(0, |c| c.post.len()));
-    for idx in MAX_STATIC_SLOTS..total {
-        eval_post_idx(idx, prev, event, next, effects)?;
-    }
-    Ok(())
-}
-
-fn build_ruleset(inv_count: usize, pre_count: usize, post_count: usize) -> RuleSet<PyMachine> {
+fn build_ruleset(
+    inv_rules: Vec<NamedRule>,
+    pre_rules: Vec<NamedRule>,
+    post_rules: Vec<NamedRule>,
+) -> RuleSet<PyMachine> {
     let mut rules = RuleSet::new();
-    for idx in 0..inv_count.min(MAX_STATIC_SLOTS) {
-        rules = rules.invariant(SLOT_NAMES[idx], INV_SLOTS[idx]);
-    }
-    if inv_count > MAX_STATIC_SLOTS {
-        rules = rules.invariant("overflow", inv_overflow);
+
+    for rule in inv_rules {
+        let rule_name = rule.name.clone();
+        let cb = rule.callback;
+        rules = rules.invariant(rule.name, move |state: &CanonicalJson| {
+            if has_py_err() {
+                return Err("__py_exception__".to_owned());
+            }
+            Python::attach(|py| {
+                let Some((_, json_loads)) = clone_json_helpers(py) else {
+                    return Ok(());
+                };
+                let res = (|| -> PyResult<Result<(), String>> {
+                    let py_state = load_with(py, &json_loads, state)?;
+                    let out = cb.bind(py).call1((py_state,))?;
+                    interpret_rule_result(&rule_name, &out)
+                })();
+                match res {
+                    Ok(rule_res) => rule_res,
+                    Err(err) => {
+                        record_py_err(err);
+                        Err("__py_exception__".to_owned())
+                    }
+                }
+            })
+        });
     }
 
-    for idx in 0..pre_count.min(MAX_STATIC_SLOTS) {
-        rules = rules.pre(SLOT_NAMES[idx], PRE_SLOTS[idx]);
-    }
-    if pre_count > MAX_STATIC_SLOTS {
-        rules = rules.pre("overflow", pre_overflow);
+    for rule in pre_rules {
+        let rule_name = rule.name.clone();
+        let cb = rule.callback;
+        rules = rules.pre(
+            rule.name,
+            move |state: &CanonicalJson, event: &CanonicalJson| {
+                if has_py_err() {
+                    return Err("__py_exception__".to_owned());
+                }
+                Python::attach(|py| {
+                    let Some((_, json_loads)) = clone_json_helpers(py) else {
+                        return Ok(());
+                    };
+                    let res = (|| -> PyResult<Result<(), String>> {
+                        let py_state = load_with(py, &json_loads, state)?;
+                        let py_event = load_with(py, &json_loads, event)?;
+                        let out = cb.bind(py).call1((py_state, py_event))?;
+                        interpret_rule_result(&rule_name, &out)
+                    })();
+                    match res {
+                        Ok(rule_res) => rule_res,
+                        Err(err) => {
+                            record_py_err(err);
+                            Err("__py_exception__".to_owned())
+                        }
+                    }
+                })
+            },
+        );
     }
 
-    for idx in 0..post_count.min(MAX_STATIC_SLOTS) {
-        rules = rules.post(SLOT_NAMES[idx], POST_SLOTS[idx]);
-    }
-    if post_count > MAX_STATIC_SLOTS {
-        rules = rules.post("overflow", post_overflow);
+    for rule in post_rules {
+        let rule_name = rule.name.clone();
+        let cb = rule.callback;
+        rules = rules.post(
+            rule.name,
+            move |prev: &CanonicalJson,
+                  event: &CanonicalJson,
+                  next: &CanonicalJson,
+                  effects: &[CanonicalJson]| {
+                if has_py_err() {
+                    return Err("__py_exception__".to_owned());
+                }
+                Python::attach(|py| {
+                    let Some((_, json_loads)) = clone_json_helpers(py) else {
+                        return Ok(());
+                    };
+                    let res = (|| -> PyResult<Result<(), String>> {
+                        let py_prev = load_with(py, &json_loads, prev)?;
+                        let py_event = load_with(py, &json_loads, event)?;
+                        let py_next = load_with(py, &json_loads, next)?;
+                        let py_effects = PyList::empty(py);
+                        for eff in effects {
+                            py_effects.append(load_with(py, &json_loads, eff)?)?;
+                        }
+                        let out = cb
+                            .bind(py)
+                            .call1((py_prev, py_event, py_next, py_effects))?;
+                        interpret_rule_result(&rule_name, &out)
+                    })();
+                    match res {
+                        Ok(rule_res) => rule_res,
+                        Err(err) => {
+                            record_py_err(err);
+                            Err("__py_exception__".to_owned())
+                        }
+                    }
+                })
+            },
+        );
     }
 
     rules
-}
-
-/// Replay the final (shrunk) violation once to obtain the exact Python rule name and message.
-fn resolve_violation_details(
-    py: Python<'_>,
-    ctx: &PyVerifyContext,
-    seeds: &[CanonicalJson],
-    violation: &SpectreViolation<PyMachine>,
-) -> PyResult<(String, String)> {
-    let slot_idx = violation.rule.parse::<usize>().ok();
-
-    match violation.kind {
-        ViolationKind::Invariant => {
-            let indices: Box<dyn Iterator<Item = usize>> = match slot_idx {
-                Some(i) => Box::new(std::iter::once(i)),
-                None => Box::new(MAX_STATIC_SLOTS..ctx.invariants.len()),
-            };
-            let py_state = ctx.load_py(py, &violation.state)?;
-            for idx in indices {
-                if let Some(rule) = ctx.invariants.get(idx) {
-                    let out = rule.callback.bind(py).call1((&py_state,))?;
-                    if let Err(msg) = interpret_rule_result(&rule.name, &out)? {
-                        return Ok((rule.name.clone(), msg));
-                    }
-                }
-            }
-            Ok((violation.rule.to_owned(), violation.message.to_owned()))
-        }
-        ViolationKind::PreCondition => {
-            if let Some((last_event, prefix)) = violation.trace.split_last() {
-                for seed in seeds {
-                    let mut state = seed.clone();
-                    for ev in prefix {
-                        state = run_single_transition(py, ctx, &state, ev)?.0;
-                    }
-                    let py_state = ctx.load_py(py, &state)?;
-                    let py_event = ctx.load_py(py, last_event)?;
-                    let indices: Box<dyn Iterator<Item = usize>> = match slot_idx {
-                        Some(i) => Box::new(std::iter::once(i)),
-                        None => Box::new(MAX_STATIC_SLOTS..ctx.pre.len()),
-                    };
-                    for idx in indices {
-                        if let Some(rule) = ctx.pre.get(idx) {
-                            let out = rule.callback.bind(py).call1((&py_state, &py_event))?;
-                            if let Err(msg) = interpret_rule_result(&rule.name, &out)? {
-                                return Ok((rule.name.clone(), msg));
-                            }
-                        }
-                    }
-                }
-            }
-            Ok((violation.rule.to_owned(), violation.message.to_owned()))
-        }
-        ViolationKind::PostCondition => {
-            if let Some((last_event, prefix)) = violation.trace.split_last() {
-                for seed in seeds {
-                    let mut state = seed.clone();
-                    for ev in prefix {
-                        state = run_single_transition(py, ctx, &state, ev)?.0;
-                    }
-                    let (next, effects) = run_single_transition(py, ctx, &state, last_event)?;
-                    let py_prev = ctx.load_py(py, &state)?;
-                    let py_event = ctx.load_py(py, last_event)?;
-                    let py_next = ctx.load_py(py, &next)?;
-                    let py_effects = PyList::empty(py);
-                    for eff in &effects {
-                        py_effects.append(ctx.load_py(py, eff)?)?;
-                    }
-                    let indices: Box<dyn Iterator<Item = usize>> = match slot_idx {
-                        Some(i) => Box::new(std::iter::once(i)),
-                        None => Box::new(MAX_STATIC_SLOTS..ctx.post.len()),
-                    };
-                    for idx in indices {
-                        if let Some(rule) = ctx.post.get(idx) {
-                            let out = rule.callback.bind(py).call1((
-                                &py_prev,
-                                &py_event,
-                                &py_next,
-                                &py_effects,
-                            ))?;
-                            if let Err(msg) = interpret_rule_result(&rule.name, &out)? {
-                                return Ok((rule.name.clone(), msg));
-                            }
-                        }
-                    }
-                }
-            }
-            Ok((violation.rule.to_owned(), violation.message.to_owned()))
-        }
-    }
-}
-
-fn run_single_transition(
-    py: Python<'_>,
-    ctx: &PyVerifyContext,
-    state: &CanonicalJson,
-    event: &CanonicalJson,
-) -> PyResult<(CanonicalJson, Vec<CanonicalJson>)> {
-    let py_state = ctx.load_py(py, state)?;
-    let py_event = ctx.load_py(py, event)?;
-    let out = ctx.transition.bind(py).call1((py_state, py_event))?;
-    let tuple = out.cast::<PyTuple>().map_err(|_| {
-        PyTypeError::new_err("transition(state, event) must return a (next_state, effects) 2-tuple")
-    })?;
-    let next = ctx.dump_py(py, &tuple.get_item(0)?)?;
-    let mut effects = Vec::new();
-    for item in tuple.get_item(1)?.try_iter()? {
-        effects.push(ctx.dump_py(py, &item?)?);
-    }
-    Ok((next, effects))
 }
 
 fn make_events_callback(events_fn: Py<PyAny>) -> impl Fn(&CanonicalJson) -> Vec<CanonicalJson> {
@@ -971,7 +713,6 @@ impl PyVerifyReport {
 fn finalize_verify_result(
     py: Python<'_>,
     mut ctx: PyVerifyContext,
-    seeds: &[CanonicalJson],
     result: Result<spectre::verify::VerifyReport, SpectreViolation<PyMachine>>,
 ) -> PyResult<PyVerifyReport> {
     if let Some(err) = ctx.py_err.take() {
@@ -988,7 +729,6 @@ fn finalize_verify_result(
             violation: None,
         }),
         Err(violation) => {
-            let (rule, message) = resolve_violation_details(py, &ctx, seeds, &violation)?;
             let py_trace = PyList::empty(py);
             for ev in &violation.trace {
                 py_trace.append(ctx.load_py(py, ev)?)?;
@@ -997,8 +737,8 @@ fn finalize_verify_result(
                 py,
                 PyViolation {
                     kind: violation_kind_str(violation.kind).to_owned(),
-                    rule,
-                    message,
+                    rule: violation.rule,
+                    message: violation.message,
                     trace: py_trace.unbind(),
                 },
             )?;
@@ -1058,17 +798,9 @@ fn verify(
     let inv_rules = parse_rules(invariants, "invariants")?;
     let pre_rules = parse_rules(pre, "pre")?;
     let post_rules = parse_rules(post, "post")?;
-    let rules = build_ruleset(inv_rules.len(), pre_rules.len(), post_rules.len());
+    let rules = build_ruleset(inv_rules, pre_rules, post_rules);
 
-    let ctx = PyVerifyContext::new(
-        py,
-        transition,
-        phase,
-        is_terminal,
-        inv_rules,
-        pre_rules,
-        post_rules,
-    )?;
+    let ctx = PyVerifyContext::new(py, transition, phase, is_terminal)?;
 
     let mut seed_states = Vec::new();
     if let Some(init_obj) = init
@@ -1101,12 +833,12 @@ fn verify(
     let ctx = guard
         .take_ctx()
         .ok_or_else(|| PyRuntimeError::new_err("Internal spectre_py context missing"))?;
-    finalize_verify_result(py, ctx, &seed_states, result)
+    finalize_verify_result(py, ctx, result)
 }
 
-/// Check deadlock freedom by walking reachable transitions via bounded BFS,
-/// building the directed resource wait-graph (`held -> requested`), and checking
-/// for cycles. Returns `None` when deadlock-free, or the exact cycle path as `list[str]`.
+/// Check lock acquisition ordering by walking reachable transitions via bounded BFS,
+/// building the directed resource lock-order graph (`held -> requested`), and checking
+/// for cycles. Returns `None` when acyclic, or the exact cycle path as `list[str]`.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (
@@ -1119,7 +851,7 @@ fn verify(
     *,
     max_states=10_000,
 ))]
-fn check_deadlock_free(
+fn check_lock_order(
     py: Python<'_>,
     init: Bound<'_, PyAny>,
     transition: Bound<'_, PyAny>,
@@ -1133,15 +865,7 @@ fn check_deadlock_free(
     ensure_callable(&held, "held")?;
     ensure_callable(&requested, "requested")?;
 
-    let ctx = PyVerifyContext::new(
-        py,
-        transition,
-        phase,
-        None,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    )?;
+    let ctx = PyVerifyContext::new(py, transition, phase, None)?;
     let init_state = ctx.dump_py(py, &init)?;
     let guard = ContextGuard::install(ctx)?;
 
@@ -1176,7 +900,7 @@ fn check_deadlock_free(
         }
     };
 
-    let result = spectre_check_deadlock_free::<PyMachine, String, _, _, _>(
+    let result = spectre_check_lock_order::<PyMachine, String, _, _, _>(
         &init_state,
         &(),
         events_cb,
@@ -1205,6 +929,6 @@ fn spectre_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVerifyReport>()?;
     m.add_class::<PyViolation>()?;
     m.add_function(wrap_pyfunction!(verify, m)?)?;
-    m.add_function(wrap_pyfunction!(check_deadlock_free, m)?)?;
+    m.add_function(wrap_pyfunction!(check_lock_order, m)?)?;
     Ok(())
 }

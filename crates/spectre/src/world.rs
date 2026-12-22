@@ -289,15 +289,16 @@ impl<S: System> Machine for World<S> {
 
 impl<S: System> World<S> {
     /// Generate all valid [`WorldEvent`]s for `state`: external inputs from `inputs_fn`
-    /// plus value-addressed `Deliver` (and optional `Duplicate` / `Drop`) for every in-flight envelope.
+    /// plus value-addressed `Deliver` (and optional `Duplicate` / `Drop`) according to `ctx.faults`.
     pub fn events<F>(
         state: &WorldState<S::Id, S::NodeState, S::Msg>,
-        faults: Faults,
+        ctx: &WorldCtx<S::Ctx>,
         inputs_fn: F,
     ) -> Vec<WorldEvent<S::Id, S::Input, S::Msg>>
     where
         F: Fn(&WorldState<S::Id, S::NodeState, S::Msg>) -> Vec<(S::Id, S::Input)>,
     {
+        let faults = ctx.faults;
         let mut out = Vec::new();
         for (target, input) in inputs_fn(state) {
             out.push(WorldEvent::Input { target, input });

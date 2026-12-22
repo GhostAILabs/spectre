@@ -1,14 +1,13 @@
 #![cfg(feature = "verify")]
 
 use spectre::Machine;
-use spectre::verify::export::extract_graph;
+use spectre::graph::extract_graph;
 use spectre::verify::{
-    BfsConfig, FuzzConfig, FuzzOptions, HybridConfig, RuleSet, VerifyConfig, VerifyReport,
-    ViolationKind, ensure, shrink_trace, verify, verify_bfs, verify_from_seeds, verify_fuzz,
-    verify_hybrid,
+    FuzzOptions, RuleSet, VerifyConfig, VerifyReport, ViolationKind, ensure, shrink_trace, verify,
+    verify_from_seeds,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum VaultPhase {
     Locked,
     Unlocked,
@@ -95,13 +94,17 @@ impl Machine for VaultMachine {
     }
 }
 
-fn vault_rules() -> RuleSet<VaultMachine> {
+fn vault_rules(ctx: &VaultCtx) -> RuleSet<VaultMachine> {
+    let max_balance = ctx.max_balance;
     RuleSet::<VaultMachine>::new()
-        .invariant("balance_bounded", |s| {
-            ensure(s.balance <= 10, "balance exceeded 10")
+        .invariant("balance_bounded", move |s| {
+            ensure(
+                s.balance <= 10,
+                format!("balance {} exceeded 10", s.balance),
+            )
         })
-        .pre("positive_max_balance", |_s, _ev, ctx| {
-            ensure(ctx.max_balance > 0, "max_balance must be positive")
+        .pre("positive_max_balance", move |_s, _ev| {
+            ensure(max_balance > 0, "max_balance must be positive")
         })
         .post("alarm_is_terminal", |old, _ev, next, effects| {
             ensure(
@@ -137,12 +140,12 @@ fn bfs_exhausts_valid_machine() {
         max_balance: 10,
         allow_bug: false,
     };
-    let report = verify_bfs(
-        &vault_rules(),
-        init_vault(),
-        vault_events,
+    let report = verify(
+        &init_vault(),
         &ctx,
-        BfsConfig::new(5_000),
+        &vault_rules(&ctx),
+        vault_events,
+        VerifyConfig::bfs(5_000),
     )
     .expect("valid vault must pass BFS");
 
@@ -158,12 +161,12 @@ fn bfs_finds_shortest_counterexample() {
         max_balance: 10,
         allow_bug: true,
     };
-    let violation = verify_bfs(
-        &vault_rules(),
-        init_vault(),
-        vault_events,
+    let violation = verify(
+        &init_vault(),
         &ctx,
-        BfsConfig::new(5_000),
+        &vault_rules(&ctx),
+        vault_events,
+        VerifyConfig::bfs(5_000),
     )
     .expect_err("buggy vault must fail BFS");
 
@@ -179,13 +182,29 @@ fn fuzz_is_deterministic_and_finds_bug() {
         max_balance: 10,
         allow_bug: false,
     };
-    let cfg = FuzzConfig {
-        seed: 42,
-        iterations: 300,
-        max_steps: 20,
-    };
-    let r1 = verify_fuzz(&vault_rules(), init_vault(), vault_events, &valid_ctx, cfg).unwrap();
-    let r2 = verify_fuzz(&vault_rules(), init_vault(), vault_events, &valid_ctx, cfg).unwrap();
+    let cfg = VerifyConfig::default()
+        .with_max_states(1)
+        .with_fuzz(FuzzOptions {
+            iterations: 300,
+            max_steps: 20,
+            rng_seed: 42,
+        });
+    let r1 = verify(
+        &init_vault(),
+        &valid_ctx,
+        &vault_rules(&valid_ctx),
+        vault_events,
+        cfg,
+    )
+    .unwrap();
+    let r2 = verify(
+        &init_vault(),
+        &valid_ctx,
+        &vault_rules(&valid_ctx),
+        vault_events,
+        cfg,
+    )
+    .unwrap();
     assert_eq!(r1, r2);
     assert_eq!(r1.phases_covered, 3);
     assert!(!r1.exhaustive);
@@ -194,8 +213,22 @@ fn fuzz_is_deterministic_and_finds_bug() {
         max_balance: 10,
         allow_bug: true,
     };
-    let v1 = verify_fuzz(&vault_rules(), init_vault(), vault_events, &buggy_ctx, cfg).unwrap_err();
-    let v2 = verify_fuzz(&vault_rules(), init_vault(), vault_events, &buggy_ctx, cfg).unwrap_err();
+    let v1 = verify(
+        &init_vault(),
+        &buggy_ctx,
+        &vault_rules(&buggy_ctx),
+        vault_events,
+        cfg,
+    )
+    .unwrap_err();
+    let v2 = verify(
+        &init_vault(),
+        &buggy_ctx,
+        &vault_rules(&buggy_ctx),
+        vault_events,
+        cfg,
+    )
+    .unwrap_err();
     assert_eq!(v1.rule, "balance_bounded");
     assert_eq!(v1.trace, v2.trace);
 }
@@ -221,7 +254,7 @@ fn shrink_trace_removes_redundant_events() {
         VaultEvent::Lock,
     ];
 
-    let shrunk = shrink_trace(&vault_rules(), &init_vault(), &noisy_trace, &ctx)
+    let shrunk = shrink_trace(&vault_rules(&ctx), &init_vault(), &noisy_trace, &ctx)
         .expect("noisy trace should violate invariant");
 
     assert_eq!(shrunk.rule, "balance_bounded");
@@ -236,28 +269,27 @@ fn shrink_trace_removes_redundant_events() {
 }
 
 #[test]
-fn hybrid_falls_back_to_fuzz_and_shrinks() {
+fn verify_falls_back_to_fuzz_and_shrinks() {
     let ctx = VaultCtx {
         max_balance: 10,
         allow_bug: true,
     };
-    let cfg = HybridConfig {
-        bfs: BfsConfig::new(2),
-        fuzz: FuzzConfig {
-            seed: 99,
+    let cfg = VerifyConfig::default()
+        .with_max_states(2)
+        .with_fuzz(FuzzOptions {
             iterations: 300,
             max_steps: 20,
-        },
-    };
-    let violation = verify_hybrid(&vault_rules(), init_vault(), vault_events, &ctx, cfg)
-        .expect_err("hybrid should find bug in fuzz phase and shrink it");
+            rng_seed: 99,
+        });
+    let violation = verify(&init_vault(), &ctx, &vault_rules(&ctx), vault_events, cfg)
+        .expect_err("verify should find bug in fuzz phase and shrink it");
 
     assert_eq!(violation.rule, "balance_bounded");
     assert_eq!(violation.trace.len(), 3);
 }
 
 #[test]
-fn unified_verify_exhaustive_and_fuzz_config() {
+fn unified_verify_bfs_and_fuzz_config() {
     let ctx = VaultCtx {
         max_balance: 10,
         allow_bug: false,
@@ -267,7 +299,7 @@ fn unified_verify_exhaustive_and_fuzz_config() {
     let report = verify(
         &init_vault(),
         &ctx,
-        &vault_rules(),
+        &vault_rules(&ctx),
         vault_events,
         VerifyConfig::default(),
     )
@@ -275,15 +307,15 @@ fn unified_verify_exhaustive_and_fuzz_config() {
     assert!(report.exhaustive);
     assert_eq!(report.phases_covered, 3);
 
-    // Exhaustive-only config (`fuzz: None`) with tiny cap stops without fuzzing
+    // BFS-only config (`fuzz: None`) with tiny cap stops without fuzzing
     let capped_bfs = verify(
         &init_vault(),
         &ctx,
-        &vault_rules(),
+        &vault_rules(&ctx),
         vault_events,
-        VerifyConfig::exhaustive(2).with_max_depth(1),
+        VerifyConfig::bfs(2).with_max_depth(1),
     )
-    .expect("capped exhaustive config should return without fuzzing");
+    .expect("capped bfs config should return without fuzzing");
     assert!(!capped_bfs.exhaustive);
     assert_eq!(capped_bfs.states_explored, 2);
 
@@ -291,7 +323,7 @@ fn unified_verify_exhaustive_and_fuzz_config() {
     let without_fuzz = verify(
         &init_vault(),
         &ctx,
-        &vault_rules(),
+        &vault_rules(&ctx),
         vault_events,
         VerifyConfig::default().with_max_states(2).without_fuzz(),
     )
@@ -307,8 +339,8 @@ fn unified_verify_exhaustive_and_fuzz_config() {
             max_steps: 20,
             rng_seed: 0x1234_5678,
         });
-    let r1 = verify(&init_vault(), &ctx, &vault_rules(), vault_events, cfg).unwrap();
-    let r2 = verify(&init_vault(), &ctx, &vault_rules(), vault_events, cfg).unwrap();
+    let r1 = verify(&init_vault(), &ctx, &vault_rules(&ctx), vault_events, cfg).unwrap();
+    let r2 = verify(&init_vault(), &ctx, &vault_rules(&ctx), vault_events, cfg).unwrap();
     assert_eq!(r1, r2);
     assert!(!r1.exhaustive);
     assert!(r1.states_explored > 2);
@@ -333,7 +365,7 @@ fn verify_from_seeds_explores_multiple_initial_states_and_shrinks() {
     let violation = verify_from_seeds(
         &seeds,
         &ctx,
-        &vault_rules(),
+        &vault_rules(&ctx),
         vault_events,
         VerifyConfig::default(),
     )
@@ -355,7 +387,7 @@ fn report_display_format_trace_and_render_failure() {
     let ok_res = verify(
         &init_vault(),
         &valid_ctx,
-        &vault_rules(),
+        &vault_rules(&valid_ctx),
         vault_events,
         VerifyConfig::default(),
     );
@@ -373,7 +405,7 @@ fn report_display_format_trace_and_render_failure() {
     let err_res = verify(
         &init_vault(),
         &buggy_ctx,
-        &vault_rules(),
+        &vault_rules(&buggy_ctx),
         vault_events,
         VerifyConfig::default(),
     );
@@ -384,7 +416,7 @@ fn report_display_format_trace_and_render_failure() {
     // Display formatting on Violation
     let display = violation.to_string();
     assert!(
-        display.starts_with("FAIL [invariant] balance_bounded: balance exceeded 10\n"),
+        display.starts_with("FAIL [invariant] balance_bounded: balance "),
         "unexpected Display output:\n{display}"
     );
     assert!(display.contains("trace (3 steps):"));
@@ -396,9 +428,10 @@ fn report_display_format_trace_and_render_failure() {
     let formatted = violation.format_trace(&init_vault(), &buggy_ctx);
     assert_eq!(rendered, formatted);
     let lines: Vec<&str> = formatted.lines().collect();
-    assert_eq!(
-        lines[0],
-        "FAIL [invariant] balance_bounded: balance exceeded 10"
+    assert!(
+        lines[0].starts_with("FAIL [invariant] balance_bounded: balance "),
+        "line 0: {}",
+        lines[0]
     );
     assert_eq!(lines[1], "  init: Locked");
     assert!(
@@ -427,7 +460,7 @@ fn report_display_format_trace_and_render_failure() {
     let pre_err = verify(
         &init_vault(),
         &bad_pre_ctx,
-        &vault_rules(),
+        &vault_rules(&bad_pre_ctx),
         vault_events,
         VerifyConfig::default(),
     )
@@ -445,41 +478,46 @@ fn export_phase_graph_mermaid_dot_and_latex() {
     };
     let graph = extract_graph::<VaultMachine, _>(&init_vault(), &ctx, vault_events, 5_000);
 
-    assert_eq!(graph.initial, "Locked");
+    assert_eq!(graph.initial, VaultPhase::Locked);
     assert_eq!(graph.phases.len(), 3);
-    assert!(graph.phases.contains("Locked"));
-    assert!(graph.phases.contains("Unlocked"));
-    assert!(graph.phases.contains("Alarm"));
+    assert!(graph.phases.contains(&VaultPhase::Locked));
+    assert!(graph.phases.contains(&VaultPhase::Unlocked));
+    assert!(graph.phases.contains(&VaultPhase::Alarm));
     assert_eq!(graph.terminals.len(), 1);
-    assert!(graph.terminals.contains("Alarm"));
+    assert!(graph.terminals.contains(&VaultPhase::Alarm));
 
     // Expected transitions (pure no-ops omitted, payload variants collapsed to concise names)
     assert!(
         graph
             .edges
-            .get(&("Locked".to_owned(), "Unlocked".to_owned()))
+            .get(&(VaultPhase::Locked, VaultPhase::Unlocked))
             .is_some_and(|labels| labels.contains("Unlock"))
     );
     assert!(
         graph
             .edges
-            .get(&("Locked".to_owned(), "Alarm".to_owned()))
+            .get(&(VaultPhase::Locked, VaultPhase::Alarm))
             .is_some_and(|labels| labels.contains("BadPin"))
     );
     assert!(
         graph
             .edges
-            .get(&("Unlocked".to_owned(), "Locked".to_owned()))
+            .get(&(VaultPhase::Unlocked, VaultPhase::Locked))
             .is_some_and(|labels| labels.contains("Lock"))
     );
     assert!(
         graph
             .edges
-            .get(&("Unlocked".to_owned(), "Unlocked".to_owned()))
+            .get(&(VaultPhase::Unlocked, VaultPhase::Unlocked))
             .is_some_and(|labels| labels.contains("Deposit") && labels.contains("Withdraw"))
     );
     // Alarm is terminal and only no-ops, so no outgoing edges from Alarm
-    assert!(!graph.edges.keys().any(|(from, _)| from == "Alarm"));
+    assert!(
+        !graph
+            .edges
+            .keys()
+            .any(|(from, _)| *from == VaultPhase::Alarm)
+    );
 
     // Mermaid stateDiagram-v2
     let mermaid = graph.to_mermaid();
@@ -530,11 +568,11 @@ fn export_phase_graph_mermaid_dot_and_latex() {
         "{latex}"
     );
     assert!(
-        latex.contains("\\node[state, accepting] (n1) [right=of n0] {Alarm};"),
+        latex.contains("\\node[state] (n1) [right=of n0] {Unlocked};"),
         "{latex}"
     );
     assert!(
-        latex.contains("\\node[state] (n2) [right=of n1] {Unlocked};"),
+        latex.contains("\\node[state, accepting] (n2) [right=of n1] {Alarm};"),
         "{latex}"
     );
     assert!(latex.contains("\\path[->]\n"), "{latex}");
@@ -548,7 +586,7 @@ fn export_phase_graph_mermaid_dot_and_latex() {
 
     // Edge case: max_states == 0 still captures initial phase
     let empty_graph = extract_graph::<VaultMachine, _>(&init_vault(), &ctx, vault_events, 0);
-    assert_eq!(empty_graph.initial, "Locked");
+    assert_eq!(empty_graph.initial, VaultPhase::Locked);
     assert_eq!(empty_graph.phases.len(), 1);
     assert!(empty_graph.edges.is_empty());
     assert!(!empty_graph.to_latex().contains("\\path[->]"));

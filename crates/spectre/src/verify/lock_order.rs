@@ -1,4 +1,4 @@
-//! Deadlock-freedom verification via directed resource wait-graph cycle detection.
+//! Lock-order verification via directed resource acquisition graph cycle detection.
 
 use core::fmt;
 use core::hash::Hash;
@@ -28,18 +28,18 @@ impl<R: fmt::Debug> std::error::Error for Cycle<R> {}
 
 /// Directed resource acquisition graph (`held -> requested`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WaitGraph<R> {
+pub struct LockOrderGraph<R> {
     adj: BTreeMap<R, BTreeSet<R>>,
 }
 
-impl<R: Ord> Default for WaitGraph<R> {
+impl<R: Ord> Default for LockOrderGraph<R> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<R: Ord> WaitGraph<R> {
-    /// Create an empty wait graph.
+impl<R: Ord> LockOrderGraph<R> {
+    /// Create an empty lock-order graph.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -66,7 +66,7 @@ enum Color {
     Visited,
 }
 
-impl<R: Clone + Ord> WaitGraph<R> {
+impl<R: Clone + Ord> LockOrderGraph<R> {
     /// Verify the graph is acyclic using deterministic DFS.
     ///
     /// Returns `Err(Cycle { path })` with the exact cycle `[A, B, ..., A]` if a cycle exists.
@@ -117,17 +117,17 @@ impl<R: Clone + Ord> WaitGraph<R> {
     }
 }
 
-/// Check deadlock freedom by walking reachable transitions via bounded BFS (up to `max_states`),
-/// recording every `(held -> requested)` resource edge, and verifying the resulting [`WaitGraph`]
-/// is acyclic.
-pub fn check_deadlock_free<M, R, FEvents, FHeld, FReq>(
+/// Check lock acquisition ordering by walking reachable transitions via bounded BFS
+/// (up to `max_states`), recording every `(held -> requested)` resource edge, and
+/// verifying the resulting [`LockOrderGraph`] is acyclic.
+pub fn check_lock_order<M, R, FEvents, FHeld, FReq>(
     init: &M::State,
     ctx: &M::Ctx,
     events: FEvents,
     held: FHeld,
     requested: FReq,
     max_states: usize,
-) -> Result<WaitGraph<R>, Cycle<R>>
+) -> Result<LockOrderGraph<R>, Cycle<R>>
 where
     M: Machine,
     M::State: Hash,
@@ -136,7 +136,7 @@ where
     FHeld: Fn(&M::State, &M::Event) -> Vec<R>,
     FReq: Fn(&M::State, &M::Event) -> Vec<R>,
 {
-    let mut graph = WaitGraph::new();
+    let mut graph = LockOrderGraph::new();
     if max_states == 0 {
         return Ok(graph);
     }
@@ -176,15 +176,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wait_graph_accepts_dag_and_detects_exact_cycle() {
-        let mut dag = WaitGraph::new();
+    fn lock_order_graph_accepts_dag_and_detects_exact_cycle() {
+        let mut dag = LockOrderGraph::new();
         dag.add_edge("A", "B");
         dag.add_edge("B", "C");
         dag.add_edge("A", "C");
         assert!(dag.check_acyclic().is_ok());
         assert_eq!(dag.edges().count(), 3);
 
-        let mut cyclic = WaitGraph::new();
+        let mut cyclic = LockOrderGraph::new();
         cyclic.add_edge("A", "B");
         cyclic.add_edge("B", "A");
         let cycle = cyclic.check_acyclic().expect_err("must detect 2-cycle");
@@ -193,8 +193,8 @@ mod tests {
     }
 
     #[test]
-    fn wait_graph_detects_self_loop() {
-        let mut g = WaitGraph::new();
+    fn lock_order_graph_detects_self_loop() {
+        let mut g = LockOrderGraph::new();
         g.add_edge(1u8, 1u8);
         let cycle = g.check_acyclic().expect_err("must detect self-loop");
         assert_eq!(cycle.path, vec![1, 1]);

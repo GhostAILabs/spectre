@@ -7,7 +7,7 @@
  */
 
 import assert from "node:assert/strict";
-import { verify, type InvariantFn, type PostConditionFn } from "../../crates/spectre-js";
+import { verify, type InvariantFn, type PostConditionFn } from "../../bindings/typescript";
 
 type AuthPhase = "Anonymous" | "Authenticated" | "AdminSession" | "Locked" | "Revoked";
 type Role = "Guest" | "Member" | "Admin";

@@ -3,29 +3,48 @@ use std::collections::{HashSet, VecDeque};
 use crate::Machine;
 
 use super::SeededRunResult;
-use super::report::{VerifyReport, Violation};
+use super::report::VerifyReport;
 use super::rules::RuleSet;
 
 const MAX_CORPUS_SIZE: usize = 1024;
 
-/// Configuration for deterministic seeded coverage-guided fuzzing.
+/// Configuration for deterministic coverage-guided fuzzing used by [`super::VerifyConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FuzzConfig {
-    /// Deterministic PRNG seed.
-    pub seed: u64,
-    /// Number of fuzzing runs to execute.
+pub struct FuzzOptions {
+    /// Number of coverage-guided fuzzing iterations.
     pub iterations: usize,
-    /// Maximum number of steps per run.
+    /// Maximum number of transition steps per fuzzing iteration.
     pub max_steps: usize,
+    /// Deterministic PRNG seed for coverage-guided fuzzing.
+    pub rng_seed: u64,
 }
 
-impl Default for FuzzConfig {
+impl Default for FuzzOptions {
     fn default() -> Self {
         Self {
-            seed: 0x5EED_CAFE_BABE_1234,
-            iterations: 1_000,
-            max_steps: 32,
+            iterations: 200,
+            max_steps: 64,
+            rng_seed: 0x5EED_C0DE,
         }
+    }
+}
+
+impl FuzzOptions {
+    /// Create fuzzing options with the given iteration count and max steps per iteration.
+    #[must_use]
+    pub const fn new(iterations: usize, max_steps: usize) -> Self {
+        Self {
+            iterations,
+            max_steps,
+            rng_seed: 0x5EED_C0DE,
+        }
+    }
+
+    /// Set the deterministic PRNG seed.
+    #[must_use]
+    pub const fn with_rng_seed(mut self, rng_seed: u64) -> Self {
+        self.rng_seed = rng_seed;
+        self
     }
 }
 
@@ -50,26 +69,6 @@ impl SplitMix64 {
     }
 }
 
-/// Run deterministic, seeded, coverage-guided fuzzing against `rules`.
-///
-/// Tracks `(phase, next_phase)` edge coverage and prioritizes states that
-/// discover novel phases or phase transitions.
-pub fn verify_fuzz<M, F>(
-    rules: &RuleSet<M>,
-    init: M::State,
-    events: F,
-    ctx: &M::Ctx,
-    config: FuzzConfig,
-) -> Result<VerifyReport, Violation<M>>
-where
-    M: Machine,
-    F: Fn(&M::State) -> Vec<M::Event>,
-{
-    verify_fuzz_seeds(core::slice::from_ref(&init), ctx, rules, events, config)
-        .map(|(report, _)| report)
-        .map_err(|(_, violation)| violation)
-}
-
 /// Multi-seed deterministic coverage-guided fuzzing helper returning reached phases
 /// on success, or `(seed_index, violation)` on failure.
 pub(crate) fn verify_fuzz_seeds<M, F>(
@@ -77,7 +76,7 @@ pub(crate) fn verify_fuzz_seeds<M, F>(
     ctx: &M::Ctx,
     rules: &RuleSet<M>,
     events: F,
-    config: FuzzConfig,
+    config: FuzzOptions,
 ) -> SeededRunResult<M>
 where
     M: Machine,
@@ -101,7 +100,7 @@ where
         }
     }
 
-    let mut rng = SplitMix64::new(config.seed);
+    let mut rng = SplitMix64::new(config.rng_seed);
     let mut phases: HashSet<M::Phase> = HashSet::new();
     let mut edges: HashSet<(M::Phase, M::Phase)> = HashSet::new();
     let mut corpus: Vec<(usize, M::State, Vec<M::Event>)> = Vec::with_capacity(seeds.len());

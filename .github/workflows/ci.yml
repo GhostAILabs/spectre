@@ -57,20 +57,20 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/spectre-py -> target
+          workspaces: bindings/python -> target
 
       - name: Format & Clippy (spectre-py)
         run: |
-          cargo fmt --manifest-path crates/spectre-py/Cargo.toml -- --check
-          cargo clippy --manifest-path crates/spectre-py/Cargo.toml -- -D warnings
+          cargo fmt --manifest-path bindings/python/Cargo.toml -- --check
+          cargo clippy --manifest-path bindings/python/Cargo.toml -- -D warnings
 
       - name: Build & test spectre-py
         run: |
-          cargo build --manifest-path crates/spectre-py/Cargo.toml
-          cp crates/spectre-py/target/debug/libspectre_py.so crates/spectre-py/target/debug/spectre_py.so
-          PYTHONPATH=crates/spectre-py/target/debug python3 -m unittest discover -s crates/spectre-py/tests -v
-          PYTHONPATH=crates/spectre-py/target/debug python3 examples/python/payment_saga.py
-          PYTHONPATH=crates/spectre-py/target/debug python3 examples/python/auth_rbac.py
+          cargo build --manifest-path bindings/python/Cargo.toml
+          cp bindings/python/target/debug/libspectre_py.so bindings/python/target/debug/spectre_py.so
+          PYTHONPATH=bindings/python/target/debug python3 -m unittest discover -s bindings/python/tests -v
+          PYTHONPATH=bindings/python/target/debug python3 examples/python/payment_saga.py
+          PYTHONPATH=bindings/python/target/debug python3 examples/python/auth_rbac.py
 
   typescript:
     name: TypeScript / Node / Bun Bindings (spectre-js)
@@ -90,18 +90,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/spectre-js -> target
+          workspaces: bindings/typescript -> target
 
       - name: Format & Clippy (spectre-js)
         run: |
-          cargo fmt --manifest-path crates/spectre-js/Cargo.toml -- --check
-          cargo clippy --manifest-path crates/spectre-js/Cargo.toml -- -D warnings
+          cargo fmt --manifest-path bindings/typescript/Cargo.toml -- --check
+          cargo clippy --manifest-path bindings/typescript/Cargo.toml -- -D warnings
 
       - name: Build & test spectre-js (Bun + Node)
         run: |
-          cargo build --manifest-path crates/spectre-js/Cargo.toml
-          cp crates/spectre-js/target/debug/libspectre_js.so crates/spectre-js/spectre_js.node
-          (cd crates/spectre-js && bun test)
+          cargo build --manifest-path bindings/typescript/Cargo.toml
+          cp bindings/typescript/target/debug/libspectre_js.so bindings/typescript/spectre_js.node
+          (cd bindings/typescript && bun test)
           bun run examples/typescript/payment_saga.ts
           bun run examples/typescript/auth_rbac.ts
-          node -e "const s = require('./crates/spectre-js'); const r = s.verify({ init: 0, transition: (st, ev) => [st + ev, []], events: (st) => st < 2 ? [1] : [], phase: (st) => String(st), fuzz: false }); if (!r.ok) process.exit(1);"
+          node -e "const s = require('./bindings/typescript'); const r = s.verify({ init: 0, transition: (st, ev) => [st + ev, []], events: (st) => st < 2 ? [1] : [], phase: (st) => String(st), fuzz: false }); if (!r.ok) process.exit(1);"

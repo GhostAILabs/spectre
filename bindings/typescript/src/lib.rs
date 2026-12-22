@@ -5,14 +5,12 @@ use std::cell::RefCell;
 use napi::{Env, Error, JsFunction, JsObject, JsUnknown, Result, Status, ValueType};
 use napi_derive::napi;
 use spectre::Machine;
-use spectre::verify::concurrency::check_deadlock_free as spectre_check_deadlock_free;
+use spectre::verify::lock_order::check_lock_order as spectre_check_lock_order;
 use spectre::verify::{
-    FuzzOptions, InvariantFn, PostConditionFn, PreConditionFn, RuleSet, VerifyConfig,
-    ViolationKind, verify_from_seeds as spectre_verify_from_seeds,
+    FuzzOptions, RuleSet, VerifyConfig, ViolationKind,
+    verify_from_seeds as spectre_verify_from_seeds,
 };
 
-const MAX_RULES_PER_KIND: usize = 64;
-const JS_VIOLATION_MSG: &str = "js_rule_violation";
 const JS_ERROR_MSG: &str = "js_callback_error";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -77,29 +75,15 @@ impl Drop for HandleScope {
     }
 }
 
-struct RuleCallback {
-    name: String,
-    func: JsFunction,
-}
-
-struct FailureDetail {
-    rule: String,
-    message: String,
-}
-
 struct Runtime {
     env: Env,
     transition: JsFunction,
     events: JsFunction,
     phase: JsFunction,
     is_terminal: Option<JsFunction>,
-    invariants: Vec<RuleCallback>,
-    pre: Vec<RuleCallback>,
-    post: Vec<RuleCallback>,
     held: Option<JsFunction>,
     requested: Option<JsFunction>,
     error: Option<Error>,
-    last_failure: Option<FailureDetail>,
 }
 
 thread_local! {
@@ -131,24 +115,22 @@ impl Drop for RuntimeGuard {
     }
 }
 
-fn take_runtime_error() -> Option<Error> {
-    RUNTIME.with(|cell| cell.borrow_mut().as_mut().and_then(|rt| rt.error.take()))
+fn has_runtime_error() -> bool {
+    RUNTIME.with(|cell| cell.borrow().as_ref().is_some_and(|rt| rt.error.is_some()))
 }
 
-fn take_last_failure() -> Option<FailureDetail> {
+fn record_runtime_error(err: Error) {
     RUNTIME.with(|cell| {
-        cell.borrow_mut()
-            .as_mut()
-            .and_then(|rt| rt.last_failure.take())
-    })
-}
-
-fn clear_last_failure() {
-    RUNTIME.with(|cell| {
-        if let Some(rt) = cell.borrow_mut().as_mut() {
-            rt.last_failure = None;
+        if let Some(rt) = cell.borrow_mut().as_mut()
+            && rt.error.is_none()
+        {
+            rt.error = Some(err);
         }
     });
+}
+
+fn take_runtime_error() -> Option<Error> {
+    RUNTIME.with(|cell| cell.borrow_mut().as_mut().and_then(|rt| rt.error.take()))
 }
 
 fn js_unknown_to_string_vec(val: JsUnknown, label: &str) -> Result<Vec<String>> {
@@ -388,200 +370,100 @@ fn call_resource_fn(state: &JsVal, event: &JsVal, is_held: bool) -> Vec<JsVal> {
     })
 }
 
-fn check_invariant_slot<const IDX: usize>(state: &JsVal) -> std::result::Result<(), &'static str> {
-    RUNTIME.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let Some(rt) = borrow.as_mut() else {
-            return Ok(());
-        };
-        if rt.error.is_some() {
-            return Err(JS_ERROR_MSG);
-        }
-        let Some(rule) = rt.invariants.get(IDX) else {
-            return Ok(());
-        };
-        let rule_name = rule.name.clone();
-
-        let res = (|| -> Result<Option<String>> {
-            let _scope = HandleScope::open(rt.env)?;
-            let js_state = rt.env.create_string(&state.0)?.into_unknown();
-            let out = rule.func.call(None, &[js_state])?;
-            eval_rule_result(out, &rule_name)
-        })();
-
-        match res {
-            Ok(None) => Ok(()),
-            Ok(Some(message)) => {
-                rt.last_failure = Some(FailureDetail {
-                    rule: rule_name,
-                    message,
-                });
-                Err(JS_VIOLATION_MSG)
-            }
-            Err(err) => {
-                rt.error = Some(err);
-                Err(JS_ERROR_MSG)
-            }
-        }
-    })
-}
-
-fn check_pre_slot<const IDX: usize>(
-    state: &JsVal,
-    event: &JsVal,
-    _ctx: &(),
-) -> std::result::Result<(), &'static str> {
-    RUNTIME.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let Some(rt) = borrow.as_mut() else {
-            return Ok(());
-        };
-        if rt.error.is_some() {
-            return Err(JS_ERROR_MSG);
-        }
-        let Some(rule) = rt.pre.get(IDX) else {
-            return Ok(());
-        };
-        let rule_name = rule.name.clone();
-
-        let res = (|| -> Result<Option<String>> {
-            let _scope = HandleScope::open(rt.env)?;
-            let js_state = rt.env.create_string(&state.0)?.into_unknown();
-            let js_event = rt.env.create_string(&event.0)?.into_unknown();
-            let out = rule.func.call(None, &[js_state, js_event])?;
-            eval_rule_result(out, &rule_name)
-        })();
-
-        match res {
-            Ok(None) => Ok(()),
-            Ok(Some(message)) => {
-                rt.last_failure = Some(FailureDetail {
-                    rule: rule_name,
-                    message,
-                });
-                Err(JS_VIOLATION_MSG)
-            }
-            Err(err) => {
-                rt.error = Some(err);
-                Err(JS_ERROR_MSG)
-            }
-        }
-    })
-}
-
-fn check_post_slot<const IDX: usize>(
-    prev: &JsVal,
-    event: &JsVal,
-    next: &JsVal,
-    effects: &[JsVal],
-) -> std::result::Result<(), &'static str> {
-    RUNTIME.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let Some(rt) = borrow.as_mut() else {
-            return Ok(());
-        };
-        if rt.error.is_some() {
-            return Err(JS_ERROR_MSG);
-        }
-        let Some(rule) = rt.post.get(IDX) else {
-            return Ok(());
-        };
-        let rule_name = rule.name.clone();
-
-        let res = (|| -> Result<Option<String>> {
-            let _scope = HandleScope::open(rt.env)?;
-            let js_prev = rt.env.create_string(&prev.0)?.into_unknown();
-            let js_event = rt.env.create_string(&event.0)?.into_unknown();
-            let js_next = rt.env.create_string(&next.0)?.into_unknown();
-            let mut js_effects = rt.env.create_array_with_length(effects.len())?;
-            for (idx, fx) in effects.iter().enumerate() {
-                js_effects.set_element(idx as u32, rt.env.create_string(&fx.0)?)?;
-            }
-            let out = rule.func.call(
-                None,
-                &[js_prev, js_event, js_next, js_effects.into_unknown()],
-            )?;
-            eval_rule_result(out, &rule_name)
-        })();
-
-        match res {
-            Ok(None) => Ok(()),
-            Ok(Some(message)) => {
-                rt.last_failure = Some(FailureDetail {
-                    rule: rule_name,
-                    message,
-                });
-                Err(JS_VIOLATION_MSG)
-            }
-            Err(err) => {
-                rt.error = Some(err);
-                Err(JS_ERROR_MSG)
-            }
-        }
-    })
-}
-
-macro_rules! rule_slot_table {
-    ($fn_name:ident, $ty:ty, $prefix:literal, [$($idx:literal),* $(,)?]) => {
-        &[$(
-            (concat!($prefix, stringify!($idx)), $fn_name::<$idx> as $ty),
-        )*]
-    };
-}
-
-const INV_SLOTS: &[(&str, InvariantFn<JsMachine>)] = rule_slot_table!(
-    check_invariant_slot,
-    InvariantFn<JsMachine>,
-    "inv_",
-    [
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-        48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
-    ]
-);
-
-const PRE_SLOTS: &[(&str, PreConditionFn<JsMachine>)] = rule_slot_table!(
-    check_pre_slot,
-    PreConditionFn<JsMachine>,
-    "pre_",
-    [
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-        48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
-    ]
-);
-
-const POST_SLOTS: &[(&str, PostConditionFn<JsMachine>)] = rule_slot_table!(
-    check_post_slot,
-    PostConditionFn<JsMachine>,
-    "post_",
-    [
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-        48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
-    ]
-);
-
-fn build_ruleset(inv_len: usize, pre_len: usize, post_len: usize) -> Result<RuleSet<JsMachine>> {
-    if inv_len > MAX_RULES_PER_KIND || pre_len > MAX_RULES_PER_KIND || post_len > MAX_RULES_PER_KIND
-    {
-        return Err(Error::new(
-            Status::InvalidArg,
-            format!("at most {MAX_RULES_PER_KIND} rules per category are supported"),
-        ));
-    }
-
+fn build_ruleset(
+    env: Env,
+    invariants: Option<Vec<JsRuleEntry>>,
+    pre: Option<Vec<JsRuleEntry>>,
+    post: Option<Vec<JsRuleEntry>>,
+) -> RuleSet<JsMachine> {
     let mut rules = RuleSet::new();
-    for &(name, func) in &INV_SLOTS[..inv_len] {
-        rules = rules.invariant(name, func);
+
+    for entry in invariants.unwrap_or_default() {
+        let rule_name = entry.name.clone();
+        let func = entry.check;
+        rules = rules.invariant(entry.name, move |state: &JsVal| {
+            if has_runtime_error() {
+                return Err(JS_ERROR_MSG.to_owned());
+            }
+            let res = (|| -> Result<Option<String>> {
+                let _scope = HandleScope::open(env)?;
+                let js_state = env.create_string(&state.0)?.into_unknown();
+                let out = func.call(None, &[js_state])?;
+                eval_rule_result(out, &rule_name)
+            })();
+            match res {
+                Ok(None) => Ok(()),
+                Ok(Some(msg)) => Err(msg),
+                Err(err) => {
+                    record_runtime_error(err);
+                    Err(JS_ERROR_MSG.to_owned())
+                }
+            }
+        });
     }
-    for &(name, func) in &PRE_SLOTS[..pre_len] {
-        rules = rules.pre(name, func);
+
+    for entry in pre.unwrap_or_default() {
+        let rule_name = entry.name.clone();
+        let func = entry.check;
+        rules = rules.pre(entry.name, move |state: &JsVal, event: &JsVal| {
+            if has_runtime_error() {
+                return Err(JS_ERROR_MSG.to_owned());
+            }
+            let res = (|| -> Result<Option<String>> {
+                let _scope = HandleScope::open(env)?;
+                let js_state = env.create_string(&state.0)?.into_unknown();
+                let js_event = env.create_string(&event.0)?.into_unknown();
+                let out = func.call(None, &[js_state, js_event])?;
+                eval_rule_result(out, &rule_name)
+            })();
+            match res {
+                Ok(None) => Ok(()),
+                Ok(Some(msg)) => Err(msg),
+                Err(err) => {
+                    record_runtime_error(err);
+                    Err(JS_ERROR_MSG.to_owned())
+                }
+            }
+        });
     }
-    for &(name, func) in &POST_SLOTS[..post_len] {
-        rules = rules.post(name, func);
+
+    for entry in post.unwrap_or_default() {
+        let rule_name = entry.name.clone();
+        let func = entry.check;
+        rules = rules.post(
+            entry.name,
+            move |prev: &JsVal, event: &JsVal, next: &JsVal, effects: &[JsVal]| {
+                if has_runtime_error() {
+                    return Err(JS_ERROR_MSG.to_owned());
+                }
+                let res = (|| -> Result<Option<String>> {
+                    let _scope = HandleScope::open(env)?;
+                    let js_prev = env.create_string(&prev.0)?.into_unknown();
+                    let js_event = env.create_string(&event.0)?.into_unknown();
+                    let js_next = env.create_string(&next.0)?.into_unknown();
+                    let mut js_effects = env.create_array_with_length(effects.len())?;
+                    for (idx, fx) in effects.iter().enumerate() {
+                        js_effects.set_element(idx as u32, env.create_string(&fx.0)?)?;
+                    }
+                    let out = func.call(
+                        None,
+                        &[js_prev, js_event, js_next, js_effects.into_unknown()],
+                    )?;
+                    eval_rule_result(out, &rule_name)
+                })();
+                match res {
+                    Ok(None) => Ok(()),
+                    Ok(Some(msg)) => Err(msg),
+                    Err(err) => {
+                        record_runtime_error(err);
+                        Err(JS_ERROR_MSG.to_owned())
+                    }
+                }
+            },
+        );
     }
-    Ok(rules)
+
+    rules
 }
 
 fn kind_to_string(kind: ViolationKind) -> String {
@@ -592,24 +474,11 @@ fn kind_to_string(kind: ViolationKind) -> String {
     }
 }
 
-fn to_rule_callbacks(entries: Option<Vec<JsRuleEntry>>) -> Vec<RuleCallback> {
-    entries
-        .unwrap_or_default()
-        .into_iter()
-        .map(|entry| RuleCallback {
-            name: entry.name,
-            func: entry.check,
-        })
-        .collect()
-}
-
 fn finalize_verify_result(
     result: std::result::Result<
         spectre::verify::VerifyReport,
         spectre::verify::Violation<JsMachine>,
     >,
-    rules: &RuleSet<JsMachine>,
-    seeds: &[JsVal],
 ) -> Result<JsVerifyReport> {
     if let Some(err) = take_runtime_error() {
         return Err(err);
@@ -624,41 +493,19 @@ fn finalize_verify_result(
             exhaustive: report.exhaustive,
             violation: None,
         }),
-        Err(violation) => {
-            // Replay the final (possibly shrunk) trace against seeds to capture the exact rule name & message.
-            let mut detail = None;
-            for seed in seeds {
-                clear_last_failure();
-                if let Err(replayed) = rules.check_trace(seed, &violation.trace, &()) {
-                    if let Some(err) = take_runtime_error() {
-                        return Err(err);
-                    }
-                    if replayed.kind == violation.kind && replayed.rule == violation.rule {
-                        detail = take_last_failure();
-                        break;
-                    }
-                } else if let Some(err) = take_runtime_error() {
-                    return Err(err);
-                }
-            }
-            let detail = detail.unwrap_or_else(|| FailureDetail {
-                rule: violation.rule.to_owned(),
-                message: violation.message.to_owned(),
-            });
-            Ok(JsVerifyReport {
-                ok: false,
-                states_explored: 0,
-                transitions_explored: 0,
-                phases_reached: 0,
-                exhaustive: false,
-                violation: Some(JsViolation {
-                    kind: kind_to_string(violation.kind),
-                    rule: detail.rule,
-                    message: detail.message,
-                    trace: violation.trace.into_iter().map(|v| v.0).collect(),
-                }),
-            })
-        }
+        Err(violation) => Ok(JsVerifyReport {
+            ok: false,
+            states_explored: 0,
+            transitions_explored: 0,
+            phases_reached: 0,
+            exhaustive: false,
+            violation: Some(JsViolation {
+                kind: kind_to_string(violation.kind),
+                rule: violation.rule,
+                message: violation.message,
+                trace: violation.trace.into_iter().map(|v| v.0).collect(),
+            }),
+        }),
     }
 }
 
@@ -691,7 +538,7 @@ pub struct JsVerifyOptions {
 }
 
 #[napi(object)]
-pub struct JsDeadlockOptions {
+pub struct JsLockOrderOptions {
     pub init: String,
     pub transition: JsFunction,
     pub events: JsFunction,
@@ -720,7 +567,7 @@ pub struct JsVerifyReport {
 }
 
 #[napi(object)]
-pub struct JsDeadlockResult {
+pub struct JsLockOrderResult {
     pub ok: bool,
     pub edges: Option<Vec<Vec<String>>>,
     pub cycle: Option<Vec<String>>,
@@ -734,10 +581,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
             "verify() requires `init`, non-empty `seeds`, or both",
         ));
     }
-    let invariants = to_rule_callbacks(opts.invariants);
-    let pre = to_rule_callbacks(opts.pre);
-    let post = to_rule_callbacks(opts.post);
-    let rules = build_ruleset(invariants.len(), pre.len(), post.len())?;
+    let rules = build_ruleset(env, opts.invariants, opts.pre, opts.post);
 
     let mut cfg = VerifyConfig::default();
     if let Some(max_states) = opts.max_states {
@@ -768,21 +612,17 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         events: opts.events,
         phase: opts.phase,
         is_terminal: opts.is_terminal,
-        invariants,
-        pre,
-        post,
         held: None,
         requested: None,
         error: None,
-        last_failure: None,
     })?;
 
     let result = spectre_verify_from_seeds(&seeds, &(), &rules, call_events, cfg);
-    finalize_verify_result(result, &rules, &seeds)
+    finalize_verify_result(result)
 }
 
 #[napi]
-pub fn check_deadlock_free_raw(env: Env, opts: JsDeadlockOptions) -> Result<JsDeadlockResult> {
+pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLockOrderResult> {
     let max_states = opts.max_states.unwrap_or(10_000) as usize;
     let init = JsVal(opts.init);
 
@@ -792,16 +632,12 @@ pub fn check_deadlock_free_raw(env: Env, opts: JsDeadlockOptions) -> Result<JsDe
         events: opts.events,
         phase: opts.phase,
         is_terminal: None,
-        invariants: Vec::new(),
-        pre: Vec::new(),
-        post: Vec::new(),
         held: Some(opts.held),
         requested: Some(opts.requested),
         error: None,
-        last_failure: None,
     })?;
 
-    let result = spectre_check_deadlock_free::<JsMachine, JsVal, _, _, _>(
+    let result = spectre_check_lock_order::<JsMachine, JsVal, _, _, _>(
         &init,
         &(),
         call_events,
@@ -820,13 +656,13 @@ pub fn check_deadlock_free_raw(env: Env, opts: JsDeadlockOptions) -> Result<JsDe
                 .edges()
                 .map(|(held, req)| vec![held.0.clone(), req.0.clone()])
                 .collect();
-            Ok(JsDeadlockResult {
+            Ok(JsLockOrderResult {
                 ok: true,
                 edges: Some(edges),
                 cycle: None,
             })
         }
-        Err(cycle) => Ok(JsDeadlockResult {
+        Err(cycle) => Ok(JsLockOrderResult {
             ok: false,
             edges: None,
             cycle: Some(cycle.path.into_iter().map(|r| r.0).collect()),

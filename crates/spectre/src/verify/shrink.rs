@@ -15,7 +15,7 @@ pub fn shrink_trace<M: Machine>(
 ) -> Option<Violation<M>> {
     let mut best = rules.check_trace(init, trace, ctx).err()?;
     let target_kind = best.kind;
-    let target_rule = best.rule;
+    let target_rule = best.rule.clone();
 
     let mut chunk_size = best.trace.len() / 2;
     while chunk_size >= 1 {

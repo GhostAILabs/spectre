@@ -4,63 +4,16 @@ use std::collections::{HashSet, VecDeque};
 use crate::Machine;
 
 use super::SeededRunResult;
-use super::report::{VerifyReport, Violation};
+use super::report::VerifyReport;
 use super::rules::RuleSet;
 
 /// Configuration for bounded breadth-first search verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BfsConfig {
+pub(crate) struct BfsConfig {
     /// Maximum number of unique states to visit.
-    pub max_states: usize,
+    pub(crate) max_states: usize,
     /// Optional maximum trace depth to explore.
-    pub max_depth: Option<usize>,
-}
-
-impl Default for BfsConfig {
-    fn default() -> Self {
-        Self {
-            max_states: 10_000,
-            max_depth: None,
-        }
-    }
-}
-
-impl BfsConfig {
-    /// Create a BFS configuration with the given state limit and no depth cap.
-    #[must_use]
-    pub fn new(max_states: usize) -> Self {
-        Self {
-            max_states,
-            max_depth: None,
-        }
-    }
-
-    /// Set an optional maximum search depth.
-    #[must_use]
-    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
-        self.max_depth = Some(max_depth);
-        self
-    }
-}
-
-/// Explore reachable states from `init` using bounded breadth-first search.
-///
-/// Guarantees that any returned [`Violation`] carries a shortest counterexample trace.
-pub fn verify_bfs<M, F>(
-    rules: &RuleSet<M>,
-    init: M::State,
-    events: F,
-    ctx: &M::Ctx,
-    config: BfsConfig,
-) -> Result<VerifyReport, Violation<M>>
-where
-    M: Machine,
-    M::State: Hash,
-    F: Fn(&M::State) -> Vec<M::Event>,
-{
-    verify_bfs_seeds(core::slice::from_ref(&init), ctx, rules, events, config)
-        .map(|(report, _)| report)
-        .map_err(|(_, violation)| violation)
+    pub(crate) max_depth: Option<usize>,
 }
 
 /// Multi-seed bounded BFS helper returning the set of reached phases on success,

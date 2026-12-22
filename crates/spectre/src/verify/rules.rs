@@ -1,49 +1,50 @@
+use std::borrow::Cow;
+
 use crate::Machine;
 
 use super::report::{Violation, ViolationKind};
 
 /// Returns `Ok(())` when `cond` is true, or `Err(msg)` otherwise.
 #[inline]
-pub const fn ensure(cond: bool, msg: &'static str) -> Result<(), &'static str> {
+pub fn ensure<E>(cond: bool, msg: E) -> Result<(), E> {
     if cond { Ok(()) } else { Err(msg) }
 }
 
-/// Function type for a state invariant check.
-pub type InvariantFn<M> = fn(&<M as Machine>::State) -> Result<(), &'static str>;
+/// Boxed closure type for a state invariant check.
+pub type InvariantFn<M> = Box<dyn Fn(&<M as Machine>::State) -> Result<(), String>>;
 
-/// Function type for a transition pre-condition check.
-pub type PreConditionFn<M> = fn(
-    &<M as Machine>::State,
-    &<M as Machine>::Event,
-    &<M as Machine>::Ctx,
-) -> Result<(), &'static str>;
+/// Boxed closure type for a transition pre-condition check.
+pub type PreConditionFn<M> =
+    Box<dyn Fn(&<M as Machine>::State, &<M as Machine>::Event) -> Result<(), String>>;
 
-/// Function type for a transition post-condition check.
-pub type PostConditionFn<M> = fn(
-    &<M as Machine>::State,
-    &<M as Machine>::Event,
-    &<M as Machine>::State,
-    &[<M as Machine>::Effect],
-) -> Result<(), &'static str>;
+/// Boxed closure type for a transition post-condition check.
+pub type PostConditionFn<M> = Box<
+    dyn Fn(
+        &<M as Machine>::State,
+        &<M as Machine>::Event,
+        &<M as Machine>::State,
+        &[<M as Machine>::Effect],
+    ) -> Result<(), String>,
+>;
 
 /// Output of a single machine transition: `(next_state, effects)`.
 pub type StepOutput<M> = (<M as Machine>::State, Vec<<M as Machine>::Effect>);
 
 /// State invariant that must hold for every reachable state.
 pub struct Invariant<M: Machine> {
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     pub check: InvariantFn<M>,
 }
 
 /// Pre-condition checked before a transition is executed.
 pub struct PreCondition<M: Machine> {
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     pub check: PreConditionFn<M>,
 }
 
 /// Post-condition checked after a transition produces `(next_state, effects)`.
 pub struct PostCondition<M: Machine> {
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     pub check: PostConditionFn<M>,
 }
 
@@ -73,34 +74,65 @@ impl<M: Machine> RuleSet<M> {
 
     /// Add a state invariant.
     #[must_use]
-    pub fn invariant(mut self, name: &'static str, check: InvariantFn<M>) -> Self {
-        self.invariants.push(Invariant { name, check });
+    pub fn invariant<F, E>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self
+    where
+        F: Fn(&M::State) -> Result<(), E> + 'static,
+        E: Into<String>,
+    {
+        self.invariants.push(Invariant {
+            name: name.into(),
+            check: Box::new(move |state| check(state).map_err(Into::into)),
+        });
         self
     }
 
     /// Add a transition pre-condition.
     #[must_use]
-    pub fn pre(mut self, name: &'static str, check: PreConditionFn<M>) -> Self {
-        self.pre_conditions.push(PreCondition { name, check });
+    pub fn pre<F, E>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self
+    where
+        F: Fn(&M::State, &M::Event) -> Result<(), E> + 'static,
+        E: Into<String>,
+    {
+        self.pre_conditions.push(PreCondition {
+            name: name.into(),
+            check: Box::new(move |state, event| check(state, event).map_err(Into::into)),
+        });
         self
     }
 
     /// Add a transition pre-condition (alias for [`Self::pre`]).
     #[must_use]
-    pub fn pre_condition(self, name: &'static str, check: PreConditionFn<M>) -> Self {
+    pub fn pre_condition<F, E>(self, name: impl Into<Cow<'static, str>>, check: F) -> Self
+    where
+        F: Fn(&M::State, &M::Event) -> Result<(), E> + 'static,
+        E: Into<String>,
+    {
         self.pre(name, check)
     }
 
     /// Add a transition post-condition.
     #[must_use]
-    pub fn post(mut self, name: &'static str, check: PostConditionFn<M>) -> Self {
-        self.post_conditions.push(PostCondition { name, check });
+    pub fn post<F, E>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self
+    where
+        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), E> + 'static,
+        E: Into<String>,
+    {
+        self.post_conditions.push(PostCondition {
+            name: name.into(),
+            check: Box::new(move |prev, event, next, effects| {
+                check(prev, event, next, effects).map_err(Into::into)
+            }),
+        });
         self
     }
 
     /// Add a transition post-condition (alias for [`Self::post`]).
     #[must_use]
-    pub fn post_condition(self, name: &'static str, check: PostConditionFn<M>) -> Self {
+    pub fn post_condition<F, E>(self, name: impl Into<Cow<'static, str>>, check: F) -> Self
+    where
+        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), E> + 'static,
+        E: Into<String>,
+    {
         self.post(name, check)
     }
 
@@ -110,7 +142,7 @@ impl<M: Machine> RuleSet<M> {
             if let Err(message) = (inv.check)(state) {
                 return Err(Violation {
                     kind: ViolationKind::Invariant,
-                    rule: inv.name,
+                    rule: inv.name.clone().into_owned(),
                     message,
                     trace: Vec::new(),
                     state: Box::new(state.clone()),
@@ -128,10 +160,10 @@ impl<M: Machine> RuleSet<M> {
         ctx: &M::Ctx,
     ) -> Result<StepOutput<M>, Violation<M>> {
         for pre in &self.pre_conditions {
-            if let Err(message) = (pre.check)(state, event, ctx) {
+            if let Err(message) = (pre.check)(state, event) {
                 return Err(Violation {
                     kind: ViolationKind::PreCondition,
-                    rule: pre.name,
+                    rule: pre.name.clone().into_owned(),
                     message,
                     trace: vec![event.clone()],
                     state: Box::new(state.clone()),
@@ -145,7 +177,7 @@ impl<M: Machine> RuleSet<M> {
             if let Err(message) = (post.check)(state, event, &next, &effects) {
                 return Err(Violation {
                     kind: ViolationKind::PostCondition,
-                    rule: post.name,
+                    rule: post.name.clone().into_owned(),
                     message,
                     trace: vec![event.clone()],
                     state: Box::new(next),

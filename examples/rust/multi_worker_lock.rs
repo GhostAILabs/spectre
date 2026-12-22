@@ -1,15 +1,15 @@
-//! Multi-worker distributed lock cluster verified with `spectre::verify::{world, concurrency}`.
+//! Multi-worker distributed lock cluster verified with `spectre::{world, verify::lock_order}`.
 //!
 //! Models contending workers acquiring `(Accounts, Ledger)` through a fenced `LockServer`
 //! over an asynchronous network with message reordering and bounded duplication.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use spectre::verify::concurrency::{Cycle, WaitGraph, check_deadlock_free};
-use spectre::verify::world::{Envelope, Faults, System, World, WorldCtx, WorldEvent, WorldState};
+use spectre::verify::lock_order::{Cycle, LockOrderGraph, check_lock_order};
 use spectre::verify::{
     FuzzOptions, RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify,
 };
+use spectre::world::{Envelope, Faults, System, World, WorldCtx, WorldEvent, WorldState};
 use spectre::{HasPhase, Phase};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -236,14 +236,13 @@ fn rules() -> RuleSet<World<Cluster>> {
 }
 
 fn verify_cluster(hybrid_seed: Option<u64>) -> Result<VerifyReport, Violation<World<Cluster>>> {
-    let f = Faults::reorder_and_dup(2);
     let ctx = WorldCtx {
         inner: false,
-        faults: f,
+        faults: Faults::reorder_and_dup(2),
     };
-    let ev = move |s: &ClusterState| World::<Cluster>::events(s, f, worker_inputs);
+    let ev = |s: &ClusterState| World::<Cluster>::events(s, &ctx, worker_inputs);
     let cfg = match hybrid_seed {
-        None => VerifyConfig::exhaustive(4_000),
+        None => VerifyConfig::bfs(4_000),
         Some(seed) => VerifyConfig::default()
             .with_max_states(2_000)
             .with_fuzz(FuzzOptions {
@@ -259,11 +258,10 @@ fn verify_deadlock(
     n: u8,
     reverse_b: bool,
     max_states: usize,
-) -> Result<WaitGraph<Res>, Cycle<Res>> {
-    let f = Faults::none();
+) -> Result<LockOrderGraph<Res>, Cycle<Res>> {
     let ctx = WorldCtx {
         inner: reverse_b,
-        faults: f,
+        faults: Faults::none(),
     };
     let acq = |ev: &ClusterEvent| match ev {
         ClusterEvent::Deliver(Envelope {
@@ -277,10 +275,10 @@ fn verify_deadlock(
         Some(NodeState::Worker(ws)) => ws.held(),
         _ => Vec::new(),
     };
-    check_deadlock_free::<World<Cluster>, Res, _, _, _>(
+    check_lock_order::<World<Cluster>, Res, _, _, _>(
         &init_cluster(n),
         &ctx,
-        move |s| World::<Cluster>::events(s, f, worker_inputs),
+        |s| World::<Cluster>::events(s, &ctx, worker_inputs),
         move |s, ev| acq(ev).map(|(id, _)| held(s, id)).unwrap_or_default(),
         move |s, ev| {
             acq(ev)

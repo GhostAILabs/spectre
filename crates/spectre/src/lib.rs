@@ -6,4 +6,8 @@ pub use machine::{HasPhase, Machine};
 pub use spectre_macros::Phase;
 
 #[cfg(feature = "verify")]
+pub mod graph;
+#[cfg(feature = "verify")]
 pub mod verify;
+#[cfg(feature = "verify")]
+pub mod world;

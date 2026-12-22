@@ -162,7 +162,7 @@ fn rule_set() -> RuleSet<LockMachine> {
                     "active unexpired lease was stolen or cleared",
                 )?;
             }
-            Ok(())
+            Ok::<_, &'static str>(())
         })
         .post("fencing_token_strictly_monotonic", |old, _ev, next, _fx| {
             ensure(next.last_token >= old.last_token, "fencing token decreased")?;
@@ -180,7 +180,7 @@ fn rule_set() -> RuleSet<LockMachine> {
                     "ApplyWrite emitted for stale, expired, or non-owner worker",
                 )?;
             }
-            Ok(())
+            Ok::<_, &'static str>(())
         })
         .post("clock_monotonic", |old, _ev, next, _fx| {
             ensure(next.now >= old.now, "logical clock moved backwards")
@@ -222,7 +222,7 @@ fn verify_lock_bfs() -> Result<VerifyReport, Violation<LockMachine>> {
         &ctx,
         &rule_set(),
         bfs_events,
-        VerifyConfig::exhaustive(20_000),
+        VerifyConfig::bfs(20_000),
     )
 }
 

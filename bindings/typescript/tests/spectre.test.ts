@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { canonicalize, checkDeadlockFree, formatReport, verify } from "../index";
+import { canonicalize, checkLockOrder, formatReport, verify } from "../index";
 
 // ---------------------------------------------------------------------------
 // Realistic Payment State Machine
@@ -344,7 +344,7 @@ describe("@ghostailabs/spectre", () => {
     expect(postReport.violation!.trace).toEqual([{ step: 1 }]);
   });
 
-  test("checkDeadlockFree passes on acyclic lock ordering and catches reversed lock cycle", () => {
+  test("checkLockOrder passes on acyclic lock ordering and catches reversed lock cycle", () => {
     type Lock = "A" | "B" | "C";
     interface WorkerState {
       w1: Lock[];
@@ -381,7 +381,7 @@ describe("@ghostailabs/spectre", () => {
       e.op === "Acquire" ? [e.lock] : [];
 
     // 1) Acyclic lock order: both workers strictly acquire A -> B -> C
-    const acyclic = checkDeadlockFree<WorkerState, LockEvent, never, Lock>({
+    const acyclic = checkLockOrder<WorkerState, LockEvent, never, Lock>({
       init: { w1: [], w2: [] },
       transition,
       events: (s) => {
@@ -413,7 +413,7 @@ describe("@ghostailabs/spectre", () => {
     }
 
     // 2) Cyclic lock order: worker 1 acquires A -> B, worker 2 acquires B -> A
-    const cyclic = checkDeadlockFree<WorkerState, LockEvent, never, Lock>({
+    const cyclic = checkLockOrder<WorkerState, LockEvent, never, Lock>({
       init: { w1: [], w2: [] },
       transition,
       events: (s) => {

@@ -31,8 +31,8 @@ impl fmt::Display for ViolationKind {
 /// Counterexample returned when a verification rule fails.
 pub struct Violation<M: Machine> {
     pub kind: ViolationKind,
-    pub rule: &'static str,
-    pub message: &'static str,
+    pub rule: String,
+    pub message: String,
     pub trace: Vec<M::Event>,
     pub state: Box<M::State>,
 }
@@ -100,8 +100,8 @@ impl<M: Machine> Clone for Violation<M> {
     fn clone(&self) -> Self {
         Self {
             kind: self.kind,
-            rule: self.rule,
-            message: self.message,
+            rule: self.rule.clone(),
+            message: self.message.clone(),
             trace: self.trace.clone(),
             state: self.state.clone(),
         }

@@ -66,7 +66,7 @@ export interface VerifyOptions<State, Event, Effect = unknown> {
   fuzz?: boolean | FuzzOptions;
 }
 
-export interface CheckDeadlockFreeOptions<
+export interface CheckLockOrderOptions<
   State,
   Event,
   Effect = unknown,
@@ -81,7 +81,7 @@ export interface CheckDeadlockFreeOptions<
   maxStates?: number;
 }
 
-export type DeadlockResult<Resource> =
+export type LockOrderResult<Resource> =
   | { ok: true; edges: [Resource, Resource][] }
   | { ok: false; cycle: Resource[] };
 
@@ -89,14 +89,14 @@ export function verify<State, Event, Effect = unknown>(
   options: VerifyOptions<State, Event, Effect>
 ): VerifyReport<Event>;
 
-export function checkDeadlockFree<
+export function checkLockOrder<
   State,
   Event,
   Effect = unknown,
   Resource = string,
 >(
-  options: CheckDeadlockFreeOptions<State, Event, Effect, Resource>
-): DeadlockResult<Resource>;
+  options: CheckLockOrderOptions<State, Event, Effect, Resource>
+): LockOrderResult<Resource>;
 
 export function canonicalize(value: unknown): string;
 
