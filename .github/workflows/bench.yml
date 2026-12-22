@@ -1,0 +1,73 @@
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      runners:
+        description: 'JSON array of GitHub-hosted runners (e.g. ["ubuntu-latest", "macos-latest", "ubuntu-latest-8-cores"])'
+        required: false
+        default: '["ubuntu-latest", "macos-latest"]'
+        type: string
+  push:
+    tags:
+      - "v*"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: Benchmark (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJson(inputs.runners || '["ubuntu-latest", "macos-latest"]') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Log runner environment
+        id: env
+        shell: bash
+        run: |
+          OS_INFO="$(uname -srm)"
+          if [[ "$(uname -s)" == "Darwin" ]]; then
+            CPU_COUNT="$(sysctl -n hw.ncpu)"
+            CPU_MODEL="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "Apple Silicon")"
+          else
+            CPU_COUNT="$(nproc)"
+            CPU_MODEL="$(awk -F: '/model name/ {gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo 2>/dev/null || echo "unknown")"
+          fi
+          RUSTC_VER="$(rustc --version)"
+          echo "Runner: ${{ matrix.runner }}"
+          echo "OS: $OS_INFO"
+          echo "CPU: $CPU_MODEL ($CPU_COUNT cores)"
+          echo "Rust: $RUSTC_VER"
+          {
+            echo "os_info=$OS_INFO"
+            echo "cpu_count=$CPU_COUNT"
+            echo "cpu_model=$CPU_MODEL"
+            echo "rustc_ver=$RUSTC_VER"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify benchmark machines (dogfood Spectre)
+        run: cargo test -p spectre-bench --features smt
+
+      - name: Run release benchmark suite & publish summary
+        shell: bash
+        run: |
+          cargo run --release -p spectre-bench --bin bench --features smt -- --markdown | tee /tmp/bench.md
+          {
+            echo "## Spectre Benchmarks — \`${{ matrix.runner }}\`"
+            echo ""
+            echo "- **OS:** \`${{ steps.env.outputs.os_info }}\`"
+            echo "- **CPU:** ${{ steps.env.outputs.cpu_model }} (${{ steps.env.outputs.cpu_count }} cores)"
+            echo "- **Rust:** \`${{ steps.env.outputs.rustc_ver }}\`"
+            echo ""
+            cat /tmp/bench.md
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
