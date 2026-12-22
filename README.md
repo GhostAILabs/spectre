@@ -6,72 +6,54 @@ Spectre exposes state machine utilities for production code with formal verifica
 
 ## Why?
 
-Coding agents can generate code faster than you can review it line by line. Model the decisions that matter as explicit state machines, and Spectre checks invariants, transitions, and edge cases automatically. You can check the behavior you rely on without auditing every implementation detail.
+Coding agents write more code than you can review line by line. Checking formal proofs over small state machines lets you trust the behaviors that matter.
 
-- Payment sagas, refunds, and idempotent retries
-- Authentication, sessions, and role-based access control (RBAC)
-- Distributed locks, leases, and lock ordering
-- Network protocols, parsers, and Sans-I/O drivers
-- Multi-step jobs and workflow orchestration
+- Retries and idempotency
+- Permissions and access control
+- Locks and coordination
+- Parsers and protocols
+- Multi-step workflows
 
 ## Quickstart
 
-A job can retry twice. Once it finishes, neither a retry nor a duplicate completion should change it.
+A job can retry twice. Once it finishes, it stays done.
 
-Enable the `verify` feature for tests and put this Rust example in `tests/job.rs`:
+Enable `verify` and add `tests/job.rs`:
 
 ```rust
-use spectre::{Machine, Phase};
+use spectre::{HasPhase, Machine, Phase};
 use spectre::verify::{Model, RuleSet, VerifyConfig, assert_verified};
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Phase)]
-#[phase(name = JobPhase)]
-enum Job {
-    Running(u8),
-    #[terminal]
-    Done,
-}
-
-#[derive(Clone, Debug)]
-enum Event { Retry, Finish }
+enum Job { Running(u8), #[terminal] Done }
+#[derive(Clone, Debug)] enum Event { Retry, Finish }
 
 impl Machine for Job {
-    type State = Job;
-    type Event = Event;
-    type Effect = ();
-    type Ctx = ();
-    type Phase = JobPhase;
-
-    fn transition(state: &Job, event: &Event, _: &()) -> (Job, Vec<()>) {
-        let next = match (*state, event) {
-            (Job::Running(n), Event::Retry) if n < 2 => Job::Running(n + 1),
-            (Job::Running(_), Event::Finish) => Job::Done,
-            _ => *state,
-        };
-        (next, vec![])
+    type State = Self; type Event = Event; type Phase = JobPhase;
+    type Effect = (); type Ctx = ();
+    fn phase(s: &Self) -> Self::Phase { s.phase() }
+    fn is_terminal(s: &Self) -> bool { s.is_terminal() }
+    fn transition(s: &Self, e: &Event, _: &()) -> (Self, Vec<()>) {
+        match (*s, e) {
+            (Job::Running(n), Event::Retry) if n < 2 => (Job::Running(n + 1), vec![]),
+            (_, Event::Finish) => (Job::Done, vec![]),
+            _ => (*s, vec![]),
+        }
     }
-
-    fn phase(state: &Job) -> JobPhase { spectre::HasPhase::phase(state) }
-    fn is_terminal(state: &Job) -> bool { spectre::HasPhase::is_terminal(state) }
 }
 
 #[test]
 fn check_retries() {
     let rules = RuleSet::<Job>::new()
-        .invariant("retry_limit", |job| match job {
-            Job::Running(n) if *n > 2 => Err("too many retries"),
-            _ => Ok(()),
+        .invariant("retry_limit", |s| {
+            if matches!(s, Job::Running(3..)) { Err("too many retries") } else { Ok(()) }
         })
         .terminal_immutable();
     let model = Model::new((), |_| vec![Event::Retry, Event::Finish], rules);
-    let result = model.verify(&Job::Running(0), VerifyConfig::exhaustive(100));
-    assert_verified!(result, exhaustive);
+    assert_verified!(model.verify(&Job::Running(0), VerifyConfig::exhaustive(100)), exhaustive);
 }
 ```
 
-The assertion requires the search to finish, not just reach the 100-state cap without finding a failure. It covers the states reachable from `Running(0)` using the events you supplied.
-
-Change `n < 2` to `n <= 2` and Spectre reports this shrunk counterexample:
+Change `n < 2` to `n <= 2` and Spectre finds a third retry:
 
 ```text
 FAIL [invariant] retry_limit: too many retries
