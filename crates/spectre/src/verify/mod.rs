@@ -37,10 +37,7 @@ pub use crate::assert_verified;
 pub use engine::shrink::shrink_trace;
 pub use model::{Model, Runner, StepOutcome};
 pub use report::{VerifyReport, Violation, ViolationKind};
-pub use rules::{
-    Invariant, InvariantFn, ParallelRuleSet, PostCondition, PostConditionFn, PreCondition,
-    PreConditionFn, RuleSet, StepOutput, ensure,
-};
+pub use rules::{ParallelRuleSet, RuleSet, ensure};
 
 /// Default BFS state cap used by [`Mode::Auto`].
 pub const DEFAULT_AUTO_MAX_STATES: usize = 10_000;

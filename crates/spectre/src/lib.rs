@@ -11,7 +11,7 @@
 //! |----------|---------|-------------|
 //! | `derive` | Yes     | Re-exports `#[derive(Phase)]` from `spectre-macros`. |
 //! | `verify` | No      | Enables [`verify`], [`graph`], and [`concurrency`] model-checking modules. |
-//! | `tokio`  | No      | Enables [`tokio_driver::TokioDriver`] for async Tokio event loops. |
+//! | `tokio`  | No      | Enables [`TokioDriver`] for async Tokio event loops. |
 //!
 //! # Quick Example
 //!
@@ -52,8 +52,8 @@
 //! assert_eq!(effects, vec!["beep"]);
 //! ```
 
-pub mod driver;
-pub mod machine;
+mod driver;
+mod machine;
 
 pub use driver::Driver;
 pub use machine::{HasPhase, Machine};
@@ -62,7 +62,7 @@ pub use machine::{HasPhase, Machine};
 pub use spectre_macros::Phase;
 
 #[cfg(feature = "tokio")]
-pub mod tokio_driver;
+mod tokio_driver;
 
 #[cfg(feature = "tokio")]
 pub use tokio_driver::TokioDriver;

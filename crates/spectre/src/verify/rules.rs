@@ -11,14 +11,14 @@ pub fn ensure<E>(cond: bool, msg: E) -> Result<(), E> {
 }
 
 /// Boxed closure type for a state invariant check.
-pub type InvariantFn<M> = Box<dyn Fn(&<M as Machine>::State) -> Result<(), String>>;
+pub(crate) type InvariantFn<M> = Box<dyn Fn(&<M as Machine>::State) -> Result<(), String>>;
 
 /// Boxed closure type for a transition pre-condition check.
-pub type PreConditionFn<M> =
+pub(crate) type PreConditionFn<M> =
     Box<dyn Fn(&<M as Machine>::State, &<M as Machine>::Event) -> Result<(), String>>;
 
 /// Boxed closure type for a transition post-condition check.
-pub type PostConditionFn<M> = Box<
+pub(crate) type PostConditionFn<M> = Box<
     dyn Fn(
         &<M as Machine>::State,
         &<M as Machine>::Event,
@@ -28,24 +28,24 @@ pub type PostConditionFn<M> = Box<
 >;
 
 /// Output of a single machine transition: `(next_state, effects)`.
-pub type StepOutput<M> = (<M as Machine>::State, Vec<<M as Machine>::Effect>);
+pub(crate) type StepOutput<M> = (<M as Machine>::State, Vec<<M as Machine>::Effect>);
 
 /// State invariant that must hold for every reachable state.
-pub struct Invariant<M: Machine> {
-    pub name: Cow<'static, str>,
-    pub check: InvariantFn<M>,
+pub(crate) struct Invariant<M: Machine> {
+    pub(crate) name: Cow<'static, str>,
+    pub(crate) check: InvariantFn<M>,
 }
 
 /// Pre-condition checked before a transition is executed.
-pub struct PreCondition<M: Machine> {
-    pub name: Cow<'static, str>,
-    pub check: PreConditionFn<M>,
+pub(crate) struct PreCondition<M: Machine> {
+    pub(crate) name: Cow<'static, str>,
+    pub(crate) check: PreConditionFn<M>,
 }
 
 /// Post-condition checked after a transition produces `(next_state, effects)`.
-pub struct PostCondition<M: Machine> {
-    pub name: Cow<'static, str>,
-    pub check: PostConditionFn<M>,
+pub(crate) struct PostCondition<M: Machine> {
+    pub(crate) name: Cow<'static, str>,
+    pub(crate) check: PostConditionFn<M>,
 }
 
 /// Thread-safe boxed closure type for a state invariant check.
