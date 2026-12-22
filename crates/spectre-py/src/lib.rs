@@ -811,6 +811,23 @@ pub struct PyViolation {
 
 #[pymethods]
 impl PyViolation {
+    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
+        let trace_list = self.trace.bind(py);
+        let len = trace_list.len();
+        let mut out = format!("FAIL [{}] {}: {}", self.kind, self.rule, self.message);
+        if len == 0 {
+            out.push_str("\n  trace: (initial state, 0 steps)");
+        } else {
+            let step_word = if len == 1 { "step" } else { "steps" };
+            out.push_str(&format!("\n  trace ({len} {step_word}):"));
+            for (idx, item) in trace_list.iter().enumerate() {
+                let item_repr: String = item.repr()?.extract()?;
+                out.push_str(&format!("\n    {}. {item_repr}", idx + 1));
+            }
+        }
+        Ok(out)
+    }
+
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         let trace_repr: String = self.trace.bind(py).repr()?.extract()?;
         Ok(format!(
@@ -916,6 +933,24 @@ pub struct PyVerifyReport {
 
 #[pymethods]
 impl PyVerifyReport {
+    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
+        if self.ok {
+            let mode = if self.exhaustive {
+                "exhaustive"
+            } else {
+                "bounded"
+            };
+            return Ok(format!(
+                "PASS ({mode}): {} states, {} transitions, {} phases",
+                self.states_explored, self.transitions_explored, self.phases_reached
+            ));
+        }
+        if let Some(ref v) = self.violation {
+            return v.borrow(py).__str__(py);
+        }
+        Ok("FAIL: verification failed".to_owned())
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "VerifyReport(ok={}, states_explored={}, transitions_explored={}, phases_reached={}, exhaustive={}, violation={})",

@@ -1,0 +1,397 @@
+//! Phase-graph extraction and diagram export (Mermaid, Graphviz DOT, LaTeX/TikZ).
+
+use core::fmt::{self, Write as _};
+use core::hash::Hash;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+
+use crate::Machine;
+
+/// Maximum number of distinct event labels rendered on a single edge before summarizing.
+const MAX_EDGE_LABELS: usize = 4;
+
+/// Directed graph of coarse machine phases extracted via bounded BFS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhaseGraph {
+    /// Initial phase label.
+    pub initial: String,
+    /// All reachable phase labels.
+    pub phases: BTreeSet<String>,
+    /// Reachable terminal phase labels (where `M::is_terminal` returned `true`).
+    pub terminals: BTreeSet<String>,
+    /// Observed `(from_phase, to_phase) -> event labels` transitions.
+    pub edges: BTreeMap<(String, String), BTreeSet<String>>,
+}
+
+/// Extract a [`PhaseGraph`] by exploring reachable states from `init` via bounded BFS
+/// up to `max_states` unique states.
+///
+/// Pure no-op transitions (`next == state && effects.is_empty()`) are omitted from `edges`
+/// so diagrams stay focused on meaningful state transitions.
+pub fn extract_graph<M, F>(
+    init: &M::State,
+    ctx: &M::Ctx,
+    events: F,
+    max_states: usize,
+) -> PhaseGraph
+where
+    M: Machine,
+    M::State: Hash,
+    M::Phase: fmt::Debug,
+    M::Event: fmt::Debug,
+    F: Fn(&M::State) -> Vec<M::Event>,
+{
+    let initial = format_phase_label(&M::phase(init));
+    let mut phases = BTreeSet::new();
+    let mut terminals = BTreeSet::new();
+    let mut edges: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+
+    phases.insert(initial.clone());
+    if M::is_terminal(init) {
+        terminals.insert(initial.clone());
+    }
+
+    if max_states == 0 {
+        return PhaseGraph {
+            initial,
+            phases,
+            terminals,
+            edges,
+        };
+    }
+
+    let mut visited: HashSet<M::State> = HashSet::new();
+    let mut queue: VecDeque<M::State> = VecDeque::new();
+    visited.insert(init.clone());
+    queue.push_back(init.clone());
+
+    while let Some(state) = queue.pop_front() {
+        let from_phase = format_phase_label(&M::phase(&state));
+        phases.insert(from_phase.clone());
+        if M::is_terminal(&state) {
+            terminals.insert(from_phase.clone());
+        }
+
+        for event in events(&state) {
+            let (next, effects) = M::transition(&state, &event, ctx);
+            let to_phase = format_phase_label(&M::phase(&next));
+            phases.insert(to_phase.clone());
+            if M::is_terminal(&next) {
+                terminals.insert(to_phase.clone());
+            }
+
+            if next != state || !effects.is_empty() {
+                let label = format_event_label(&event);
+                edges
+                    .entry((from_phase.clone(), to_phase))
+                    .or_default()
+                    .insert(label);
+            }
+
+            if !visited.contains(&next) && visited.len() < max_states {
+                visited.insert(next.clone());
+                queue.push_back(next);
+            }
+        }
+    }
+
+    PhaseGraph {
+        initial,
+        phases,
+        terminals,
+        edges,
+    }
+}
+
+impl PhaseGraph {
+    /// Export the phase graph as a Mermaid `stateDiagram-v2`.
+    #[must_use]
+    pub fn to_mermaid(&self) -> String {
+        let mut out = String::from("stateDiagram-v2\n");
+        let id_map = build_mermaid_ids(&self.phases);
+
+        for phase in &self.phases {
+            let id = &id_map[phase];
+            if id != phase {
+                let escaped = phase.replace('"', "'");
+                let _ = writeln!(out, "    state \"{escaped}\" as {id}");
+            }
+        }
+
+        if let Some(init_id) = id_map.get(&self.initial) {
+            let _ = writeln!(out, "    [*] --> {init_id}");
+        }
+
+        for ((from, to), labels) in &self.edges {
+            let from_id = &id_map[from];
+            let to_id = &id_map[to];
+            let label = format_edge_labels(labels)
+                .replace(':', " -")
+                .replace('\n', " ");
+            let _ = writeln!(out, "    {from_id} --> {to_id}: {label}");
+        }
+
+        for terminal in &self.terminals {
+            if let Some(term_id) = id_map.get(terminal) {
+                let _ = writeln!(out, "    {term_id} --> [*]");
+            }
+        }
+
+        out
+    }
+
+    /// Export the phase graph as a Graphviz DOT `digraph`.
+    #[must_use]
+    pub fn to_dot(&self) -> String {
+        let mut out = String::from("digraph PhaseGraph {\n");
+        out.push_str("    rankdir=LR;\n");
+        out.push_str("    node [shape=circle];\n");
+        out.push_str("    __start [shape=point, width=0.2];\n");
+        let _ = writeln!(out, "    __start -> \"{}\";", escape_dot(&self.initial));
+
+        for terminal in &self.terminals {
+            let _ = writeln!(
+                out,
+                "    \"{}\" [shape=doublecircle];",
+                escape_dot(terminal)
+            );
+        }
+
+        let mut referenced: BTreeSet<&str> = BTreeSet::new();
+        referenced.insert(&self.initial);
+        for t in &self.terminals {
+            referenced.insert(t);
+        }
+        for (from, to) in self.edges.keys() {
+            referenced.insert(from);
+            referenced.insert(to);
+        }
+        for phase in &self.phases {
+            if !referenced.contains(phase.as_str()) {
+                let _ = writeln!(out, "    \"{}\";", escape_dot(phase));
+            }
+        }
+
+        for ((from, to), labels) in &self.edges {
+            let label = escape_dot(&format_edge_labels(labels));
+            let _ = writeln!(
+                out,
+                "    \"{}\" -> \"{}\" [label=\"{label}\"];",
+                escape_dot(from),
+                escape_dot(to)
+            );
+        }
+
+        out.push_str("}\n");
+        out
+    }
+
+    /// Export the phase graph as a LaTeX/TikZ `tikzpicture` automaton.
+    #[must_use]
+    pub fn to_latex(&self) -> String {
+        let mut out = String::from("% Requires: \\usetikzlibrary{automata,positioning}\n");
+        out.push_str("\\begin{tikzpicture}[shorten >=1pt, node distance=3cm, on grid, auto]\n");
+
+        // Order initial phase first, then remaining phases deterministically.
+        let mut ordered: Vec<&String> = Vec::with_capacity(self.phases.len());
+        if self.phases.contains(&self.initial) {
+            ordered.push(&self.initial);
+        }
+        for phase in &self.phases {
+            if phase != &self.initial {
+                ordered.push(phase);
+            }
+        }
+
+        let mut node_ids: BTreeMap<&str, String> = BTreeMap::new();
+        for (idx, phase) in ordered.iter().enumerate() {
+            let id = format!("n{idx}");
+            let mut style = String::from("state");
+            if *phase == &self.initial {
+                style.push_str(", initial");
+            }
+            if self.terminals.contains(*phase) {
+                style.push_str(", accepting");
+            }
+            let pos = if idx == 0 {
+                String::new()
+            } else {
+                format!(" [right=of n{}]", idx - 1)
+            };
+            let _ = writeln!(
+                out,
+                "    \\node[{style}] ({id}){pos} {{{}}};",
+                escape_latex(phase)
+            );
+            node_ids.insert(phase.as_str(), id);
+        }
+
+        if !self.edges.is_empty() {
+            out.push_str("    \\path[->]\n");
+            let edge_count = self.edges.len();
+            for (idx, ((from, to), labels)) in self.edges.iter().enumerate() {
+                let from_id = &node_ids[from.as_str()];
+                let to_id = &node_ids[to.as_str()];
+                let label = escape_latex(&format_edge_labels(labels));
+                let term = if idx + 1 == edge_count { ";" } else { "" };
+
+                if from == to {
+                    let _ = writeln!(
+                        out,
+                        "        ({from_id}) edge [loop above] node {{{label}}} (){term}"
+                    );
+                } else if self.edges.contains_key(&(to.clone(), from.clone())) {
+                    let _ = writeln!(
+                        out,
+                        "        ({from_id}) edge [bend left] node {{{label}}} ({to_id}){term}"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "        ({from_id}) edge node {{{label}}} ({to_id}){term}"
+                    );
+                }
+            }
+        }
+
+        out.push_str("\\end{tikzpicture}\n");
+        out
+    }
+}
+
+fn format_phase_label<P: fmt::Debug>(phase: &P) -> String {
+    let raw = format!("{phase:?}");
+    strip_debug_quotes(&raw).to_owned()
+}
+
+fn format_event_label<E: fmt::Debug>(event: &E) -> String {
+    let raw = format!("{event:?}");
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"') {
+        return strip_debug_quotes(trimmed).to_owned();
+    }
+    if trimmed.starts_with('(') || trimmed.starts_with('[') || trimmed.starts_with('{') {
+        return trimmed.to_owned();
+    }
+    let end = trimmed.find(['(', '{']).unwrap_or(trimmed.len());
+    trimmed[..end].trim().to_owned()
+}
+
+fn strip_debug_quotes(s: &str) -> &str {
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn format_edge_labels(labels: &BTreeSet<String>) -> String {
+    if labels.len() <= MAX_EDGE_LABELS {
+        return labels.iter().cloned().collect::<Vec<_>>().join(", ");
+    }
+    let shown = MAX_EDGE_LABELS.saturating_sub(1);
+    let mut parts: Vec<String> = labels.iter().take(shown).cloned().collect();
+    let remaining = labels.len() - shown;
+    parts.push(format!("+{remaining} more"));
+    parts.join(", ")
+}
+
+fn build_mermaid_ids(phases: &BTreeSet<String>) -> BTreeMap<String, String> {
+    let mut ids = BTreeMap::new();
+    let mut used = HashSet::new();
+    for phase in phases {
+        let base: String = phase
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let prefix = if base.is_empty() || base.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            format!("s_{base}")
+        } else {
+            base
+        };
+        let mut candidate = prefix.clone();
+        let mut suffix = 2usize;
+        while !used.insert(candidate.clone()) {
+            candidate = format!("{prefix}_{suffix}");
+            suffix += 1;
+        }
+        ids.insert(phase.clone(), candidate);
+    }
+    ids
+}
+
+fn escape_dot(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+fn escape_latex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\textbackslash{}"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '$' => out.push_str("\\$"),
+            '&' => out.push_str("\\&"),
+            '#' => out.push_str("\\#"),
+            '_' => out.push_str("\\_"),
+            '%' => out.push_str("\\%"),
+            '~' => out.push_str("\\textasciitilde{}"),
+            '^' => out.push_str("\\textasciicircum{}"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_label_capping_and_latex_escaping() {
+        let mut phases = BTreeSet::new();
+        phases.insert("init_phase".to_owned());
+        phases.insert("done&dusted%".to_owned());
+
+        let mut terminals = BTreeSet::new();
+        terminals.insert("done&dusted%".to_owned());
+
+        let mut labels = BTreeSet::new();
+        for name in ["e1", "e2", "e3", "e4", "e5", "e6"] {
+            labels.insert(name.to_owned());
+        }
+
+        let mut edges = BTreeMap::new();
+        edges.insert(("init_phase".to_owned(), "done&dusted%".to_owned()), labels);
+
+        let graph = PhaseGraph {
+            initial: "init_phase".to_owned(),
+            phases,
+            terminals,
+            edges,
+        };
+
+        let mermaid = graph.to_mermaid();
+        assert!(mermaid.contains("e1, e2, e3, +3 more"), "{mermaid}");
+        assert!(
+            mermaid.contains("state \"done&dusted%\" as done_dusted_"),
+            "{mermaid}"
+        );
+
+        let dot = graph.to_dot();
+        assert!(dot.contains("[label=\"e1, e2, e3, +3 more\"]"), "{dot}");
+
+        let latex = graph.to_latex();
+        assert!(latex.contains("init\\_phase"), "{latex}");
+        assert!(latex.contains("done\\&dusted\\%"), "{latex}");
+        assert!(latex.contains("e1, e2, e3, +3 more"), "{latex}");
+    }
+}

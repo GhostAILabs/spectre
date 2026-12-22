@@ -1,9 +1,11 @@
 #![cfg(feature = "verify")]
 
 use spectre::Machine;
+use spectre::verify::export::extract_graph;
 use spectre::verify::{
-    BfsConfig, FuzzConfig, FuzzOptions, HybridConfig, RuleSet, VerifyConfig, ViolationKind, ensure,
-    shrink_trace, verify, verify_bfs, verify_from_seeds, verify_fuzz, verify_hybrid,
+    BfsConfig, FuzzConfig, FuzzOptions, HybridConfig, RuleSet, VerifyConfig, VerifyReport,
+    ViolationKind, ensure, shrink_trace, verify, verify_bfs, verify_from_seeds, verify_fuzz,
+    verify_hybrid,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -342,4 +344,212 @@ fn verify_from_seeds_explores_multiple_initial_states_and_shrinks() {
         violation.trace[0],
         VaultEvent::Deposit(4) | VaultEvent::Deposit(7)
     ));
+}
+
+#[test]
+fn report_display_format_trace_and_render_failure() {
+    let valid_ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: false,
+    };
+    let ok_res = verify(
+        &init_vault(),
+        &valid_ctx,
+        &vault_rules(),
+        vault_events,
+        VerifyConfig::default(),
+    );
+    assert!(VerifyReport::render_failure(&ok_res, &init_vault(), &valid_ctx).is_none());
+    let pass_text = ok_res.expect("valid vault passes").to_string();
+    assert!(pass_text.starts_with("PASS (exhaustive): "));
+    assert!(pass_text.contains("states,"));
+    assert!(pass_text.contains("transitions,"));
+    assert!(pass_text.contains("3 phases"));
+
+    let buggy_ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: true,
+    };
+    let err_res = verify(
+        &init_vault(),
+        &buggy_ctx,
+        &vault_rules(),
+        vault_events,
+        VerifyConfig::default(),
+    );
+    let rendered = VerifyReport::render_failure(&err_res, &init_vault(), &buggy_ctx)
+        .expect("failing verification must render failure trace");
+    let violation = err_res.expect_err("buggy vault must fail");
+
+    // Display formatting on Violation
+    let display = violation.to_string();
+    assert!(
+        display.starts_with("FAIL [invariant] balance_bounded: balance exceeded 10\n"),
+        "unexpected Display output:\n{display}"
+    );
+    assert!(display.contains("trace (3 steps):"));
+    assert!(display.contains("1. Unlock"));
+    assert!(display.contains("2. Deposit("));
+    assert!(display.contains("3. Deposit("));
+
+    // format_trace and render_failure must match identically
+    let formatted = violation.format_trace(&init_vault(), &buggy_ctx);
+    assert_eq!(rendered, formatted);
+    let lines: Vec<&str> = formatted.lines().collect();
+    assert_eq!(
+        lines[0],
+        "FAIL [invariant] balance_bounded: balance exceeded 10"
+    );
+    assert_eq!(lines[1], "  init: Locked");
+    assert!(
+        lines[2].starts_with("  1. Unlock  =>  Locked -> Unlocked  effects: []"),
+        "line 2: {}",
+        lines[2]
+    );
+    assert!(!lines[2].contains("<-- violated here"));
+    assert!(
+        lines[3].contains("Unlocked -> Unlocked  effects: []"),
+        "line 3: {}",
+        lines[3]
+    );
+    assert!(!lines[3].contains("<-- violated here"));
+    assert!(
+        lines[4].ends_with("effects: []  <-- violated here"),
+        "line 4: {}",
+        lines[4]
+    );
+
+    // Pre-condition failure renders blocked step without crashing
+    let bad_pre_ctx = VaultCtx {
+        max_balance: 0,
+        allow_bug: false,
+    };
+    let pre_err = verify(
+        &init_vault(),
+        &bad_pre_ctx,
+        &vault_rules(),
+        vault_events,
+        VerifyConfig::default(),
+    )
+    .expect_err("zero max_balance must violate pre-condition");
+    let pre_trace = pre_err.format_trace(&init_vault(), &bad_pre_ctx);
+    assert!(pre_trace.starts_with("FAIL [pre_condition] positive_max_balance:"));
+    assert!(pre_trace.contains("Locked -> (blocked)  effects: []  <-- violated here"));
+}
+
+#[test]
+fn export_phase_graph_mermaid_dot_and_latex() {
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: false,
+    };
+    let graph = extract_graph::<VaultMachine, _>(&init_vault(), &ctx, vault_events, 5_000);
+
+    assert_eq!(graph.initial, "Locked");
+    assert_eq!(graph.phases.len(), 3);
+    assert!(graph.phases.contains("Locked"));
+    assert!(graph.phases.contains("Unlocked"));
+    assert!(graph.phases.contains("Alarm"));
+    assert_eq!(graph.terminals.len(), 1);
+    assert!(graph.terminals.contains("Alarm"));
+
+    // Expected transitions (pure no-ops omitted, payload variants collapsed to concise names)
+    assert!(
+        graph
+            .edges
+            .get(&("Locked".to_owned(), "Unlocked".to_owned()))
+            .is_some_and(|labels| labels.contains("Unlock"))
+    );
+    assert!(
+        graph
+            .edges
+            .get(&("Locked".to_owned(), "Alarm".to_owned()))
+            .is_some_and(|labels| labels.contains("BadPin"))
+    );
+    assert!(
+        graph
+            .edges
+            .get(&("Unlocked".to_owned(), "Locked".to_owned()))
+            .is_some_and(|labels| labels.contains("Lock"))
+    );
+    assert!(
+        graph
+            .edges
+            .get(&("Unlocked".to_owned(), "Unlocked".to_owned()))
+            .is_some_and(|labels| labels.contains("Deposit") && labels.contains("Withdraw"))
+    );
+    // Alarm is terminal and only no-ops, so no outgoing edges from Alarm
+    assert!(!graph.edges.keys().any(|(from, _)| from == "Alarm"));
+
+    // Mermaid stateDiagram-v2
+    let mermaid = graph.to_mermaid();
+    assert!(mermaid.starts_with("stateDiagram-v2\n"), "{mermaid}");
+    assert!(mermaid.contains("    [*] --> Locked\n"), "{mermaid}");
+    assert!(
+        mermaid.contains("    Locked --> Unlocked: Unlock\n"),
+        "{mermaid}"
+    );
+    assert!(
+        mermaid.contains("    Locked --> Alarm: BadPin\n"),
+        "{mermaid}"
+    );
+    assert!(
+        mermaid.contains("    Unlocked --> Locked: Lock\n"),
+        "{mermaid}"
+    );
+    assert!(
+        mermaid.contains("    Unlocked --> Unlocked: Deposit, Withdraw\n"),
+        "{mermaid}"
+    );
+    assert!(mermaid.contains("    Alarm --> [*]\n"), "{mermaid}");
+
+    // Graphviz DOT
+    let dot = graph.to_dot();
+    assert!(dot.starts_with("digraph PhaseGraph {\n"), "{dot}");
+    assert!(dot.contains("__start -> \"Locked\";"), "{dot}");
+    assert!(dot.contains("\"Alarm\" [shape=doublecircle];"), "{dot}");
+    assert!(
+        dot.contains("\"Locked\" -> \"Unlocked\" [label=\"Unlock\"];"),
+        "{dot}"
+    );
+    assert!(
+        dot.contains("\"Unlocked\" -> \"Unlocked\" [label=\"Deposit, Withdraw\"];"),
+        "{dot}"
+    );
+    assert!(dot.ends_with("}\n"), "{dot}");
+
+    // LaTeX / TikZ
+    let latex = graph.to_latex();
+    assert!(
+        latex.contains("\\usetikzlibrary{automata,positioning}"),
+        "{latex}"
+    );
+    assert!(latex.contains("\\begin{tikzpicture}"), "{latex}");
+    assert!(
+        latex.contains("\\node[state, initial] (n0) {Locked};"),
+        "{latex}"
+    );
+    assert!(
+        latex.contains("\\node[state, accepting] (n1) [right=of n0] {Alarm};"),
+        "{latex}"
+    );
+    assert!(
+        latex.contains("\\node[state] (n2) [right=of n1] {Unlocked};"),
+        "{latex}"
+    );
+    assert!(latex.contains("\\path[->]\n"), "{latex}");
+    assert!(latex.contains("edge [bend left] node {Unlock}"), "{latex}");
+    assert!(latex.contains("edge [bend left] node {Lock}"), "{latex}");
+    assert!(
+        latex.contains("edge [loop above] node {Deposit, Withdraw} ()"),
+        "{latex}"
+    );
+    assert!(latex.ends_with("\\end{tikzpicture}\n"), "{latex}");
+
+    // Edge case: max_states == 0 still captures initial phase
+    let empty_graph = extract_graph::<VaultMachine, _>(&init_vault(), &ctx, vault_events, 0);
+    assert_eq!(empty_graph.initial, "Locked");
+    assert_eq!(empty_graph.phases.len(), 1);
+    assert!(empty_graph.edges.is_empty());
+    assert!(!empty_graph.to_latex().contains("\\path[->]"));
 }

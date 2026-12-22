@@ -446,6 +446,44 @@ class TestSpectrePy(unittest.TestCase):
                 invariants=[lambda _s: 12345],
             )
 
+    def test_str_formatting_for_report_and_violation(self):
+        invariants = {
+            "refund_lte_captured": lambda s: None
+            if s["refunded"] <= s["captured"]
+            else f"over-refunded: {s['refunded']} > {s['captured']}",
+        }
+
+        ok_report = spectre_py.verify(
+            make_payment_init(),
+            transition=payment_transition,
+            events=payment_events,
+            phase=payment_phase,
+            invariants=invariants,
+            fuzz=False,
+        )
+        ok_text = str(ok_report)
+        self.assertTrue(ok_text.startswith("PASS (exhaustive): "))
+        self.assertIn("states,", ok_text)
+        self.assertIn("transitions,", ok_text)
+        self.assertIn("phases", ok_text)
+
+        fail_report = spectre_py.verify(
+            {"n": 0},
+            transition=lambda s, ev: ({"n": s["n"] + 1} if ev == "inc" else s, []),
+            events=lambda _s: ["inc"],
+            phase=lambda s: "zero" if s["n"] == 0 else "pos",
+            invariants={"max_one": lambda s: True if s["n"] <= 1 else "n exceeded 1"},
+            fuzz=False,
+        )
+        self.assertFalse(fail_report.ok)
+        self.assertIsNotNone(fail_report.violation)
+        fail_text = str(fail_report)
+        self.assertEqual(fail_text, str(fail_report.violation))
+        self.assertTrue(fail_text.startswith("FAIL [invariant] max_one: n exceeded 1"))
+        self.assertIn("trace (2 steps):", fail_text)
+        self.assertIn("1. 'inc'", fail_text)
+        self.assertIn("2. 'inc'", fail_text)
+
 
 if __name__ == "__main__":
     unittest.main()

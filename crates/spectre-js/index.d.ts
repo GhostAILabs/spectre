@@ -99,3 +99,5 @@ export function checkDeadlockFree<
 ): DeadlockResult<Resource>;
 
 export function canonicalize(value: unknown): string;
+
+export function formatReport<Event>(report: VerifyReport<Event>): string;

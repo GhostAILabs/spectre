@@ -54,6 +54,8 @@ class Violation:
     @property
     def trace(self) -> list[Any]: ...
 
+    def __str__(self) -> str: ...
+
 
 class VerifyReport:
     """Summary returned by verify."""
@@ -75,6 +77,8 @@ class VerifyReport:
 
     @property
     def violation(self) -> Violation | None: ...
+
+    def __str__(self) -> str: ...
 
 
 def verify(

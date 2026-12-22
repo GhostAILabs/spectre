@@ -1,4 +1,4 @@
-use core::fmt;
+use core::fmt::{self, Write as _};
 
 use crate::Machine;
 
@@ -10,6 +10,24 @@ pub enum ViolationKind {
     PostCondition,
 }
 
+impl ViolationKind {
+    /// Lowercase machine- and human-readable label for this violation kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Invariant => "invariant",
+            Self::PreCondition => "pre_condition",
+            Self::PostCondition => "post_condition",
+        }
+    }
+}
+
+impl fmt::Display for ViolationKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Counterexample returned when a verification rule fails.
 pub struct Violation<M: Machine> {
     pub kind: ViolationKind,
@@ -17,6 +35,65 @@ pub struct Violation<M: Machine> {
     pub message: &'static str,
     pub trace: Vec<M::Event>,
     pub state: Box<M::State>,
+}
+
+impl<M: Machine> Violation<M> {
+    /// Replay the shrunk counterexample trace from `init` and render a human-scannable
+    /// step-by-step phase and effect trace.
+    #[must_use]
+    pub fn format_trace(&self, init: &M::State, ctx: &M::Ctx) -> String
+    where
+        M::Event: fmt::Debug,
+        M::Phase: fmt::Debug,
+        M::Effect: fmt::Debug,
+    {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "FAIL [{}] {}: {}",
+            self.kind.as_str(),
+            self.rule,
+            self.message
+        );
+
+        let init_phase = M::phase(init);
+        if self.trace.is_empty() {
+            let _ = write!(out, "  init: {init_phase:?}  <-- violated here");
+            return out;
+        }
+
+        let _ = writeln!(out, "  init: {init_phase:?}");
+
+        let mut current = init.clone();
+        let last_idx = self.trace.len() - 1;
+        for (idx, event) in self.trace.iter().enumerate() {
+            let step = idx + 1;
+            let is_last = idx == last_idx;
+            let old_phase = M::phase(&current);
+            let marker = if is_last { "  <-- violated here" } else { "" };
+
+            if is_last && self.kind == ViolationKind::PreCondition {
+                let _ = write!(
+                    out,
+                    "  {step}. {event:?}  =>  {old_phase:?} -> (blocked)  effects: []{marker}"
+                );
+            } else {
+                let (next, effects) = M::transition(&current, event, ctx);
+                let next_phase = M::phase(&next);
+                let _ = write!(
+                    out,
+                    "  {step}. {event:?}  =>  {old_phase:?} -> {next_phase:?}  effects: {effects:?}{marker}"
+                );
+                current = next;
+            }
+
+            if !is_last {
+                out.push('\n');
+            }
+        }
+
+        out
+    }
 }
 
 impl<M: Machine> Clone for Violation<M> {
@@ -53,15 +130,27 @@ where
     M::Event: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
+        writeln!(
             f,
-            "{:?} `{}` failed: {} (trace len: {}, state: {:?})",
-            self.kind,
+            "FAIL [{}] {}: {}",
+            self.kind.as_str(),
             self.rule,
-            self.message,
-            self.trace.len(),
-            self.state
-        )
+            self.message
+        )?;
+        if self.trace.is_empty() {
+            writeln!(f, "  trace: (initial state, 0 steps)")?;
+        } else {
+            let step_word = if self.trace.len() == 1 {
+                "step"
+            } else {
+                "steps"
+            };
+            writeln!(f, "  trace ({} {step_word}):", self.trace.len())?;
+            for (idx, event) in self.trace.iter().enumerate() {
+                writeln!(f, "    {}. {event:?}", idx + 1)?;
+            }
+        }
+        write!(f, "  state: {:?}", self.state)
     }
 }
 
@@ -79,4 +168,41 @@ pub struct VerifyReport {
     pub transitions_checked: usize,
     pub phases_covered: usize,
     pub exhaustive: bool,
+}
+
+impl VerifyReport {
+    /// Render a rich, replayed failure report when `result` is `Err(violation)`,
+    /// or `None` when verification passed.
+    #[must_use]
+    pub fn render_failure<M>(
+        result: &Result<Self, Violation<M>>,
+        init: &M::State,
+        ctx: &M::Ctx,
+    ) -> Option<String>
+    where
+        M: Machine,
+        M::Event: fmt::Debug,
+        M::Phase: fmt::Debug,
+        M::Effect: fmt::Debug,
+    {
+        match result {
+            Ok(_) => None,
+            Err(violation) => Some(violation.format_trace(init, ctx)),
+        }
+    }
+}
+
+impl fmt::Display for VerifyReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mode = if self.exhaustive {
+            "exhaustive"
+        } else {
+            "bounded"
+        };
+        write!(
+            f,
+            "PASS ({mode}): {} states, {} transitions, {} phases",
+            self.states_explored, self.transitions_checked, self.phases_covered
+        )
+    }
 }

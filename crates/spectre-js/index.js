@@ -323,8 +323,53 @@ function checkDeadlockFree(opts) {
   };
 }
 
+function formatViolationKind(kind) {
+  switch (kind) {
+    case "Invariant":
+      return "invariant";
+    case "PreCondition":
+      return "pre_condition";
+    case "PostCondition":
+      return "post_condition";
+    default:
+      return String(kind).toLowerCase();
+  }
+}
+
+function formatReport(report) {
+  const mode = report.exhaustive ? "exhaustive" : "bounded";
+  if (report.ok) {
+    return `PASS (${mode}): ${report.statesExplored} states, ${report.transitionsExplored} transitions, ${report.phasesReached} phases`;
+  }
+  const v = report.violation;
+  if (!v) {
+    return `FAIL (${mode}): ${report.statesExplored} states, ${report.transitionsExplored} transitions, ${report.phasesReached} phases`;
+  }
+  const lines = [`FAIL [${formatViolationKind(v.kind)}] ${v.rule}: ${v.message}`];
+  if (
+    report.statesExplored > 0 ||
+    report.transitionsExplored > 0 ||
+    report.phasesReached > 0
+  ) {
+    lines.push(
+      `  explored: ${report.statesExplored} states, ${report.transitionsExplored} transitions, ${report.phasesReached} phases (${mode})`
+    );
+  }
+  if (!v.trace || v.trace.length === 0) {
+    lines.push("  trace: (initial state, 0 steps)");
+  } else {
+    const stepWord = v.trace.length === 1 ? "step" : "steps";
+    lines.push(`  trace (${v.trace.length} ${stepWord}):`);
+    for (let i = 0; i < v.trace.length; i++) {
+      lines.push(`    ${i + 1}. ${canonicalize(v.trace[i])}`);
+    }
+  }
+  return lines.join("\n");
+}
+
 module.exports = {
   verify,
   checkDeadlockFree,
   canonicalize,
+  formatReport,
 };

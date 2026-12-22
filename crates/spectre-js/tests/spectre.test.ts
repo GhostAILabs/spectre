@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { canonicalize, checkDeadlockFree, verify } from "../index";
+import { canonicalize, checkDeadlockFree, formatReport, verify } from "../index";
 
 // ---------------------------------------------------------------------------
 // Realistic Payment State Machine
@@ -462,5 +462,39 @@ describe("@ghostailabs/spectre", () => {
       phase: () => "p",
     });
     expect(ok.ok).toBe(true);
+  });
+
+  test("formatReport renders human-scannable PASS and FAIL output", () => {
+    const passReport = verify({
+      init: { n: 0 },
+      transition: (s) => [s, []],
+      events: () => ["noop"],
+      phase: () => "p",
+      fuzz: false,
+    });
+    const passText = formatReport(passReport);
+    expect(passText).toMatch(
+      /^PASS \(exhaustive\): \d+ states, \d+ transitions, \d+ phases$/
+    );
+
+    const failReport = verify({
+      init: { n: 0 },
+      transition: (s, ev: string) => [
+        ev === "inc" ? { n: s.n + 1 } : s,
+        [],
+      ],
+      events: () => ["inc"],
+      phase: (s) => (s.n === 0 ? "Zero" : "Pos"),
+      invariants: {
+        max_one: (s) => (s.n <= 1 ? true : "n exceeded 1"),
+      },
+      fuzz: false,
+    });
+    expect(failReport.ok).toBe(false);
+    const failText = formatReport(failReport);
+    expect(failText).toContain("FAIL [invariant] max_one: n exceeded 1");
+    expect(failText).toContain("trace (2 steps):");
+    expect(failText).toContain('1. "inc"');
+    expect(failText).toContain('2. "inc"');
   });
 });
