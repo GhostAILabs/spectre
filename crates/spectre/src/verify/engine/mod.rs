@@ -278,6 +278,8 @@ pub fn verify_with_key<M, F, K, KF>(
 ) -> VerifyResult<M>
 where
     M: Machine,
+    M::Event: core::fmt::Debug,
+    M::Effect: core::fmt::Debug,
     F: Fn(&M::State) -> Vec<M::Event>,
     K: Eq + Hash,
     KF: Fn(&M::State) -> K,

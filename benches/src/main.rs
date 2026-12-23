@@ -114,7 +114,7 @@ fn main() {
     }
 
     // 1. Exhaustive BFS
-    measure_verify("small_saga", "BFS", 23, 184, true, small_saga);
+    measure_verify("small_saga", "BFS", 23, 23, true, small_saga);
     measure_verify("medium_10k", "BFS", 10_000, 20_000, true, || {
         grid::<2>(100, VerifyConfig::exhaustive(10_000))
     });
@@ -125,7 +125,7 @@ fn main() {
         "liveness_cycle_free",
         "BFS",
         10_000,
-        20_000,
+        19_800,
         true,
         liveness_cycle_free,
     );

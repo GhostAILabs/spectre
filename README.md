@@ -9,6 +9,9 @@
 spectre-fsm = "0.0.1-alpha.1" # MSRV 1.85; add features = ["verify"] for the verifier
 ```
 
+> **Packages & platforms:** Install as `spectre-fsm` on crates.io, PyPI, and npm (distinct from unrelated `spectre` packages).
+> Rust builds everywhere; prebuilt Python/TS alpha wheels and native addons currently target Linux x64, with source builds and a pure-JS runtime available.
+
 ## The job that retried three times
 
 A worker allows two retries. The first two work, so the happy-path test passes. What happens if the queue delivers one more `Retry`? Spectre prints the sequence that breaks the rule:

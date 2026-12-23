@@ -4,7 +4,7 @@ use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use pyo3::exceptions::{PyRuntimeError, PyTypeError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
@@ -112,13 +112,32 @@ pub(crate) struct PyBatchHelpers {
     pub(crate) expand_rules: Py<PyAny>,
     pub(crate) eval_phases: Py<PyAny>,
     pub(crate) json_dumps: Py<PyAny>,
+    pub(crate) enum_type: Py<PyAny>,
+    pub(crate) check_unmutated: Py<PyAny>,
 }
 
 static BATCH_HELPERS: PyOnceLock<PyBatchHelpers> = PyOnceLock::new();
 
+#[pyfunction]
+fn _check_unmutated(py: Python<'_>, state: &Bound<'_, PyAny>, expected_key: &str) -> PyResult<()> {
+    let helpers = get_batch_helpers(py)?;
+    let mut buf = String::with_capacity(expected_key.len());
+    canonicalize_py(py, state, &mut buf, &helpers.json_dumps, &helpers.enum_type)?;
+    if buf != expected_key {
+        return Err(PyValueError::new_err(
+            "transition mutated input state in place; return a new state instead",
+        ));
+    }
+    Ok(())
+}
+
 const BATCH_HELPERS_CODE: &CStr = cr#"
+import enum
 import functools
 import json
+
+Enum = enum.Enum
+_IMMUTABLE_TYPES = (int, str, bool, type(None), float, bytes, frozenset)
 
 json_dumps = functools.partial(json.dumps, sort_keys=True, separators=(",", ":"))
 
@@ -133,18 +152,21 @@ def _check_rule(rule_name, res):
         f"Rule `{rule_name}` must return bool or str, got {type(res).__name__}"
     )
 
-def expand_fast(batch_states, events_fn, transition_fn):
+def expand_fast(batch_states, batch_keys, events_fn, transition_fn, check_unmutated):
     counts = []
     evs = []
     nxts = []
     c_app = counts.append
     e_app = evs.append
     n_app = nxts.append
-    for state in batch_states:
+    for idx, state in enumerate(batch_states):
+        check_key = None if type(state) in _IMMUTABLE_TYPES else batch_keys[idx]
         ev_iter = events_fn(state)
         n = 0
         for ev in ev_iter:
             res = transition_fn(state, ev)
+            if check_key is not None:
+                check_unmutated(state, check_key)
             if res is None:
                 continue
             if (type(res) is not tuple and not isinstance(res, tuple)) or len(res) != 2:
@@ -160,7 +182,7 @@ def expand_fast(batch_states, events_fn, transition_fn):
         c_app(n)
     return counts, evs, nxts
 
-def expand_rules(batch_states, events_fn, transition_fn, pre_rules, post_rules, inv_rules):
+def expand_rules(batch_states, batch_keys, events_fn, transition_fn, check_unmutated, pre_rules, post_rules, inv_rules):
     counts = []
     evs = []
     nxts = []
@@ -168,6 +190,7 @@ def expand_rules(batch_states, events_fn, transition_fn, pre_rules, post_rules, 
     e_app = evs.append
     n_app = nxts.append
     for idx, state in enumerate(batch_states):
+        check_key = None if type(state) in _IMMUTABLE_TYPES else batch_keys[idx]
         n = 0
         for ev in events_fn(state):
             for name, cb in pre_rules:
@@ -175,6 +198,8 @@ def expand_rules(batch_states, events_fn, transition_fn, pre_rules, post_rules, 
                 if msg is not None:
                     return (False, idx, ev, "pre", name, msg, len(nxts))
             res = transition_fn(state, ev)
+            if check_key is not None:
+                check_unmutated(state, check_key)
             if res is None:
                 for name, cb in post_rules:
                     msg = _check_rule(name, cb(state, ev, state, []))
@@ -213,11 +238,14 @@ pub(crate) fn get_batch_helpers(py: Python<'_>) -> PyResult<&'static PyBatchHelp
             c"spectre_batch.py",
             c"spectre_batch",
         )?;
+        let check_fn = pyo3::wrap_pyfunction!(_check_unmutated, py)?;
         Ok(PyBatchHelpers {
             expand_fast: module.getattr("expand_fast")?.unbind(),
             expand_rules: module.getattr("expand_rules")?.unbind(),
             eval_phases: module.getattr("eval_phases")?.unbind(),
             json_dumps: module.getattr("json_dumps")?.unbind(),
+            enum_type: module.getattr("Enum")?.unbind(),
+            check_unmutated: check_fn.into_any().unbind(),
         })
     })
 }
@@ -310,6 +338,7 @@ fn canonicalize_dict(
     dict: &Bound<'_, PyDict>,
     out: &mut String,
     json_dumps: &Py<PyAny>,
+    enum_type: &Py<PyAny>,
 ) -> PyResult<()> {
     out.push('{');
     for (idx, (k, v)) in dict.iter().enumerate() {
@@ -320,10 +349,10 @@ fn canonicalize_dict(
             out.push_str("s:");
             write_json_str(&ks.to_cow()?, out);
         } else {
-            canonicalize_py(py, &k, out, json_dumps)?;
+            canonicalize_py(py, &k, out, json_dumps, enum_type)?;
         }
         out.push(':');
-        canonicalize_py(py, &v, out, json_dumps)?;
+        canonicalize_py(py, &v, out, json_dumps, enum_type)?;
     }
     out.push('}');
     Ok(())
@@ -331,12 +360,13 @@ fn canonicalize_dict(
 
 /// Write a deterministic, type-tagged canonical representation of `obj` directly into `out`,
 /// ensuring distinct Python types (e.g. `list` vs `tuple`, `bool` vs `int`, `set` vs `frozenset`,
-/// `bytes` vs `str`, `-0.0` vs `0.0`) never collide.
+/// `bytes` vs `str`, `-0.0` vs `0.0`, distinct `NamedTuple`/`Enum`/`dataclass` types) never collide.
 fn canonicalize_py(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
     out: &mut String,
     json_dumps: &Py<PyAny>,
+    enum_type: &Py<PyAny>,
 ) -> PyResult<()> {
     if obj.is_exact_instance_of::<PyInt>() {
         out.push_str("i:");
@@ -359,13 +389,13 @@ fn canonicalize_py(
             if idx > 0 {
                 out.push(',');
             }
-            canonicalize_py(py, &item, out, json_dumps)?;
+            canonicalize_py(py, &item, out, json_dumps, enum_type)?;
         }
         out.push(']');
         return Ok(());
     }
     if let Ok(dict) = obj.cast_exact::<PyDict>() {
-        return canonicalize_dict(py, dict, out, json_dumps);
+        return canonicalize_dict(py, dict, out, json_dumps, enum_type);
     }
     if let Ok(tuple) = obj.cast_exact::<PyTuple>() {
         out.push('(');
@@ -373,7 +403,7 @@ fn canonicalize_py(
             if idx > 0 {
                 out.push(',');
             }
-            canonicalize_py(py, &item, out, json_dumps)?;
+            canonicalize_py(py, &item, out, json_dumps, enum_type)?;
         }
         out.push(')');
         return Ok(());
@@ -384,6 +414,19 @@ fn canonicalize_py(
     }
     if let Ok(b) = obj.cast::<PyBool>() {
         out.push_str(if b.is_true() { "b:1" } else { "b:0" });
+        return Ok(());
+    }
+    if obj.is_instance(enum_type.bind(py))? {
+        let ty = obj.get_type();
+        let module: String = ty.getattr("__module__")?.extract()?;
+        let qualname: String = ty.getattr("__qualname__")?.extract()?;
+        let name: String = obj.getattr("name")?.extract()?;
+        out.push_str("E:");
+        write_json_str(&module, out);
+        out.push(':');
+        write_json_str(&qualname, out);
+        out.push(':');
+        write_json_str(&name, out);
         return Ok(());
     }
     if obj.is_instance_of::<PyInt>() {
@@ -432,7 +475,7 @@ fn canonicalize_py(
         let mut items = Vec::with_capacity(set.len());
         for item in set.iter() {
             let mut buf = String::new();
-            canonicalize_py(py, &item, &mut buf, json_dumps)?;
+            canonicalize_py(py, &item, &mut buf, json_dumps, enum_type)?;
             items.push(buf);
         }
         items.sort();
@@ -450,7 +493,7 @@ fn canonicalize_py(
         let mut items = Vec::with_capacity(fset.len());
         for item in fset.iter() {
             let mut buf = String::new();
-            canonicalize_py(py, &item, &mut buf, json_dumps)?;
+            canonicalize_py(py, &item, &mut buf, json_dumps, enum_type)?;
             items.push(buf);
         }
         items.sort();
@@ -470,32 +513,44 @@ fn canonicalize_py(
             if idx > 0 {
                 out.push(',');
             }
-            canonicalize_py(py, &item, out, json_dumps)?;
+            canonicalize_py(py, &item, out, json_dumps, enum_type)?;
         }
         out.push(']');
         return Ok(());
     }
     if let Ok(tuple) = obj.cast::<PyTuple>() {
+        // Exact `tuple` was handled above, so this branch is only reached for tuple
+        // subclasses such as `NamedTuple` / `collections.namedtuple`.
+        let ty = obj.get_type();
+        let module: String = ty.getattr("__module__")?.extract()?;
+        let qualname: String = ty.getattr("__qualname__")?.extract()?;
+        out.push_str("NT:");
+        write_json_str(&module, out);
+        out.push(':');
+        write_json_str(&qualname, out);
         out.push('(');
         for (idx, item) in tuple.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            canonicalize_py(py, &item, out, json_dumps)?;
+            canonicalize_py(py, &item, out, json_dumps, enum_type)?;
         }
         out.push(')');
         return Ok(());
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
-        return canonicalize_dict(py, dict, out, json_dumps);
+        return canonicalize_dict(py, dict, out, json_dumps, enum_type);
     }
     if obj.hasattr("__dataclass_fields__")?
         && let Ok(fields) = obj.getattr("__dataclass_fields__")
         && let Ok(fields_dict) = fields.cast::<PyDict>()
     {
         let ty = obj.get_type();
+        let module: String = ty.getattr("__module__")?.extract()?;
         let qualname: String = ty.getattr("__qualname__")?.extract()?;
         out.push_str("DC:");
+        write_json_str(&module, out);
+        out.push(':');
         write_json_str(&qualname, out);
         out.push('{');
         let mut names: Vec<String> = fields_dict
@@ -511,24 +566,43 @@ fn canonicalize_py(
             write_json_str(name, out);
             out.push(':');
             let val = obj.getattr(name.as_str())?;
-            canonicalize_py(py, &val, out, json_dumps)?;
+            canonicalize_py(py, &val, out, json_dumps, enum_type)?;
         }
         out.push('}');
         return Ok(());
     }
 
+    let ty = obj.get_type();
+    let module: String = ty.getattr("__module__")?.extract()?;
+    let qualname: String = ty.getattr("__qualname__")?.extract()?;
     let dumped: String = json_dumps.bind(py).call1((obj,))?.extract()?;
     out.push_str("J:");
+    write_json_str(&module, out);
+    out.push(':');
+    write_json_str(&qualname, out);
+    out.push(':');
     out.push_str(&dumped);
     Ok(())
 }
 
+fn is_immutable_py_scalar(obj: &Bound<'_, PyAny>) -> bool {
+    obj.is_exact_instance_of::<PyInt>()
+        || obj.is_exact_instance_of::<PyString>()
+        || obj.is_exact_instance_of::<PyBool>()
+        || obj.is_none()
+        || obj.is_exact_instance_of::<PyFloat>()
+        || obj.is_exact_instance_of::<PyBytes>()
+        || obj.is_exact_instance_of::<PyFrozenSet>()
+}
+
 pub(crate) struct PyVerifyContext {
     pub(crate) json_dumps: Py<PyAny>,
+    pub(crate) enum_type: Py<PyAny>,
     pub(crate) transition: Py<PyAny>,
     pub(crate) phase: Py<PyAny>,
     pub(crate) is_terminal: Option<Py<PyAny>>,
     pub(crate) key_to_id: FxHashMap<String, usize>,
+    pub(crate) id_to_key: Vec<String>,
     pub(crate) small_int_ids: [Option<usize>; 256],
     pub(crate) id_to_py: Vec<Py<PyAny>>,
     pub(crate) observed_phases: DenseSet,
@@ -555,10 +629,12 @@ impl PyVerifyContext {
 
         Ok(Self {
             json_dumps: helpers.json_dumps.clone_ref(py),
+            enum_type: helpers.enum_type.clone_ref(py),
             transition: transition.unbind(),
             phase: phase.unbind(),
             is_terminal: is_terminal.map(Bound::unbind),
             key_to_id: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
+            id_to_key: Vec::with_capacity(1024),
             small_int_ids: [None; 256],
             id_to_py: Vec::with_capacity(1024),
             observed_phases: DenseSet::with_capacity(64),
@@ -574,6 +650,31 @@ impl PyVerifyContext {
         if self.observed_phases.insert(phase_id.0) {
             self.observed_phase_order.push(phase_id);
         }
+    }
+
+    pub(crate) fn check_state_unmutated(
+        &mut self,
+        py: Python<'_>,
+        state: InternedVal,
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        if is_immutable_py_scalar(obj) {
+            return Ok(());
+        }
+        self.scratch.clear();
+        canonicalize_py(
+            py,
+            obj,
+            &mut self.scratch,
+            &self.json_dumps,
+            &self.enum_type,
+        )?;
+        if self.scratch != self.id_to_key[state.0] {
+            return Err(PyValueError::new_err(
+                "transition mutated input state in place; return a new state instead",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn intern_py(
@@ -597,19 +698,29 @@ impl PyVerifyContext {
                 return Ok(InternedVal(id));
             }
             let id = self.id_to_py.len();
-            self.key_to_id.insert(self.scratch.clone(), id);
+            let key = self.scratch.clone();
+            self.key_to_id.insert(key.clone(), id);
+            self.id_to_key.push(key);
             self.small_int_ids[idx] = Some(id);
             self.id_to_py.push(obj.clone().unbind());
             return Ok(InternedVal(id));
         }
 
         self.scratch.clear();
-        canonicalize_py(py, obj, &mut self.scratch, &self.json_dumps)?;
+        canonicalize_py(
+            py,
+            obj,
+            &mut self.scratch,
+            &self.json_dumps,
+            &self.enum_type,
+        )?;
         if let Some(&id) = self.key_to_id.get(&self.scratch) {
             return Ok(InternedVal(id));
         }
         let id = self.id_to_py.len();
-        self.key_to_id.insert(self.scratch.clone(), id);
+        let key = self.scratch.clone();
+        self.key_to_id.insert(key.clone(), id);
+        self.id_to_key.push(key);
         self.id_to_py.push(obj.clone().unbind());
         Ok(InternedVal(id))
     }
@@ -795,7 +906,14 @@ impl Machine for PyMachine {
             })?;
 
             let result = (|| -> PyResult<Option<(InternedVal, Vec<InternedVal>)>> {
-                let out = transition_fn.bind(py).call1((py_state, py_event))?;
+                let out = transition_fn.bind(py).call1((&py_state, py_event))?;
+                ACTIVE_CTX.with(|slot| {
+                    let mut borrow = slot.borrow_mut();
+                    let ctx = borrow.as_mut().ok_or_else(|| {
+                        PyRuntimeError::new_err("Internal spectre context missing")
+                    })?;
+                    ctx.check_state_unmutated(py, *state, py_state.bind(py))
+                })?;
                 if out.is_none() {
                     return Ok(None);
                 }

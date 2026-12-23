@@ -397,12 +397,12 @@ mod tests {
         has_host: bool,
         content_length: Option<usize>,
         has_te: bool,
-        body_len: usize,
+        body: Vec<u8>,
     }
 
     // The server keeps the actual bytes. BFS groups states by phase, classified partial-line
-    // buffer state, header flags, and body length so split-line reads (e.g. partial Host or
-    // split CRLF) are faithfully distinguished without exploding on unbounded raw payloads.
+    // buffer state, header flags, and (in Body, where bytes are echoed into Respond effects)
+    // the bounded body payload so split-line reads and emitted effects are faithfully distinguished.
     fn state_key(s: &HttpState) -> Key {
         match s {
             HttpState::RequestLine { buf } => Key {
@@ -411,7 +411,7 @@ mod tests {
                 has_host: false,
                 content_length: None,
                 has_te: false,
-                body_len: 0,
+                body: Vec::new(),
             },
             HttpState::Headers {
                 buf,
@@ -424,7 +424,7 @@ mod tests {
                 has_host: host.is_some(),
                 content_length: *content_length,
                 has_te: transfer_encoding.is_some(),
-                body_len: 0,
+                body: Vec::new(),
             },
             HttpState::Body {
                 content_length,
@@ -435,15 +435,15 @@ mod tests {
                 has_host: true,
                 content_length: Some(*content_length),
                 has_te: false,
-                body_len: body.len(),
+                body: body.clone(),
             },
-            HttpState::Complete { body } => Key {
+            HttpState::Complete { .. } => Key {
                 phase: s.phase(),
                 partial_line: PartialLine::Empty,
                 has_host: true,
                 content_length: None,
                 has_te: false,
-                body_len: body.len(),
+                body: Vec::new(),
             },
             HttpState::Error => Key {
                 phase: s.phase(),
@@ -451,7 +451,7 @@ mod tests {
                 has_host: false,
                 content_length: None,
                 has_te: false,
-                body_len: 0,
+                body: Vec::new(),
             },
         }
     }

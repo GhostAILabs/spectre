@@ -1107,6 +1107,130 @@ class TestTransitionNoneRejection(unittest.TestCase):
         self.assertEqual(rep.violation.rule, "no_boom")
         self.assertEqual(rep.violation.trace, ["ba", "boom"])
 
+    def test_in_place_state_mutation_raises_value_error(self) -> None:
+        # 1. Batched fast path (default BFS): `s[e] += 1; return s, []`
+        def mutating_transition(s: list[int], e: int) -> tuple[list[int], list]:
+            s[e] += 1
+            return s, []
+
+        model = spectre.Model(
+            init=[0, 0],
+            transition=mutating_transition,
+            events=lambda _s: [0, 1],
+            phase=lambda s: tuple(s),
+        ).invariant("bounded", lambda s: s[0] < 5 and s[1] < 5)
+
+        with self.assertRaisesRegex(ValueError, r"mutated input state in place"):
+            model.verify(100)
+
+        # 2. Rust BFS / keyed path (`state_key`)
+        keyed_model = spectre.Model(
+            init=[0, 0],
+            transition=mutating_transition,
+            events=lambda _s: [0, 1],
+            phase=lambda s: tuple(s),
+            state_key=lambda s: tuple(s),
+        )
+        with self.assertRaisesRegex(ValueError, r"mutated input state in place"):
+            keyed_model.verify(100)
+
+        # 3. Self-canceling mutation across events (+1 then -1)
+        def canceling_transition(s: dict, e: int) -> tuple[dict, list]:
+            s["x"] += e
+            return s, []
+
+        cancel_model = spectre.Model(
+            init={"x": 0},
+            transition=canceling_transition,
+            events=lambda _s: [1, -1],
+            phase=lambda s: s["x"],
+        )
+        with self.assertRaisesRegex(ValueError, r"mutated input state in place"):
+            cancel_model.verify(100)
+
+    def test_distinct_namedtuple_classes_never_collide(self) -> None:
+        from typing import NamedTuple
+
+        class SafeState(NamedTuple):
+            x: int
+
+        class ArmedState(NamedTuple):
+            x: int
+
+        class BoomState(NamedTuple):
+            x: int
+
+        def transition(s, ev: str):
+            if ev == "go_safe" and s == SafeState(0):
+                return SafeState(1), []
+            if ev == "go_armed" and s == SafeState(0):
+                return ArmedState(1), []
+            if ev == "step" and isinstance(s, ArmedState):
+                return BoomState(s.x), []
+            return None
+
+        model = spectre.Model(
+            init=SafeState(0),
+            transition=transition,
+            events=lambda _s: ["go_safe", "go_armed", "step"],
+            phase=lambda s: type(s).__name__,
+        ).invariant("no_boom", lambda s: not isinstance(s, BoomState))
+
+        rep = model.verify(100)
+        self.assertFalse(rep.ok)
+        self.assertIsNotNone(rep.violation)
+        self.assertEqual(rep.violation.rule, "no_boom")
+        self.assertEqual(rep.violation.trace, ["go_armed", "step"])
+
+    def test_enum_states_supported(self) -> None:
+        import enum
+
+        class Door(enum.Enum):
+            LOCKED = 1
+            OPEN = 2
+            BROKEN = 3
+
+        def transition(s: Door, ev: str):
+            if s is Door.LOCKED and ev == "unlock":
+                return Door.OPEN, []
+            if s is Door.OPEN and ev == "lock":
+                return Door.LOCKED, []
+            if s is Door.OPEN and ev == "slam":
+                return Door.BROKEN, []
+            return None
+
+        model = spectre.Model(
+            init=Door.LOCKED,
+            transition=transition,
+            events=lambda _s: ["unlock", "lock", "slam"],
+            phase=lambda s: s,
+            terminal=lambda s: s is Door.BROKEN,
+        )
+        rep = model.verify(100).assert_ok()
+        self.assertTrue(rep.exhaustive)
+        self.assertEqual(rep.states_explored, 3)
+        self.assertEqual(rep.phases_reached, 3)
+        self.assertEqual(set(rep.reached_phases), {Door.LOCKED, Door.OPEN, Door.BROKEN})
+        self.assertIn("PASS (exhaustive)", rep.format_pretty())
+        self.assertIn("states_explored", rep.format_json())
+
+        # Distinct Enum classes with identical member names must not collide
+        class ColorA(enum.Enum):
+            RED = 1
+
+        class ColorB(enum.Enum):
+            RED = 1
+
+        enum_collision = spectre.Model(
+            init=ColorA.RED,
+            transition=lambda s, ev: (ColorB.RED, []) if ev == "swap" and s is ColorA.RED else None,
+            events=lambda _s: ["swap"],
+            phase=lambda s: s,
+        ).invariant("stay_a", lambda s: s is ColorA.RED)
+        rep_fail = enum_collision.verify(100)
+        self.assertFalse(rep_fail.ok)
+        self.assertEqual(rep_fail.violation.rule, "stay_a")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -625,3 +625,179 @@ fn state_key_three_way_collision_catches_third_diverging_state() {
         vec![ThreeWayEvent::GoArmed2, ThreeWayEvent::Step]
     );
 }
+
+#[test]
+fn state_key_catches_colliding_states_with_different_enabled_events() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    enum ArmPhase {
+        Ready,
+        Done,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ArmState {
+        phase: ArmPhase,
+        armed: bool,
+    }
+
+    impl HasPhase for ArmState {
+        type Phase = ArmPhase;
+
+        fn phase(&self) -> ArmPhase {
+            self.phase
+        }
+
+        fn is_terminal(&self) -> bool {
+            self.phase == ArmPhase::Done
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ArmEvent {
+        Arm,
+        Fire,
+        Next,
+    }
+
+    struct ArmMachine;
+
+    impl Machine for ArmMachine {
+        type State = ArmState;
+        type Event = ArmEvent;
+        type Effect = &'static str;
+        type Ctx = ();
+
+        fn transition(
+            s: &Self::State,
+            ev: &Self::Event,
+            _: &(),
+        ) -> Option<(Self::State, Vec<&'static str>)> {
+            match (s.phase, ev) {
+                (ArmPhase::Ready, ArmEvent::Arm) => Some((
+                    ArmState {
+                        phase: ArmPhase::Ready,
+                        armed: true,
+                    },
+                    vec![],
+                )),
+                (ArmPhase::Ready, ArmEvent::Fire) => Some((
+                    ArmState {
+                        phase: ArmPhase::Ready,
+                        armed: s.armed,
+                    },
+                    vec![],
+                )),
+                (ArmPhase::Ready, ArmEvent::Next) => Some((
+                    ArmState {
+                        phase: ArmPhase::Done,
+                        armed: s.armed,
+                    },
+                    vec![],
+                )),
+                _ => None,
+            }
+        }
+    }
+
+    let init = ArmState {
+        phase: ArmPhase::Ready,
+        armed: false,
+    };
+    let events = |s: &ArmState| match s.phase {
+        ArmPhase::Ready if s.armed => vec![ArmEvent::Fire, ArmEvent::Next],
+        ArmPhase::Ready => vec![ArmEvent::Arm, ArmEvent::Next],
+        ArmPhase::Done => vec![],
+    };
+
+    let model =
+        Model::new(init, events, RuleSet::<ArmMachine>::new()).state_key(|s: &ArmState| s.phase);
+
+    let report = model.verify(100).expect("should emit soundness lint");
+    assert!(
+        report.lints.iter().any(|w| {
+            w.rule == "state_key_soundness" && w.message.contains("different event sets")
+        }),
+        "expected enabled event set mismatch lint, got: {:?}",
+        report.lints
+    );
+
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        model.verify(100).assert_ok();
+    }));
+    assert!(
+        panic_res.is_err(),
+        "assert_ok() must panic when colliding states enable different event sets"
+    );
+}
+
+#[test]
+fn state_key_catches_colliding_states_with_different_effects_of_same_length() {
+    struct EffectDiffMachine;
+
+    impl Machine for EffectDiffMachine {
+        type State = TrapState;
+        type Event = TrapEvent;
+        type Effect = &'static str;
+        type Ctx = ();
+
+        fn transition(
+            s: &Self::State,
+            ev: &Self::Event,
+            _: &(),
+        ) -> Option<(Self::State, Vec<&'static str>)> {
+            match (s.phase, ev) {
+                (TrapPhase::Init, TrapEvent::GoSafe) => Some((
+                    TrapState {
+                        phase: TrapPhase::Active,
+                        armed: false,
+                        exploded: false,
+                    },
+                    vec![],
+                )),
+                (TrapPhase::Init, TrapEvent::GoArmed) => Some((
+                    TrapState {
+                        phase: TrapPhase::Active,
+                        armed: true,
+                        exploded: false,
+                    },
+                    vec![],
+                )),
+                (TrapPhase::Active, TrapEvent::Step) => {
+                    let eff = if s.armed { "detonate" } else { "noop" };
+                    Some((
+                        TrapState {
+                            phase: TrapPhase::Done,
+                            armed: s.armed,
+                            exploded: false,
+                        },
+                        vec![eff],
+                    ))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    let init = TrapState {
+        phase: TrapPhase::Init,
+        armed: false,
+        exploded: false,
+    };
+    let events = |s: &TrapState| match s.phase {
+        TrapPhase::Init => vec![TrapEvent::GoSafe, TrapEvent::GoArmed],
+        TrapPhase::Active => vec![TrapEvent::Step],
+        TrapPhase::Primed | TrapPhase::Done => vec![],
+    };
+
+    let report = Model::new(init, events, RuleSet::<EffectDiffMachine>::new())
+        .state_key(|s: &TrapState| s.phase)
+        .verify(100)
+        .expect("should emit soundness lint");
+    assert!(
+        report.lints.iter().any(|w| {
+            w.rule == "state_key_soundness" && w.message.contains("different effects")
+        }),
+        "expected differing effects lint, got: {:?}",
+        report.lints
+    );
+}

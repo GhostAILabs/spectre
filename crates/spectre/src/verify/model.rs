@@ -624,6 +624,8 @@ where
     where
         K: Eq + Hash,
         KF: Fn(&M::State) -> K,
+        M::Event: fmt::Debug,
+        M::Effect: fmt::Debug,
     {
         engine::verify_with_key(
             core::slice::from_ref(&self.model.init),
@@ -644,6 +646,8 @@ where
     where
         K: Eq + Hash,
         KF: Fn(&M::State) -> K,
+        M::Event: fmt::Debug,
+        M::Effect: fmt::Debug,
     {
         engine::verify_with_key(
             seeds,

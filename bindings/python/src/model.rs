@@ -250,19 +250,30 @@ fn run_batched_bfs_py(
             py,
             batch_state_ids.iter().map(|s| ctx.id_to_py[s.0].bind(py)),
         )?;
+        let py_batch_keys = PyList::new(
+            py,
+            batch_state_ids
+                .iter()
+                .map(|s| PyString::new(py, &ctx.id_to_key[s.0])),
+        )?;
 
         let (idxs_obj, evs_obj, nxts_obj) = if !has_rules {
-            let res = helpers
-                .expand_fast
-                .bind(py)
-                .call1((py_batch, events_fn, transition_fn))?;
+            let res = helpers.expand_fast.bind(py).call1((
+                py_batch,
+                py_batch_keys,
+                events_fn,
+                transition_fn,
+                helpers.check_unmutated.bind(py),
+            ))?;
             let tuple = res.cast::<PyTuple>()?;
             (tuple.get_item(0)?, tuple.get_item(1)?, tuple.get_item(2)?)
         } else {
             let res = helpers.expand_rules.bind(py).call1((
                 py_batch,
+                py_batch_keys,
                 events_fn,
                 transition_fn,
+                helpers.check_unmutated.bind(py),
                 py_pre.as_ref().unwrap(),
                 py_post.as_ref().unwrap(),
                 py_inv.as_ref().unwrap(),

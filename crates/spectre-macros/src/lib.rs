@@ -161,6 +161,7 @@ fn expand_derive_phase(input: DeriveInput) -> syn::Result<TokenStream2> {
     };
 
     Ok(quote! {
+        #[allow(missing_docs)]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #vis enum #phase_ident {
             #(#phase_variants,)*

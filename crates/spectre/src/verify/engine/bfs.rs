@@ -389,6 +389,8 @@ struct KeyedDeduper<'a, M: Machine, F, K, KF> {
 impl<'a, M, F, K, KF> KeyedDeduper<'a, M, F, K, KF>
 where
     M: Machine,
+    M::Event: core::fmt::Debug,
+    M::Effect: core::fmt::Debug,
     F: Fn(&M::State) -> Vec<M::Event>,
     K: Eq + Hash,
     KF: Fn(&M::State) -> K,
@@ -489,6 +491,8 @@ where
 impl<M, F, K, KF> BfsDeduper<M> for KeyedDeduper<'_, M, F, K, KF>
 where
     M: Machine,
+    M::Event: core::fmt::Debug,
+    M::Effect: core::fmt::Debug,
     F: Fn(&M::State) -> Vec<M::Event>,
     K: Eq + Hash,
     KF: Fn(&M::State) -> K,
@@ -863,6 +867,8 @@ fn check_key_behavioral_congruence<M, F, K, KF>(
 ) -> CongruenceOutcome<M>
 where
     M: Machine,
+    M::Event: core::fmt::Debug,
+    M::Effect: core::fmt::Debug,
     F: Fn(&M::State) -> Vec<M::Event>,
     K: Eq + Hash,
     KF: Fn(&M::State) -> K,
@@ -889,6 +895,11 @@ where
                         other_fx.len()
                     ));
                 }
+                if !rep_fx.is_empty() && format!("{rep_fx:?}") != format!("{other_fx:?}") {
+                    return Some(format!(
+                        "state_key abstraction collided two distinct concrete states with the same key that disagree on 1-step behavior (event #{idx}: transitions emitted different effects, {rep_fx:?} vs {other_fx:?}); verification result may be unsound — refine state_key to distinguish these states"
+                    ));
+                }
                 None
             }
             (Err(_), Ok(_)) | (Ok(_), Err(_)) => Some(format!(
@@ -898,7 +909,17 @@ where
         }
     };
 
-    for (idx, ev) in events(other).into_iter().enumerate() {
+    let other_events = events(other);
+    let rep_events = events(rep);
+
+    let mut other_event_set: Vec<String> = other_events.iter().map(|e| format!("{e:?}")).collect();
+    other_event_set.sort_unstable();
+    other_event_set.dedup();
+    let mut rep_event_set: Vec<String> = rep_events.iter().map(|e| format!("{e:?}")).collect();
+    rep_event_set.sort_unstable();
+    rep_event_set.dedup();
+
+    for (idx, ev) in other_events.into_iter().enumerate() {
         let other_res = rules.check_step(other, &ev, ctx);
         if let Err(violation) = other_res {
             return CongruenceOutcome::Violation(ev, violation);
@@ -909,7 +930,13 @@ where
         }
     }
 
-    for (idx, ev) in events(rep).into_iter().enumerate() {
+    if rep_event_set != other_event_set {
+        return CongruenceOutcome::Mismatch(format!(
+            "state_key abstraction collided two distinct concrete states with the same key that disagree on 1-step behavior (colliding states enable different event sets: {rep_event_set:?} vs {other_event_set:?}); verification result may be unsound — refine state_key to distinguish these states"
+        ));
+    }
+
+    for (idx, ev) in rep_events.into_iter().enumerate() {
         let rep_res = rules.check_step(rep, &ev, ctx);
         let other_res = rules.check_step(other, &ev, ctx);
         if let Some(msg) = compare_pair(idx, rep_res, other_res) {
@@ -935,6 +962,8 @@ pub(crate) fn verify_bfs_seeds_with_key<M, F, K, KF>(
 ) -> SeededRunResult<M>
 where
     M: Machine,
+    M::Event: core::fmt::Debug,
+    M::Effect: core::fmt::Debug,
     F: Fn(&M::State) -> Vec<M::Event>,
     K: Eq + Hash,
     KF: Fn(&M::State) -> K,

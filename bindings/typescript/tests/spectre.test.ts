@@ -1009,4 +1009,90 @@ describe("spectre-fsm", () => {
     expect(rep.violation?.rule).toBe("no_boom");
     expect(rep.violation?.trace).toEqual(["ba", "boom"]);
   });
+
+  test("transition mutating input state in place throws TypeError", () => {
+    const mutatingTransition = (s: number[], e: number): [number[], never[]] => {
+      s[e] += 1;
+      return [s, []];
+    };
+
+    // 1. Batched fast path
+    const fastModel = new Model({
+      init: [0, 0],
+      transition: mutatingTransition,
+      events: () => [0, 1],
+      phase: (s) => `${s[0]},${s[1]}`,
+    }).invariant("bounded", (s) => s[0] < 5 && s[1] < 5);
+
+    expect(() => fastModel.verify(100)).toThrow(/mutated input state in place/);
+
+    // 2. Rust BFS / keyed path
+    const keyedModel = new Model({
+      init: [0, 0],
+      transition: mutatingTransition,
+      events: () => [0, 1],
+      phase: (s) => `${s[0]},${s[1]}`,
+      stateKey: (s) => `${s[0]},${s[1]}`,
+    });
+
+    expect(() => keyedModel.verify(100)).toThrow(/mutated input state in place/);
+  });
+
+  test("custom class instances (including #private fields and identical shapes) are rejected loudly", () => {
+    class ClassA {
+      x: number;
+      constructor(x: number) {
+        this.x = x;
+      }
+    }
+    class ClassB {
+      x: number;
+      constructor(x: number) {
+        this.x = x;
+      }
+    }
+    class WithPrivate {
+      #secret: number;
+      x: number;
+      constructor(x: number, secret: number) {
+        this.x = x;
+        this.#secret = secret;
+      }
+      getSecret(): number {
+        return this.#secret;
+      }
+    }
+
+    const sameShapeModel = new Model<ClassA | ClassB, string>({
+      init: new ClassA(1),
+      transition: (_s, ev) => (ev === "b" ? [new ClassB(1), []] : null),
+      events: () => ["b"],
+      phase: () => "p",
+    });
+    expect(() => sameShapeModel.verify(100)).toThrow(TypeError);
+    expect(() => sameShapeModel.verify(100)).toThrow(/custom class instance/);
+
+    const privateFieldModel = new Model<WithPrivate, string>({
+      init: new WithPrivate(1, 0),
+      transition: (s, ev) =>
+        ev === "bump" ? [new WithPrivate(s.x, s.getSecret() + 1), []] : null,
+      events: () => ["bump"],
+      phase: () => "p",
+    });
+    expect(() => privateFieldModel.verify(100)).toThrow(TypeError);
+    expect(() => privateFieldModel.verify(100)).toThrow(/custom class instance/);
+
+    // Built-in RegExp and typed arrays continue to canonicalize cleanly
+    const builtinModel = new Model({
+      init: { re: /abc/i, bytes: new Uint8Array([1, 2]) },
+      transition: (s, ev: string) =>
+        ev === "flip"
+          ? [{ re: /abc/g, bytes: new Uint8Array([1, 3]) }, []]
+          : null,
+      events: () => ["flip"],
+      phase: (s) => s.re.flags,
+    });
+    const rep = builtinModel.verify(100).assertOk();
+    expect(rep.statesExplored).toBe(2);
+  });
 });

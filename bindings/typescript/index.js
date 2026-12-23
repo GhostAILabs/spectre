@@ -117,7 +117,32 @@ function canonicalize(value) {
     );
     return `#map([${entries.join(",")}])`;
   }
+  if (value instanceof RegExp) {
+    return `#regexp(${JSON.stringify(value.source)},${JSON.stringify(value.flags)})`;
+  }
+  if (ArrayBuffer.isView(value)) {
+    const bytes = new Uint8Array(
+      value.buffer,
+      value.byteOffset,
+      value.byteLength
+    );
+    const ctorName =
+      value.constructor && value.constructor.name
+        ? value.constructor.name
+        : "View";
+    return `#typed(${ctorName},[${Array.from(bytes).join(",")}])`;
+  }
   if (t === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      const ctorName =
+        value.constructor && value.constructor.name
+          ? value.constructor.name
+          : "Object";
+      throw new TypeError(
+        `custom class instance (${ctorName}) cannot be safely canonicalized because class instances may hold #private fields or methods; use plain objects or provide a custom stateKey`
+      );
+    }
     const keys = Object.keys(value);
     let out = "{";
     for (let i = 0; i < keys.length; i++) {
@@ -358,7 +383,16 @@ function buildMachineBridge(opts, callerName = "Model") {
   const transition = (stateId, eventId) => {
     const state = states.get(stateId);
     const event = events.get(eventId);
+    const beforeKey =
+      typeof state === "object" && state !== null
+        ? states.keyOf(stateId)
+        : null;
     const res = userTransition(state, event, ctx);
+    if (beforeKey !== null && canonicalize(state) !== beforeKey) {
+      throw new TypeError(
+        "transition mutated input state in place; return a new state instead"
+      );
+    }
     if (res === null) {
       return null;
     }
@@ -487,6 +521,10 @@ function buildMachineBridge(opts, callerName = "Model") {
     for (let i = 0; i < batchLen; i++) {
       const stateId = stateIds[i];
       const state = states.get(stateId);
+      const beforeKey =
+        typeof state === "object" && state !== null
+          ? states.keyOf(stateId)
+          : null;
       const evList = userEvents(state);
       if (!Array.isArray(evList)) {
         throw new TypeError("events(state) must return an array");
@@ -514,6 +552,11 @@ function buildMachineBridge(opts, callerName = "Model") {
           }
         }
         const res = userTransition(state, ev, ctx);
+        if (beforeKey !== null && canonicalize(state) !== beforeKey) {
+          throw new TypeError(
+            "transition mutated input state in place; return a new state instead"
+          );
+        }
         if (res === null) {
           if (rawPost !== null) {
             for (let r = 0; r < rawPost.length; r++) {

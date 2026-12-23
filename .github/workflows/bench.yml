@@ -60,6 +60,7 @@ jobs:
       - name: Run release benchmark suite & publish summary
         shell: bash
         run: |
+          set -euo pipefail
           cargo run --release -p spectre-bench --bin bench --features smt -- --markdown | tee /tmp/bench.md
           {
             echo "## Spectre Benchmarks — \`${{ matrix.runner }}\`"

@@ -359,7 +359,7 @@ function makeStateKey(maxBody: number): (s: HttpState) => unknown {
           s.keepAlive,
         ];
       case "ReadingBody":
-        return [s.phase, s.contentLength, s.body.length, s.keepAlive];
+        return [s.phase, s.contentLength, s.body, s.keepAlive];
       case "WritingResponse":
         return [
           s.phase,

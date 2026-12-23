@@ -236,6 +236,7 @@ jobs:
 
       - name: Run release benchmark suite & publish summary
         run: |
+          set -euo pipefail
           {
             echo "## Spectre Benchmark Results"
             echo ""

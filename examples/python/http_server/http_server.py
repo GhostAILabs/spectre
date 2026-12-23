@@ -356,7 +356,7 @@ def make_state_key(max_body: int):
             return (
                 phase,
                 s["content_length"],
-                len(s["body"]),
+                s["body"],
                 s["keep_alive"],
             )
         if phase == "WritingResponse":
