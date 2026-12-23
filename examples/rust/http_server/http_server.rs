@@ -310,6 +310,7 @@ async fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spectre::graph::PhaseGraph;
     use spectre::verify::{
         Model, RuleSet, VerifyConfig, VerifyReport, Violation, assert_verified, ensure,
     };
@@ -366,12 +367,8 @@ mod tests {
         }
     }
 
-    #[allow(clippy::result_large_err)]
-    fn run_verify(
-        max_body: usize,
-        rules: RuleSet<HttpMachine>,
-    ) -> Result<VerifyReport<HttpMachine>, Violation<HttpMachine>> {
-        let chunks = vec![
+    fn events(_: &HttpState) -> Vec<HttpEvent> {
+        vec![
             HttpEvent::Bytes(b"POST / HTTP/1.1\r\n".to_vec()),
             HttpEvent::Bytes(b"Host: example.com\r\n".to_vec()),
             HttpEvent::Bytes(b"Content-Length: 4\r\n".to_vec()),
@@ -382,9 +379,15 @@ mod tests {
             HttpEvent::Bytes(b"abcde".to_vec()),
             HttpEvent::Bytes(b"bad\r\n".to_vec()),
             HttpEvent::Eof,
-        ];
+        ]
+    }
 
-        Model::new(max_body, move |_: &HttpState| chunks.clone(), rules)
+    #[allow(clippy::result_large_err)]
+    fn run_verify(
+        max_body: usize,
+        rules: RuleSet<HttpMachine>,
+    ) -> Result<VerifyReport<HttpMachine>, Violation<HttpMachine>> {
+        Model::new(max_body, events, rules)
             .state_key(state_key)
             .verify(&HttpState::default(), VerifyConfig::exhaustive(10_000))
     }
@@ -538,5 +541,21 @@ mod tests {
 
         assert!(resp.starts_with(b"HTTP/1.1 200 OK\r\n"));
         assert!(resp.ends_with(b"\r\n\r\nhello"));
+    }
+
+    #[test]
+    fn readme_mermaid_matches_phase_graph() {
+        let mermaid = PhaseGraph::from_machine_with_key::<HttpMachine, _, _, _>(
+            &HttpState::default(),
+            &4,
+            events,
+            state_key,
+        )
+        .to_mermaid();
+        let expected = format!("```mermaid\n{mermaid}```");
+        assert!(
+            include_str!("README.md").contains(&expected),
+            "examples/rust/http_server/README.md Mermaid diagram drifted:\n{expected}"
+        );
     }
 }

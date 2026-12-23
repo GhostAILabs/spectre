@@ -63,6 +63,65 @@ impl<P> PhaseGraph<P> {
         M::Event: fmt::Debug,
         F: Fn(&M::State) -> Vec<M::Event>,
     {
+        Self::from_machine_bounded_with_key::<M, F, M::State, _>(
+            init,
+            ctx,
+            events,
+            max_states,
+            Clone::clone,
+        )
+    }
+
+    /// Extract a [`PhaseGraph`] by exploring reachable states from `init` via bounded BFS
+    /// up to [`DEFAULT_MAX_STATES`] (`10_000`) abstract states deduplicated by `state_key`.
+    ///
+    /// Pure no-op transitions (`next == state && effects.is_empty()`) are omitted from `edges`
+    /// so diagrams stay focused on meaningful state transitions.
+    #[must_use]
+    pub fn from_machine_with_key<M, F, K, KF>(
+        init: &M::State,
+        ctx: &M::Ctx,
+        events: F,
+        state_key: KF,
+    ) -> Self
+    where
+        M: Machine<Phase = P>,
+        P: Eq + Ord + Hash + Clone + fmt::Debug,
+        M::Event: fmt::Debug,
+        F: Fn(&M::State) -> Vec<M::Event>,
+        K: Eq + Hash,
+        KF: Fn(&M::State) -> K,
+    {
+        Self::from_machine_bounded_with_key::<M, F, K, KF>(
+            init,
+            ctx,
+            events,
+            DEFAULT_MAX_STATES,
+            state_key,
+        )
+    }
+
+    /// Extract a [`PhaseGraph`] by exploring reachable states from `init` via bounded BFS
+    /// up to `max_states` abstract states deduplicated by `state_key`.
+    ///
+    /// Pure no-op transitions (`next == state && effects.is_empty()`) are omitted from `edges`
+    /// so diagrams stay focused on meaningful state transitions.
+    #[must_use]
+    pub fn from_machine_bounded_with_key<M, F, K, KF>(
+        init: &M::State,
+        ctx: &M::Ctx,
+        events: F,
+        max_states: usize,
+        state_key: KF,
+    ) -> Self
+    where
+        M: Machine<Phase = P>,
+        P: Eq + Ord + Hash + Clone + fmt::Debug,
+        M::Event: fmt::Debug,
+        F: Fn(&M::State) -> Vec<M::Event>,
+        K: Eq + Hash,
+        KF: Fn(&M::State) -> K,
+    {
         let initial = M::phase(init);
         let mut phases = BTreeSet::new();
         let mut terminals = BTreeSet::new();
@@ -83,10 +142,10 @@ impl<P> PhaseGraph<P> {
         }
 
         let initial_cap = max_states.min(4096);
-        let mut visited: FxHashSet<M::State> =
+        let mut visited: FxHashSet<K> =
             FxHashSet::with_capacity_and_hasher(initial_cap, Default::default());
         let mut queue: VecDeque<M::State> = VecDeque::with_capacity(initial_cap.min(1024));
-        visited.insert(init.clone());
+        visited.insert(state_key(init));
         queue.push_back(init.clone());
 
         while let Some(state) = queue.pop_front() {
@@ -112,7 +171,7 @@ impl<P> PhaseGraph<P> {
                         .insert(label);
                 }
 
-                if visited.len() < max_states && visited.insert(next.clone()) {
+                if visited.len() < max_states && visited.insert(state_key(&next)) {
                     queue.push_back(next);
                 }
             }

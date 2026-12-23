@@ -93,6 +93,24 @@ FAIL [invariant] retry_limit: too many retries
 
 See complete runnable examples in [Rust](examples/rust/concurrent_payments/), [Python](examples/python/concurrent_payments/), and [TypeScript](examples/typescript/concurrent_payments/) (or browse [all examples](examples/README.md)).
 
+### Generated phase diagram
+
+Generated from [`concurrent_payments.rs`](examples/rust/concurrent_payments/concurrent_payments.rs) via `PhaseGraph::to_mermaid()`:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Draft
+    Draft --> Authorizing: Submit
+    Draft --> Cancelled: Cancel
+    Authorizing --> Authorizing: AuthFail
+    Authorizing --> Captured: AuthOk
+    Authorizing --> Cancelled: AuthFail, Cancel
+    Captured --> Captured: Refund
+    Captured --> Refunded: Refund
+    Refunded --> [*]
+    Cancelled --> [*]
+```
+
 ## Features
 
 - **Exhaustive & fuzz verification** — Prove invariants, phase rules, and terminal reachability across every reachable state (`verify`, `can_always_reach_terminal`).

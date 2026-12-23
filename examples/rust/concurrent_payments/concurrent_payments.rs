@@ -98,6 +98,7 @@ fn main() {
 mod tests {
     use super::{PaymentMachine as M, *};
     use spectre::concurrency::check_lock_order;
+    use spectre::graph::PhaseGraph;
     use spectre::verify::{RuleSet, VerifyConfig, assert_verified, ensure, verify};
     const INIT: S = S::Draft(100);
 
@@ -166,5 +167,15 @@ mod tests {
         };
         let g = check_lock_order::<M, _, _, _, _>(&INIT, &(), events, held, req, 10_000);
         assert!(g.expect("deadlock cycle").is_exhaustive());
+    }
+
+    #[test]
+    fn readme_mermaid_matches_phase_graph() {
+        let mermaid = PhaseGraph::from_machine::<M, _>(&INIT, &(), events).to_mermaid();
+        let expected = format!("```mermaid\n{mermaid}```");
+        assert!(
+            include_str!("../../../README.md").contains(&expected),
+            "README.md Mermaid diagram drifted from PhaseGraph::to_mermaid():\n{expected}"
+        );
     }
 }

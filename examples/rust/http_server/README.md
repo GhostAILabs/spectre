@@ -5,14 +5,21 @@ A loopback TCP server handles one HTTP/1.1 request per connection. It echoes a c
 ```mermaid
 stateDiagram-v2
     [*] --> RequestLine
-    RequestLine --> Headers: valid GET or POST
-    RequestLine --> Error: invalid request line
-    Headers --> Body: positive content length
-    Headers --> Complete: no body
-    Headers --> Error: invalid headers
-    Body --> Complete: declared length reached
-    Body --> Error: early EOF or excess bytes
+    RequestLine --> RequestLine: Bytes
+    RequestLine --> Headers: Bytes
+    RequestLine --> Error: Bytes, Eof
+    Headers --> Headers: Bytes
+    Headers --> Body: Bytes
+    Headers --> Complete: Bytes
+    Headers --> Error: Bytes, Eof
+    Body --> Body: Bytes
+    Body --> Complete: Bytes
+    Body --> Error: Bytes, Eof
+    Complete --> [*]
+    Error --> [*]
 ```
+
+*Generated from [`http_server.rs`](http_server.rs) via `PhaseGraph::to_mermaid()`.*
 
 ## What the model checks
 

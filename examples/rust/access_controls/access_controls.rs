@@ -91,6 +91,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{AccessControlMachine as M, *};
+    use spectre::graph::PhaseGraph;
     use spectre::verify::{RuleSet, VerifyConfig, assert_verified, ensure, verify};
 
     fn events(_: &S) -> Vec<Ev> {
@@ -134,5 +135,15 @@ mod tests {
             ensure(*s != S::ReadWrite, "reached ReadWrite from ReadOnly")
         });
         assert_verified!(verify(&S::ReadOnly, &(), &ro, events, cfg), exhaustive);
+    }
+
+    #[test]
+    fn readme_mermaid_matches_phase_graph() {
+        let mermaid = PhaseGraph::from_machine::<M, _>(&S::SignedOut, &(), events).to_mermaid();
+        let expected = format!("```mermaid\n{mermaid}```");
+        assert!(
+            include_str!("README.md").contains(&expected),
+            "examples/rust/access_controls/README.md Mermaid diagram drifted:\n{expected}"
+        );
     }
 }
