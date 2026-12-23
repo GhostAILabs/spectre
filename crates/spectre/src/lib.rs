@@ -63,9 +63,6 @@ pub use machine::{HasPhase, Machine, MachinePhase};
 #[cfg(feature = "derive")]
 pub use spectre_macros::Phase;
 
-#[cfg(feature = "tokio")]
-mod tokio_driver;
-
 #[cfg(any(feature = "verify", feature = "smt"))]
 pub(crate) mod fmt_util;
 

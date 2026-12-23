@@ -1,0 +1,1011 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Write as _};
+use std::time::{Duration, Instant};
+
+use crate::fmt_util::write_json_str;
+
+use super::expr::{
+    BoolExpr, CmpOp, IntExpr, MAX_EXPR_DEPTH, SymBool, SymInt, check_bool_depth, check_int_depth,
+    collect_consts_bool, collect_consts_int, collect_vars_bool, collect_vars_int,
+    has_nonlinear_bool, has_nonlinear_int, validate_var_name,
+};
+use super::interval::{
+    Interval, IntervalEnv, TriBool, eval_bool_interval, eval_int_interval, initial_interval_env,
+    is_env_feasible, refine_all,
+};
+use super::probe::{build_candidates, eval_bool_concrete, eval_next_concrete, generate_probes};
+use super::smtlib::{
+    ExternalResult, fmt_smt_bool, fmt_smt_conjunction, fmt_smt_int, fmt_smt_int_expr,
+    quote_smt_ident, resolve_solver, run_external_solver,
+};
+
+// ============================================================================
+// Proof Builder & Configuration Types
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub(super) struct VarDecl {
+    pub(super) name: String,
+    pub(super) bounds: Option<(i128, i128)>,
+}
+
+#[derive(Clone, Debug)]
+struct Invariant {
+    name: String,
+    cond: BoolExpr,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Transition {
+    pub(super) name: String,
+    pub(super) guard: BoolExpr,
+    pub(super) updates: BTreeMap<String, IntExpr>,
+}
+
+/// Inductive safety proof builder over symbolic integer variables.
+#[derive(Clone, Debug, Default)]
+pub struct SmtProof {
+    vars: Vec<VarDecl>,
+    inits: Vec<BoolExpr>,
+    invariants: Vec<Invariant>,
+    transitions: Vec<Transition>,
+}
+
+/// Solver backend selection for [`SmtProof::verify`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SmtBackend {
+    /// Run pure-Rust Stage 1 (boundary refuter) and Stage 2 (interval prover),
+    /// then fall back to `z3` or `cvc5` on `PATH` if inconclusive.
+    #[default]
+    Auto,
+    /// Pure-Rust Stage 1 + Stage 2 only; never spawns an external subprocess.
+    HeuristicOnly,
+    /// Run Stage 1 + Stage 2, then invoke `z3 -in -smt2` if inconclusive.
+    Z3,
+    /// Run Stage 1 + Stage 2, then invoke `cvc5 --lang smt2 --produce-models` if inconclusive.
+    Cvc5,
+    /// Run Stage 1 + Stage 2, then invoke a custom SMT-LIB2 solver command if inconclusive.
+    Custom {
+        /// Executable path or name on `PATH`.
+        program: String,
+        /// CLI arguments passed to `program`.
+        args: Vec<String>,
+    },
+}
+
+/// Configuration for [`SmtProof::verify`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmtConfig {
+    /// Solver backend strategy (default: [`SmtBackend::Auto`]).
+    pub backend: SmtBackend,
+    /// Overall wall-clock timeout in milliseconds for verification (default: `5_000`).
+    pub timeout_ms: u64,
+    /// Number of deterministic random probes used in Stage 1 (default: `256`).
+    pub heuristic_probes: usize,
+    /// Seed for the deterministic SplitMix64 PRNG in Stage 1 (default: `0x5EED_5A17`).
+    pub rng_seed: u64,
+}
+
+impl Default for SmtConfig {
+    fn default() -> Self {
+        Self {
+            backend: SmtBackend::Auto,
+            timeout_ms: 5_000,
+            heuristic_probes: 256,
+            rng_seed: 0x5EED_5A17,
+        }
+    }
+}
+
+/// Outcome of an inductive safety verification run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SmtOutcome {
+    /// Every base-case and inductive-step obligation was soundly proved.
+    Proved {
+        /// Name of the stage/backend that discharged the proof (e.g. `"interval-refinement"`, `"z3"`, `"cvc5"`, `"custom"`).
+        method: &'static str,
+    },
+    /// A concrete state violating an invariant was found.
+    Counterexample {
+        /// `"base"` for an initial-state violation, or `"step:<transition>"` for a step violation.
+        phase: String,
+        /// Name of the violated invariant.
+        invariant: String,
+        /// Concrete pre-state variable assignment witnessing the violation.
+        values: BTreeMap<String, i128>,
+        /// Name of the stage/backend that found the counterexample.
+        method: &'static str,
+    },
+    /// Verification could neither prove nor refute an obligation within the configured budget.
+    Unknown {
+        /// `"base"` or `"step:<transition>"`.
+        phase: String,
+        /// Name of the unresolved invariant.
+        invariant: String,
+        /// Human-readable reason (e.g. timeout, solver returned `unknown`, or no solver on `PATH`).
+        reason: String,
+    },
+}
+
+/// Summary report returned by [`SmtProof::verify`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmtReport {
+    /// Final proof outcome.
+    pub outcome: SmtOutcome,
+    /// Number of `(phase, invariant)` proof obligations checked.
+    pub obligations_checked: usize,
+    /// Total wall-clock time elapsed in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+impl SmtReport {
+    /// Returns `true` if all proof obligations were proved.
+    pub fn is_proved(&self) -> bool {
+        matches!(self.outcome, SmtOutcome::Proved { .. })
+    }
+
+    /// Returns `true` if a counterexample was found.
+    pub fn is_counterexample(&self) -> bool {
+        matches!(self.outcome, SmtOutcome::Counterexample { .. })
+    }
+
+    /// Returns `true` if verification ended inconclusively.
+    pub fn is_unknown(&self) -> bool {
+        matches!(self.outcome, SmtOutcome::Unknown { .. })
+    }
+
+    /// Render a `rustc`-style human-readable diagnostic for this SMT proof report.
+    #[must_use]
+    pub fn format_pretty(&self) -> String {
+        let queries = self.obligations_checked;
+        match &self.outcome {
+            SmtOutcome::Proved { method } => {
+                format!("ok[smt]: proved via {method} ({queries} queries)")
+            }
+            SmtOutcome::Counterexample {
+                phase,
+                invariant,
+                values,
+                method,
+            } => {
+                let mut out =
+                    format!("error[smt]: {invariant}\n  = phase: {phase}\n  = method: {method}");
+                if !values.is_empty() {
+                    out.push_str("\n  = counterexample:");
+                    for (var, val) in values {
+                        let _ = write!(out, "\n      {var} = {val}");
+                    }
+                }
+                let _ = write!(
+                    out,
+                    "\n  = note: {queries} queries run (step counterexamples witness failed induction)"
+                );
+                out
+            }
+            SmtOutcome::Unknown {
+                phase,
+                invariant,
+                reason,
+            } => {
+                format!(
+                    "warning[smt]: {invariant}\n  = phase: {phase}\n  = reason: {reason}\n  = note: {queries} queries run (simplify the proof, raise timeout_ms, or try VerifyConfig::fuzz)"
+                )
+            }
+        }
+    }
+
+    /// Render a single-line compact CI summary for this SMT proof report.
+    #[must_use]
+    pub fn format_compact(&self) -> String {
+        let queries = self.obligations_checked;
+        match &self.outcome {
+            SmtOutcome::Proved { method } => {
+                format!("PASS [smt] proved via {method} ({queries} queries)")
+            }
+            SmtOutcome::Counterexample {
+                phase,
+                invariant,
+                values,
+                method,
+            } => {
+                let mut out = format!("FAIL [smt] {invariant} ({phase})");
+                if !values.is_empty() {
+                    out.push_str(": ");
+                    for (idx, (var, val)) in values.iter().enumerate() {
+                        if idx > 0 {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(out, "{var}={val}");
+                    }
+                }
+                let _ = write!(out, " [method={method}]");
+                out
+            }
+            SmtOutcome::Unknown {
+                phase,
+                invariant,
+                reason,
+            } => {
+                format!("UNKNOWN [smt] {invariant} ({phase}): {reason}")
+            }
+        }
+    }
+
+    /// Render a valid, zero-dependency, properly escaped JSON summary of this report.
+    #[must_use]
+    pub fn format_json(&self) -> String {
+        let queries = self.obligations_checked;
+        let mut out = String::with_capacity(160);
+        out.push('{');
+        match &self.outcome {
+            SmtOutcome::Proved { method } => {
+                out.push_str("\"status\":\"proved\",\"method\":");
+                write_json_str(method, &mut out);
+                let _ = write!(out, ",\"queries_run\":{queries}}}");
+            }
+            SmtOutcome::Counterexample {
+                phase,
+                invariant,
+                values,
+                method,
+            } => {
+                out.push_str("\"status\":\"counterexample\",\"phase\":");
+                write_json_str(phase, &mut out);
+                out.push_str(",\"invariant\":");
+                write_json_str(invariant, &mut out);
+                out.push_str(",\"method\":");
+                write_json_str(method, &mut out);
+                out.push_str(",\"values\":{");
+                for (idx, (var, val)) in values.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_json_str(var, &mut out);
+                    let _ = write!(out, ":{val}");
+                }
+                let _ = write!(out, "}},\"queries_run\":{queries}}}");
+            }
+            SmtOutcome::Unknown {
+                phase,
+                invariant,
+                reason,
+            } => {
+                out.push_str("\"status\":\"unknown\",\"phase\":");
+                write_json_str(phase, &mut out);
+                out.push_str(",\"invariant\":");
+                write_json_str(invariant, &mut out);
+                out.push_str(",\"reason\":");
+                write_json_str(reason, &mut out);
+                let _ = write!(out, ",\"queries_run\":{queries}}}");
+            }
+        }
+        out
+    }
+}
+
+impl fmt::Display for SmtReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.format_pretty())
+    }
+}
+
+impl SmtProof {
+    /// Create an empty inductive proof builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Declare a bounded integer variable (`lo <= var <= hi`).
+    ///
+    /// Declaring bounds automatically generates an implicit inductive invariant
+    /// `bounds:<name>` (`lo <= name && name <= hi`) that is checked in both the
+    /// base case (`Init => Bounds`) and every transition step.
+    pub fn var(mut self, name: impl Into<String>, lo: i128, hi: i128) -> Self {
+        let name = name.into();
+        let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        self.vars.push(VarDecl {
+            name,
+            bounds: Some((lo, hi)),
+        });
+        self
+    }
+
+    /// Declare an unbounded integer variable (`-∞ < var < +∞`).
+    pub fn unbounded_var(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        self.vars.push(VarDecl { name, bounds: None });
+        self
+    }
+
+    /// Add an initial-state constraint. Multiple calls are conjoined (`&&`).
+    pub fn init(mut self, cond: SymBool) -> Self {
+        self.inits.push(cond.0);
+        self
+    }
+
+    /// Add a named safety invariant to prove inductively.
+    pub fn invariant(mut self, name: impl Into<String>, cond: SymBool) -> Self {
+        self.invariants.push(Invariant {
+            name: name.into(),
+            cond: cond.0,
+        });
+        self
+    }
+
+    /// Add a named symbolic transition with a guard and variable updates.
+    ///
+    /// Any declared variable omitted from `updates` stays unchanged in the next state.
+    pub fn transition<S: Into<String>>(
+        mut self,
+        name: impl Into<String>,
+        guard: SymBool,
+        updates: impl IntoIterator<Item = (S, SymInt)>,
+    ) -> Self {
+        let mut map = BTreeMap::new();
+        for (k, v) in updates {
+            map.insert(k.into(), v.0);
+        }
+        self.transitions.push(Transition {
+            name: name.into(),
+            guard: guard.0,
+            updates: map,
+        });
+        self
+    }
+
+    /// Add an unguarded named symbolic transition (`guard = true`).
+    ///
+    /// Any declared variable omitted from `updates` stays unchanged in the next state.
+    pub fn transition_always<S: Into<String>>(
+        self,
+        name: impl Into<String>,
+        updates: impl IntoIterator<Item = (S, SymInt)>,
+    ) -> Self {
+        self.transition(name, SymBool::constant(true), updates)
+    }
+
+    /// Emit a standalone SMT-LIB2 script checking the base case for all invariants
+    /// (including implicit `bounds:<name>` invariants for bounded variables).
+    ///
+    /// `unsat` means `Init(s) ⇒ Bounds(s) ∧ ∀i. Inv_i(s)`.
+    pub fn to_smtlib2_base(&self) -> String {
+        let eff_invs = self.effective_invariants();
+        let inv_refs: Vec<&BoolExpr> = eff_invs.iter().map(|i| &i.cond).collect();
+        self.emit_base_query(&inv_refs)
+    }
+
+    /// Emit a standalone SMT-LIB2 script checking the inductive step for `transitions[transition_idx]`
+    /// (including implicit `bounds:<name>` invariants for bounded variables).
+    ///
+    /// `unsat` means `Bounds(s) ∧ Inv(s) ∧ Guard(s) ⇒ Bounds(next(s)) ∧ ∀i. Inv_i(next(s))`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `transition_idx >= number of transitions`.
+    pub fn to_smtlib2_step(&self, transition_idx: usize) -> String {
+        let tr = &self.transitions[transition_idx];
+        let eff_invs = self.effective_invariants();
+        let inv_refs: Vec<&BoolExpr> = eff_invs.iter().map(|i| &i.cond).collect();
+        self.emit_step_query(tr, &inv_refs)
+    }
+
+    /// Execute the 3-stage verification pipeline.
+    pub fn verify(&self, config: &SmtConfig) -> SmtReport {
+        let start = Instant::now();
+        let deadline = start
+            .checked_add(Duration::from_millis(config.timeout_ms))
+            .unwrap_or_else(|| start + Duration::from_secs(365 * 24 * 3600));
+        let mut obligations_checked = 0usize;
+
+        // Validate AST depth (iteratively, before any recursive traversal),
+        // variable names, duplicate declarations, and undeclared variable references.
+        if let Err(reason) = self.validate() {
+            return SmtReport {
+                outcome: SmtOutcome::Unknown {
+                    phase: "validation".to_string(),
+                    invariant: String::new(),
+                    reason,
+                },
+                obligations_checked: 0,
+                elapsed_ms: elapsed_ms(start),
+            };
+        }
+
+        let all_vars = &self.vars;
+        let eff_invs = self.effective_invariants();
+
+        if eff_invs.is_empty() {
+            return SmtReport {
+                outcome: SmtOutcome::Proved {
+                    method: "interval-refinement",
+                },
+                obligations_checked: 0,
+                elapsed_ms: elapsed_ms(start),
+            };
+        }
+
+        // Stage 1: Fast concrete boundary & heuristic refuter.
+        match self.stage1_refute(
+            all_vars,
+            &eff_invs,
+            config,
+            deadline,
+            &mut obligations_checked,
+        ) {
+            Stage1Result::Counterexample(cex) => {
+                return SmtReport {
+                    outcome: cex,
+                    obligations_checked,
+                    elapsed_ms: elapsed_ms(start),
+                };
+            }
+            Stage1Result::TimedOut { phase, invariant } => {
+                return SmtReport {
+                    outcome: SmtOutcome::Unknown {
+                        phase,
+                        invariant,
+                        reason: "timed out during Stage 1 boundary refutation".to_string(),
+                    },
+                    obligations_checked,
+                    elapsed_ms: elapsed_ms(start),
+                };
+            }
+            Stage1Result::NoCounterexample => {}
+        }
+
+        // Stage 2: Sound pure-Rust interval & guard-refinement prover.
+        let unresolved = match self.stage2_interval_prove(
+            all_vars,
+            &eff_invs,
+            deadline,
+            &mut obligations_checked,
+        ) {
+            Stage2Result::Done(u) => u,
+            Stage2Result::TimedOut { phase, invariant } => {
+                return SmtReport {
+                    outcome: SmtOutcome::Unknown {
+                        phase,
+                        invariant,
+                        reason: "timed out during Stage 2 interval refinement".to_string(),
+                    },
+                    obligations_checked,
+                    elapsed_ms: elapsed_ms(start),
+                };
+            }
+        };
+        if unresolved.is_empty() {
+            return SmtReport {
+                outcome: SmtOutcome::Proved {
+                    method: "interval-refinement",
+                },
+                obligations_checked,
+                elapsed_ms: elapsed_ms(start),
+            };
+        }
+
+        // Stage 3: Optional external SMT-LIB2 subprocess.
+        if config.backend == SmtBackend::HeuristicOnly {
+            let first = &unresolved[0];
+            return SmtReport {
+                outcome: SmtOutcome::Unknown {
+                    phase: first.phase.clone(),
+                    invariant: first.invariant_name.clone(),
+                    reason: "interval-refinement was inconclusive and backend is HeuristicOnly; use SmtBackend::Auto/Z3/Cvc5 or fall back to VerifyConfig::fuzz(...)"
+                        .to_string(),
+                },
+                obligations_checked,
+                elapsed_ms: elapsed_ms(start),
+            };
+        }
+
+        let Some((program, args, method)) = resolve_solver(&config.backend) else {
+            let first = &unresolved[0];
+            return SmtReport {
+                outcome: SmtOutcome::Unknown {
+                    phase: first.phase.clone(),
+                    invariant: first.invariant_name.clone(),
+                    reason: "no external SMT solver (z3 or cvc5) found on PATH; install z3/cvc5 or fall back to VerifyConfig::fuzz(...)"
+                        .to_string(),
+                },
+                obligations_checked,
+                elapsed_ms: elapsed_ms(start),
+            };
+        };
+
+        let declared_names: BTreeSet<String> = all_vars.iter().map(|v| v.name.clone()).collect();
+
+        for ob in &unresolved {
+            obligations_checked += 1;
+            let script = match ob.kind {
+                ObligationKind::Base => self.emit_base_query(&[&eff_invs[ob.inv_idx].cond]),
+                ObligationKind::Step(t_idx) => {
+                    self.emit_step_query(&self.transitions[t_idx], &[&eff_invs[ob.inv_idx].cond])
+                }
+            };
+
+            match run_external_solver(&program, &args, &script, deadline, &declared_names) {
+                ExternalResult::Unsat => {}
+                ExternalResult::Sat(values) => {
+                    return SmtReport {
+                        outcome: SmtOutcome::Counterexample {
+                            phase: ob.phase.clone(),
+                            invariant: ob.invariant_name.clone(),
+                            values,
+                            method,
+                        },
+                        obligations_checked,
+                        elapsed_ms: elapsed_ms(start),
+                    };
+                }
+                ExternalResult::Unknown(reason) => {
+                    return SmtReport {
+                        outcome: SmtOutcome::Unknown {
+                            phase: ob.phase.clone(),
+                            invariant: ob.invariant_name.clone(),
+                            reason,
+                        },
+                        obligations_checked,
+                        elapsed_ms: elapsed_ms(start),
+                    };
+                }
+            }
+        }
+
+        SmtReport {
+            outcome: SmtOutcome::Proved { method },
+            obligations_checked,
+            elapsed_ms: elapsed_ms(start),
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        // 1. Check AST depth iteratively first so subsequent traversals cannot stack-overflow.
+        for init in &self.inits {
+            check_bool_depth(init, MAX_EXPR_DEPTH)?;
+        }
+        for inv in &self.invariants {
+            check_bool_depth(&inv.cond, MAX_EXPR_DEPTH)?;
+        }
+        for tr in &self.transitions {
+            check_bool_depth(&tr.guard, MAX_EXPR_DEPTH)?;
+            for expr in tr.updates.values() {
+                check_int_depth(expr, MAX_EXPR_DEPTH)?;
+            }
+        }
+
+        // 2. Validate declared variable names and reject duplicates.
+        let mut declared = BTreeSet::new();
+        for v in &self.vars {
+            validate_var_name(&v.name)?;
+            if !declared.insert(v.name.clone()) {
+                return Err(format!("duplicate variable declaration: '{}'", v.name));
+            }
+        }
+
+        // 3. Reject any undeclared variable references in init, invariants, guards, or updates.
+        let mut referenced = BTreeSet::new();
+        for init in &self.inits {
+            collect_vars_bool(init, &mut referenced);
+        }
+        for inv in &self.invariants {
+            collect_vars_bool(&inv.cond, &mut referenced);
+        }
+        for tr in &self.transitions {
+            collect_vars_bool(&tr.guard, &mut referenced);
+            for (k, v) in &tr.updates {
+                referenced.insert(k.clone());
+                collect_vars_int(v, &mut referenced);
+            }
+        }
+        for name in referenced {
+            if !declared.contains(&name) {
+                return Err(format!("undeclared variable '{name}'"));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn effective_invariants(&self) -> Vec<Invariant> {
+        let mut out = self.invariants.clone();
+        for v in &self.vars {
+            if let Some((lo, hi)) = v.bounds {
+                let cond = BoolExpr::And(
+                    Box::new(BoolExpr::Cmp(
+                        CmpOp::Ge,
+                        Box::new(IntExpr::Var(v.name.clone())),
+                        Box::new(IntExpr::Const(lo)),
+                    )),
+                    Box::new(BoolExpr::Cmp(
+                        CmpOp::Le,
+                        Box::new(IntExpr::Var(v.name.clone())),
+                        Box::new(IntExpr::Const(hi)),
+                    )),
+                );
+                out.push(Invariant {
+                    name: format!("bounds:{}", v.name),
+                    cond,
+                });
+            }
+        }
+        out
+    }
+
+    fn is_nonlinear(&self) -> bool {
+        self.inits.iter().any(has_nonlinear_bool)
+            || self.invariants.iter().any(|i| has_nonlinear_bool(&i.cond))
+            || self
+                .transitions
+                .iter()
+                .any(|t| has_nonlinear_bool(&t.guard) || t.updates.values().any(has_nonlinear_int))
+    }
+
+    fn emit_base_query(&self, target_invs: &[&BoolExpr]) -> String {
+        let all_vars = &self.vars;
+        let logic = if self.is_nonlinear() {
+            "QF_NIA"
+        } else {
+            "QF_LIA"
+        };
+        let mut s = String::new();
+        let _ = writeln!(s, "(set-logic {logic})");
+        for v in all_vars {
+            let _ = writeln!(s, "(declare-const {} Int)", quote_smt_ident(&v.name));
+        }
+        for init in &self.inits {
+            let _ = writeln!(s, "(assert {})", fmt_smt_bool(init, None));
+        }
+        if !target_invs.is_empty() {
+            let conj = fmt_smt_conjunction(target_invs, None);
+            let _ = writeln!(s, "(assert (not {conj}))");
+        } else {
+            let _ = writeln!(s, "(assert false)");
+        }
+        let _ = writeln!(s, "(check-sat)");
+        let _ = writeln!(s, "(get-model)");
+        s
+    }
+
+    fn emit_step_query(&self, tr: &Transition, target_invs: &[&BoolExpr]) -> String {
+        let all_vars = &self.vars;
+        let declared_names: BTreeSet<&str> = all_vars.iter().map(|v| v.name.as_str()).collect();
+        let logic = if self.is_nonlinear() {
+            "QF_NIA"
+        } else {
+            "QF_LIA"
+        };
+        let mut s = String::new();
+        let _ = writeln!(s, "(set-logic {logic})");
+        for v in all_vars {
+            let _ = writeln!(s, "(declare-const {} Int)", quote_smt_ident(&v.name));
+        }
+        let mut next_names = BTreeMap::new();
+        for (idx, v) in all_vars.iter().enumerate() {
+            let mut raw_next = format!("__spectre_next_{idx}_{}", v.name);
+            while declared_names.contains(raw_next.as_str()) {
+                raw_next.push('_');
+            }
+            let quoted_next = quote_smt_ident(&raw_next);
+            let _ = writeln!(s, "(declare-const {quoted_next} Int)");
+            next_names.insert(v.name.clone(), quoted_next);
+        }
+        for v in all_vars {
+            if let Some((lo, hi)) = v.bounds {
+                let q = quote_smt_ident(&v.name);
+                let _ = writeln!(
+                    s,
+                    "(assert (and (>= {q} {}) (<= {q} {})))",
+                    fmt_smt_int(lo),
+                    fmt_smt_int(hi)
+                );
+            }
+        }
+        for inv in &self.invariants {
+            let _ = writeln!(s, "(assert {})", fmt_smt_bool(&inv.cond, None));
+        }
+        let _ = writeln!(s, "(assert {})", fmt_smt_bool(&tr.guard, None));
+        for v in all_vars {
+            let next_name = &next_names[&v.name];
+            if let Some(upd) = tr.updates.get(&v.name) {
+                let _ = writeln!(
+                    s,
+                    "(assert (= {next_name} {}))",
+                    fmt_smt_int_expr(upd, None)
+                );
+            } else {
+                let _ = writeln!(s, "(assert (= {next_name} {}))", quote_smt_ident(&v.name));
+            }
+        }
+        if !target_invs.is_empty() {
+            let conj = fmt_smt_conjunction(target_invs, Some(&next_names));
+            let _ = writeln!(s, "(assert (not {conj}))");
+        } else {
+            let _ = writeln!(s, "(assert false)");
+        }
+        let _ = writeln!(s, "(check-sat)");
+        let _ = writeln!(s, "(get-model)");
+        s
+    }
+
+    // ========================================================================
+    // Stage 1: Fast Concrete Boundary & Heuristic Refuter
+    // ========================================================================
+
+    fn stage1_refute(
+        &self,
+        all_vars: &[VarDecl],
+        eff_invs: &[Invariant],
+        config: &SmtConfig,
+        deadline: Instant,
+        obligations_checked: &mut usize,
+    ) -> Stage1Result {
+        if Instant::now() >= deadline {
+            return Stage1Result::TimedOut {
+                phase: "base".to_string(),
+                invariant: eff_invs[0].name.clone(),
+            };
+        }
+
+        let mut ast_consts = BTreeSet::new();
+        for init in &self.inits {
+            collect_consts_bool(init, &mut ast_consts);
+        }
+        for inv in eff_invs {
+            collect_consts_bool(&inv.cond, &mut ast_consts);
+        }
+        for tr in &self.transitions {
+            collect_consts_bool(&tr.guard, &mut ast_consts);
+            for expr in tr.updates.values() {
+                collect_consts_int(expr, &mut ast_consts);
+            }
+        }
+
+        // Base-case probes do NOT clamp to variable bounds so out-of-bounds `init`
+        // assignments (e.g. `var("x", 0, 10)` with `init: x == 11`) are caught immediately.
+        let mut base_consts = ast_consts.clone();
+        for v in all_vars {
+            if let Some((lo, hi)) = v.bounds {
+                base_consts.insert(lo);
+                base_consts.insert(hi);
+            }
+        }
+        let base_per_var: Vec<Vec<i128>> = all_vars
+            .iter()
+            .map(|_| build_candidates(None, &base_consts))
+            .collect();
+        let Some(base_probes) = generate_probes(
+            all_vars,
+            &base_per_var,
+            config.heuristic_probes,
+            config.rng_seed,
+            deadline,
+        ) else {
+            return Stage1Result::TimedOut {
+                phase: "base".to_string(),
+                invariant: eff_invs[0].name.clone(),
+            };
+        };
+
+        // Check base case concretely: Init(s) => Bounds(s) ∧ Inv(s).
+        *obligations_checked += eff_invs.len();
+        for env in &base_probes {
+            if Instant::now() >= deadline {
+                return Stage1Result::TimedOut {
+                    phase: "base".to_string(),
+                    invariant: eff_invs[0].name.clone(),
+                };
+            }
+            let init_holds = self
+                .inits
+                .iter()
+                .all(|cond| eval_bool_concrete(cond, env) == Some(true));
+            if !init_holds {
+                continue;
+            }
+            for inv in eff_invs {
+                if eval_bool_concrete(&inv.cond, env) == Some(false) {
+                    return Stage1Result::Counterexample(SmtOutcome::Counterexample {
+                        phase: "base".to_string(),
+                        invariant: inv.name.clone(),
+                        values: env.clone(),
+                        method: "heuristic-boundary",
+                    });
+                }
+            }
+        }
+
+        if self.transitions.is_empty() {
+            return Stage1Result::NoCounterexample;
+        }
+
+        // Step-case probes respect declared pre-state bounds `Bounds(s)` (part of the
+        // inductive hypothesis) while checking `Bounds(next(s)) ∧ Inv(next(s))`.
+        let step_per_var: Vec<Vec<i128>> = all_vars
+            .iter()
+            .map(|v| build_candidates(v.bounds, &ast_consts))
+            .collect();
+        let Some(step_probes) = generate_probes(
+            all_vars,
+            &step_per_var,
+            config.heuristic_probes,
+            config.rng_seed,
+            deadline,
+        ) else {
+            return Stage1Result::TimedOut {
+                phase: format!("step:{}", self.transitions[0].name),
+                invariant: eff_invs[0].name.clone(),
+            };
+        };
+
+        // Check each transition step concretely.
+        for tr in &self.transitions {
+            *obligations_checked += eff_invs.len();
+            for env in &step_probes {
+                if Instant::now() >= deadline {
+                    return Stage1Result::TimedOut {
+                        phase: format!("step:{}", tr.name),
+                        invariant: eff_invs[0].name.clone(),
+                    };
+                }
+                let inv_holds = eff_invs
+                    .iter()
+                    .all(|inv| eval_bool_concrete(&inv.cond, env) == Some(true));
+                if !inv_holds {
+                    continue;
+                }
+                if eval_bool_concrete(&tr.guard, env) != Some(true) {
+                    continue;
+                }
+                let Some(next_env) = eval_next_concrete(env, &tr.updates) else {
+                    continue;
+                };
+                for inv in eff_invs {
+                    if eval_bool_concrete(&inv.cond, &next_env) == Some(false) {
+                        return Stage1Result::Counterexample(SmtOutcome::Counterexample {
+                            phase: format!("step:{}", tr.name),
+                            invariant: inv.name.clone(),
+                            values: env.clone(),
+                            method: "heuristic-boundary",
+                        });
+                    }
+                }
+            }
+        }
+
+        Stage1Result::NoCounterexample
+    }
+
+    // ========================================================================
+    // Stage 2: Sound Pure-Rust Interval & Guard-Refinement Prover
+    // ========================================================================
+
+    fn stage2_interval_prove(
+        &self,
+        all_vars: &[VarDecl],
+        eff_invs: &[Invariant],
+        deadline: Instant,
+        obligations_checked: &mut usize,
+    ) -> Stage2Result {
+        if Instant::now() >= deadline {
+            return Stage2Result::TimedOut {
+                phase: "base".to_string(),
+                invariant: eff_invs[0].name.clone(),
+            };
+        }
+
+        let mut unresolved = Vec::new();
+        let base_bounds = initial_interval_env(all_vars);
+
+        // Base case: start from unconstrained TOP intervals (do NOT assume Bounds(s))
+        // so that Init(s) => Bounds(s) ∧ Inv(s) is soundly verified.
+        let mut base_env: IntervalEnv = all_vars
+            .iter()
+            .map(|v| (v.name.clone(), Interval::TOP))
+            .collect();
+        if !refine_all(&self.inits, &mut base_env, deadline) {
+            return Stage2Result::TimedOut {
+                phase: "base".to_string(),
+                invariant: eff_invs[0].name.clone(),
+            };
+        }
+        let base_feasible = is_env_feasible(&base_env);
+        for (inv_idx, inv) in eff_invs.iter().enumerate() {
+            if Instant::now() >= deadline {
+                return Stage2Result::TimedOut {
+                    phase: "base".to_string(),
+                    invariant: inv.name.clone(),
+                };
+            }
+            *obligations_checked += 1;
+            if base_feasible && eval_bool_interval(&inv.cond, &base_env) != TriBool::True {
+                unresolved.push(UnresolvedObligation {
+                    kind: ObligationKind::Base,
+                    inv_idx,
+                    phase: "base".to_string(),
+                    invariant_name: inv.name.clone(),
+                });
+            }
+        }
+
+        // Inductive steps: assume Bounds(s) ∧ Inv(s) ∧ Guard(s), prove Bounds(next(s)) ∧ Inv(next(s)).
+        let inv_conds: Vec<BoolExpr> = self.invariants.iter().map(|i| i.cond.clone()).collect();
+        for (t_idx, tr) in self.transitions.iter().enumerate() {
+            if Instant::now() >= deadline {
+                return Stage2Result::TimedOut {
+                    phase: format!("step:{}", tr.name),
+                    invariant: eff_invs[0].name.clone(),
+                };
+            }
+            let mut step_env = base_bounds.clone();
+            let mut assumptions = inv_conds.clone();
+            assumptions.push(tr.guard.clone());
+            if !refine_all(&assumptions, &mut step_env, deadline) {
+                return Stage2Result::TimedOut {
+                    phase: format!("step:{}", tr.name),
+                    invariant: eff_invs[0].name.clone(),
+                };
+            }
+
+            let step_feasible = is_env_feasible(&step_env);
+            let next_env = if step_feasible {
+                let mut next = step_env.clone();
+                for (name, expr) in &tr.updates {
+                    let iv = eval_int_interval(expr, &step_env);
+                    next.insert(name.clone(), iv);
+                }
+                next
+            } else {
+                step_env.clone()
+            };
+
+            for (inv_idx, inv) in eff_invs.iter().enumerate() {
+                if Instant::now() >= deadline {
+                    return Stage2Result::TimedOut {
+                        phase: format!("step:{}", tr.name),
+                        invariant: inv.name.clone(),
+                    };
+                }
+                *obligations_checked += 1;
+                if step_feasible && eval_bool_interval(&inv.cond, &next_env) != TriBool::True {
+                    unresolved.push(UnresolvedObligation {
+                        kind: ObligationKind::Step(t_idx),
+                        inv_idx,
+                        phase: format!("step:{}", tr.name),
+                        invariant_name: inv.name.clone(),
+                    });
+                }
+            }
+        }
+
+        Stage2Result::Done(unresolved)
+    }
+}
+
+enum Stage1Result {
+    NoCounterexample,
+    Counterexample(SmtOutcome),
+    TimedOut { phase: String, invariant: String },
+}
+
+enum Stage2Result {
+    Done(Vec<UnresolvedObligation>),
+    TimedOut { phase: String, invariant: String },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ObligationKind {
+    Base,
+    Step(usize),
+}
+
+#[derive(Clone, Debug)]
+struct UnresolvedObligation {
+    kind: ObligationKind,
+    inv_idx: usize,
+    phase: String,
+    invariant_name: String,
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}

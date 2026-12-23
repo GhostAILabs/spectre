@@ -26,13 +26,3 @@ tokio = { version = "1", features = ["sync", "time", "macros", "rt"], optional =
 
 [package.metadata.docs.rs]
 all-features = true
-
-[[example]]
-name = "concurrent_payments"
-path = "../../examples/rust/concurrent_payments/concurrent_payments.rs"
-required-features = ["verify"]
-
-[[example]]
-name = "inventory_management"
-path = "../../examples/rust/inventory_management/inventory_management.rs"
-required-features = ["smt"]

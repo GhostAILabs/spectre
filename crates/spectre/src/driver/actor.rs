@@ -1,0 +1,223 @@
+use core::convert::Infallible;
+use core::future::{Future, IntoFuture};
+use core::pin::Pin;
+
+use crate::{HasPhase, Machine, MachinePhase};
+
+use super::{
+    ClosureEffectHandler, DEFAULT_MAX_EFFECT_STEPS, Driver, DriverEffectHandler, DriverError,
+    drive_bounded_async, drive_bounded_sync,
+};
+
+/// A live state-machine actor pairing a verified [`Machine`] with a [`Driver`] (or standalone `()`).
+///
+/// - Use [`Actor::new(init, ctx, driver)`](Actor::new) to pair a [`Machine`] with an
+///   `impl Driver<M>`. `Actor<M, D>` implements [`core::future::IntoFuture`], so you can
+///   `.await` it directly or spawn it onto any async runtime (`tokio::spawn(actor.into_future())`)
+///   with zero hidden spawning.
+/// - Use [`Actor::standalone(init, ctx)`](Actor::standalone) for synchronous or single-event
+///   driving (`dispatch`, `drive`, `try_drive`, `run_async`).
+pub struct Actor<M: Machine, D = ()> {
+    pub(super) state: M::State,
+    pub(super) ctx: M::Ctx,
+    driver: D,
+    pub(super) max_effect_steps: usize,
+}
+
+impl<M: Machine, D> Actor<M, D> {
+    /// Returns a reference to the current machine state.
+    pub fn state(&self) -> &M::State {
+        &self.state
+    }
+
+    /// Returns a mutable reference to the current machine state.
+    pub fn state_mut(&mut self) -> &mut M::State {
+        &mut self.state
+    }
+
+    /// Returns a reference to the machine context.
+    pub fn ctx(&self) -> &M::Ctx {
+        &self.ctx
+    }
+
+    /// Returns a mutable reference to the machine context.
+    pub fn ctx_mut(&mut self) -> &mut M::Ctx {
+        &mut self.ctx
+    }
+
+    /// Consumes the actor and returns the current machine state.
+    pub fn into_state(self) -> M::State {
+        self.state
+    }
+
+    /// Returns the coarse phase projection of the current state.
+    pub fn phase(&self) -> MachinePhase<M> {
+        HasPhase::phase(&self.state)
+    }
+
+    /// Returns `true` when the current state is terminal.
+    pub fn is_terminal(&self) -> bool {
+        HasPhase::is_terminal(&self.state)
+    }
+
+    /// Configures the maximum number of effect-triggered follow-up events permitted
+    /// per incoming event before returning [`DriverError::MaxEffectStepsExceeded`].
+    ///
+    /// Defaults to [`DEFAULT_MAX_EFFECT_STEPS`] (`1_000`).
+    pub fn with_max_effect_steps(mut self, max_effect_steps: usize) -> Self {
+        self.max_effect_steps = max_effect_steps;
+        self
+    }
+
+    /// Returns a reference to the attached driver.
+    pub fn driver(&self) -> &D {
+        &self.driver
+    }
+
+    /// Returns a mutable reference to the attached driver.
+    pub fn driver_mut(&mut self) -> &mut D {
+        &mut self.driver
+    }
+
+    /// Consumes the actor and returns the attached driver.
+    pub fn into_driver(self) -> D {
+        self.driver
+    }
+}
+
+impl<M: Machine> Actor<M, ()> {
+    /// Creates a standalone actor (without an attached [`Driver`]) for synchronous or
+    /// single-event driving (`dispatch`, `drive`, `try_drive`, `run_async`).
+    pub fn standalone(state: M::State, ctx: M::Ctx) -> Self {
+        Self {
+            state,
+            ctx,
+            driver: (),
+            max_effect_steps: DEFAULT_MAX_EFFECT_STEPS,
+        }
+    }
+
+    /// Applies a single event, advances the internal state, and returns emitted effects.
+    pub fn dispatch(&mut self, event: &M::Event) -> Vec<M::Effect> {
+        let (next, effects) = M::transition(&self.state, event, &self.ctx);
+        self.state = next;
+        effects
+    }
+
+    /// Drives `event` and any follow-up events returned by `handle_effect`
+    /// (e.g. `Option<M::Event>`, `Vec<M::Event>`, or `[M::Event; N]`) until the queue
+    /// drains, the machine reaches a terminal state, or `max_effect_steps` is exceeded.
+    pub fn drive<I, F>(&mut self, event: M::Event, mut handle_effect: F) -> Result<(), DriverError>
+    where
+        I: IntoIterator<Item = M::Event>,
+        F: FnMut(M::Effect) -> I,
+    {
+        drive_bounded_sync::<M, _, Infallible, _>(
+            &mut self.state,
+            &self.ctx,
+            self.max_effect_steps,
+            event,
+            |effect| Ok(handle_effect(effect)),
+        )?;
+        Ok(())
+    }
+
+    /// Fallibly drives `event` and any follow-up events produced by `handle_effect` until
+    /// the queue drains, the machine reaches a terminal state, an effect handler fails,
+    /// or `max_effect_steps` is exceeded.
+    pub fn try_drive<E, F>(
+        &mut self,
+        event: M::Event,
+        handle_effect: F,
+    ) -> Result<(), DriverError<E>>
+    where
+        F: FnMut(M::Effect) -> Result<Vec<M::Event>, E>,
+    {
+        drive_bounded_sync::<M, _, E, _>(
+            &mut self.state,
+            &self.ctx,
+            self.max_effect_steps,
+            event,
+            handle_effect,
+        )?;
+        Ok(())
+    }
+
+    /// Runtime-agnostic async variant of [`Self::try_drive`].
+    ///
+    /// Drives `event` and any follow-up events produced by awaiting `handle_effect`
+    /// until the queue drains, the machine reaches a terminal state, an effect handler
+    /// fails, or `max_effect_steps` is exceeded.
+    pub async fn run_async<E, F, Fut>(
+        &mut self,
+        event: M::Event,
+        handle_effect: F,
+    ) -> Result<(), DriverError<E>>
+    where
+        F: FnMut(M::Effect) -> Fut,
+        Fut: Future<Output = Result<Vec<M::Event>, E>>,
+    {
+        let mut handler = ClosureEffectHandler(handle_effect);
+        drive_bounded_async::<M, _>(
+            &mut self.state,
+            &mut self.ctx,
+            self.max_effect_steps,
+            event,
+            &mut handler,
+        )
+        .await
+    }
+}
+
+impl<M: Machine, D: Driver<M>> Actor<M, D> {
+    /// Creates a new actor pairing a verified [`Machine`] (initialized at `state` with
+    /// read-only context `ctx`) with an unverified [`Driver`].
+    pub fn new(state: M::State, ctx: M::Ctx, driver: D) -> Self {
+        Self {
+            state,
+            ctx,
+            driver,
+            max_effect_steps: DEFAULT_MAX_EFFECT_STEPS,
+        }
+    }
+
+    /// Drives the actor loop until the machine reaches a terminal state or
+    /// [`Driver::next_event`] returns `None`.
+    pub async fn run(mut self) -> Result<M::State, DriverError<D::Error>> {
+        while !self.is_terminal() {
+            let Some(event) = self.driver.next_event(&self.state).await else {
+                break;
+            };
+
+            let mut handler = DriverEffectHandler(&mut self.driver);
+            drive_bounded_async::<M, _>(
+                &mut self.state,
+                &mut self.ctx,
+                self.max_effect_steps,
+                event,
+                &mut handler,
+            )
+            .await?;
+        }
+
+        Ok(self.state)
+    }
+}
+
+impl<M, D> IntoFuture for Actor<M, D>
+where
+    M: Machine + 'static,
+    M::State: Send + 'static,
+    M::Ctx: Send + 'static,
+    M::Event: Send + 'static,
+    M::Effect: Send + 'static,
+    D: Driver<M> + Send + 'static,
+    D::Error: Send + 'static,
+{
+    type Output = Result<M::State, DriverError<D::Error>>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.run())
+    }
+}

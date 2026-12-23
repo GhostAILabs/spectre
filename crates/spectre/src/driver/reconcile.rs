@@ -1,0 +1,146 @@
+use core::convert::Infallible;
+
+use crate::{Machine, MachinePhase};
+
+use super::{Actor, DriverError, drive_bounded_sync};
+
+/// Outcome of a single [`ReconcileDriver::reconcile_once`] cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    /// Nothing to do: the machine is already terminal or `observe` returned `None`.
+    Idle,
+    /// At least one verified transition ran during this reconciliation cycle.
+    Reconciled {
+        /// Number of state transitions applied in this cycle.
+        transitions: usize,
+        /// Number of emitted effects passed to `handle_effect` in this cycle.
+        effects_handled: usize,
+    },
+}
+
+/// Zero-dependency reconciliation driver for Kubernetes-style control loops
+/// (`Observe -> Verified Transition -> Act`).
+///
+/// Wraps a standalone [`Actor`] and adds a bounded `observe` / `handle_effect` loop with
+/// `max_effect_steps` protection against runaway effect cycles.
+pub struct ReconcileDriver<M: Machine> {
+    actor: Actor<M>,
+}
+
+impl<M: Machine> ReconcileDriver<M> {
+    /// Creates a new reconciliation driver initialized at `initial_state` with context `ctx`.
+    ///
+    /// Defaults `max_effect_steps` to [`super::DEFAULT_MAX_EFFECT_STEPS`] (`1_000`).
+    pub fn new(initial_state: M::State, ctx: M::Ctx) -> Self {
+        Self {
+            actor: Actor::standalone(initial_state, ctx),
+        }
+    }
+
+    /// Configures the maximum number of effect-triggered follow-up events permitted
+    /// within a single reconciliation cycle.
+    pub fn with_max_effect_steps(mut self, max_effect_steps: usize) -> Self {
+        self.actor = self.actor.with_max_effect_steps(max_effect_steps);
+        self
+    }
+
+    /// Returns a reference to the current machine state.
+    pub fn state(&self) -> &M::State {
+        self.actor.state()
+    }
+
+    /// Returns a mutable reference to the current machine state.
+    pub fn state_mut(&mut self) -> &mut M::State {
+        self.actor.state_mut()
+    }
+
+    /// Returns a reference to the machine context.
+    pub fn ctx(&self) -> &M::Ctx {
+        self.actor.ctx()
+    }
+
+    /// Returns a mutable reference to the machine context.
+    pub fn ctx_mut(&mut self) -> &mut M::Ctx {
+        self.actor.ctx_mut()
+    }
+
+    /// Returns the coarse phase projection of the current state.
+    pub fn phase(&self) -> MachinePhase<M> {
+        self.actor.phase()
+    }
+
+    /// Returns `true` when the current state is terminal.
+    pub fn is_terminal(&self) -> bool {
+        self.actor.is_terminal()
+    }
+
+    /// Consumes the driver and returns the current machine state.
+    pub fn into_state(self) -> M::State {
+        self.actor.into_state()
+    }
+
+    /// Executes a single `Observe -> Verified Transition -> Act` reconciliation cycle.
+    ///
+    /// Returns [`ReconcileOutcome::Idle`] if the machine is already terminal or
+    /// `observe` returns `None`. Otherwise dispatches the observed event and drains
+    /// any follow-up events produced by `handle_effect` up to `max_effect_steps`.
+    pub fn reconcile_once(
+        &mut self,
+        observe: impl FnOnce(&M::State) -> Option<M::Event>,
+        mut handle_effect: impl FnMut(M::Effect) -> Option<M::Event>,
+    ) -> Result<ReconcileOutcome, DriverError> {
+        if self.is_terminal() {
+            return Ok(ReconcileOutcome::Idle);
+        }
+        let Some(event) = observe(self.state()) else {
+            return Ok(ReconcileOutcome::Idle);
+        };
+        self.reconcile_event(event, &mut handle_effect)
+    }
+
+    /// Runs bounded `Observe -> Verified Transition -> Act` rounds until `observe`
+    /// returns `None` or the machine reaches a terminal state.
+    ///
+    /// Returns the number of reconciliation rounds executed, or
+    /// [`DriverError::MaxRoundsExceeded`] if work remains after `max_rounds` rounds.
+    pub fn reconcile_until_idle(
+        &mut self,
+        max_rounds: usize,
+        mut observe: impl FnMut(&M::State) -> Option<M::Event>,
+        mut handle_effect: impl FnMut(M::Effect) -> Option<M::Event>,
+    ) -> Result<usize, DriverError> {
+        let mut rounds = 0;
+        loop {
+            if self.is_terminal() {
+                return Ok(rounds);
+            }
+            let Some(event) = observe(self.state()) else {
+                return Ok(rounds);
+            };
+            if rounds >= max_rounds {
+                return Err(DriverError::MaxRoundsExceeded { max_rounds });
+            }
+            self.reconcile_event(event, &mut handle_effect)?;
+            rounds += 1;
+        }
+    }
+
+    fn reconcile_event(
+        &mut self,
+        event: M::Event,
+        handle_effect: &mut impl FnMut(M::Effect) -> Option<M::Event>,
+    ) -> Result<ReconcileOutcome, DriverError> {
+        let (transitions, effects_handled) = drive_bounded_sync::<M, _, Infallible, _>(
+            &mut self.actor.state,
+            &self.actor.ctx,
+            self.actor.max_effect_steps,
+            event,
+            |effect| Ok(handle_effect(effect)),
+        )?;
+
+        Ok(ReconcileOutcome::Reconciled {
+            transitions,
+            effects_handled,
+        })
+    }
+}
