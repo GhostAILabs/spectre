@@ -668,6 +668,7 @@ where
                     let mut outboxes: Vec<InboxBatch<M>> =
                         (0..workers).map(|_| Vec::new()).collect();
                     let mut incoming: InboxBatch<M> = Vec::new();
+                    let mut local_new: InboxBatch<M> = Vec::new();
                     let mut local_states_explored = 0usize;
                     let mut local_transitions_checked = 0usize;
                     let mut local_dead_end_states = 0usize;
@@ -878,7 +879,12 @@ where
                         );
 
                         let phase2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let mut local_quota = 0usize;
+                            local_new.clear();
+                            let base_node_idx = nodes.len();
+
+                            // Step 1: Deduplicate this shard's inbox locally against `my_visited`
+                            // so we know the exact number of unique new states before claiming
+                            // slots from the shared `total_visited_ref` budget.
                             for (parent_shard, parent_idx, seed_idx, event, next) in
                                 incoming.drain(..)
                             {
@@ -887,7 +893,7 @@ where
                                 }
                                 match &mut my_visited {
                                     VisitedTable::Set(set) => {
-                                        if set.contains(&next) {
+                                        if !set.insert(next.clone()) {
                                             continue;
                                         }
                                     }
@@ -896,70 +902,83 @@ where
                                             my_edges.push((parent_shard, parent_idx, dst_ref));
                                             continue;
                                         }
+                                        let dst_ref = NodeRef::Shard(
+                                            worker_id,
+                                            base_node_idx + local_new.len(),
+                                        );
+                                        map.insert(next.clone(), dst_ref);
+                                        my_edges.push((parent_shard, parent_idx, dst_ref));
                                     }
                                 }
+                                local_new.push((parent_shard, parent_idx, seed_idx, event, next));
+                            }
 
-                                if local_quota == 0 {
-                                    local_quota = loop {
-                                        let cur = total_visited_ref.load(Ordering::Relaxed);
-                                        if cur >= config.max_states {
-                                            break 0;
-                                        }
-                                        let want = ((config.max_states - cur) / (workers * 2))
-                                            .clamp(1, 64);
-                                        if total_visited_ref
-                                            .compare_exchange_weak(
-                                                cur,
-                                                cur + want,
-                                                Ordering::Relaxed,
-                                                Ordering::Relaxed,
-                                            )
-                                            .is_ok()
-                                        {
-                                            break want;
-                                        }
-                                    };
+                            if panicked_ref.load(Ordering::Relaxed) || local_new.is_empty() {
+                                return;
+                            }
+
+                            // Step 2: Claim the exact number of slots needed with a single
+                            // saturating CAS so no worker ever speculatively holds unused budget
+                            // that could cause another shard to falsely truncate at `max_states`.
+                            let need = local_new.len();
+                            let allowed = {
+                                let mut cur = total_visited_ref.load(Ordering::Relaxed);
+                                loop {
+                                    if cur >= config.max_states {
+                                        break 0;
+                                    }
+                                    let claim = need.min(config.max_states - cur);
+                                    match total_visited_ref.compare_exchange_weak(
+                                        cur,
+                                        cur + claim,
+                                        Ordering::Relaxed,
+                                        Ordering::Relaxed,
+                                    ) {
+                                        Ok(_) => break claim,
+                                        Err(observed) => cur = observed,
+                                    }
                                 }
+                            };
 
-                                if local_quota > 0 {
-                                    local_quota -= 1;
-                                    let next_idx = nodes.len();
+                            // Step 3: If `max_states` was reached, roll back excess states from
+                            // `my_visited`, record their phases (matching sequential BFS), and
+                            // mark the run non-exhaustive.
+                            if allowed < need {
+                                exhaustive_ref.store(false, Ordering::Relaxed);
+                                for (_, _, _, _, dropped) in local_new.drain(allowed..) {
                                     match &mut my_visited {
                                         VisitedTable::Set(set) => {
-                                            set.insert(next.clone());
+                                            set.remove(&dropped);
                                         }
                                         VisitedTable::Map(map) => {
-                                            let dst_ref = NodeRef::Shard(worker_id, next_idx);
-                                            map.insert(next.clone(), dst_ref);
-                                            my_edges.push((parent_shard, parent_idx, dst_ref));
-                                            for (t_idx, (_, pred)) in
-                                                rules.liveness_targets.iter().enumerate()
-                                            {
-                                                if pred(&next) {
-                                                    my_target_nodes[t_idx].push(next_idx);
-                                                }
-                                            }
+                                            map.remove(&dropped);
                                         }
                                     }
-                                    my_phases.insert(HasPhase::phase(&next));
-                                    nodes.push(ShardedNode {
-                                        seed_idx,
-                                        depth: depth + 1,
-                                        parent: ShardedParent::Shard(
-                                            parent_shard,
-                                            parent_idx,
-                                            event,
-                                        ),
-                                    });
-                                    my_frontier.push((next_idx, next));
-                                } else {
-                                    my_phases.insert(HasPhase::phase(&next));
-                                    exhaustive_ref.store(false, Ordering::Relaxed);
+                                    my_phases.insert(HasPhase::phase(&dropped));
                                 }
                             }
 
-                            if local_quota > 0 {
-                                total_visited_ref.fetch_sub(local_quota, Ordering::Relaxed);
+                            // Step 4: Admit the claimed states into the shard arena and next wave.
+                            for (parent_shard, parent_idx, seed_idx, event, next) in
+                                local_new.drain(..)
+                            {
+                                let next_idx = nodes.len();
+                                if matches!(my_visited, VisitedTable::Map(_)) {
+                                    for (t_idx, (_, pred)) in
+                                        rules.liveness_targets.iter().enumerate()
+                                    {
+                                        if pred(&next) {
+                                            my_target_nodes[t_idx].push(next_idx);
+                                        }
+                                    }
+                                }
+                                my_phases.insert(HasPhase::phase(&next));
+                                nodes.push(ShardedNode {
+                                    seed_idx,
+                                    depth: depth + 1,
+                                    parent: ShardedParent::Shard(parent_shard, parent_idx, event),
+                                });
+                                my_frontier.push((next_idx, next));
                             }
                         }));
 

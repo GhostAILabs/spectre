@@ -690,3 +690,187 @@ fn parallel_bfs_can_always_reach_terminal_wide_frontier() {
     assert_eq!(par_bounded.lints.len(), 1);
     assert_eq!(par_bounded.lints[0].rule, "can_always_reach_terminal");
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkewedState {
+    Root,
+    Fan(u16),
+    Hot,
+    Leaf(u16, u64),
+}
+
+// Valid Hash implementation (equal states always hash identically) that places the
+// single duplicate-flooded Hot state on one shard and concentrates all Leaf states
+// onto a shard controlled by `tag`.
+impl core::hash::Hash for SkewedState {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        match *self {
+            SkewedState::Root => 0u64.hash(state),
+            SkewedState::Fan(i) => (100u64 + u64::from(i)).hash(state),
+            SkewedState::Hot => 0x1111_1111_1111_1111u64.hash(state),
+            SkewedState::Leaf(_, tag) => tag.hash(state),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkewedEvent {
+    ToFan(u16),
+    ToHot,
+    ToLeaf(u16),
+    CheckLeaf,
+}
+
+struct SkewedShardMachine;
+
+impl HasPhase for SkewedState {
+    type Phase = u8;
+
+    fn phase(&self) -> Self::Phase {
+        match self {
+            SkewedState::Root => 0,
+            SkewedState::Fan(_) => 1,
+            SkewedState::Hot => 2,
+            SkewedState::Leaf(_, _) => 3,
+        }
+    }
+
+    fn is_terminal(&self) -> bool {
+        matches!(self, SkewedState::Hot | SkewedState::Leaf(_, _))
+    }
+}
+
+impl Machine for SkewedShardMachine {
+    type State = SkewedState;
+    type Event = SkewedEvent;
+    type Effect = ();
+    type Ctx = u64; // hash tag for Leaf states
+
+    fn transition(
+        state: &Self::State,
+        event: &Self::Event,
+        leaf_tag: &Self::Ctx,
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
+        match (*state, *event) {
+            (SkewedState::Root, SkewedEvent::ToFan(i)) => Some((SkewedState::Fan(i), vec![])),
+            (SkewedState::Fan(_), SkewedEvent::ToHot) => Some((SkewedState::Hot, vec![])),
+            (SkewedState::Fan(_), SkewedEvent::ToLeaf(j)) => {
+                Some((SkewedState::Leaf(j, *leaf_tag), vec![]))
+            }
+            (SkewedState::Leaf(j, tag), SkewedEvent::CheckLeaf) => {
+                Some((SkewedState::Leaf(j, tag), vec![]))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn skewed_events(state: &SkewedState) -> Vec<SkewedEvent> {
+    match *state {
+        // 256 >= PARALLEL_MIN_FRONTIER (128) forces parallel handoff at depth 1.
+        SkewedState::Root => (0..256).map(SkewedEvent::ToFan).collect(),
+        // Each Fan state floods the single Hot shard with 256 duplicates (65,536 total)
+        // while emitting 128 unique Leaf states total on a single fast shard.
+        SkewedState::Fan(i) => {
+            let mut evs = Vec::with_capacity(257);
+            evs.resize(256, SkewedEvent::ToHot);
+            if i < 128 {
+                evs.push(SkewedEvent::ToLeaf(i));
+            }
+            evs
+        }
+        SkewedState::Hot => vec![],
+        SkewedState::Leaf(_, _) => vec![SkewedEvent::CheckLeaf],
+    }
+}
+
+#[test]
+fn parallel_bfs_exact_max_states_saturation_under_skewed_shard_load() {
+    // Exact reachable states: 1 (Root) + 256 (Fan) + 1 (Hot) + 128 (Leaf) = 386.
+    const EXACT_STATES: usize = 1 + 256 + 1 + 128;
+    let cfg = VerifyConfig::exhaustive(EXACT_STATES);
+
+    // Try 4 distinct Leaf hash tags so at least one is guaranteed to land on a different
+    // shard from Hot regardless of worker count, ensuring the Leaf shard has zero Hot
+    // duplicates and finishes far ahead of the Hot shard.
+    for leaf_tag in [1u64, 2, 3, 4] {
+        // 1. Exact-budget run with Set visited table must be exhaustive and match sequential BFS.
+        let seq = verify::<SkewedShardMachine, _>(
+            &SkewedState::Root,
+            &leaf_tag,
+            &RuleSet::new(),
+            skewed_events,
+            cfg,
+        )
+        .expect("sequential BFS must pass at exact state budget");
+        let par = verify_parallel::<SkewedShardMachine, _>(
+            &SkewedState::Root,
+            &leaf_tag,
+            &RuleSet::new(),
+            skewed_events,
+            cfg,
+        )
+        .expect("parallel BFS must pass at exact state budget");
+
+        assert_eq!(par, seq, "leaf_tag={leaf_tag}");
+        assert!(
+            par.exhaustive,
+            "parallel BFS falsely marked exhaustive=false (leaf_tag={leaf_tag})"
+        );
+        assert_eq!(par.states_explored, EXACT_STATES, "leaf_tag={leaf_tag}");
+
+        // 2. Exact-budget run with liveness (Map visited table) must also be exhaustive and lint-free.
+        let liveness_rules = RuleSet::<SkewedShardMachine>::new().can_always_reach_terminal();
+        let seq_live = verify::<SkewedShardMachine, _>(
+            &SkewedState::Root,
+            &leaf_tag,
+            &liveness_rules,
+            skewed_events,
+            cfg,
+        )
+        .expect("sequential liveness BFS must pass at exact state budget");
+        let par_live = verify_parallel::<SkewedShardMachine, _>(
+            &SkewedState::Root,
+            &leaf_tag,
+            &liveness_rules,
+            skewed_events,
+            cfg,
+        )
+        .expect("parallel liveness BFS must pass at exact state budget");
+
+        assert_eq!(par_live, seq_live, "leaf_tag={leaf_tag}");
+        assert!(par_live.exhaustive, "leaf_tag={leaf_tag}");
+        assert!(!par_live.has_lints(), "leaf_tag={leaf_tag}");
+
+        // 3. Violation reachable only when expanding depth-2 Leaf states must never be missed
+        //    due to another shard holding speculative unused quota.
+        let target = 127u16;
+        let rules =
+            RuleSet::<SkewedShardMachine>::new().pre("forbid_target_leaf_check", move |s, ev| {
+                ensure(
+                    !(*s == SkewedState::Leaf(target, leaf_tag) && *ev == SkewedEvent::CheckLeaf),
+                    format!("reached forbidden check on Leaf({target})"),
+                )
+            });
+        let err = verify_parallel::<SkewedShardMachine, _>(
+            &SkewedState::Root,
+            &leaf_tag,
+            &rules,
+            skewed_events,
+            cfg,
+        )
+        .expect_err(&format!(
+            "expected violation for Leaf({target}) with leaf_tag={leaf_tag}"
+        ));
+        assert_eq!(err.kind, ViolationKind::PreCondition);
+        assert_eq!(err.rule, "forbid_target_leaf_check");
+        assert_eq!(
+            err.trace,
+            vec![
+                SkewedEvent::ToFan(target),
+                SkewedEvent::ToLeaf(target),
+                SkewedEvent::CheckLeaf,
+            ]
+        );
+    }
+}
