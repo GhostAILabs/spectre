@@ -304,25 +304,114 @@ mod tests {
     use spectre::verify::{Model, RuleSet, VerifyConfig, VerifyReport};
 
     #[derive(PartialEq, Eq, Hash)]
+    enum PartialLine {
+        Empty,
+        Cr,
+        RequestLinePrefix(Vec<u8>),
+        HeaderNamePrefix(String),
+        HostHeader { ends_with_cr: bool },
+        TeHeader { ends_with_cr: bool },
+        ContentLengthHeader { val: String, ends_with_cr: bool },
+        InvalidClHeader { ends_with_cr: bool },
+        OtherHeader { ends_with_cr: bool },
+        NoColon { ends_with_cr: bool },
+        Invalid { ends_with_cr: bool },
+    }
+
+    fn classify_request_line_buf(buf: &[u8]) -> PartialLine {
+        if buf.is_empty() {
+            return PartialLine::Empty;
+        }
+        let valid_prefix = b"GET /".starts_with(buf)
+            || b"POST /".starts_with(buf)
+            || buf.starts_with(b"GET /")
+            || buf.starts_with(b"POST /");
+        let spaces = buf.iter().filter(|&&b| b == b' ').count();
+        if valid_prefix && spaces <= 2 && buf.len() <= 32 {
+            PartialLine::RequestLinePrefix(buf.to_vec())
+        } else {
+            PartialLine::Invalid {
+                ends_with_cr: buf.ends_with(b"\r"),
+            }
+        }
+    }
+
+    fn classify_header_buf(buf: &[u8]) -> PartialLine {
+        if buf.is_empty() {
+            return PartialLine::Empty;
+        }
+        if buf == b"\r" {
+            return PartialLine::Cr;
+        }
+        let ends_with_cr = buf.ends_with(b"\r");
+        if let Some(colon) = buf.iter().position(|&b| b == b':') {
+            let name = String::from_utf8_lossy(&buf[..colon])
+                .trim()
+                .to_ascii_lowercase();
+            match name.as_str() {
+                "host" => PartialLine::HostHeader { ends_with_cr },
+                "transfer-encoding" => PartialLine::TeHeader { ends_with_cr },
+                "content-length" => {
+                    let raw_val = &buf[colon + 1..];
+                    let val_no_cr = raw_val.strip_suffix(b"\r").unwrap_or(raw_val);
+                    let trimmed = String::from_utf8_lossy(val_no_cr).trim().to_owned();
+                    if trimmed.is_empty() || trimmed.parse::<usize>().is_ok() {
+                        PartialLine::ContentLengthHeader {
+                            val: trimmed,
+                            ends_with_cr,
+                        }
+                    } else {
+                        PartialLine::InvalidClHeader { ends_with_cr }
+                    }
+                }
+                _ => PartialLine::OtherHeader { ends_with_cr },
+            }
+        } else {
+            let lower = String::from_utf8_lossy(buf)
+                .trim_start()
+                .to_ascii_lowercase();
+            if "host:".starts_with(&lower)
+                || "content-length:".starts_with(&lower)
+                || "transfer-encoding:".starts_with(&lower)
+            {
+                PartialLine::HeaderNamePrefix(lower)
+            } else {
+                PartialLine::NoColon { ends_with_cr }
+            }
+        }
+    }
+
+    #[derive(PartialEq, Eq, Hash)]
     struct Key {
         phase: HttpPhase,
+        partial_line: PartialLine,
         has_host: bool,
         content_length: Option<usize>,
         has_te: bool,
         body_len: usize,
     }
 
-    // The server keeps the actual bytes. BFS groups states by phase, header flags and
-    // lengths so it doesn't explore every byte sequence. This skips some partial lines.
+    // The server keeps the actual bytes. BFS groups states by phase, classified partial-line
+    // buffer state, header flags, and body length so split-line reads (e.g. partial Host or
+    // split CRLF) are faithfully distinguished without exploding on unbounded raw payloads.
     fn state_key(s: &HttpState) -> Key {
         match s {
+            HttpState::RequestLine { buf } => Key {
+                phase: s.phase(),
+                partial_line: classify_request_line_buf(buf),
+                has_host: false,
+                content_length: None,
+                has_te: false,
+                body_len: 0,
+            },
             HttpState::Headers {
+                buf,
                 host,
                 content_length,
                 transfer_encoding,
-                ..
             } => Key {
                 phase: s.phase(),
+                partial_line: classify_header_buf(buf),
                 has_host: host.is_some(),
                 content_length: *content_length,
                 has_te: transfer_encoding.is_some(),
@@ -333,6 +422,7 @@ mod tests {
                 body,
             } => Key {
                 phase: s.phase(),
+                partial_line: PartialLine::Empty,
                 has_host: true,
                 content_length: Some(*content_length),
                 has_te: false,
@@ -340,13 +430,15 @@ mod tests {
             },
             HttpState::Complete { body } => Key {
                 phase: s.phase(),
+                partial_line: PartialLine::Empty,
                 has_host: true,
                 content_length: None,
                 has_te: false,
                 body_len: body.len(),
             },
-            HttpState::RequestLine { .. } | HttpState::Error => Key {
+            HttpState::Error => Key {
                 phase: s.phase(),
+                partial_line: PartialLine::Empty,
                 has_host: false,
                 content_length: None,
                 has_te: false,
@@ -482,6 +574,87 @@ mod tests {
         let violation = report.violation.expect("expected counterexample");
         assert_eq!(violation.rule, rule);
         assert_eq!(violation.trace.len(), 3);
+    }
+
+    #[test]
+    fn catches_split_line_missing_host_bug() {
+        // Deliberately buggy machine that forgets to check `host.is_none()` when the
+        // terminating blank line `\r\n` is split across two reads (`b"\r"` then `b"\n"`).
+        struct BuggySplitLineHttpMachine;
+
+        impl Machine for BuggySplitLineHttpMachine {
+            type State = HttpState;
+            type Event = HttpEvent;
+            type Effect = HttpEffect;
+            type Ctx = usize;
+
+            fn transition(
+                state: &HttpState,
+                event: &HttpEvent,
+                ctx: &usize,
+            ) -> (HttpState, Vec<HttpEffect>) {
+                if let (
+                    HttpState::Headers {
+                        buf,
+                        content_length: None,
+                        transfer_encoding: None,
+                        ..
+                    },
+                    HttpEvent::Bytes(chunk),
+                ) = (state, event)
+                    && buf == b"\r"
+                    && chunk == b"\n"
+                {
+                    return (
+                        HttpState::Complete { body: Vec::new() },
+                        ok_response(b"ok".to_vec()),
+                    );
+                }
+                HttpMachine::transition(state, event, ctx)
+            }
+        }
+
+        let split_events = |_: &HttpState| {
+            vec![
+                HttpEvent::Bytes(b"GET / HTTP/1.1\r\n".to_vec()),
+                HttpEvent::Bytes(b"Host: ".to_vec()),
+                HttpEvent::Bytes(b"a\r\n".to_vec()),
+                HttpEvent::Bytes(b"\r".to_vec()),
+                HttpEvent::Bytes(b"\n".to_vec()),
+                HttpEvent::Eof,
+            ]
+        };
+
+        let rule = "leaving Headers requires Host and forbids Transfer-Encoding";
+
+        // The real HttpMachine passes under split-line reads.
+        let ok_rules = RuleSet::<HttpMachine>::new()
+            .on_exit(HttpPhase::Headers, rule, mandatory_host_and_no_te)
+            .terminal_immutable();
+        Model::with_ctx(HttpState::default(), 4, split_events, ok_rules)
+            .state_key(state_key)
+            .check(10_000);
+
+        // The buggy handler completes without Host across split reads and MUST be caught
+        // by keyed verification (would have been missed if state_key discarded `buf`).
+        let buggy_rules = RuleSet::<BuggySplitLineHttpMachine>::new().on_exit(
+            HttpPhase::Headers,
+            rule,
+            mandatory_host_and_no_te,
+        );
+        let violation = Model::with_ctx(HttpState::default(), 4, split_events, buggy_rules)
+            .state_key(state_key)
+            .verify(VerifyConfig::exhaustive(10_000))
+            .expect_err("keyed verification must catch split-line missing-Host completion bug");
+        assert_eq!(violation.rule, rule);
+        assert_eq!(
+            violation.trace,
+            vec![
+                HttpEvent::Bytes(b"GET / HTTP/1.1\r\n".to_vec()),
+                HttpEvent::Bytes(b"\r".to_vec()),
+                HttpEvent::Bytes(b"\n".to_vec()),
+            ]
+        );
     }
 
     #[tokio::test]

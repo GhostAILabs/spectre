@@ -29,8 +29,8 @@ See the [full walkthrough in Rust, Python, and TypeScript](docs/guide.md).
 Enable the `verify` feature on `spectre-fsm` and keep the default `derive` feature. Define a job that can retry or finish:
 
 ```rust
-use spectre::{HasPhase, Machine, Phase};
-use spectre::verify::{Model, RuleSet, VerifyConfig, assert_verified};
+use spectre::{Machine, Phase};
+use spectre::verify::{Model, RuleSet};
 
 #[derive(Clone, Debug)]
 enum Event { Retry, Finish }
@@ -43,7 +43,6 @@ impl Machine for Job {
     type Event = Event;
     type Effect = ();
     type Ctx = ();
-    type Phase = JobPhase;
 
     fn transition(s: &Job, e: &Event, _ctx: &()) -> (Job, Vec<()>) {
         match (*s, e) {
@@ -53,9 +52,6 @@ impl Machine for Job {
             _ => (*s, vec![]),
         }
     }
-
-    fn phase(s: &Self::State) -> Self::Phase { s.phase() }
-    fn is_terminal(s: &Self::State) -> bool { s.is_terminal() }
 }
 ```
 
@@ -73,22 +69,21 @@ let rules = RuleSet::<Job>::new()
 
 ### 3. Exhaustively verify (and inspect counterexamples)
 
-Check both events from every reachable state and fail the test if the search stops early.
+Check both events from every reachable state and fail the test if the search stops early or emits any lint warning.
 
 ```rust
-let model = Model::new((), |_| vec![Event::Retry, Event::Finish], rules);
-assert_verified!(model.verify(&Job::Running(0), VerifyConfig::exhaustive(100)), exhaustive);
+let model = Model::new(Job::Running(0), |_| vec![Event::Retry, Event::Finish], rules);
+model.check(100);
 ```
 
 Changing the guard to `attempts <= 2` lets a third retry through:
 
 ```text
 FAIL [invariant] retry_limit: too many retries
-  trace (3 steps):
-    1. Retry
-    2. Retry
-    3. Retry
-  state: Running(3)
+  init: Running(0) [phase: Running]
+  1. Retry -> Running(1) [phase: Running]
+  2. Retry -> Running(2) [phase: Running]
+  3. Retry -> Running(3) [phase: Running]  <-- violated `retry_limit`
 ```
 
 See complete runnable examples in [Rust](examples/rust/concurrent_payments/), [Python](examples/python/concurrent_payments/), and [TypeScript](examples/typescript/concurrent_payments/) (or browse [all examples](examples/README.md)).

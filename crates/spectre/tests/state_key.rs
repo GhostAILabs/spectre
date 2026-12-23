@@ -131,6 +131,26 @@ fn state_key_terminates_exhaustively_with_unbounded_payload_and_id() {
 
     let report = model.check(100);
     assert!(report.exhaustive);
+    assert!(report.used_state_key);
+    assert!(
+        report
+            .format_pretty()
+            .starts_with("PASS (exhaustive (modulo state_key)): "),
+        "unexpected format_pretty: {}",
+        report.format_pretty()
+    );
+    assert!(
+        report
+            .format_compact()
+            .starts_with("PASS (exhaustive (modulo state_key)): "),
+        "unexpected format_compact: {}",
+        report.format_compact()
+    );
+    assert!(
+        report.format_json().contains("\"used_state_key\":true"),
+        "expected used_state_key in JSON: {}",
+        report.format_json()
+    );
     // Abstract states: Idle(0), Receiving(0..=3), Done(0..=3), Failed(0..=3) => at most 13 states
     assert!(
         report.states_explored <= 13,
@@ -259,4 +279,37 @@ fn state_key_catches_liveness_violation() {
     assert_eq!(err.kind, ViolationKind::Liveness);
     assert_eq!(err.rule, "can_always_reach_terminal");
     assert_eq!(err.state.phase, UploadPhase::Receiving);
+}
+
+#[test]
+fn state_key_warns_when_collision_merges_phases_or_terminal_status() {
+    let max_body = 3;
+    // Deliberately unsound key that separates Idle from everything else, so Receiving
+    // (non-terminal) is expanded and collides with Done/Failed (terminal, different phase).
+    let report = Model::with_ctx(
+        upload_init(),
+        max_body,
+        upload_events,
+        RuleSet::<UploadMachine>::new(),
+    )
+    .state_key(|s: &UploadState| matches!(s.phase, UploadPhase::Idle))
+    .verify(VerifyConfig::exhaustive(100))
+    .expect("no invariant failure expected");
+
+    assert!(report.used_state_key);
+    assert!(
+        report
+            .lints
+            .iter()
+            .any(|w| { w.rule == "state_key_soundness" && w.message.contains("different phases") }),
+        "expected phase collision lint warning, got: {:?}",
+        report.lints
+    );
+    assert!(
+        report.lints.iter().any(|w| {
+            w.rule == "state_key_soundness" && w.message.contains("terminal and non-terminal")
+        }),
+        "expected terminal collision lint warning, got: {:?}",
+        report.lints
+    );
 }

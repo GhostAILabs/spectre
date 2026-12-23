@@ -23,7 +23,7 @@ stateDiagram-v2
 
 ## What the model checks
 
-The test limits bodies to four bytes. The running server allows 1,024 bytes. The test uses [state abstraction](../../../docs/guide.md#state-abstraction) to keep the phase, header flags, declared length and body length in the search key, not the payload bytes.
+The test limits bodies to four bytes. The running server allows 1,024 bytes. The test uses [state abstraction](../../../docs/guide.md#state-abstraction) to keep the phase, classified partial-line buffer state, header flags, declared length and body length in the search key, not the raw payload bytes.
 
 - The machine never accepts both `Content-Length` and `Transfer-Encoding`.
 - Entering `Body` or `Complete` from `Headers` requires `Host` and no `Transfer-Encoding`.

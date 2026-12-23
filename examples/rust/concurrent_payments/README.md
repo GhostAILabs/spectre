@@ -22,9 +22,10 @@ stateDiagram-v2
 
 - Refunded amount never exceeds the captured amount.
 - Authorization attempts never exceed `MAX_RETRIES`.
-- Payments are never double-charged.
+- At most one `Charge` effect is emitted per transition, and only on `Submit` from `Draft` or `AuthFail` retry from `Authorizing`.
+- Cancelling an in-flight authorization (`Cancel` in `Authorizing`) emits a compensating `Void` effect for the authorized amount.
 - Every reachable state can reach `Refunded` or `Cancelled` (`can_always_reach_terminal`), and terminal states are immutable.
-- Concurrent workers acquiring locks emitted by `PaymentMachine` strictly follow `Account < Ledger < Audit` in the same exhaustive verification pass.
+- Lock acquisitions emitted by `PaymentMachine` strictly follow `Account < Ledger < Audit` in the same exhaustive verification pass.
 
 ## Verify & Run
 

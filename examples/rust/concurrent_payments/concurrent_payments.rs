@@ -1,6 +1,11 @@
 //! Concurrent payment and refund state machine built with `Machine` + `Actor`.
-//! Verifies no double-charge, no over-refund, bounded retries, clean terminals,
-//! and deadlock-free lock ordering (`Account < Ledger < Audit`).
+//! Verifies:
+//! - Refunded amount never exceeds captured amount.
+//! - Authorization attempts never exceed `MAX_RETRIES`.
+//! - At most one `Charge` effect per transition, emitted only on `Submit` or `AuthFail` retry.
+//! - Cancelling an in-flight authorization emits a compensating `Void` effect.
+//! - Every reachable state can reach `Refunded` or `Cancelled`, and terminals are immutable.
+//! - Lock acquisitions follow `Account < Ledger < Audit`.
 
 use spectre::{Actor, HasPhase, Machine, Phase};
 const MAX_RETRIES: u8 = 2;
@@ -37,6 +42,7 @@ enum PaymentEvent {
 enum PaymentEffect {
     Lock(PaymentLock),
     Charge(u64),
+    Void(u64),
     Refund(u64),
 }
 use {PaymentEffect as Fx, PaymentEvent as Ev, PaymentLock as L, PaymentState as S};
@@ -59,7 +65,8 @@ fn on_authorizing(s: &S, ev: &Ev, _: &()) -> Step {
         (S::Authorizing(a, n), Ev::AuthFail) if n < MAX_RETRIES => {
             (S::Authorizing(a, n + 1), vec![Fx::Charge(a)])
         }
-        (_, Ev::AuthFail | Ev::Cancel) => (S::Cancelled, vec![]),
+        (S::Authorizing(_, _), Ev::AuthFail) => (S::Cancelled, vec![]),
+        (S::Authorizing(a, _), Ev::Cancel) => (S::Cancelled, vec![Fx::Void(a)]),
         _ => (*s, vec![]),
     }
 }
@@ -104,7 +111,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{PaymentMachine as M, *};
-    use spectre::verify::{Model, RuleSet};
+    use spectre::verify::{Model, RuleSet, VerifyConfig};
     const INIT: S = S::Draft(100);
 
     fn events(_: &S) -> Vec<Ev> {
@@ -121,9 +128,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn verify_concurrent_payments() {
-        let rules = RuleSet::<M>::new()
+    fn payment_rules<PM: Machine<State = S, Event = Ev, Effect = Fx, Ctx = ()>>() -> RuleSet<PM> {
+        RuleSet::<PM>::new()
             .never(
                 "refunded amount never exceeds captured amount",
                 |s| matches!(*s, S::Captured(c, r) if r > c),
@@ -132,12 +138,24 @@ mod tests {
                 "authorization attempts never exceed MAX_RETRIES",
                 |s| matches!(*s, S::Authorizing(_, n) if n > MAX_RETRIES),
             )
+            .post("at most one Charge per transition", |_, _, _, fx| {
+                fx.iter().filter(|e| matches!(e, Fx::Charge(_))).count() <= 1
+            })
             .effect_requires(
                 "charge only on submit or retry",
                 |fx| matches!(fx, Fx::Charge(_)),
                 |prev, ev, _| {
                     matches!(prev, S::Draft(_)) && *ev == Ev::Submit
                         || matches!(prev, S::Authorizing(..)) && *ev == Ev::AuthFail
+                },
+            )
+            .on_transition(
+                PaymentPhase::Authorizing,
+                PaymentPhase::Cancelled,
+                "cancelling in-flight authorization emits compensating Void",
+                |prev, ev, _, fx| match (prev, ev) {
+                    (S::Authorizing(a, _), Ev::Cancel) => fx == [Fx::Void(*a)],
+                    _ => true,
                 },
             )
             .post("locks follow Account < Ledger < Audit", |prev, _, _, fx| {
@@ -150,9 +168,70 @@ mod tests {
             // Every reachable state can reach Refunded/Cancelled, and terminals never change.
             .can_always_reach_terminal()
             .terminal_immutable()
-            .require_phases(PaymentPhase::ALL);
-        let report = Model::new(INIT, events, rules).check(10_000);
+            .require_phases(PaymentPhase::ALL)
+    }
+
+    #[test]
+    fn verify_concurrent_payments() {
+        let report = Model::new(INIT, events, payment_rules::<M>()).check(10_000);
         assert_eq!(report.phases_covered, PaymentPhase::ALL.len());
+    }
+
+    #[test]
+    fn catches_double_charge_bug() {
+        // Deliberately buggy machine that emits two Charge effects on Submit.
+        struct DoubleChargeMachine;
+
+        impl Machine for DoubleChargeMachine {
+            type State = S;
+            type Event = Ev;
+            type Effect = Fx;
+            type Ctx = ();
+
+            fn transition(s: &S, ev: &Ev, ctx: &()) -> Step {
+                if let (S::Draft(a), Ev::Submit) = (*s, *ev)
+                    && a > 0
+                {
+                    return (
+                        S::Authorizing(a, 1),
+                        vec![Fx::Lock(L::Account), Fx::Charge(a), Fx::Charge(a)],
+                    );
+                }
+                M::transition(s, ev, ctx)
+            }
+        }
+
+        let violation = Model::new(INIT, events, payment_rules::<DoubleChargeMachine>())
+            .verify(VerifyConfig::exhaustive(10_000))
+            .expect_err("must catch duplicate Charge effect on Submit");
+        assert_eq!(violation.rule, "at most one Charge per transition");
+        assert_eq!(violation.trace, vec![Ev::Submit]);
+
+        // Deliberately buggy machine that cancels an in-flight authorization without Void.
+        struct UnvoidedCancelMachine;
+
+        impl Machine for UnvoidedCancelMachine {
+            type State = S;
+            type Event = Ev;
+            type Effect = Fx;
+            type Ctx = ();
+
+            fn transition(s: &S, ev: &Ev, ctx: &()) -> Step {
+                if matches!((*s, *ev), (S::Authorizing(..), Ev::Cancel)) {
+                    return (S::Cancelled, vec![]);
+                }
+                M::transition(s, ev, ctx)
+            }
+        }
+
+        let cancel_violation = Model::new(INIT, events, payment_rules::<UnvoidedCancelMachine>())
+            .verify(VerifyConfig::exhaustive(10_000))
+            .expect_err("must catch cancel-during-authorization without compensating Void");
+        assert_eq!(
+            cancel_violation.rule,
+            "cancelling in-flight authorization emits compensating Void"
+        );
+        assert_eq!(cancel_violation.trace, vec![Ev::Submit, Ev::Cancel]);
     }
 
     #[test]

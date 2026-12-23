@@ -1,7 +1,11 @@
 /**
  * Concurrent payments and refund state machine (TypeScript).
  *
- * Proves no double-charge, no over-refund, exact full refund, and terminal immutability.
+ * Proves:
+ * - At most one `Charge` effect is emitted per payment (only on initial `Submit` from `Draft`).
+ * - Cancelling an in-flight authorization emits a compensating `Void` effect.
+ * - Refunded + pending amounts never exceed the captured amount, and `Refunded` equals the full capture.
+ * - Every reachable state can reach `Refunded` or `Cancelled`, and terminal states are immutable.
  */
 
 import assert from "node:assert/strict";
@@ -27,7 +31,10 @@ type PaymentEvent =
   | { type: "RefundFailed" }
   | { type: "Cancel" };
 
-type PaymentEffect = { type: "Charge"; cents: number } | { type: "Refund"; cents: number };
+type PaymentEffect =
+  | { type: "Charge"; cents: number }
+  | { type: "Void"; cents: number }
+  | { type: "Refund"; cents: number };
 
 const ALL_PHASES: readonly PaymentPhase[] = [
   "Draft", "Authorizing", "Captured", "Refunding", "Refunded", "Cancelled",
@@ -51,7 +58,10 @@ const TRANSITIONS: PhaseTransitions<PaymentState, PaymentEvent, PaymentEffect, P
   },
   Authorizing(s, ev) {
     if (ev.type === "ChargeSucceeded") return [{ ...s, status: "Captured", capturedCents: s.amountCents }, []];
-    if (ev.type === "ChargeFailed" || ev.type === "Cancel") return [{ ...s, status: "Cancelled" }, []];
+    if (ev.type === "ChargeFailed") return [{ ...s, status: "Cancelled" }, []];
+    if (ev.type === "Cancel") {
+      return [{ ...s, status: "Cancelled" }, [{ type: "Void", cents: s.amountCents }]];
+    }
     return [s, []];
   },
   Captured(s, ev) {
@@ -87,13 +97,29 @@ const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPh
   phases: ALL_PHASES,
   isTerminal,
   inPhase: [{ phase: "Refunded", name: "refunded payments match the full captured amount", check: (s) => s.refundedCents === s.capturedCents }],
-  onTransition: [{
-    from: "Captured",
-    to: "Refunding",
-    name: "refund effect matches the pending refund amount",
-    check: (_o, _e, next, fx) =>
-      fx.length === 1 && fx[0]?.type === "Refund" && fx[0].cents === next.pendingCents,
-  }],
+  onTransition: [
+    {
+      from: "Captured",
+      to: "Refunding",
+      name: "refund effect matches the pending refund amount",
+      check: (_o, _e, next, fx) =>
+        fx.length === 1 && fx[0]?.type === "Refund" && fx[0].cents === next.pendingCents,
+    },
+    {
+      from: "Authorizing",
+      to: "Cancelled",
+      name: "cancelling in-flight authorization emits compensating Void",
+      check: (old, ev, _next, fx) =>
+        ev.type !== "Cancel" ||
+        (fx.length === 1 && fx[0]?.type === "Void" && fx[0].cents === old.amountCents),
+    },
+  ],
+  post: [
+    {
+      name: "at most one Charge per transition",
+      check: (_o, _e, _n, fx) => fx.filter((e) => e.type === "Charge").length <= 1,
+    },
+  ],
   canAlwaysReachTerminal: true,
   requirePhases: ALL_PHASES,
 })

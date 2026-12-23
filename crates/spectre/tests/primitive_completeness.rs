@@ -725,8 +725,12 @@ fn stat_trackers_are_deterministic_across_seq_parallel_keyed_and_visible_to_lint
     .expect("keyed verify must pass");
 
     assert!(seq.exhaustive);
+    assert!(!seq.used_state_key);
+    assert!(keyed.used_state_key);
     assert_eq!(seq, par);
-    assert_eq!(seq, keyed);
+    let mut keyed_normalized = keyed.clone();
+    keyed_normalized.used_state_key = false;
+    assert_eq!(seq, keyed_normalized);
 
     // Exact expected counter & maxima values:
     // - 160 Fan transitions (no effects)

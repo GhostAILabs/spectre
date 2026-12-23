@@ -398,6 +398,7 @@ where
         transitions_checked,
         phases_covered: reached_phases.len(),
         exhaustive,
+        used_state_key: false,
         reached_phases,
         dead_end_states,
         max_branching,
@@ -436,6 +437,7 @@ where
         return Ok((
             VerifyReport {
                 exhaustive: true,
+                used_state_key: true,
                 ..VerifyReport::default()
             },
             FxHashSet::default(),
@@ -452,7 +454,10 @@ where
 
     if config.max_states == 0 {
         return Ok((
-            VerifyReport::default(),
+            VerifyReport {
+                used_state_key: true,
+                ..VerifyReport::default()
+            },
             FxHashSet::default(),
             RunDiagnostics::default(),
         ));
@@ -464,8 +469,9 @@ where
     let track_counters = rules.has_transition_counters();
     let track_maxima = rules.has_state_maxima();
     let initial_cap = config.max_states.min(4096);
-    let mut visited: VisitedTable<K, usize> =
-        VisitedTable::with_capacity(initial_cap, check_liveness);
+    let mut visited: FxHashMap<K, usize> =
+        FxHashMap::with_capacity_and_hasher(initial_cap, Default::default());
+    let mut node_meta: Vec<(MachinePhase<M>, bool)> = Vec::with_capacity(initial_cap);
     let mut phases: FxHashSet<MachinePhase<M>> = FxHashSet::default();
     let mut nodes: Vec<BfsNode<M::Event>> = Vec::with_capacity(initial_cap);
     let mut queue: VecDeque<(usize, M::State)> = VecDeque::with_capacity(initial_cap.min(1024));
@@ -481,6 +487,8 @@ where
         Vec::new()
     };
     let mut liveness_key_mismatches = vec![false; rules.liveness_targets.len()];
+    let mut phase_key_mismatch = false;
+    let mut terminal_key_mismatch = false;
     let mut local_maxima = vec![0u64; rules.state_maxima.len()];
     let mut exhaustive = true;
 
@@ -489,56 +497,50 @@ where
             rules.record_state_maxima(&mut local_maxima, seed);
         }
         let key = state_key(seed);
-        match &mut visited {
-            VisitedTable::Set(set) => {
-                if set.len() < config.max_states {
-                    if set.insert(key) {
-                        phases.insert(HasPhase::phase(seed));
-                        let node_idx = nodes.len();
-                        nodes.push(BfsNode {
-                            seed_idx,
-                            depth: 0,
-                            parent: None,
-                        });
-                        queue.push_back((node_idx, seed.clone()));
+        let seed_phase = HasPhase::phase(seed);
+        let seed_terminal = HasPhase::is_terminal(seed);
+        if let Some(&dst_idx) = visited.get(&key) {
+            let (ref rep_phase, rep_terminal) = node_meta[dst_idx];
+            if seed_phase != *rep_phase {
+                phase_key_mismatch = true;
+            }
+            if seed_terminal != rep_terminal {
+                terminal_key_mismatch = true;
+            }
+            if check_liveness {
+                for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
+                    if !liveness_key_mismatches[t_idx]
+                        && pred(seed) != node_target_masks[dst_idx][t_idx]
+                    {
+                        liveness_key_mismatches[t_idx] = true;
                     }
-                } else if !set.contains(&key) {
-                    exhaustive = false;
                 }
             }
-            VisitedTable::Map(map) => {
-                if let Some(&dst_idx) = map.get(&key) {
-                    for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
-                        if !liveness_key_mismatches[t_idx]
-                            && pred(seed) != node_target_masks[dst_idx][t_idx]
-                        {
-                            liveness_key_mismatches[t_idx] = true;
-                        }
+        } else if visited.len() < config.max_states {
+            let node_idx = nodes.len();
+            visited.insert(key, node_idx);
+            phases.insert(seed_phase.clone());
+            node_meta.push((seed_phase, seed_terminal));
+            nodes.push(BfsNode {
+                seed_idx,
+                depth: 0,
+                parent: None,
+            });
+            if check_liveness {
+                rev_edges.push(Vec::new());
+                let mut mask = Vec::with_capacity(rules.liveness_targets.len());
+                for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
+                    let is_target = pred(seed);
+                    mask.push(is_target);
+                    if is_target {
+                        target_nodes[t_idx].push(node_idx);
                     }
-                } else if map.len() < config.max_states {
-                    let node_idx = nodes.len();
-                    map.insert(key, node_idx);
-                    phases.insert(HasPhase::phase(seed));
-                    nodes.push(BfsNode {
-                        seed_idx,
-                        depth: 0,
-                        parent: None,
-                    });
-                    rev_edges.push(Vec::new());
-                    let mut mask = Vec::with_capacity(rules.liveness_targets.len());
-                    for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
-                        let is_target = pred(seed);
-                        mask.push(is_target);
-                        if is_target {
-                            target_nodes[t_idx].push(node_idx);
-                        }
-                    }
-                    node_target_masks.push(mask);
-                    queue.push_back((node_idx, seed.clone()));
-                } else {
-                    exhaustive = false;
                 }
+                node_target_masks.push(mask);
             }
+            queue.push_back((node_idx, seed.clone()));
+        } else {
+            exhaustive = false;
         }
     }
 
@@ -621,61 +623,54 @@ where
             }
 
             let next_key = state_key(&next);
-            match &mut visited {
-                VisitedTable::Set(set) => {
-                    if set.len() < config.max_states {
-                        if set.insert(next_key) {
-                            phases.insert(HasPhase::phase(&next));
-                            let next_idx = nodes.len();
-                            nodes.push(BfsNode {
-                                seed_idx: node_seed_idx,
-                                depth: node_depth + 1,
-                                parent: Some((node_idx, event)),
-                            });
-                            queue.push_back((next_idx, next));
+            let next_phase = HasPhase::phase(&next);
+            let next_terminal = HasPhase::is_terminal(&next);
+            if let Some(&dst_idx) = visited.get(&next_key) {
+                let (ref rep_phase, rep_terminal) = node_meta[dst_idx];
+                if next_phase != *rep_phase {
+                    phase_key_mismatch = true;
+                }
+                if next_terminal != rep_terminal {
+                    terminal_key_mismatch = true;
+                }
+                if check_liveness {
+                    for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
+                        if !liveness_key_mismatches[t_idx]
+                            && pred(&next) != node_target_masks[dst_idx][t_idx]
+                        {
+                            liveness_key_mismatches[t_idx] = true;
                         }
-                    } else if !set.contains(&next_key) {
-                        phases.insert(HasPhase::phase(&next));
-                        exhaustive = false;
+                    }
+                    if dst_idx != node_idx {
+                        rev_edges[dst_idx].push(node_idx);
                     }
                 }
-                VisitedTable::Map(map) => {
-                    if let Some(&dst_idx) = map.get(&next_key) {
-                        for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
-                            if !liveness_key_mismatches[t_idx]
-                                && pred(&next) != node_target_masks[dst_idx][t_idx]
-                            {
-                                liveness_key_mismatches[t_idx] = true;
-                            }
+            } else if visited.len() < config.max_states {
+                let next_idx = nodes.len();
+                visited.insert(next_key, next_idx);
+                phases.insert(next_phase.clone());
+                node_meta.push((next_phase, next_terminal));
+                nodes.push(BfsNode {
+                    seed_idx: node_seed_idx,
+                    depth: node_depth + 1,
+                    parent: Some((node_idx, event)),
+                });
+                if check_liveness {
+                    rev_edges.push(vec![node_idx]);
+                    let mut mask = Vec::with_capacity(rules.liveness_targets.len());
+                    for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
+                        let is_target = pred(&next);
+                        mask.push(is_target);
+                        if is_target {
+                            target_nodes[t_idx].push(next_idx);
                         }
-                        if dst_idx != node_idx {
-                            rev_edges[dst_idx].push(node_idx);
-                        }
-                    } else if map.len() < config.max_states {
-                        let next_idx = nodes.len();
-                        map.insert(next_key, next_idx);
-                        phases.insert(HasPhase::phase(&next));
-                        nodes.push(BfsNode {
-                            seed_idx: node_seed_idx,
-                            depth: node_depth + 1,
-                            parent: Some((node_idx, event)),
-                        });
-                        rev_edges.push(vec![node_idx]);
-                        let mut mask = Vec::with_capacity(rules.liveness_targets.len());
-                        for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
-                            let is_target = pred(&next);
-                            mask.push(is_target);
-                            if is_target {
-                                target_nodes[t_idx].push(next_idx);
-                            }
-                        }
-                        node_target_masks.push(mask);
-                        queue.push_back((next_idx, next));
-                    } else {
-                        phases.insert(HasPhase::phase(&next));
-                        exhaustive = false;
                     }
+                    node_target_masks.push(mask);
                 }
+                queue.push_back((next_idx, next));
+            } else {
+                phases.insert(next_phase);
+                exhaustive = false;
             }
         }
 
@@ -701,6 +696,18 @@ where
     }
 
     let mut lints = Vec::new();
+    if phase_key_mismatch {
+        lints.push(LintWarning {
+            rule: "state_key_soundness".to_owned(),
+            message: "state_key abstraction collided states with different phases; verification result may be unsound — include phase in state_key".to_owned(),
+        });
+    }
+    if terminal_key_mismatch {
+        lints.push(LintWarning {
+            rule: "state_key_soundness".to_owned(),
+            message: "state_key abstraction collided terminal and non-terminal states; verification result may be unsound — preserve terminal status in state_key".to_owned(),
+        });
+    }
     for (t_idx, (rule_name, _)) in rules.liveness_targets.iter().enumerate() {
         if liveness_key_mismatches[t_idx] {
             lints.push(LintWarning {
@@ -718,6 +725,7 @@ where
         transitions_checked,
         phases_covered: reached_phases.len(),
         exhaustive,
+        used_state_key: true,
         reached_phases,
         dead_end_states,
         max_branching,

@@ -1,6 +1,10 @@
 """Concurrent payments and refund state machine (Python).
 
-Proves no double-charge, no over-refund, exact full refund, and terminal immutability.
+Proves:
+- At most one `Charge` effect is emitted per payment (only on initial `Submit` from `Draft`).
+- Cancelling an in-flight authorization emits a compensating `Void` effect.
+- Refunded + pending amounts never exceed the captured amount, and `Refunded` equals the full capture.
+- Every reachable state can reach `Refunded` or `Cancelled`, and terminal states are immutable.
 """
 
 from __future__ import annotations
@@ -47,8 +51,10 @@ def on_draft(s: dict, ev: dict) -> tuple[dict, list[dict]]:
 def on_authorizing(s: dict, ev: dict) -> tuple[dict, list[dict]]:
     if ev["type"] == "ChargeSucceeded":
         return {**s, "status": "Captured", "captured_cents": s["amount_cents"]}, []
-    if ev["type"] in ("ChargeFailed", "Cancel"):
+    if ev["type"] == "ChargeFailed":
         return {**s, "status": "Cancelled"}, []
+    if ev["type"] == "Cancel":
+        return {**s, "status": "Cancelled"}, [{"type": "Void", "cents": s["amount_cents"]}]
     return s, []
 
 
@@ -102,7 +108,17 @@ MODEL = (
         on_transition={
             ("Captured", "Refunding"): {
                 "refund effect matches the pending refund amount": lambda _o, _e, n, fx: fx == [{"type": "Refund", "cents": n["pending_cents"]}]
-            }
+            },
+            ("Authorizing", "Cancelled"): {
+                "cancelling in-flight authorization emits compensating Void": lambda o, ev, _n, fx: (
+                    ev["type"] != "Cancel" or fx == [{"type": "Void", "cents": o["amount_cents"]}]
+                )
+            },
+        },
+        post={
+            "at most one Charge per transition": lambda _o, _e, _n, fx: (
+                sum(1 for e in fx if e["type"] == "Charge") <= 1
+            )
         },
     )
     .never("more than one charge is ever emitted", lambda s: s["charges_emitted"] > 1)

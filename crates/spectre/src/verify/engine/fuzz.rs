@@ -233,6 +233,7 @@ where
         transitions_checked,
         phases_covered: reached_phases.len(),
         exhaustive: false,
+        used_state_key: false,
         reached_phases,
         dead_end_states: 0,
         max_branching,

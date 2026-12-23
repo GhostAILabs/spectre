@@ -16,8 +16,10 @@ For a 100-cent capture, accepting a 40-cent request moves the payment to `Refund
 Give each phase a handler. In Rust, `phase_transitions!` checks that you covered every phase. List phases that should return the original state and no effects under `terminal:`.
 
 ```rust
+use spectre::HasPhase;
+
 fn transition(s: &PaymentState, e: &PaymentEvent, ctx: &PaymentCtx) -> (PaymentState, Vec<PaymentEffect>) {
-    spectre::phase_transitions!(Self::phase(s), s, e, ctx; {
+    spectre::phase_transitions!(s.phase(), s, e, ctx; {
         PaymentPhase::Draft       => Self::on_draft,
         PaymentPhase::Authorizing => Self::on_authorizing,
         PaymentPhase::Captured    => Self::on_captured,
@@ -61,7 +63,7 @@ Implement the `Driver<M>` trait on the object that owns the I/O. In the [HTTP se
 use spectre::Actor;
 
 let driver = HttpConn::new(stream);
-let actor = Actor::<HttpMachine, _>::new(HttpState::RequestLine, MAX_BODY, driver);
+let actor = Actor::<HttpMachine, _>::new(HttpState::default(), MAX_BODY, driver);
 let final_state = actor.await?;
 ```
 
@@ -140,19 +142,16 @@ Python and TypeScript accept a fixed list of events or an `events(state)` callba
 
 ### [Rust](../examples/rust/concurrent_payments/concurrent_payments.rs)
 
-Enable `verify` and use the example’s `bfs_events` and `rule_set` test helpers:
+Enable `verify` and pass the initial state, event generator, and rules to `Model::new` (or `Model::with_ctx` when your machine has a non-`()` context):
 
 ```rust
-use spectre::verify::{Model, VerifyConfig, assert_verified};
+use spectre::verify::Model;
 
-let init = PaymentState::new(100);
-let ctx = PaymentCtx;
-let model = Model::new(ctx, bfs_events, rule_set());
-let result = model.verify(&init, VerifyConfig::exhaustive(10_000));
-assert_verified!(result, &init, &ctx, exhaustive);
+let init = PaymentState::Draft(100);
+let report = Model::new(init, events, payment_rules()).check(10_000);
 ```
 
-Passing `&init` and `&ctx` prints a step-by-step replay on failure. Use `assert_verified!(result, exhaustive)` for a shorter report. For parallel search, use `verify_parallel(&init, &ctx, &rules, events, cfg)`.
+`Model::check(max_states)` runs exhaustive BFS and panics with a formatted counterexample if any rule fails, exploration stops early, or any lint warning fires. For non-`()` context, use `Model::with_ctx(init, ctx, events, rules).check(10_000)`. For custom verification modes or manual error handling, call `model.verify(VerifyConfig::exhaustive(10_000))` or `verify_parallel(&init, &ctx, &rules, events, cfg)`.
 
 Use these `RuleSet` helpers to express common rules:
 
@@ -186,43 +185,46 @@ let rules = rule_set().on_transition(
 
 ```python
 init = make_payment(100)
-model = spectre.Model(
-    transitions=TRANSITIONS,
-    events=BFS_EVENTS,
-    phase=phase,
-    is_terminal=is_terminal,
-    invariants=INVARIANTS,
-    in_phase=IN_PHASE,
-    on_enter=ON_ENTER,
-    on_transition=ON_TRANSITION,
-    post=POST_CONDITIONS,
-).can_always_reach_terminal()
-report = model.verify(init, max_states=10_000, fuzz=False)
-report.assert_ok(exhaustive=True)
+model = (
+    spectre.Model(
+        transitions=TRANSITIONS,
+        events=EVENTS,
+        phase=lambda s: s["status"],
+        phases=ALL_PHASES,
+        is_terminal=is_terminal,
+        in_phase=IN_PHASE,
+        on_transition=ON_TRANSITION,
+        post=POST_CONDITIONS,
+    )
+    .terminal_immutable()
+    .can_always_reach_terminal()
+    .require_phases(ALL_PHASES)
+)
+report = model.check(init, max_states=10_000)
 ```
 
 ### [TypeScript](../examples/typescript/concurrent_payments/concurrent_payments.ts)
 
 ```ts
-import { assertVerified, defineMachine } from "spectre-fsm";
+import { defineMachine } from "spectre-fsm";
 
 const init = makePayment(100);
 const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPhase>({
   transitions: TRANSITIONS,
-  events: BFS_EVENTS,
+  events: () => EVENTS,
   phase: (s) => s.status,
+  phases: ALL_PHASES,
   isTerminal,
-  invariants: INVARIANTS,
   inPhase: IN_PHASE,
-  onEnter: ON_ENTER,
   onTransition: ON_TRANSITION,
   post: POST_CONDITIONS,
-}).canAlwaysReachTerminal();
-const report = model.verify(init, { maxStates: 10_000, fuzz: false });
-assertVerified(report, { exhaustive: true });
+  canAlwaysReachTerminal: true,
+  requirePhases: ALL_PHASES,
+}).terminalImmutable();
+const report = model.check(init, 10_000);
 ```
 
-Disabling fuzzing asks for breadth-first search (BFS) only. It does **not** guarantee that the search finished. A passing, exhaustive report covers the reachable states and generated events for these inputs, not every possible payment amount or provider behavior.
+`model.check(...)` runs exhaustive BFS and fails if any rule fails, the search hits `max_states`, or any lint warning fires. For non-exhaustive or fuzz runs, call `model.verify(...)` directly. A passing, exhaustive report covers the reachable states and generated events for these inputs, not every possible payment amount or provider behavior.
 
 ## State abstraction
 
@@ -250,7 +252,7 @@ Read the failing rule and trace from Rust’s `Err` or `report.violation` in Pyt
 
 | Language | Replay a saved trace | Start a runner | Inspect successful steps |
 | --- | --- | --- | --- |
-| Rust | `model.replay(&init, &trace)` | `let mut run = model.runner(init).unwrap();` | `run.state()`, `run.trace()` |
+| Rust | `model.replay(&trace)` | `let mut run = model.runner().unwrap();` | `run.state()`, `run.trace()` |
 | Python | `state, effects = model.replay(init, trace)` | `run = model.runner(init)` | `run.state`, `run.trace` |
 | TypeScript | `const { state, effects } = model.replay(init, trace);` | `const run = model.runner(init);` | `run.state`, `run.trace` |
 
@@ -276,7 +278,7 @@ Inspect `violation.steps` to compare each event, previous state, next state and 
 | One-line summary | `format_compact()` | `formatCompact()` |
 | Structured JSON | `format_json()` | `formatJson()` |
 
-Rust’s `VerifyReport`, `SmtReport` and `LockOrderReport` share these formatters. To visualize reachable phase changes, use `model.graph(&init)` on a Rust model with hashable states, `Ord + Debug` phases and `Debug` events.
+Rust’s `VerifyReport`, `SmtReport` and `LockOrderReport` share these formatters. To visualize reachable phase changes, use `model.graph()` on a Rust model with hashable states, `Ord + Debug` phases and `Debug` events.
 
 Lints appear in `report.lints` but do not fail verification. Check them for gaps in the model:
 

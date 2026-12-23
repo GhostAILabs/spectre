@@ -276,6 +276,7 @@ fn dispatch_verify_mode<M: Machine>(
                         + fuzz_report.transitions_checked,
                     phases_covered: reached_phases.len(),
                     exhaustive: false,
+                    used_state_key: bfs_report.used_state_key,
                     reached_phases,
                     dead_end_states: bfs_report.dead_end_states,
                     max_branching: bfs_report.max_branching.max(fuzz_report.max_branching),

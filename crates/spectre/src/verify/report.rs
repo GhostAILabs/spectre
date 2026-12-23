@@ -358,6 +358,8 @@ pub struct VerifyReport<M: Machine> {
     pub phases_covered: usize,
     /// `true` if BFS saturated the entire reachable state space before hitting any bound.
     pub exhaustive: bool,
+    /// `true` if BFS deduplicated visited states using a user-supplied `state_key` projection.
+    pub used_state_key: bool,
     /// Deduplicated list of [`HasPhase::Phase`] values reached during exploration.
     pub reached_phases: Vec<MachinePhase<M>>,
     /// Number of non-terminal states whose outgoing events were empty or all self-loops.
@@ -381,6 +383,7 @@ impl<M: Machine> Default for VerifyReport<M> {
             transitions_checked: 0,
             phases_covered: 0,
             exhaustive: false,
+            used_state_key: false,
             reached_phases: Vec::new(),
             dead_end_states: 0,
             max_branching: 0,
@@ -399,6 +402,7 @@ impl<M: Machine> Clone for VerifyReport<M> {
             transitions_checked: self.transitions_checked,
             phases_covered: self.phases_covered,
             exhaustive: self.exhaustive,
+            used_state_key: self.used_state_key,
             reached_phases: self.reached_phases.clone(),
             dead_end_states: self.dead_end_states,
             max_branching: self.max_branching,
@@ -435,6 +439,7 @@ impl<M: Machine> PartialEq for VerifyReport<M> {
             && self.transitions_checked == other.transitions_checked
             && self.phases_covered == other.phases_covered
             && self.exhaustive == other.exhaustive
+            && self.used_state_key == other.used_state_key
             && self.dead_end_states == other.dead_end_states
             && self.max_branching == other.max_branching
             && self.counters == other.counters
@@ -460,6 +465,7 @@ where
             .field("transitions_checked", &self.transitions_checked)
             .field("phases_covered", &self.phases_covered)
             .field("exhaustive", &self.exhaustive)
+            .field("used_state_key", &self.used_state_key)
             .field("reached_phases", &self.reached_phases)
             .field("dead_end_states", &self.dead_end_states)
             .field("max_branching", &self.max_branching)
@@ -554,10 +560,10 @@ impl<M: Machine> VerifyReport<M> {
             return format_violation_pretty(violation, stats);
         }
 
-        let mode = if self.exhaustive {
-            "exhaustive"
-        } else {
-            "bounded"
+        let mode = match (self.exhaustive, self.used_state_key) {
+            (true, true) => "exhaustive (modulo state_key)",
+            (true, false) => "exhaustive",
+            (false, _) => "bounded",
         };
         let mut out = format!(
             "PASS ({mode}): {} states, {} transitions, {} phases",
@@ -600,10 +606,10 @@ impl<M: Machine> VerifyReport<M> {
             return format_violation_compact(violation);
         }
 
-        let mode = if self.exhaustive {
-            "exhaustive"
-        } else {
-            "bounded"
+        let mode = match (self.exhaustive, self.used_state_key) {
+            (true, true) => "exhaustive (modulo state_key)",
+            (true, false) => "exhaustive",
+            (false, _) => "bounded",
         };
         if self.lints.is_empty() {
             format!(
@@ -643,6 +649,9 @@ impl<M: Machine> VerifyReport<M> {
             self.dead_end_states,
             self.max_branching
         );
+        if self.used_state_key {
+            out.push_str(",\"used_state_key\":true");
+        }
         if !self.counters.is_empty() {
             out.push_str(",\"counters\":{");
             for (idx, (name, count)) in self.counters.iter().enumerate() {
