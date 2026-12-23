@@ -227,7 +227,7 @@ pub(super) fn run_external_solver(
         Err(e) => {
             if e.kind() == std::io::ErrorKind::NotFound && program == "z3" {
                 return ExternalResult::Unknown(
-                    "z3 not found on PATH; install z3 (e.g. `brew install z3` or `apt install z3`) or fall back to VerifyConfig::fuzz(...)"
+                    "z3 not found on PATH; call `Z3::ensure_installed()`, install z3 (e.g. `brew install z3` or `apt install z3`), or fall back to VerifyConfig::fuzz(...)"
                         .to_string(),
                 );
             }

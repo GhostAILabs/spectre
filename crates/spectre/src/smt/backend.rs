@@ -12,7 +12,23 @@
 //! few lines by implementing [`SmtBackend`] and delegating to
 //! [`solve_via_smtlib_command`].
 
+use std::env;
+use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::proof::{SmtConfig, SmtProof, SmtReport};
+
+/// Pinned official `Z3Prover/z3` release version downloaded by
+/// [`Z3::ensure_installed`].
+const PINNED_Z3_VERSION: &str = "4.13.4";
+
+/// Counter for unique temporary staging directories during downloads.
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Internal descriptor passed from [`solve_via_smtlib_command`] into the
 /// verification pipeline.
@@ -58,6 +74,12 @@ impl SmtBackend for BuiltIn {
 /// (interval refinement) passes first, then discharges any remaining
 /// relational or non-linear obligations via a Z3 subprocess under
 /// [`SmtConfig::timeout_ms`].
+///
+/// [`Z3::default`] checks `SPECTRE_Z3_BIN`, `z3` on `PATH`, and Spectre's
+/// local cache ([`Z3::cached_binary_path`]) without performing any network
+/// requests. Call [`Z3::ensure_installed`] to automatically download,
+/// SHA-256-verify, and cache the pinned official Z3 binary when `z3` is not
+/// yet installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Z3 {
     bin: String,
@@ -65,6 +87,21 @@ pub struct Z3 {
 
 impl Default for Z3 {
     fn default() -> Self {
+        if let Some(env_bin) = env_var_non_empty("SPECTRE_Z3_BIN") {
+            return Self { bin: env_bin };
+        }
+        if is_z3_runnable(OsStr::new("z3")) {
+            return Self {
+                bin: "z3".to_string(),
+            };
+        }
+        if let Some(cached) = Self::cached_binary_path() {
+            if cached.is_file() {
+                return Self {
+                    bin: cached.to_string_lossy().into_owned(),
+                };
+            }
+        }
         Self {
             bin: "z3".to_string(),
         }
@@ -82,6 +119,120 @@ impl Z3 {
     #[must_use]
     pub fn binary(&self) -> &str {
         &self.bin
+    }
+
+    /// Return the platform-appropriate cache path for Spectre's pinned Z3
+    /// binary, or `None` if no user cache/home directory environment variable
+    /// is set.
+    ///
+    /// - Unix: `$XDG_CACHE_HOME/spectre/bin/z3-4.13.4/z3` (falling back to
+    ///   `$HOME/.cache/spectre/bin/z3-4.13.4/z3`)
+    /// - Windows: `%LOCALAPPDATA%\spectre\bin\z3-4.13.4\z3.exe` (falling back
+    ///   to `%USERPROFILE%\AppData\Local\spectre\bin\z3-4.13.4\z3.exe`)
+    #[must_use]
+    pub fn cached_binary_path() -> Option<PathBuf> {
+        let base = cache_base_dir()?;
+        let bin_name = if cfg!(windows) { "z3.exe" } else { "z3" };
+        Some(
+            base.join("spectre")
+                .join("bin")
+                .join(format!("z3-{PINNED_Z3_VERSION}"))
+                .join(bin_name),
+        )
+    }
+
+    /// Resolve a runnable `z3` binary, downloading and caching the pinned
+    /// official `Z3Prover/z3` release if necessary.
+    ///
+    /// Resolution order:
+    /// 1. `SPECTRE_Z3_BIN` environment variable (fails immediately if set to a
+    ///    non-runnable path).
+    /// 2. `z3` already available on `PATH` (zero network).
+    /// 3. Already-cached binary at [`Z3::cached_binary_path`] (zero network).
+    /// 4. Download the pinned official GitHub release archive for the host
+    ///    `(OS, ARCH)`, verify its exact SHA-256 digest in pure Rust, extract
+    ///    the `z3` executable, and atomically install it into the cache path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `Err(String)` describing the failure if `SPECTRE_Z3_BIN` is
+    /// invalid, the host platform has no pinned asset, the download or archive
+    /// extraction fails, or the SHA-256 checksum does not match.
+    pub fn ensure_installed() -> Result<Self, String> {
+        if let Some(env_bin) = env_var_non_empty("SPECTRE_Z3_BIN") {
+            if is_z3_runnable(OsStr::new(&env_bin)) {
+                return Ok(Self::with_binary(env_bin));
+            }
+            return Err(format!(
+                "SPECTRE_Z3_BIN is set to '{env_bin}', but `{env_bin} --version` failed to run"
+            ));
+        }
+
+        if is_z3_runnable(OsStr::new("z3")) {
+            return Ok(Self::with_binary("z3"));
+        }
+
+        let cached_path = Self::cached_binary_path().ok_or_else(|| {
+            "unable to determine cache directory (set XDG_CACHE_HOME/HOME or LOCALAPPDATA, or install z3 on PATH)"
+                .to_string()
+        })?;
+
+        if cached_path.is_file() && is_z3_runnable(cached_path.as_os_str()) {
+            return Ok(Self::with_binary(
+                cached_path.to_string_lossy().into_owned(),
+            ));
+        }
+
+        let asset = pinned_asset_for_host()?;
+        let cache_dir = cached_path
+            .parent()
+            .ok_or_else(|| "invalid cached Z3 binary path".to_string())?;
+        fs::create_dir_all(cache_dir).map_err(|e| {
+            format!(
+                "failed to create Z3 cache directory '{}': {e}",
+                cache_dir.display()
+            )
+        })?;
+
+        let temp_dir = TempDirGuard::new_in(cache_dir)?;
+        let zip_path = temp_dir.path().join("z3.zip");
+
+        download_file(asset.url, &zip_path)?;
+
+        let actual_sha256 = sha256_file(&zip_path)?;
+        if actual_sha256 != asset.sha256 {
+            return Err(format!(
+                "SHA-256 mismatch for {}: expected {}, got {}",
+                asset.url, asset.sha256, actual_sha256
+            ));
+        }
+
+        let extract_dir = temp_dir.path().join("extract");
+        fs::create_dir_all(&extract_dir)
+            .map_err(|e| format!("failed to create extract directory: {e}"))?;
+
+        let staged_bin = extract_z3_binary(&zip_path, &extract_dir, asset.inner_bin, cache_dir)?;
+        set_executable_permissions(&staged_bin)?;
+
+        if let Err(rename_err) = fs::rename(&staged_bin, &cached_path) {
+            if !(cached_path.is_file() && is_z3_runnable(cached_path.as_os_str())) {
+                return Err(format!(
+                    "failed to move extracted Z3 binary into '{}': {rename_err}",
+                    cached_path.display()
+                ));
+            }
+        }
+
+        if !is_z3_runnable(cached_path.as_os_str()) {
+            return Err(format!(
+                "downloaded Z3 binary at '{}' failed `--version` smoke check",
+                cached_path.display()
+            ));
+        }
+
+        Ok(Self::with_binary(
+            cached_path.to_string_lossy().into_owned(),
+        ))
     }
 }
 
@@ -126,4 +277,559 @@ pub fn solve_via_smtlib_command(
     config: &SmtConfig,
 ) -> SmtReport {
     proof.run_pipeline(config, Some(ExternalSolverSpec { name, bin, args }))
+}
+
+// ============================================================================
+// Z3 Auto-Install & Cache Helpers
+// ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+struct Z3ReleaseAsset {
+    url: &'static str,
+    sha256: &'static str,
+    inner_bin: &'static str,
+}
+
+fn pinned_asset_for_host() -> Result<Z3ReleaseAsset, String> {
+    match (env::consts::OS, env::consts::ARCH) {
+        ("linux", "x86_64") => Ok(Z3ReleaseAsset {
+            url: "https://github.com/Z3Prover/z3/releases/download/z3-4.13.4/z3-4.13.4-x64-glibc-2.35.zip",
+            sha256: "93f91f9c6f4a00a041c19fc7a74adc1f441c8244ce70d486e19abcd89c6a014b",
+            inner_bin: "z3-4.13.4-x64-glibc-2.35/bin/z3",
+        }),
+        ("linux", "aarch64") => Ok(Z3ReleaseAsset {
+            url: "https://github.com/Z3Prover/z3/releases/download/z3-4.13.4/z3-4.13.4-arm64-glibc-2.34.zip",
+            sha256: "37533e7a06f82ac28d9dfe9c10dc143013afbca2515dc236cce35b952808b2b9",
+            inner_bin: "z3-4.13.4-arm64-glibc-2.34/bin/z3",
+        }),
+        ("macos", "aarch64") => Ok(Z3ReleaseAsset {
+            url: "https://github.com/Z3Prover/z3/releases/download/z3-4.13.4/z3-4.13.4-arm64-osx-13.7.1.zip",
+            sha256: "e23d03005558c1b5d3c1b8bd503e65b84edfe3f1ae4298bd8c4710b5b0a645eb",
+            inner_bin: "z3-4.13.4-arm64-osx-13.7.1/bin/z3",
+        }),
+        ("macos", "x86_64") => Ok(Z3ReleaseAsset {
+            url: "https://github.com/Z3Prover/z3/releases/download/z3-4.13.4/z3-4.13.4-x64-osx-13.7.1.zip",
+            sha256: "7598c2be3129429e83fb5082b92ae973f41a6a289873b4ea33180d9072067e80",
+            inner_bin: "z3-4.13.4-x64-osx-13.7.1/bin/z3",
+        }),
+        ("windows", "x86_64") => Ok(Z3ReleaseAsset {
+            url: "https://github.com/Z3Prover/z3/releases/download/z3-4.13.4/z3-4.13.4-x64-win.zip",
+            sha256: "0a36dd5654fe423d23a727c4570c9db9a315926a4301189b868b6eb9bfd5979d",
+            inner_bin: "z3-4.13.4-x64-win/bin/z3.exe",
+        }),
+        ("windows", "aarch64") => Ok(Z3ReleaseAsset {
+            url: "https://github.com/Z3Prover/z3/releases/download/z3-4.13.4/z3-4.13.4-arm64-win.zip",
+            sha256: "814a5d226d308cea85e335b50621316ad18bafe330449d3d73dac403e7de591d",
+            inner_bin: "z3-4.13.4-arm64-win/bin/z3.exe",
+        }),
+        (os, arch) => Err(format!(
+            "no pinned Z3 {PINNED_Z3_VERSION} release asset for {os}/{arch}; install z3 manually or set SPECTRE_Z3_BIN"
+        )),
+    }
+}
+
+fn env_var_non_empty(key: &str) -> Option<String> {
+    env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn cache_base_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(dir) = env_var_non_empty("LOCALAPPDATA") {
+            return Some(PathBuf::from(dir));
+        }
+        env_var_non_empty("USERPROFILE")
+            .map(|home| PathBuf::from(home).join("AppData").join("Local"))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(dir) = env_var_non_empty("XDG_CACHE_HOME") {
+            return Some(PathBuf::from(dir));
+        }
+        env_var_non_empty("HOME").map(|home| PathBuf::from(home).join(".cache"))
+    }
+}
+
+fn is_z3_runnable(bin: &OsStr) -> bool {
+    Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new_in(parent: &Path) -> Result<Self, String> {
+        let pid = std::process::id();
+        let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".tmp-z3-{pid}-{seq}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path)
+            .map_err(|e| format!("failed to create temp directory '{}': {e}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(not(windows))]
+fn download_file(url: &str, dest: &Path) -> Result<(), String> {
+    let output = Command::new("curl")
+        .args(["-fsSL", "--retry", "2", "--connect-timeout", "15", "-o"])
+        .arg(dest)
+        .arg(url)
+        .output()
+        .map_err(|e| format!("failed to run `curl` to download Z3 from {url}: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "failed to download Z3 from {url} (status {}): {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn download_file(url: &str, dest: &Path) -> Result<(), String> {
+    let dest_escaped = dest.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -UseBasicParsing -Uri '{url}' -OutFile '{dest_escaped}'"
+    );
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .map_err(|e| format!("failed to run PowerShell to download Z3 from {url}: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "failed to download Z3 from {url} (status {}): {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn extract_z3_binary(
+    zip_path: &Path,
+    extract_dir: &Path,
+    inner_bin: &str,
+    _cache_dir: &Path,
+) -> Result<PathBuf, String> {
+    let unzip_attempt = Command::new("unzip")
+        .args(["-o", "-j"])
+        .arg(zip_path)
+        .arg(inner_bin)
+        .arg("-d")
+        .arg(extract_dir)
+        .output();
+
+    if let Ok(out) = unzip_attempt {
+        if out.status.success() {
+            let bin = extract_dir.join("z3");
+            if bin.is_file() {
+                return Ok(bin);
+            }
+        }
+    }
+
+    let tar_out = Command::new("tar")
+        .arg("-xf")
+        .arg(zip_path)
+        .arg("-C")
+        .arg(extract_dir)
+        .arg(inner_bin)
+        .output()
+        .map_err(|e| format!("failed to extract Z3 archive with `unzip` or `tar`: {e}"))?;
+
+    if !tar_out.status.success() {
+        let stderr = String::from_utf8_lossy(&tar_out.stderr);
+        return Err(format!(
+            "failed to extract '{inner_bin}' from Z3 archive (status {}): {}",
+            tar_out.status,
+            stderr.trim()
+        ));
+    }
+
+    let extracted = extract_dir.join(inner_bin);
+    if !extracted.is_file() {
+        return Err(format!(
+            "extracted Z3 archive did not contain expected binary '{inner_bin}'"
+        ));
+    }
+    Ok(extracted)
+}
+
+#[cfg(windows)]
+fn extract_z3_binary(
+    zip_path: &Path,
+    extract_dir: &Path,
+    inner_bin: &str,
+    cache_dir: &Path,
+) -> Result<PathBuf, String> {
+    let zip_escaped = zip_path.to_string_lossy().replace('\'', "''");
+    let dir_escaped = extract_dir.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$ProgressPreference = 'SilentlyContinue'; Expand-Archive -Path '{zip_escaped}' -DestinationPath '{dir_escaped}' -Force"
+    );
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .map_err(|e| format!("failed to run PowerShell Expand-Archive on Z3 archive: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "failed to extract Z3 archive (status {}): {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+
+    let extracted = extract_dir.join(inner_bin);
+    if !extracted.is_file() {
+        return Err(format!(
+            "extracted Z3 archive did not contain expected binary '{inner_bin}'"
+        ));
+    }
+
+    // Copy bundled MSVC runtime DLLs alongside `z3.exe` if present so it runs
+    // on clean Windows hosts without a separately installed VC++ redistributable.
+    if let Some(bin_dir) = extracted.parent() {
+        if let Ok(entries) = fs::read_dir(bin_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let lower = name.to_string_lossy().to_ascii_lowercase();
+                if lower.ends_with(".dll")
+                    && (lower.starts_with("msvcp140")
+                        || lower.starts_with("vcruntime140")
+                        || lower == "vcomp140.dll")
+                {
+                    let dest = cache_dir.join(&name);
+                    if !dest.exists() {
+                        let _ = fs::copy(entry.path(), dest);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(extracted)
+}
+
+#[cfg(unix)]
+fn set_executable_permissions(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("failed to chmod 0755 '{}': {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_executable_permissions(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+// ============================================================================
+// Pure-Rust FIPS 180-4 SHA-256 (zero dependencies, `#![forbid(unsafe_code)]`)
+// ============================================================================
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    const fn new() -> Self {
+        Self {
+            state: [
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
+            ],
+            buf: [0; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (slot, chunk) in w[..16].iter_mut().zip(block.chunks_exact(4)) {
+            *slot = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (&k, &wi) in SHA256_K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.state, &block);
+            data = &data[64..];
+        }
+
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let total_bits = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            Self::compress(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        Self::compress(&mut self.state, &self.buf);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    bytes_to_hex(&hasher.finalize())
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| {
+        format!(
+            "failed to open '{}' for SHA-256 verification: {e}",
+            path.display()
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            format!(
+                "failed to read '{}' for SHA-256 verification: {e}",
+                path.display()
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(bytes_to_hex(&hasher.finalize()))
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_nist_test_vectors() {
+        // FIPS 180-4 empty message
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        // FIPS 180-4 "abc"
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // FIPS 180-4 56-byte message (exercises two-block padding boundary)
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Streaming update across arbitrary chunk boundaries
+        let mut h = Sha256::new();
+        let chunk = [b'a'; 1_000];
+        for _ in 0..1_000 {
+            h.update(&chunk);
+        }
+        assert_eq!(
+            bytes_to_hex(&h.finalize()),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn cached_binary_path_contains_pinned_version() {
+        if let Some(path) = Z3::cached_binary_path() {
+            let rendered = path.to_string_lossy();
+            assert!(
+                rendered.contains(&format!("z3-{PINNED_Z3_VERSION}")),
+                "expected cached path to contain pinned version, got: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_installed_resolves_runnable_z3() {
+        let z3 = Z3::ensure_installed().expect("Z3::ensure_installed() should succeed");
+        assert!(
+            is_z3_runnable(OsStr::new(z3.binary())),
+            "resolved Z3 binary '{}' must be runnable",
+            z3.binary()
+        );
+    }
 }

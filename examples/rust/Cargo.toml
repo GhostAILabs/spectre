@@ -30,3 +30,8 @@ path = "access_controls/access_controls.rs"
 name = "inventory-management"
 path = "inventory_management/inventory_management.rs"
 required-features = ["smt"]
+
+[[bin]]
+name = "smt-ledger"
+path = "smt_ledger/smt_ledger.rs"
+required-features = ["smt"]

@@ -232,8 +232,8 @@ This only covers [modeled acquisition pairs](spec/guarantees.md#lock-order).
 
 To check a billion-order cap without visiting a billion states, enable `smt`. Give `SmtProof` an initial count of zero and a transition that increments only below the cap.
 
-`SmtProof::verify::<smt::backend::BuiltIn>()` checks that the initial count is in bounds and that every allowed step preserves the bound without an external solver; use `smt::backend::Z3` for relational invariants. This proves a property of the symbolic transition, not its equivalence to your production code.
+`SmtProof::verify::<smt::backend::BuiltIn>()` checks that the initial count is in bounds and that every allowed step preserves the bound without an external solver; use `smt::backend::Z3` (or `Z3::ensure_installed()` to auto-download and SHA-256-verify a cached Z3 binary) for relational invariants. This proves a property of the symbolic transition, not its equivalence to your production code.
 
 A failed induction step can start in an unreachable state. Check reachability before treating it as a production bug. `SmtOutcome::Vacuous` (`report.is_vacuous()`) means no state satisfies the initial constraints or no state satisfies the invariant. `report.is_unknown()` means the prover couldn't decide.
 
-**Next:** [Try the inventory proof](../examples/rust/inventory_management/inventory_management.rs), [review proof limits](spec/guarantees.md) or [browse all documentation](README.md).
+**Next:** [Try the inventory proof](../examples/rust/inventory_management/inventory_management.rs), [explore the Z3 ledger & risk ceiling example](../examples/rust/smt_ledger/smt_ledger.rs), [review proof limits](spec/guarantees.md) or [browse all documentation](README.md).
