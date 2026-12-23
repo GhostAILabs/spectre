@@ -21,7 +21,7 @@ stateDiagram-v2
 - Viewers never escalate to `Editor` or emit `WriteOk` (verified both from `SignedOut` and starting directly in `Viewer`).
 - `Revoked` sessions never mutate state or emit actions.
 - Every reachable state can reach `Revoked` (`canAlwaysReachTerminal`), and all 4 phases are reachable from `SignedOut`.
-- Runs the verified machine end-to-end with `model.actor(init, driver)`.
+- Runs the verified machine end-to-end with `model.actor(driver)`.
 
 ## Run
 

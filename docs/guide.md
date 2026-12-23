@@ -21,7 +21,7 @@ Start a 100-cent payment in `Draft`. Let the queue deliver `Submit` even when th
 | `Authorizing` | `Submit` | `Authorizing` | None |
 | `Authorizing` | Charge succeeds | `Captured` | None |
 
-The **machine** returns the next state and effects. The **driver** contacts the provider and delivers the result as another event. Emitting `Charge` doesn't mean the provider collected the money.
+The **machine** returns the next state and effects — or `None` (Rust, Python) / `null` (TypeScript) to reject an event with no state change and no effects. The **driver** contacts the provider and delivers the result as another event. Emitting `Charge` doesn't mean the provider collected the money.
 
 Keep the transition deterministic. If a timeout can arrive after a successful charge, model the timeout and the late success separately. Don't make the transition read the clock or call the provider.
 
@@ -38,7 +38,7 @@ For a provider that replies asynchronously, reserve the requested amount **befor
 | A duplicate submission emits no second charge. | `post` on the previous state, event, next state and effects. |
 | A payment can still settle or cancel. | `can_always_reach_terminal()` on the explored graph. |
 
-A failed `pre` reports a violation. It **doesn't filter events**. If a customer can request 150 cents back on a 100-cent payment, generate that request and use `post` to check rejection.
+A failed `pre` reports a violation. It **doesn't filter events**. If a customer can request 150 cents back on a 100-cent payment, generate that request and use `post` to check rejection. `post` rules still run when `transition` returns `None` / `null`, receiving the unchanged state and an empty effect list.
 
 A path to settlement means settlement is **possible**. It doesn't stop a scheduler from retrying forever.
 
@@ -128,15 +128,15 @@ Replay from the failing seed. `seed_index` (`seedIndex` in TypeScript) counts fr
 | Language | Replay the whole trace | Step through it |
 | --- | --- | --- |
 | Rust | `model.replay(&trace)` | `let mut run = model.runner().unwrap();` |
-| Python | `state, effects = model.replay(init, trace)` | `run = model.runner(init)` |
-| TypeScript | `const { state, effects } = model.replay(init, trace);` | `const run = model.runner(init);` |
+| Python | `state, effects = model.replay(trace)` | `run = model.runner()` |
+| TypeScript | `const { state, effects } = model.replay(trace);` | `const run = model.runner();` |
 
-Rust uses the model's initial state by default. Use `replay_from` or `runner_from` for another seed.
+All three start from the model's `init` by default. To start from another seed, use `replay_from` / `runner_from` in Rust, `replay(trace, init=seed)` / `runner(seed)` in Python, or `runner({ init: seed })` in TypeScript.
 
 A regression test should tell you **which click** caused the charge:
 
 ```python
-run = model.runner(init)
+run = model.runner()
 _, first = run.step({"type": "Submit"})
 _, second = run.step({"type": "Submit"})
 assert first == [{"type": "Charge", "cents": 100}]
@@ -182,7 +182,7 @@ For a synchronous test, `Actor::<M>::standalone(init, ctx).dispatch(&event)` ret
 
 | | Python | TypeScript |
 | --- | --- | --- |
-| Run | `final_state = await model.actor(init, driver)` | `const finalState = await model.actor(init, driver);` |
+| Run | `final_state = await model.actor(driver)` | `const finalState = await model.actor(driver);` |
 | Stop | `next_event(state)` returns `None` | `nextEvent(state)` returns `null` or `undefined` |
 | Follow up | `handle(effect)` returns an iterable of events or `None` | `handle(effect)` returns one event, an array or nothing |
 
@@ -194,13 +194,13 @@ A fresh request ID on every retry can make a finite workflow look unbounded. If 
 
 For a job with just a phase, retry count and request ID:
 
-| Language | Keep phase and retries | Or ignore one field |
-| --- | --- | --- |
-| Rust | `model.state_key(\|s\| (s.phase.clone(), s.retries))` | Select fields to keep. |
-| Python | `state_key=lambda s: (s["phase"], s["retries"])` | `ignore=["request_id"]` |
-| TypeScript | `stateKey: (s) => [s.phase, s.retries]` | `ignore: ["requestId"]` |
+| Language | Project to the relevant fields |
+| --- | --- |
+| Rust | `model.state_key(\|s\| (s.phase.clone(), s.retries))` |
+| Python | `state_key=lambda s: (s["phase"], s["retries"])` |
+| TypeScript | `stateKey: (s) => [s.phase, s.retries]` |
 
-Choose one option. Rules see concrete states, but BFS expands only the first state for each key. **Exhaustive now means exhaustive over keys.** Merged states must agree on events, rule outcomes, targets, relevant effects and successor keys.
+Rules see concrete states, but BFS expands only the first state for each key. **Exhaustive now means exhaustive over keys.** Merged states must agree on events, rule outcomes, targets, relevant effects and successor keys.
 
 See [the state key contract](spec/guarantees.md#the-state_key-contract) and [how the HTTP server distinguishes partial requests](../examples/rust/http_server/README.md).
 

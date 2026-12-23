@@ -19,7 +19,7 @@ stateDiagram-v2
 - Only a `Draft` payment can emit `Charge`, and only once.
 - Pending and completed refunds together never exceed the captured amount. `Refunded` requires an exact match.
 - `Cancelled` and `Refunded` ignore further events and emit no effects.
-- Runs the verified machine end-to-end with `model.actor(init, driver)`.
+- Runs the verified machine end-to-end with `MODEL.actor(driver)`.
 
 ## Run
 
