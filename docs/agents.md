@@ -1,8 +1,8 @@
 # Working with coding agents
 
-## Human + agent workflow
+## Divide the work
 
-**`Machine` + `Driver` = `Actor`.** Keep the decisions small enough to review separately from the code that talks to the outside world.
+Review the machine's decisions separately from the driver's I/O. A useful handoff gives the agent a verified machine and a clear list of outcomes the driver must handle.
 
 1. **Humans author or review the `Machine` and its proof.** Agree on the state, events, effects and rules. Check that the event generator includes failures and retries the real system can deliver. Review what the proof assumes, not just whether it passed.
 2. **The agent writes and iterates on the `Driver`.** Put socket reads, database calls and provider adapters here. Translate outcomes into events and execute only the effects the machine requests. Integration-test delivery, retries and recovery.
@@ -14,7 +14,7 @@ For example, a timeout after sending a charge is not evidence that the provider 
 
 > Implement the payment driver without changing the machine, event generator or rules. Preserve the idempotency key across retries. Test a timeout after the provider accepts a charge, duplicate callbacks and a restart with a pending charge. If an outcome has no matching event, describe the missing case before changing the model. Report the proof results and integration tests separately.
 
-For Rust, implement `Driver<M>` and await `Actor::new(init, ctx, driver)` (or call `actor.run().await` on `&mut actor` to preserve the actor and driver for error recovery; note that state advances before effects run). Use `Actor::standalone(init, ctx)` to step through individual events. In Python and TypeScript, use `await model.actor(driver)`. See the [runtime guide](guide.md#rust) for driver methods and alternatives.
+In Rust, implement `Driver<M>`. Use `actor.run().await` if you need to inspect the actor after an error: state advances before effects run. In Python and TypeScript, use `await model.actor(driver)`. See the [runtime guide](guide.md#connect-the-machine-to-real-io) for examples.
 
 ## Review the proof
 
@@ -30,13 +30,13 @@ Use one model for [verification, replay and regression tests](guide.md#run-the-s
 
 For a finite model, fail the test on a broken rule, an incomplete search, or any lint warning:
 
-| Language | Run & Assert |
+| Language | Require a clean run |
 | --- | --- |
 | Rust | `let report = model.verify(10_000).assert_ok();` |
 | Python | `report = model.verify(10_000).assert_ok()` |
 | TypeScript | `const report = model.verify(10_000).assertOk();` |
 
-Check phase coverage and [advisory lints](guide.md#inspect-traces-formatters-and-advisory-lints). A generator that returns no events can finish immediately. `.assert_ok()` / `.assertOk()` fails on any lint warning by default.
+A generator that returns no events can finish immediately. Check [phase coverage and advisory lints](guide.md#inspect-traces-formatters-and-advisory-lints) to catch gaps in the model.
 
 For lock-order checks, require both an acyclic result and an [exhaustive search](guide.md#check-lock-acquisition-order). For terminal reachability, remember that a path to a terminal state does not guarantee that every execution will take it.
 

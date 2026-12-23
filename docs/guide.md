@@ -48,7 +48,7 @@ A path to settlement means settlement is **possible**. It doesn't stop a schedul
 
 Each example starts at 100 cents and checks duplicate submissions. The Rust example applies refunds in one step. Python and TypeScript wait in `Refunding` for a provider reply.
 
-`verify(10_000)` runs breadth-first search (BFS) up to 10,000 states, and `.assert_ok()` / `.assertOk()` fails on **any violation, incomplete search or lint warning**. The 10,000-state budget is a ceiling, not a target.
+`verify(10_000)` explores up to 10,000 states by breadth-first search (BFS). If the search hits that limit with states left to discover, the result is incomplete. `.assert_ok()` / `.assertOk()` fails on **a violation, an incomplete search or a lint warning**.
 
 ### [Rust payment test](../examples/rust/concurrent_payments/concurrent_payments.rs)
 
@@ -147,7 +147,9 @@ Rust's `run.step(ev).unwrap()` and TypeScript's `run.step(ev)` return `state` an
 
 ### Commit state only after I/O succeeds
 
-When external I/O can fail, evaluate a transition before mutating the runner: call `preview(event)`, execute `preview.effects`, and call `commit(preview)` only after I/O succeeds. If I/O fails after committing (or you need to restore a saved snapshot), call `rollback(prev_state)`. `rollback` restores machine state, invalidates outstanding `Preview` handles, and resets the runner's recorded trace history; it does **not** undo external side effects already performed.
+Call `preview(event)` to evaluate a transition without advancing the runner. Execute `preview.effects`, then call `commit(preview)` only if the I/O succeeds.
+
+To restore a saved state, call `rollback(prev_state)`. This invalidates outstanding previews and clears the runner's trace. **Rollback cannot undo external effects.** If a charge times out, check whether the provider accepted it before retrying.
 
 ## Inspect traces, formatters, and advisory lints
 
@@ -180,7 +182,7 @@ let actor = Actor::new(HttpState::default(), MAX_BODY, HttpConn { stream });
 let final_state = actor.await?;
 ```
 
-`actor.await` consumes the actor and returns its final state. To inspect or recover the actor and its driver after an I/O error, call `actor.run().await` on `&mut actor` instead. Note that the actor advances machine state **before** running the transition's effects, so a driver error during effect handling leaves `actor.state()` at the post-transition state.
+`actor.await` consumes the actor and returns its final state. To keep the actor and driver for error recovery, declare `let mut actor` and call `actor.run().await` instead. The actor advances state **before** running effects. If `handle` fails, `actor.state()` already reflects the transition.
 
 For a synchronous test, `Actor::<M>::standalone(init, ctx).dispatch(&event)` returns one step's effects without running a driver.
 
@@ -198,7 +200,9 @@ Both methods can be async. Integration-test the driver separately: what happens 
 
 A fresh request ID on every retry can make a finite workflow look unbounded. If the ID is **only for logging**, omit it from the search key. If it prevents duplicate charges, keep it.
 
-For a job with just a phase, retry count and request ID:
+By default, Python preserves dictionary insertion order and TypeScript preserves object key enumeration order. Two states with the same fields in different orders can count as distinct. If order never affects behavior or rules, construct fields in a consistent order or use an explicit key.
+
+For a job with a phase, retry count and logging-only request ID:
 
 | Language | Project to the relevant fields |
 | --- | --- |
@@ -228,6 +232,6 @@ To check a billion-order cap without visiting a billion states, enable `smt`. Gi
 
 `SmtProof::verify` checks that the initial count is in bounds and that every allowed step preserves the bound. This proves a property of the symbolic transition, not its equivalence to your production code.
 
-A failed induction step can start in an unreachable state. Check whether the state is reachable before treating it as a bug. `SmtOutcome::Vacuous` (`report.is_vacuous()`) flags an unsatisfiable initial state or invariant where induction holds trivially without any valid execution; `is_unknown()` means the result is inconclusive.
+A failed induction step can start in an unreachable state. Check reachability before treating it as a production bug. `SmtOutcome::Vacuous` (`report.is_vacuous()`) means no state satisfies the initial constraints or no state satisfies the invariant. `report.is_unknown()` means the prover couldn't decide.
 
 **Next:** [Try the inventory proof](../examples/rust/inventory_management/inventory_management.rs), [review proof limits](spec/guarantees.md) or [browse all documentation](README.md).

@@ -1,12 +1,12 @@
 # Spectre for Python
 
-Check a Python state machine with Spectre’s Rust verifier in the same process.
+Spectre runs its Rust verifier in your Python process. Install `spectre-fsm` for Python 3.9+ and import it as `spectre`. The `spectre` package on PyPI is unrelated.
 
 ```sh
 pip install spectre-fsm==0.0.1a1
 ```
 
-Install `spectre-fsm` (the unrelated `spectre` package on PyPI is a different project).
+Prebuilt alpha wheels target Linux x64 (glibc 2.34+). To build from source, install Rust and run `python -m pip install ./bindings/python` from the repository root in a virtual environment.
 
 ## Quickstart
 
@@ -40,7 +40,11 @@ report = model.verify(100).assert_ok()
 
 `report.assert_ok()` fails if a rule breaks, the search hits `max_states` before covering every reachable state, or any lint warning fires. Change `< 2` to `<= 2` to see the three retries that break the limit.
 
-## Production and lock checks
+## State identity
+
+By default, the verifier preserves dictionary insertion order. `{"a": 1, "b": 2}` and `{"b": 2, "a": 1}` can count as different states. If order never affects transitions or rules, build dictionaries in a consistent order or supply a [state key](https://github.com/GhostAILabs/spectre/blob/main/docs/guide.md#state-abstraction).
+
+## Running and inspecting the machine
 
 - `await model.actor(driver)` runs your verified model with a `Driver` object; `spectre.AsyncioDriver` runs your transition on events from an `asyncio.Queue` with `on_tick(interval_seconds, make_event)` for periodic events.
 - `model.graph()` extracts a `PhaseGraph` with `.to_mermaid()`, `.to_dot()`, and `.to_latex()`.

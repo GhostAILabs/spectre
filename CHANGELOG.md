@@ -1,27 +1,14 @@
 # Changelog
 
-All notable changes to Spectre are documented in this file.
-
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.0.1-alpha.1] - Unreleased
 
 ### Added
-- **Core state machine runtime (`spectre-fsm`):**
-  - Pure, deterministic `Machine` and `HasPhase` traits with `#[diagnostic::on_unimplemented]` compile-time hints.
-  - `#[derive(Phase)]` proc macro (`spectre-macros`) with `#[terminal]` and `#[phase(name = ...)]` support.
-  - `phase_transitions!` macro for exhaustive per-phase transition dispatch.
-  - `Actor`, `Driver`, `fn_driver`, `ReconcileDriver`, and optional `TokioDriver` (`tokio` feature).
-- **Explicit-state formal verification (`verify` feature):**
-  - `Model`, `KeyedModel` (with best-effort 1-step behavioral congruence checking on colliding `state_key`s), `RuleSet`, and `Runner` (with transactional `preview`/`commit`/`rollback`).
-  - Sequential and multi-threaded parallel BFS (`Mode::Exhaustive`), deterministic SplitMix64 fuzzing (`Mode::Fuzz`), and hybrid `Mode::Auto`.
-  - Liveness checking (`can_always_reach`, `can_always_reach_terminal`), automatic counterexample shrinking, and `rustc`-style / compact / JSON diagnostics.
-  - `PhaseGraph` extraction with Mermaid, Graphviz DOT, and LaTeX/TikZ export.
-  - `check_lock_order` directed resource-acquisition cycle detection.
-- **Symbolic inductive prover (`smt` feature):**
-  - `SmtProof`, `SymInt`, `SymBool`, `SmtConfig`, `SmtReport` with 3-stage pipeline (boundary refuter, sound interval prover, optional `z3`/`cvc5`/custom SMT-LIB2 solver) and `SmtOutcome::Vacuous` vacuity detection.
-- **Cross-language native bindings:**
-  - Python (`spectre-py` via PyO3) and TypeScript/Node/Bun (`spectre-js` via napi-rs) bindings sharing the Rust verification engine.
-- **Safety & API ergonomics:**
-  - `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, MSRV 1.85, `#[non_exhaustive]` public enums/structs, boxed `VerifyResult` error (`Result<VerifyReport<M>, Box<Violation<M>>>`), `#[track_caller]` assertions, and named `FuzzRepro`.
+
+- **Rust runtime** (`spectre-fsm`, Rust 1.85+). Define deterministic transitions with `Machine`, identify phases with `HasPhase` or `#[derive(Phase)]`, and dispatch by phase with `phase_transitions!`. Run the machine with `Actor` and `Driver`, using `fn_driver`, `ReconcileDriver` or the optional `TokioDriver` (`tokio`).
+- **Verification** (`verify`). Check `RuleSet` rules on a `Model` with sequential or parallel breadth-first search, seeded fuzzing or `Mode::Auto`. `KeyedModel` explores one representative per state key and checks for some one-step differences between states that share a key.
+- **Failure diagnosis and replay** (`verify`). Shrink counterexamples, inspect traces in pretty, compact or JSON format, and replay events with `Runner`. Use `preview`, `commit` and `rollback` to control when runner state changes.
+- **Graph checks** (`verify`). Check whether a target or terminal state remains reachable, detect lock-order cycles with `check_lock_order`, and export `PhaseGraph` diagrams as Mermaid, Graphviz DOT or LaTeX/TikZ.
+- **Symbolic proofs** (`smt`). `SmtProof` checks integer bounds by induction using boundary probes, interval reasoning and an optional SMT-LIB2 solver such as `z3` or `cvc5`. `SmtOutcome::Vacuous` distinguishes contradictory assumptions from a successful proof.
+- **[Python](bindings/python/README.md) and [TypeScript](bindings/typescript/README.md) bindings**. Both use the Rust verifier and ship as `spectre-fsm`. Prebuilt alpha binaries target Linux x64 (glibc 2.34+). The JavaScript runtime also works without the native addon.

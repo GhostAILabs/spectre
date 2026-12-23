@@ -1,7 +1,12 @@
 # Contributing to Spectre
 
-Good first changes remove boilerplate, make a failing trace easier to follow, or
-reduce verification time or memory. Start with a small example that shows the problem.
+Found a confusing trace or a machine that takes too long to verify? Start with
+the smallest example that shows the problem. A failing test or a docs fix is
+a welcome first contribution.
+
+From the repository root, run `cargo test` for a quick check. To exercise the
+verifier and examples too, run `cargo test --workspace --all-features`.
+See [local checks](#local-checks) for the full pre-commit commands.
 
 ## Where to work
 
@@ -13,14 +18,15 @@ Paths in this table are relative to `crates/spectre/src/`.
 | Running a machine | `driver/{mod,actor,closure,reconcile,tokio}.rs` |
 | Verification API and results | `verify/{mod,model,report}.rs` |
 | Rules and diagnostics | `verify/rules/{mod,primitives,derived,lints}.rs`, `fmt_util.rs` |
-| Exploration and shrinking | `verify/engine/{mod,bfs,parallel,fuzz,shrink,fxhash}.rs` |
+| Exploration and shrinking | `verify/engine/{mod,bfs,fuzz,shrink,fxhash}.rs`, `verify/engine/parallel/` |
 | Phase graphs and concurrency | `graph.rs`, `concurrency.rs` |
 | Symbolic proofs | `smt/{mod,expr,proof,probe,interval,smtlib}.rs` |
 
 | Elsewhere in the repository | Path |
 | --- | --- |
+| Core crate and integration tests | `crates/spectre/` |
 | Procedural macros | `crates/spectre-macros/` |
-| Python native binding | `bindings/python/src/{lib,convert,rules,model,runner,report,concurrency}.rs` |
+| Python package and native binding | `bindings/python/python/spectre/`, `bindings/python/src/` |
 | TypeScript native binding, wrapper and types | `bindings/typescript/{src/lib.rs,index.js,index.d.ts}` |
 | Runnable models | `examples/{rust,python,typescript}/` |
 | Benchmarks and guides | `benches/`, [docs/](docs/README.md) |
@@ -38,9 +44,11 @@ shrinking or diagnostic formatting in Python or JavaScript.
 | Layer 1: derived helper (start here) | Compose the seven primitives in `verify/rules/derived.rs`. Prove equivalence with a test in `crates/spectre/tests/primitive_completeness.rs`. |
 | Layer 0: primitive | Explain why the existing seven cannot express the check. Change `verify/rules/primitives.rs` and update [the primitive reference](docs/spec/primitives.md). |
 
-## Hard limits
+## Design constraints
 
-- No `unsafe`, no hidden `tokio::spawn`, no runtime cost for disabled checks.
+- Keep the core compatible with Rust 1.85 (MSRV). Preserve `#![forbid(unsafe_code)]`
+  and `#![deny(missing_docs)]`. Document new public items where you define them.
+- Don't hide a `tokio::spawn` inside the runtime or charge for disabled checks.
 - Keep the core free of external dependencies with `--no-default-features`,
   both alone and with `--features smt`. Cargo's default enables `derive`.
 - State what the model covers, the bounds explored and what remains unproved.
@@ -51,12 +59,16 @@ shrinking or diagnostic formatting in Python or JavaScript.
 
 ## Local checks
 
-Run each block from the repository root. The binding commands use Linux library
-names and rebuild the native module so tests exercise your changes.
+Run all three blocks from the repository root before committing. Use stable Rust
+with `rustfmt` and `clippy`, plus `rustup toolchain install 1.85` for the MSRV
+check. The bindings need Python 3.9+ with development headers, Bun and Node.js.
+The copy commands assume Linux and Cargo's default target directories. Rebuild
+and copy each native module after Rust changes to avoid testing an old binary.
 
 ### Rust
 
 ```bash
+cargo +1.85 check --workspace --all-features
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test -p spectre-fsm --no-default-features
@@ -104,7 +116,7 @@ cargo test --workspace --all-features
 ## PR checklist
 
 - [ ] Describe the problem and show the change with a before-and-after example.
-- [ ] Add a regression test. Cover shared behavior in the cross-language conformance suite.
+- [ ] Add a regression test for behavior changes. For shared behavior, update the conformance tests in [Rust](crates/spectre/tests/conformance.rs), [Python](bindings/python/tests/test_conformance.py) and [TypeScript](bindings/typescript/tests/conformance.test.ts).
 - [ ] Keep bindings, examples and documented guarantees in sync.
 - [ ] List the checks you ran and flag any you skipped.
 - [ ] For performance changes, run `./scripts/bench.sh` before and after on the same machine. Include the workload and results.

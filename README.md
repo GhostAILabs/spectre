@@ -1,16 +1,15 @@
 # Spectre
 
-**Exhaustively test the state machine you actually ship, without writing a separate specification.** Spectre checks Rust, Python and TypeScript machines with the same Rust verifier.
+Spectre tests the same state machine you run in production. Give it a starting state, possible events and rules to check. The Rust verifier explores reachable states and shows the sequence of events that breaks a rule.
 
-[Browse the documentation](docs/README.md)
+[Write your first proof](docs/guide.md) · [Python](bindings/python/README.md) · [TypeScript](bindings/typescript/README.md) · [All docs](docs/README.md)
 
 ```toml
 [dependencies]
 spectre-fsm = "0.0.1-alpha.1" # MSRV 1.85; add features = ["verify"] for the verifier
 ```
 
-> **Packages & platforms:** Install as `spectre-fsm` on crates.io, PyPI, and npm (distinct from unrelated `spectre` packages).
-> Rust builds everywhere; prebuilt Python/TS alpha wheels and native addons currently target Linux x64, with source builds and a pure-JS runtime available.
+Install **`spectre-fsm`** on crates.io, PyPI or npm. The `spectre` packages are unrelated. The alpha ships prebuilt Python wheels and Node addons for Linux x64 (glibc 2.34+). On other platforms, build the bindings from source or use the pure JavaScript runtime without native verification.
 
 ## The job that retried three times
 
@@ -72,9 +71,9 @@ fn retries_are_bounded() {
 }
 ```
 
-**Pass: 4 reachable states, 6 transitions.** Both events were checked in every state, even `Done`. Rejected events return `None` with zero state cloning; no third retry, no reopening a finished job. `.assert_ok()` fails on a broken rule, an incomplete search or any lint warning.
+**Pass: 4 reachable states, 6 accepted transitions.** Spectre checks both events in every state, including `Done`. The machine rejects a third retry and never reopens a finished job. `.assert_ok()` fails on a broken rule, an incomplete search or any lint warning.
 
-In production, a `Driver` supplies events and performs effects. An `Actor` runs it with the same `Machine`. [Write your first proof](docs/guide.md) and test the driver's I/O separately.
+In production, a `Driver` supplies events and performs effects. An `Actor` runs it with the same `Machine`. Test the driver's I/O separately: verification checks which effects the machine requests, not whether the driver delivers them.
 
 ## Examples
 
@@ -85,7 +84,7 @@ In production, a `Driver` supplies events and performs effects. An `Actor` runs 
 | HTTP Server | [Rust](examples/rust/http_server/http_server.rs) | [Python](examples/python/http_server/README.md) | [TypeScript](examples/typescript/http_server/README.md) |
 | Inventory Management (`smt`) | [Rust](examples/rust/inventory_management/inventory_management.rs) | — | — |
 
-> **Symbolic proofs (`smt` feature):** The built-in SMT prover handles interval/non-relational bounds with zero external dependencies; relational invariants (e.g. `x == y`) use an external SMT-LIB2 solver (`z3` or `cvc5`).
+The `smt` feature can prove bounds on individual variables without an external solver. For relationships such as `x == y`, use an SMT-LIB2 solver such as `z3` or `cvc5`.
 
 `PhaseGraph::to_mermaid()` turns the Rust payments example into this diagram:
 
@@ -114,6 +113,8 @@ stateDiagram-v2
 | `fuzz_stress` | Deterministic fuzzing | 36.84M trans/s | 47.67M trans/s |
 | `fuzz_stress_parallel` | Parallel fuzzing | 39.00M trans/s | 39.22M trans/s |
 | `order_cap_1e9` (valid) | SMT proof | 4,169 proofs/s (240 µs) | 4,582 proofs/s (218 µs) |
+
+Parallel BFS speedups depend on the workload and available cores. For small searches, coordinating workers can cost more than it saves. Compare both modes on your machine.
 
 Reproduce with `cargo run --release -p spectre-bench --bin bench --features smt`.
 

@@ -1,12 +1,12 @@
 # Spectre for TypeScript, Node, and Bun
 
-Check a state machine with Spectre’s Rust verifier in the same process.
+Install `spectre-fsm` for Node or Bun. The `spectre` package on npm is unrelated.
 
 ```sh
 npm install spectre-fsm@alpha
 ```
 
-Prebuilt native verification binaries for `0.0.1-alpha.1` target Linux x64 only. Pure-JS runtime APIs (`Model`, `Runner`, `Actor`, `replay`) work on all platforms; on macOS/Windows, build the native addon locally if you need `verify()`, `graph()`, or `checkLockOrder()`.
+`Model`, `Runner`, `Actor` and `replay` run in JavaScript. `verify()`, `graph()` and `checkLockOrder()` require the native Rust addon. The alpha ships a prebuilt addon for Linux x64 (glibc 2.34+). To build it from source, install Rust and Node.js, then run `npm run build:release` in `bindings/typescript` in a repository checkout.
 
 ## Quickstart
 
@@ -42,5 +42,9 @@ model.verify(100).assertOk();
 ```
 
 `model.verify(100).assertOk()` throws if a rule breaks, the search stops before covering every reachable state, or any lint warning fires. Change `< 2` to `<= 2` to see the three retries that break the limit.
+
+## State identity
+
+The verifier preserves object key enumeration order. `{ a: 1, b: 2 }` and `{ b: 2, a: 1 }` can count as different states. If order never affects transitions or rules, construct objects in a consistent order or supply a [state key](https://github.com/GhostAILabs/spectre/blob/main/docs/guide.md#state-abstraction).
 
 [Repository](https://github.com/GhostAILabs/spectre) · [Writing proofs](https://github.com/GhostAILabs/spectre/blob/main/docs/guide.md)
