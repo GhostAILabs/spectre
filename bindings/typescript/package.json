@@ -9,6 +9,7 @@
   "os": ["linux"],
   "cpu": ["x64"],
   "files": [
+    "LICENSE",
     "index.js",
     "index.d.ts",
     "spectre_js.node"

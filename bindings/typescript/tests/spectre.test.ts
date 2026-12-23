@@ -853,6 +853,14 @@ describe("spectre-fsm", () => {
     expect(tx.trace).toEqual([]);
     expect(() => tx.commit(stale)).toThrow(/stale Preview/);
 
+    // Preview from a different Runner (even at matching revision 0) must be rejected
+    const r1 = model.runner({ init: { count: 5 } });
+    const r2 = model.runner({ init: { count: 5 } });
+    const foreignPreview = r1.preview("inc");
+    expect(() => r2.commit(foreignPreview)).toThrow(/different Runner/);
+    expect(r2.state).toEqual({ count: 5 });
+    expect(r2.trace).toEqual([]);
+
     // Post-rollback steps and violations must only contain post-rollback events
     tx.step("dec");
     expect(tx.trace).toEqual(["dec"]);

@@ -131,6 +131,8 @@ function canonicalize(value) {
 }
 
 const EMPTY_ARRAY = [];
+const PREVIEW_RUNNER_ID = Symbol("spectre.previewRunnerId");
+let nextRunnerId = 1;
 
 function createInterner() {
   const byKey = new Map();
@@ -1667,6 +1669,7 @@ class Model {
       return { next: nextState, effects: fxList };
     };
 
+    const runnerId = nextRunnerId++;
     let revision = 0;
 
     const recordEvent = (event) => {
@@ -1690,7 +1693,7 @@ class Model {
       },
       preview(event) {
         const { next, effects } = evaluate(event);
-        return { event, next, effects, revision };
+        return { event, next, effects, revision, [PREVIEW_RUNNER_ID]: runnerId };
       },
       commit(preview) {
         if (
@@ -1702,6 +1705,11 @@ class Model {
         ) {
           throw new TypeError(
             "commit(preview) expects the Preview object returned by runner.preview(event)"
+          );
+        }
+        if (preview[PREVIEW_RUNNER_ID] !== runnerId) {
+          throw new Error(
+            "cannot commit Preview from a different Runner"
           );
         }
         if (preview.revision !== revision) {

@@ -716,3 +716,77 @@ fn assert_proved_panics_loudly_on_vacuous_init() {
         })
         .assert_proved();
 }
+
+#[test]
+fn satisfiable_large_domain_init_returns_unknown_not_vacuous() {
+    let cfg = SmtConfig {
+        backend: SmtBackend::HeuristicOnly,
+        ..SmtConfig::default()
+    };
+    // Unique solution is (a = 444444, b = 333333), which bounded heuristic probing
+    // will not hit; without an external solver this MUST return `Unknown`, never `Vacuous`.
+    let a = SymInt::var("a");
+    let b = SymInt::var("b");
+    let report = SmtProof::new()
+        .var("a", 0, 1_000_000)
+        .var("b", 0, 1_000_000)
+        .init((&a + &b).eq(777_777).and((&a - &b).eq(111_111)))
+        .invariant("sum_positive", (&a + &b).gt(0))
+        .verify(&cfg);
+    assert!(
+        report.is_unknown(),
+        "expected Unknown (not Vacuous) for satisfiable large-domain init without external solver, got {report:?}"
+    );
+    assert!(
+        !report.is_vacuous(),
+        "must not falsely report Vacuous on satisfiable init constraints"
+    );
+    assert!(!report.is_proved());
+}
+
+#[test]
+fn inverted_var_bounds_return_vacuous() {
+    let cfg = SmtConfig {
+        backend: SmtBackend::HeuristicOnly,
+        ..SmtConfig::default()
+    };
+    let a = SymInt::var("a");
+    let report = SmtProof::new()
+        .var("a", 10, 0)
+        .init(a.eq(5))
+        .invariant("non_neg", a.ge(0))
+        .verify(&cfg);
+    assert!(
+        report.is_vacuous(),
+        "expected Vacuous for inverted bounds var(\"a\", 10, 0), got {report:?}"
+    );
+    assert!(!report.is_proved());
+
+    // Also without explicit init constraints: empty domain must still be Vacuous.
+    let report_no_init = SmtProof::new()
+        .var("a", 10, 0)
+        .invariant("non_neg", a.ge(0))
+        .verify(&cfg);
+    assert!(
+        report_no_init.is_vacuous(),
+        "expected Vacuous for inverted bounds without init, got {report_no_init:?}"
+    );
+}
+
+#[test]
+fn zero_invariant_proof_does_not_report_proved() {
+    let cfg = SmtConfig {
+        backend: SmtBackend::HeuristicOnly,
+        ..SmtConfig::default()
+    };
+    let x = SymInt::var("x");
+    let report = SmtProof::new().var("x", 0, 10).init(x.eq(0)).verify(&cfg);
+    assert!(
+        !report.is_proved(),
+        "0-invariant proof must NOT report Proved, got {report:?}"
+    );
+    assert!(
+        report.is_vacuous(),
+        "expected Vacuous for 0-invariant proof, got {report:?}"
+    );
+}

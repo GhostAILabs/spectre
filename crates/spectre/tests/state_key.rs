@@ -509,3 +509,119 @@ fn bad_state_key_behavioral_mismatch_panics_on_assert_ok() {
         .verify(100)
         .assert_ok();
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ThreeWayState {
+    phase: TrapPhase,
+    variant: u8,
+    exploded: bool,
+}
+
+impl HasPhase for ThreeWayState {
+    type Phase = TrapPhase;
+
+    fn phase(&self) -> TrapPhase {
+        self.phase
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.phase == TrapPhase::Done
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThreeWayEvent {
+    GoSafe0,
+    GoSafe1,
+    GoArmed2,
+    Step,
+}
+
+struct ThreeWayTrapMachine;
+
+impl Machine for ThreeWayTrapMachine {
+    type State = ThreeWayState;
+    type Event = ThreeWayEvent;
+    type Effect = ();
+    type Ctx = ();
+
+    fn transition(s: &Self::State, ev: &Self::Event, _: &()) -> Option<(Self::State, Vec<()>)> {
+        match (s.phase, ev) {
+            (TrapPhase::Init, ThreeWayEvent::GoSafe0) => Some((
+                ThreeWayState {
+                    phase: TrapPhase::Active,
+                    variant: 0,
+                    exploded: false,
+                },
+                vec![],
+            )),
+            (TrapPhase::Init, ThreeWayEvent::GoSafe1) => Some((
+                ThreeWayState {
+                    phase: TrapPhase::Active,
+                    variant: 1,
+                    exploded: false,
+                },
+                vec![],
+            )),
+            (TrapPhase::Init, ThreeWayEvent::GoArmed2) => Some((
+                ThreeWayState {
+                    phase: TrapPhase::Active,
+                    variant: 2,
+                    exploded: false,
+                },
+                vec![],
+            )),
+            (TrapPhase::Active, ThreeWayEvent::Step) if s.variant < 2 => Some((
+                ThreeWayState {
+                    phase: TrapPhase::Done,
+                    variant: s.variant,
+                    exploded: false,
+                },
+                vec![],
+            )),
+            (TrapPhase::Active, ThreeWayEvent::Step) => Some((
+                ThreeWayState {
+                    phase: TrapPhase::Done,
+                    variant: s.variant,
+                    exploded: true,
+                },
+                vec![],
+            )),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn state_key_three_way_collision_catches_third_diverging_state() {
+    let init = ThreeWayState {
+        phase: TrapPhase::Init,
+        variant: 0,
+        exploded: false,
+    };
+    let events = |s: &ThreeWayState| match s.phase {
+        TrapPhase::Init => vec![
+            ThreeWayEvent::GoSafe0,
+            ThreeWayEvent::GoSafe1,
+            ThreeWayEvent::GoArmed2,
+        ],
+        TrapPhase::Active => vec![ThreeWayEvent::Step],
+        TrapPhase::Primed | TrapPhase::Done => vec![],
+    };
+    let rules = RuleSet::<ThreeWayTrapMachine>::new().never("never_explode", |s| s.exploded);
+
+    // 3 distinct states share `state_key == Active`:
+    //   1st (`variant: 0`, canonical rep) and 2nd (`variant: 1`) are behaviorally identical,
+    //   3rd (`variant: 2`) diverges into a bug on `Step`.
+    // Keyed BFS must check EVERY distinct colliding state, not stop after the 2nd!
+    let err = Model::new(init, events, rules)
+        .state_key(|s: &ThreeWayState| s.phase)
+        .verify(100)
+        .expect_err("N-way congruence check must catch 3rd colliding state diverging into a bug");
+    assert_eq!(err.kind, ViolationKind::Invariant);
+    assert_eq!(err.rule, "never_explode");
+    assert_eq!(
+        err.trace,
+        vec![ThreeWayEvent::GoArmed2, ThreeWayEvent::Step]
+    );
+}

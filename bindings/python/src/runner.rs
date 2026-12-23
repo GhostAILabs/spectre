@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pyo3::exceptions::{PyAssertionError, PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -7,6 +8,12 @@ use pyo3::types::{PyList, PyTuple};
 use crate::rules::{
     EffectRequiresRule, NamedRule, PhaseRule, TransitionRule, interpret_rule_result,
 };
+
+static NEXT_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_runner_id() -> u64 {
+    NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 fn format_runner_violation(
     py: Python<'_>,
@@ -89,6 +96,7 @@ pub struct PyPreview {
     pub(crate) next: Py<PyAny>,
     pub(crate) effects: Py<PyList>,
     pub(crate) revision: u64,
+    pub(crate) runner_id: u64,
 }
 
 #[pymethods]
@@ -151,6 +159,7 @@ pub struct PyRunner {
     pub(crate) trace: Vec<Py<PyAny>>,
     pub(crate) history_limit: usize,
     pub(crate) revision: u64,
+    pub(crate) runner_id: u64,
     pub(crate) check_rules: bool,
     pub(crate) transition: Py<PyAny>,
     pub(crate) phase: Py<PyAny>,
@@ -464,10 +473,17 @@ impl PyRunner {
             next: next_state,
             effects: effects_list,
             revision: self.revision,
+            runner_id: self.runner_id,
         })
     }
 
     fn commit(&mut self, py: Python<'_>, preview: &PyPreview) -> PyResult<()> {
+        if preview.runner_id != self.runner_id {
+            return Err(PyValueError::new_err(format!(
+                "cannot commit Preview from a different Runner (preview runner_id {}, runner_id {})",
+                preview.runner_id, self.runner_id
+            )));
+        }
         if preview.revision != self.revision {
             return Err(PyValueError::new_err(format!(
                 "cannot commit stale Preview (preview revision {}, runner revision {})",

@@ -180,6 +180,55 @@ fn cartesian_rec(
     true
 }
 
+pub(super) fn enumerate_small_domain(
+    vars: &[VarDecl],
+    ranges: &[(i128, i128)],
+    deadline: Instant,
+) -> Option<Vec<BTreeMap<String, i128>>> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    if vars.is_empty() {
+        return Some(vec![BTreeMap::new()]);
+    }
+    let mut out = Vec::new();
+    let mut cur = BTreeMap::new();
+    if !enumerate_domain_rec(vars, ranges, 0, &mut cur, &mut out, deadline) {
+        return None;
+    }
+    Some(out)
+}
+
+fn enumerate_domain_rec(
+    vars: &[VarDecl],
+    ranges: &[(i128, i128)],
+    idx: usize,
+    cur: &mut BTreeMap<String, i128>,
+    out: &mut Vec<BTreeMap<String, i128>>,
+    deadline: Instant,
+) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
+    if idx == vars.len() {
+        out.push(cur.clone());
+        return true;
+    }
+    let (lo, hi) = ranges[idx];
+    let mut val = lo;
+    loop {
+        cur.insert(vars[idx].name.clone(), val);
+        if !enumerate_domain_rec(vars, ranges, idx + 1, cur, out, deadline) {
+            return false;
+        }
+        if val == hi {
+            break;
+        }
+        val += 1;
+    }
+    true
+}
+
 pub(super) fn eval_int_concrete(expr: &IntExpr, env: &BTreeMap<String, i128>) -> Option<i128> {
     match expr {
         IntExpr::Var(name) => env.get(name).copied(),

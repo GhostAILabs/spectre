@@ -841,6 +841,15 @@ class TestSpectrePy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"stale Preview"):
             tx.commit(stale)
 
+        # Preview from a different Runner (even at matching revision 0) must be rejected
+        r1 = model.runner({"count": 5})
+        r2 = model.runner({"count": 5})
+        foreign_preview = r1.preview("inc")
+        with self.assertRaisesRegex(ValueError, r"different Runner"):
+            r2.commit(foreign_preview)
+        self.assertEqual(r2.state, {"count": 5})
+        self.assertEqual(r2.trace, [])
+
         # Post-rollback steps and violations must only contain post-rollback events
         tx.step("dec")
         self.assertEqual(tx.trace, ["dec"])

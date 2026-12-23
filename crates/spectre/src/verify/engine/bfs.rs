@@ -376,7 +376,6 @@ where
 struct KeyedDeduper<'a, M: Machine, F, K, KF> {
     visited: FxHashMap<K, usize>,
     node_reps: Vec<M::State>,
-    congruence_checked: Vec<bool>,
     node_target_masks: Vec<Vec<bool>>,
     liveness_key_mismatches: Vec<bool>,
     phase_key_mismatch: bool,
@@ -405,7 +404,6 @@ where
         Self {
             visited: FxHashMap::with_capacity_and_hasher(initial_cap, Default::default()),
             node_reps: Vec::with_capacity(initial_cap),
-            congruence_checked: Vec::with_capacity(initial_cap),
             node_target_masks: if check_liveness {
                 Vec::with_capacity(initial_cap)
             } else {
@@ -450,8 +448,7 @@ where
                 }
             }
         }
-        if !self.congruence_checked[dst_idx] && *candidate != *rep {
-            self.congruence_checked[dst_idx] = true;
+        if *candidate != *rep {
             match check_key_behavioral_congruence(
                 rep,
                 candidate,
@@ -479,7 +476,6 @@ where
     #[inline]
     fn record_new_rep(&mut self, state: &M::State, rules: &RuleSet<M>, check_liveness: bool) {
         self.node_reps.push(state.clone());
-        self.congruence_checked.push(false);
         if check_liveness {
             let mut mask = Vec::with_capacity(rules.liveness_targets.len());
             for (_, pred) in &rules.liveness_targets {

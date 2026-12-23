@@ -1,10 +1,13 @@
 use core::fmt;
 use core::hash::Hash;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::graph::{DEFAULT_MAX_STATES, PhaseGraph};
 use crate::{HasPhase, Machine, MachinePhase};
 
 use super::{RuleSet, VerifyConfig, VerifyResult, Violation, engine};
+
+static NEXT_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Output of a checked transition step or trace replay.
 pub struct StepOutcome<M: Machine> {
@@ -61,6 +64,7 @@ pub struct Preview<M: Machine> {
     pub effects: Vec<M::Effect>,
     /// Runner revision at the time `preview` was computed.
     pub revision: u64,
+    runner_id: u64,
 }
 
 impl<M: Machine> Clone for Preview<M> {
@@ -70,6 +74,7 @@ impl<M: Machine> Clone for Preview<M> {
             next: self.next.clone(),
             effects: self.effects.clone(),
             revision: self.revision,
+            runner_id: self.runner_id,
         }
     }
 }
@@ -84,6 +89,7 @@ where
             && self.next == other.next
             && self.effects == other.effects
             && self.revision == other.revision
+            && self.runner_id == other.runner_id
     }
 }
 
@@ -106,6 +112,7 @@ where
             .field("next", &self.next)
             .field("effects", &self.effects)
             .field("revision", &self.revision)
+            .field("runner_id", &self.runner_id)
             .finish()
     }
 }
@@ -169,6 +176,7 @@ pub struct Runner<'a, M: Machine> {
     trace: Vec<M::Event>,
     history_limit: usize,
     revision: u64,
+    runner_id: u64,
 }
 
 impl<M: Machine> fmt::Debug for Runner<'_, M>
@@ -182,6 +190,7 @@ where
             .field("trace", &self.trace)
             .field("history_limit", &self.history_limit)
             .field("revision", &self.revision)
+            .field("runner_id", &self.runner_id)
             .finish_non_exhaustive()
     }
 }
@@ -201,6 +210,7 @@ impl<'a, M: Machine> Runner<'a, M> {
             trace: Vec::new(),
             history_limit: DEFAULT_RUNNER_HISTORY_LIMIT,
             revision: 0,
+            runner_id: NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed),
         })
     }
 
@@ -246,12 +256,14 @@ impl<'a, M: Machine> Runner<'a, M> {
                 next,
                 effects,
                 revision: self.revision,
+                runner_id: self.runner_id,
             }),
             Ok(None) => Ok(Preview {
                 event: event.clone(),
                 next: self.state.clone(),
                 effects: Vec::new(),
                 revision: self.revision,
+                runner_id: self.runner_id,
             }),
             Err(mut violation) => {
                 let mut full_trace = Vec::with_capacity(self.trace.len() + 1);
@@ -273,9 +285,14 @@ impl<'a, M: Machine> Runner<'a, M> {
     ///
     /// # Panics
     ///
-    /// Panics if `preview` is stale (i.e. another `commit`, `step`, or `rollback`
-    /// occurred since [`Runner::preview`] was called).
+    /// Panics if `preview` belongs to a different [`Runner`] or is stale (i.e. another
+    /// `commit`, `step`, or `rollback` occurred since [`Runner::preview`] was called).
     pub fn commit(&mut self, preview: Preview<M>) {
+        assert_eq!(
+            preview.runner_id, self.runner_id,
+            "cannot commit Preview from a different Runner (preview runner_id {}, runner_id {})",
+            preview.runner_id, self.runner_id
+        );
         assert_eq!(
             preview.revision, self.revision,
             "cannot commit stale Preview (preview revision {}, runner revision {})",

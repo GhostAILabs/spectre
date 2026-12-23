@@ -13,7 +13,10 @@ use super::interval::{
     Interval, IntervalEnv, TriBool, eval_bool_interval, eval_int_interval, infeasible_reason,
     initial_interval_env, is_env_feasible, refine_all,
 };
-use super::probe::{build_candidates, eval_bool_concrete, eval_next_concrete, generate_probes};
+use super::probe::{
+    build_candidates, enumerate_small_domain, eval_bool_concrete, eval_next_concrete,
+    generate_probes,
+};
 use super::smtlib::{
     ExternalResult, fmt_smt_bool, fmt_smt_conjunction, fmt_smt_int, fmt_smt_int_expr,
     quote_smt_ident, resolve_solver, run_external_solver,
@@ -358,9 +361,11 @@ impl SmtProof {
     /// Declaring bounds automatically generates an implicit inductive invariant
     /// `bounds:<name>` (`lo <= name && name <= hi`) that is checked in both the
     /// base case (`Init => Bounds`) and every transition step.
+    ///
+    /// If `lo > hi`, the empty domain is preserved so [`Self::verify`] cleanly
+    /// reports [`SmtOutcome::Vacuous`].
     pub fn var(mut self, name: impl Into<String>, lo: i128, hi: i128) -> Self {
         let name = name.into();
-        let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
         self.vars.push(VarDecl {
             name,
             bounds: Some((lo, hi)),
@@ -495,17 +500,17 @@ impl SmtProof {
             }
         }
 
-        let eff_invs = self.effective_invariants();
-
-        if eff_invs.is_empty() {
+        if self.invariants.is_empty() {
             return SmtReport {
-                outcome: SmtOutcome::Proved {
-                    method: "interval-refinement",
+                outcome: SmtOutcome::Vacuous {
+                    reason: "no invariants specified".to_string(),
                 },
-                obligations_checked: 0,
+                obligations_checked,
                 elapsed_ms: elapsed_ms(start),
             };
         }
+
+        let eff_invs = self.effective_invariants();
 
         // Stage 1: Fast concrete boundary & heuristic refuter.
         match self.stage1_refute(
@@ -750,6 +755,16 @@ impl SmtProof {
         deadline: Instant,
         obligations_checked: &mut usize,
     ) -> InitSatResult {
+        for v in all_vars {
+            if let Some((lo, hi)) = v.bounds {
+                if lo > hi {
+                    return InitSatResult::Vacuous(format!(
+                        "variable '{}' has empty domain [{lo}, {hi}] (lo > hi)",
+                        v.name
+                    ));
+                }
+            }
+        }
         if self.inits.is_empty() {
             return InitSatResult::Satisfiable;
         }
@@ -783,7 +798,38 @@ impl SmtProof {
             }
         }
 
-        // 2. Concrete witness probing guided by refined `init_env` intervals and AST constants.
+        // 1b. Sound difference-constraint negative-cycle check (catches relational
+        // contradictions like `x < y && y < x` even on unbounded variables).
+        if has_difference_contradiction(all_vars, &self.inits) {
+            return InitSatResult::Vacuous(
+                "initial constraints contain a contradictory relational cycle".to_string(),
+            );
+        }
+
+        // 2a. Exhaustive enumeration over small finite refined domains (proves UNSAT if empty).
+        if let Some(domain_ranges) = finite_init_ranges(all_vars, &init_env, 1024) {
+            let Some(all_points) = enumerate_small_domain(all_vars, &domain_ranges, deadline)
+            else {
+                return InitSatResult::Unknown(
+                    "timed out during exhaustive initial-state enumeration".to_string(),
+                );
+            };
+            for env in &all_points {
+                if self
+                    .inits
+                    .iter()
+                    .all(|cond| eval_bool_concrete(cond, env) == Some(true))
+                {
+                    return InitSatResult::Satisfiable;
+                }
+            }
+            return InitSatResult::Vacuous(
+                "exhaustive enumeration over finite init domain found no satisfying state"
+                    .to_string(),
+            );
+        }
+
+        // 2b. Concrete witness probing guided by refined `init_env` intervals and AST constants.
         let mut init_consts = BTreeSet::new();
         for cond in &self.inits {
             collect_consts_bool(cond, &mut init_consts);
@@ -883,8 +929,8 @@ impl SmtProof {
             }
         }
 
-        InitSatResult::Vacuous(
-            "no concrete initial state satisfied the init constraints (likely contradictory)"
+        InitSatResult::Unknown(
+            "could not find a concrete initial state satisfying the init constraints within the probing budget; install z3/cvc5 or increase heuristic_probes"
                 .to_string(),
         )
     }
@@ -1263,4 +1309,133 @@ struct UnresolvedObligation {
 
 fn elapsed_ms(start: Instant) -> u64 {
     start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn finite_init_ranges(
+    all_vars: &[VarDecl],
+    init_env: &IntervalEnv,
+    max_points: u128,
+) -> Option<Vec<(i128, i128)>> {
+    let mut ranges = Vec::with_capacity(all_vars.len());
+    let mut product: u128 = 1;
+    for v in all_vars {
+        let refined = init_env.get(&v.name).copied().unwrap_or(Interval::TOP);
+        let (Some(lo), Some(hi)) = refined.bounds() else {
+            return None;
+        };
+        if lo > hi {
+            return None;
+        }
+        let width = hi.abs_diff(lo).saturating_add(1);
+        product = product.saturating_mul(width);
+        if product > max_points {
+            return None;
+        }
+        ranges.push((lo, hi));
+    }
+    Some(ranges)
+}
+
+/// Sound difference-logic negative-cycle check over conjoined `init` constraints.
+///
+/// Only extracts exact `u - v <= c` inequalities (`u <= v + c`); if Bellman-Ford
+/// finds a negative-weight cycle, the conjunction is mathematically unsatisfiable.
+fn has_difference_contradiction(all_vars: &[VarDecl], inits: &[BoolExpr]) -> bool {
+    if all_vars.is_empty() {
+        return false;
+    }
+    let idx_by_name: BTreeMap<&str, usize> = all_vars
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.name.as_str(), i))
+        .collect();
+    // Each edge `(from, to, w)` represents `var[to] - var[from] <= w`.
+    let mut edges: Vec<(usize, usize, i128)> = Vec::new();
+    for expr in inits {
+        collect_diff_edges(expr, &idx_by_name, &mut edges);
+    }
+    if edges.is_empty() {
+        return false;
+    }
+    let n = all_vars.len();
+    let mut dist = vec![0_i128; n];
+    for _ in 0..n.saturating_sub(1) {
+        let mut changed = false;
+        for &(from, to, w) in &edges {
+            if let Some(cand) = dist[from].checked_add(w) {
+                if cand < dist[to] {
+                    dist[to] = cand;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return false;
+        }
+    }
+    for &(from, to, w) in &edges {
+        if let Some(cand) = dist[from].checked_add(w) {
+            if cand < dist[to] {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_diff_edges(
+    expr: &BoolExpr,
+    idx_by_name: &BTreeMap<&str, usize>,
+    edges: &mut Vec<(usize, usize, i128)>,
+) {
+    match expr {
+        BoolExpr::And(a, b) => {
+            collect_diff_edges(a, idx_by_name, edges);
+            collect_diff_edges(b, idx_by_name, edges);
+        }
+        BoolExpr::Cmp(op, lhs, rhs) => {
+            let push_le = |u: usize, v: usize, c: i128, out: &mut Vec<(usize, usize, i128)>| {
+                // u - v <= c  ==>  edge v -> u with weight c
+                out.push((v, u, c));
+            };
+            let diff_pair = match (lhs.as_ref(), rhs.as_ref()) {
+                (IntExpr::Var(a), IntExpr::Var(b)) => Some((a.as_str(), b.as_str(), 0_i128)),
+                (IntExpr::Sub(a, b), IntExpr::Const(c)) => match (a.as_ref(), b.as_ref()) {
+                    (IntExpr::Var(va), IntExpr::Var(vb)) => Some((va.as_str(), vb.as_str(), *c)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((a, b, c)) = diff_pair {
+                if let (Some(&u), Some(&v)) = (idx_by_name.get(a), idx_by_name.get(b)) {
+                    match op {
+                        CmpOp::Le => push_le(u, v, c, edges),
+                        CmpOp::Lt => {
+                            if let Some(w) = c.checked_sub(1) {
+                                push_le(u, v, w, edges);
+                            }
+                        }
+                        CmpOp::Ge => {
+                            if let Some(w) = c.checked_neg() {
+                                push_le(v, u, w, edges);
+                            }
+                        }
+                        CmpOp::Gt => {
+                            if let Some(w) = c.checked_neg().and_then(|x| x.checked_sub(1)) {
+                                push_le(v, u, w, edges);
+                            }
+                        }
+                        CmpOp::Eq => {
+                            push_le(u, v, c, edges);
+                            if let Some(w) = c.checked_neg() {
+                                push_le(v, u, w, edges);
+                            }
+                        }
+                        CmpOp::Ne => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }

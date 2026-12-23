@@ -784,3 +784,26 @@ fn terminal_only_initial_state_does_not_trigger_empty_exploration() {
     assert_eq!(report.transitions_checked, 0);
     assert!(!report.has_lints());
 }
+
+#[test]
+#[should_panic(expected = "different Runner")]
+fn runner_commit_rejects_preview_from_different_runner() {
+    let init = VaultState {
+        phase: VaultPhase::Locked,
+        balance: 0,
+        failed_attempts: 0,
+    };
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: false,
+    };
+    let rules = vault_rules(&ctx);
+    let model = Model::with_ctx(init, ctx, vault_events, rules);
+
+    let r1 = model.runner().expect("r1 init valid");
+    let mut r2 = model.runner().expect("r2 init valid");
+
+    // Both runners are at revision 0, but r1's Preview must NOT be committable on r2.
+    let preview_from_r1 = r1.preview(&VaultEvent::Unlock).expect("preview valid");
+    r2.commit(preview_from_r1);
+}

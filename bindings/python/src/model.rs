@@ -26,7 +26,7 @@ use crate::rules::{
     clone_phase_rules, clone_transition_rules, intern_phase_rules, intern_transition_rules,
     interpret_rule_result, parse_allowed_phases, validate_phase,
 };
-use crate::runner::{PyRunner, check_py_invariants};
+use crate::runner::{PyRunner, check_py_invariants, next_runner_id};
 
 const BFS_BATCH_SIZE: usize = 256;
 
@@ -1890,6 +1890,7 @@ impl PyModel {
             trace: Vec::new(),
             history_limit,
             revision: 0,
+            runner_id: next_runner_id(),
             check_rules,
             transition: self.transition.clone_ref(py),
             phase: self.phase.clone_ref(py),
