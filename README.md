@@ -150,6 +150,7 @@ All three languages use the same compiled Rust verifier core.
 **Guides**
 
 - [Writing proofs](docs/guide.md)
+- Verification spec: [Primitives](docs/spec/primitives.md) · [Utilities and diagnostics](docs/spec/utilities.md) · [Guarantees and limits](docs/spec/guarantees.md)
 - [Working with coding agents](docs/agents.md)
 
 **Examples**

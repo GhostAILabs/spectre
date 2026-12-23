@@ -105,7 +105,7 @@ const finalState = await actor;
 
 ## Choose the rule that matches the promise
 
-Spectre organizes verification rules into two clean layers plus concurrency checks:
+For the exact checks, see the verification spec: [primitives](spec/primitives.md), [utilities and diagnostics](spec/utilities.md), and [guarantees and limits](spec/guarantees.md).
 
 ### Layer 0 — Core Primitives
 
