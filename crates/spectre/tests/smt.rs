@@ -683,3 +683,73 @@ fn zero_invariant_proof_does_not_report_proved() {
         "expected Vacuous for 0-invariant proof, got {report:?}"
     );
 }
+
+#[test]
+fn deeply_nested_implies_respects_timeout_and_budget_without_hanging() {
+    let x = SymInt::var("x");
+    // Build 28 nested implications where each antecedent genuinely refines `x`
+    // (`x >= i => ...`) and the innermost consequent `x - x == 0` is a tautology
+    // (so Stage 1 cannot refute it) yet evaluates to `Unknown` under interval
+    // arithmetic, which previously triggered O(2^28) recursion in Stage 2.
+    let mut expr = (&x - &x).eq(0);
+    for i in (1..=28_i128).rev() {
+        expr = x.ge(i).implies(expr);
+    }
+
+    let proof = SmtProof::new()
+        .var("x", 0, 100)
+        .init(x.eq(0))
+        .invariant("deep_implies", expr)
+        .transition("inc", x.lt(100), [("x", &x + 1)]);
+
+    let cfg = SmtConfig::default()
+        .with_backend(SmtBackend::HeuristicOnly)
+        .with_timeout_ms(200);
+    let start = std::time::Instant::now();
+    let report = proof.verify(&cfg);
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "deeply nested implies took too long: {elapsed:?}"
+    );
+    assert!(
+        report.is_unknown(),
+        "expected Unknown (not hang or false Proved), got {report:?}"
+    );
+}
+
+#[test]
+fn deeply_nested_min_and_max_produce_linear_size_smtlib() {
+    let x = SymInt::var("x");
+    let mut min_expr = x.clone();
+    let mut max_expr = x.clone();
+    for i in 1..=22_i128 {
+        min_expr = SymInt::min(min_expr, i);
+        max_expr = SymInt::max(max_expr, -i);
+    }
+
+    let proof = SmtProof::new()
+        .var("x", -100, 100)
+        .init(x.eq(0))
+        .invariant("bounds_ok", min_expr.le(100).and(max_expr.ge(-100)))
+        .transition("step", x.lt(100), [("x", SymInt::min(&x + 1, 100))]);
+
+    let base_smt = proof.to_smtlib2_base();
+    let step_smt = proof.to_smtlib2_step(0);
+
+    assert!(
+        base_smt.len() < 50_000,
+        "base SMT-LIB blew up to {} bytes (expected < 50 KB)",
+        base_smt.len()
+    );
+    assert!(
+        step_smt.len() < 50_000,
+        "step SMT-LIB blew up to {} bytes (expected < 50 KB)",
+        step_smt.len()
+    );
+    assert!(
+        base_smt.contains("(let ("),
+        "expected let-bindings in nested min/max SMT-LIB:\n{base_smt}"
+    );
+}

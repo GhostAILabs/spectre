@@ -1302,4 +1302,23 @@ describe("spectre-fsm", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("Runner.step and Runner.preview throw TypeError on in-place state mutation", () => {
+    const model = new Model<{ count: number }, string>({
+      init: { count: 0 },
+      transition: (s) => {
+        s.count += 1;
+        return [s, []];
+      },
+      events: ["inc"],
+    });
+
+    const r1 = model.runner();
+    expect(() => r1.preview("inc")).toThrow(TypeError);
+    expect(() => r1.preview("inc")).toThrow(/mutated input state in place/);
+
+    const r2 = model.runner({ count: 0 });
+    expect(() => r2.step("inc")).toThrow(TypeError);
+    expect(() => r2.step("inc")).toThrow(/mutated input state in place/);
+  });
 });

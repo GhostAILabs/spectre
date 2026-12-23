@@ -131,6 +131,44 @@ fn _check_unmutated(py: Python<'_>, state: &Bound<'_, PyAny>, expected_key: &str
     Ok(())
 }
 
+/// Capture a canonical snapshot key of `state` before calling `transition(state, event)`
+/// so `Runner.step` / `Runner.preview` can detect in-place mutation.
+/// Returns `Ok(None)` for immutable Python scalars or non-canonicalizable custom objects.
+pub(crate) fn snapshot_state_key(
+    py: Python<'_>,
+    state: &Bound<'_, PyAny>,
+) -> PyResult<Option<String>> {
+    if is_immutable_py_scalar(state) {
+        return Ok(None);
+    }
+    let helpers = get_batch_helpers(py)?;
+    let mut buf = String::new();
+    match canonicalize_py(py, state, &mut buf, &helpers.json_dumps, &helpers.enum_type) {
+        Ok(()) => Ok(Some(buf)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Verify that `state` still matches the `before_key` captured by [`snapshot_state_key`].
+pub(crate) fn verify_state_unmutated(
+    py: Python<'_>,
+    state: &Bound<'_, PyAny>,
+    before_key: Option<&str>,
+) -> PyResult<()> {
+    let Some(expected_key) = before_key else {
+        return Ok(());
+    };
+    let helpers = get_batch_helpers(py)?;
+    let mut buf = String::with_capacity(expected_key.len());
+    canonicalize_py(py, state, &mut buf, &helpers.json_dumps, &helpers.enum_type)?;
+    if buf != expected_key {
+        return Err(PyValueError::new_err(
+            "transition mutated input state in place; return a new state instead",
+        ));
+    }
+    Ok(())
+}
+
 const BATCH_HELPERS_CODE: &CStr = cr#"
 import enum
 import functools

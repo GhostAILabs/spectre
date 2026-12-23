@@ -222,6 +222,59 @@ impl TriBool {
 
 pub(super) type IntervalEnv = BTreeMap<String, Interval>;
 
+/// Lightweight step & wall-clock budget threaded through recursive interval
+/// evaluation and refinement so deeply nested branching formulas (`implies`,
+/// `ite`) never hang past `SmtConfig::timeout_ms`.
+pub(super) struct WorkBudget {
+    steps: usize,
+    max_steps: usize,
+    deadline: Instant,
+    exhausted: bool,
+}
+
+impl WorkBudget {
+    /// Step cap for pure-Rust interval refinement / evaluation per obligation.
+    /// Checking `Instant::now()` every 1024 steps keeps wall-clock timeouts
+    /// accurate while avoiding syscall overhead on small formulas.
+    pub(super) const DEFAULT_MAX_STEPS: usize = 250_000;
+
+    pub(super) fn new(deadline: Instant) -> Self {
+        Self {
+            steps: 0,
+            max_steps: Self::DEFAULT_MAX_STEPS,
+            deadline,
+            exhausted: Instant::now() >= deadline,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    #[inline]
+    pub(super) fn is_timed_out(&self) -> bool {
+        self.exhausted && Instant::now() >= self.deadline
+    }
+
+    /// Consume one work step; returns `false` if the step cap or wall-clock
+    /// deadline has been reached.
+    #[inline]
+    pub(super) fn tick(&mut self) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        self.steps += 1;
+        if self.steps >= self.max_steps
+            || (self.steps & 1023 == 0 && Instant::now() >= self.deadline)
+        {
+            self.exhausted = true;
+            return false;
+        }
+        true
+    }
+}
+
 pub(super) fn initial_interval_env(vars: &[VarDecl]) -> IntervalEnv {
     let mut env = IntervalEnv::new();
     for v in vars {
@@ -266,17 +319,24 @@ fn mark_infeasible(env: &mut IntervalEnv) {
     }
 }
 
-pub(super) fn refine_all(conds: &[BoolExpr], env: &mut IntervalEnv, deadline: Instant) -> bool {
+pub(super) fn refine_all(
+    conds: &[BoolExpr],
+    env: &mut IntervalEnv,
+    budget: &mut WorkBudget,
+) -> bool {
     for _ in 0..4 {
-        if Instant::now() >= deadline {
+        if !budget.tick() {
             return false;
         }
         let before = env.clone();
         for cond in conds {
-            if Instant::now() >= deadline {
+            if !budget.tick() {
                 return false;
             }
-            refine_bool(cond, env);
+            refine_bool(cond, env, budget);
+            if budget.is_exhausted() {
+                return false;
+            }
             if !is_env_feasible(env) {
                 return true;
             }
@@ -288,41 +348,54 @@ pub(super) fn refine_all(conds: &[BoolExpr], env: &mut IntervalEnv, deadline: In
     true
 }
 
-fn refine_bool(cond: &BoolExpr, env: &mut IntervalEnv) {
+fn refine_bool(cond: &BoolExpr, env: &mut IntervalEnv, budget: &mut WorkBudget) {
+    if !budget.tick() {
+        return;
+    }
     match cond {
         BoolExpr::Const(true) => {}
         BoolExpr::Const(false) => mark_infeasible(env),
         BoolExpr::And(a, b) => {
-            refine_bool(a, env);
-            refine_bool(b, env);
+            refine_bool(a, env, budget);
+            if !budget.is_exhausted() {
+                refine_bool(b, env, budget);
+            }
         }
         BoolExpr::Not(inner) => match inner.as_ref() {
             BoolExpr::Const(true) => mark_infeasible(env),
             BoolExpr::Const(false) => {}
-            BoolExpr::Not(a) => refine_bool(a, env),
+            BoolExpr::Not(a) => refine_bool(a, env, budget),
             BoolExpr::Or(a, b) => {
-                refine_bool(&BoolExpr::Not(a.clone()), env);
-                refine_bool(&BoolExpr::Not(b.clone()), env);
+                refine_bool(&BoolExpr::Not(a.clone()), env, budget);
+                if !budget.is_exhausted() {
+                    refine_bool(&BoolExpr::Not(b.clone()), env, budget);
+                }
             }
             BoolExpr::Cmp(op, a, b) => {
-                refine_cmp(op.negate(), a, b, env);
+                refine_cmp(op.negate(), a, b, env, budget);
             }
             BoolExpr::And(_, _) | BoolExpr::Implies(_, _) => {}
         },
         BoolExpr::Cmp(op, a, b) => {
-            refine_cmp(*op, a, b, env);
+            refine_cmp(*op, a, b, env, budget);
         }
         BoolExpr::Or(_, _) | BoolExpr::Implies(_, _) => {}
     }
 }
 
-fn refine_cmp(op: CmpOp, a: &IntExpr, b: &IntExpr, env: &mut IntervalEnv) {
+fn refine_cmp(op: CmpOp, a: &IntExpr, b: &IntExpr, env: &mut IntervalEnv, budget: &mut WorkBudget) {
     if let IntExpr::Var(name) = a {
-        let rhs = eval_int_interval(b, env);
+        let rhs = eval_int_interval(b, env, budget);
+        if budget.is_exhausted() {
+            return;
+        }
         refine_var_against_interval(name, op, rhs, env);
     }
     if let IntExpr::Var(name) = b {
-        let lhs = eval_int_interval(a, env);
+        let lhs = eval_int_interval(a, env, budget);
+        if budget.is_exhausted() {
+            return;
+        }
         refine_var_against_interval(name, op.flip(), lhs, env);
     }
 }
@@ -364,32 +437,81 @@ fn refine_var_against_interval(name: &str, op: CmpOp, rhs: Interval, env: &mut I
     env.insert(name.to_string(), updated);
 }
 
-pub(super) fn eval_int_interval(expr: &IntExpr, env: &IntervalEnv) -> Interval {
+pub(super) fn eval_int_interval(
+    expr: &IntExpr,
+    env: &IntervalEnv,
+    budget: &mut WorkBudget,
+) -> Interval {
+    if !budget.tick() {
+        return Interval::TOP;
+    }
     match expr {
         IntExpr::Var(name) => env.get(name).copied().unwrap_or(Interval::TOP),
         IntExpr::Const(c) => Interval::point(*c),
-        IntExpr::Neg(a) => eval_int_interval(a, env).neg(),
-        IntExpr::Add(a, b) => eval_int_interval(a, env).add(eval_int_interval(b, env)),
-        IntExpr::Sub(a, b) => eval_int_interval(a, env).sub(eval_int_interval(b, env)),
-        IntExpr::Mul(a, b) => eval_int_interval(a, env).mul(eval_int_interval(b, env)),
-        IntExpr::Min(a, b) => eval_int_interval(a, env).min(eval_int_interval(b, env)),
-        IntExpr::Max(a, b) => eval_int_interval(a, env).max(eval_int_interval(b, env)),
-        IntExpr::Ite(c, t, e) => match eval_bool_interval(c, env) {
-            TriBool::True => eval_int_interval(t, env),
-            TriBool::False => eval_int_interval(e, env),
+        IntExpr::Neg(a) => eval_int_interval(a, env, budget).neg(),
+        IntExpr::Add(a, b) => {
+            let va = eval_int_interval(a, env, budget);
+            if budget.is_exhausted() {
+                return Interval::TOP;
+            }
+            va.add(eval_int_interval(b, env, budget))
+        }
+        IntExpr::Sub(a, b) => {
+            let va = eval_int_interval(a, env, budget);
+            if budget.is_exhausted() {
+                return Interval::TOP;
+            }
+            va.sub(eval_int_interval(b, env, budget))
+        }
+        IntExpr::Mul(a, b) => {
+            let va = eval_int_interval(a, env, budget);
+            if budget.is_exhausted() {
+                return Interval::TOP;
+            }
+            va.mul(eval_int_interval(b, env, budget))
+        }
+        IntExpr::Min(a, b) => {
+            let va = eval_int_interval(a, env, budget);
+            if budget.is_exhausted() {
+                return Interval::TOP;
+            }
+            va.min(eval_int_interval(b, env, budget))
+        }
+        IntExpr::Max(a, b) => {
+            let va = eval_int_interval(a, env, budget);
+            if budget.is_exhausted() {
+                return Interval::TOP;
+            }
+            va.max(eval_int_interval(b, env, budget))
+        }
+        IntExpr::Ite(c, t, e) => match eval_bool_interval(c, env, budget) {
+            TriBool::True => eval_int_interval(t, env, budget),
+            TriBool::False => eval_int_interval(e, env, budget),
             TriBool::Unknown => {
+                if budget.is_exhausted() {
+                    return Interval::TOP;
+                }
                 let mut then_env = env.clone();
-                refine_bool(c, &mut then_env);
+                refine_bool(c, &mut then_env, budget);
+                if budget.is_exhausted() {
+                    return Interval::TOP;
+                }
                 let then_iv = if is_env_feasible(&then_env) {
-                    eval_int_interval(t, &then_env)
+                    eval_int_interval(t, &then_env, budget)
                 } else {
                     Interval::EMPTY
                 };
+                if budget.is_exhausted() {
+                    return Interval::TOP;
+                }
 
                 let mut else_env = env.clone();
-                refine_bool(&BoolExpr::Not(c.clone()), &mut else_env);
+                refine_bool(&BoolExpr::Not(c.clone()), &mut else_env, budget);
+                if budget.is_exhausted() {
+                    return Interval::TOP;
+                }
                 let else_iv = if is_env_feasible(&else_env) {
-                    eval_int_interval(e, &else_env)
+                    eval_int_interval(e, &else_env, budget)
                 } else {
                     Interval::EMPTY
                 };
@@ -400,34 +522,77 @@ pub(super) fn eval_int_interval(expr: &IntExpr, env: &IntervalEnv) -> Interval {
     }
 }
 
-pub(super) fn eval_bool_interval(expr: &BoolExpr, env: &IntervalEnv) -> TriBool {
+pub(super) fn eval_bool_interval(
+    expr: &BoolExpr,
+    env: &IntervalEnv,
+    budget: &mut WorkBudget,
+) -> TriBool {
+    if !budget.tick() {
+        return TriBool::Unknown;
+    }
     if !is_env_feasible(env) {
         return TriBool::True;
     }
     match expr {
         BoolExpr::Const(true) => TriBool::True,
         BoolExpr::Const(false) => TriBool::False,
-        BoolExpr::Not(a) => eval_bool_interval(a, env).not(),
-        BoolExpr::And(a, b) => eval_bool_interval(a, env).and(eval_bool_interval(b, env)),
-        BoolExpr::Or(a, b) => eval_bool_interval(a, env).or(eval_bool_interval(b, env)),
+        BoolExpr::Not(a) => eval_bool_interval(a, env, budget).not(),
+        BoolExpr::And(a, b) => {
+            let va = eval_bool_interval(a, env, budget);
+            if va == TriBool::False || budget.is_exhausted() {
+                return va;
+            }
+            va.and(eval_bool_interval(b, env, budget))
+        }
+        BoolExpr::Or(a, b) => {
+            let va = eval_bool_interval(a, env, budget);
+            if va == TriBool::True || budget.is_exhausted() {
+                return va;
+            }
+            va.or(eval_bool_interval(b, env, budget))
+        }
         BoolExpr::Implies(a, b) => {
-            let direct = eval_bool_interval(a, env)
-                .not()
-                .or(eval_bool_interval(b, env));
+            let va = eval_bool_interval(a, env, budget);
+            if budget.is_exhausted() {
+                return TriBool::Unknown;
+            }
+            if va == TriBool::False {
+                return TriBool::True;
+            }
+            let vb = eval_bool_interval(b, env, budget);
+            if budget.is_exhausted() {
+                return TriBool::Unknown;
+            }
+            let direct = va.not().or(vb);
             if direct != TriBool::Unknown {
                 return direct;
             }
             let mut refined = env.clone();
-            refine_bool(a, &mut refined);
-            if !is_env_feasible(&refined) || eval_bool_interval(b, &refined) == TriBool::True {
+            refine_bool(a, &mut refined, budget);
+            if budget.is_exhausted() {
+                return TriBool::Unknown;
+            }
+            if !is_env_feasible(&refined) {
+                return TriBool::True;
+            }
+            if refined == *env {
+                return TriBool::Unknown;
+            }
+            if eval_bool_interval(b, &refined, budget) == TriBool::True && !budget.is_exhausted() {
                 TriBool::True
             } else {
                 TriBool::Unknown
             }
         }
         BoolExpr::Cmp(op, a, b) => {
-            let ia = eval_int_interval(a, env);
-            let ib = eval_int_interval(b, env);
+            let ia = eval_int_interval(a, env, budget);
+            if budget.is_exhausted() {
+                return TriBool::Unknown;
+            }
+            let ib = eval_int_interval(b, env, budget);
+            if budget.is_exhausted() {
+                return TriBool::Unknown;
+            }
             eval_cmp_interval(*op, ia, ib)
         }
     }

@@ -1319,6 +1319,24 @@ class TestTransitionNoneRejection(unittest.TestCase):
         self.assertEqual(rep_reject.violation.rule, "allow_phase_transitions")
         self.assertEqual(rep_reject.violation.trace, ["noop"])
 
+    def test_runner_detects_in_place_state_mutation(self):
+        def mutating_transition(s, ev):
+            s["count"] += 1
+            return s, []
+
+        model = spectre.Model(
+            init={"count": 0},
+            transition=mutating_transition,
+            events=["inc"],
+            phase=lambda s: "ok",
+        )
+        r = model.runner()
+        with self.assertRaisesRegex(ValueError, "mutated input state in place"):
+            r.preview("inc")
+        r2 = model.runner({"count": 0})
+        with self.assertRaisesRegex(ValueError, "mutated input state in place"):
+            r2.step("inc")
+
 
 if __name__ == "__main__":
     unittest.main()

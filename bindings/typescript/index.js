@@ -1585,7 +1585,31 @@ class Model {
         }
       }
 
+      let beforeKey = null;
+      if (typeof currentState === "object" && currentState !== null) {
+        if (typeof self._stateKey === "function") {
+          beforeKey = canonicalize(self._stateKey(currentState));
+        } else {
+          try {
+            beforeKey = canonicalize(currentState);
+          } catch (_) {
+            beforeKey = null;
+          }
+        }
+      }
+
       const res = self._transition(currentState, event, self._ctx);
+      if (beforeKey !== null) {
+        const afterKey =
+          typeof self._stateKey === "function"
+            ? canonicalize(self._stateKey(currentState))
+            : canonicalize(currentState);
+        if (afterKey !== beforeKey) {
+          throw new TypeError(
+            "transition mutated input state in place; return a new state instead"
+          );
+        }
+      }
       let nextState;
       let fxList;
       let rejected = false;

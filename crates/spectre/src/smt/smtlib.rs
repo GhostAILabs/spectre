@@ -26,70 +26,117 @@ pub(super) fn fmt_smt_int_expr(
     expr: &IntExpr,
     rename: Option<&BTreeMap<String, String>>,
 ) -> String {
+    let mut next_temp = 0usize;
+    fmt_smt_int_expr_inner(expr, rename, &mut next_temp)
+}
+
+fn is_smt_int_leaf(expr: &IntExpr) -> bool {
+    matches!(expr, IntExpr::Var(_) | IntExpr::Const(_))
+}
+
+fn fmt_smt_min_max(
+    cmp: &str,
+    a: &IntExpr,
+    b: &IntExpr,
+    rename: Option<&BTreeMap<String, String>>,
+    next_temp: &mut usize,
+) -> String {
+    let fa = fmt_smt_int_expr_inner(a, rename, next_temp);
+    let fb = fmt_smt_int_expr_inner(b, rename, next_temp);
+    let bind_a = !is_smt_int_leaf(a);
+    let bind_b = !is_smt_int_leaf(b);
+    match (bind_a, bind_b) {
+        (false, false) => format!("(ite ({cmp} {fa} {fb}) {fa} {fb})"),
+        (true, false) => {
+            let ta = format!("_t{}", *next_temp);
+            *next_temp += 1;
+            format!("(let (({ta} {fa})) (ite ({cmp} {ta} {fb}) {ta} {fb}))")
+        }
+        (false, true) => {
+            let tb = format!("_t{}", *next_temp);
+            *next_temp += 1;
+            format!("(let (({tb} {fb})) (ite ({cmp} {fa} {tb}) {fa} {tb}))")
+        }
+        (true, true) => {
+            let ta = format!("_t{}", *next_temp);
+            *next_temp += 1;
+            let tb = format!("_t{}", *next_temp);
+            *next_temp += 1;
+            format!("(let (({ta} {fa}) ({tb} {fb})) (ite ({cmp} {ta} {tb}) {ta} {tb}))")
+        }
+    }
+}
+
+fn fmt_smt_int_expr_inner(
+    expr: &IntExpr,
+    rename: Option<&BTreeMap<String, String>>,
+    next_temp: &mut usize,
+) -> String {
     match expr {
         IntExpr::Var(name) => rename
             .and_then(|m| m.get(name))
             .cloned()
             .unwrap_or_else(|| quote_smt_ident(name)),
         IntExpr::Const(c) => fmt_smt_int(*c),
-        IntExpr::Neg(a) => format!("(- {})", fmt_smt_int_expr(a, rename)),
+        IntExpr::Neg(a) => format!("(- {})", fmt_smt_int_expr_inner(a, rename, next_temp)),
         IntExpr::Add(a, b) => format!(
             "(+ {} {})",
-            fmt_smt_int_expr(a, rename),
-            fmt_smt_int_expr(b, rename)
+            fmt_smt_int_expr_inner(a, rename, next_temp),
+            fmt_smt_int_expr_inner(b, rename, next_temp)
         ),
         IntExpr::Sub(a, b) => format!(
             "(- {} {})",
-            fmt_smt_int_expr(a, rename),
-            fmt_smt_int_expr(b, rename)
+            fmt_smt_int_expr_inner(a, rename, next_temp),
+            fmt_smt_int_expr_inner(b, rename, next_temp)
         ),
         IntExpr::Mul(a, b) => format!(
             "(* {} {})",
-            fmt_smt_int_expr(a, rename),
-            fmt_smt_int_expr(b, rename)
+            fmt_smt_int_expr_inner(a, rename, next_temp),
+            fmt_smt_int_expr_inner(b, rename, next_temp)
         ),
-        IntExpr::Min(a, b) => {
-            let fa = fmt_smt_int_expr(a, rename);
-            let fb = fmt_smt_int_expr(b, rename);
-            format!("(ite (<= {fa} {fb}) {fa} {fb})")
-        }
-        IntExpr::Max(a, b) => {
-            let fa = fmt_smt_int_expr(a, rename);
-            let fb = fmt_smt_int_expr(b, rename);
-            format!("(ite (>= {fa} {fb}) {fa} {fb})")
-        }
+        IntExpr::Min(a, b) => fmt_smt_min_max("<=", a, b, rename, next_temp),
+        IntExpr::Max(a, b) => fmt_smt_min_max(">=", a, b, rename, next_temp),
         IntExpr::Ite(c, t, e) => format!(
             "(ite {} {} {})",
-            fmt_smt_bool(c, rename),
-            fmt_smt_int_expr(t, rename),
-            fmt_smt_int_expr(e, rename)
+            fmt_smt_bool_inner(c, rename, next_temp),
+            fmt_smt_int_expr_inner(t, rename, next_temp),
+            fmt_smt_int_expr_inner(e, rename, next_temp)
         ),
     }
 }
 
 pub(super) fn fmt_smt_bool(expr: &BoolExpr, rename: Option<&BTreeMap<String, String>>) -> String {
+    let mut next_temp = 0usize;
+    fmt_smt_bool_inner(expr, rename, &mut next_temp)
+}
+
+fn fmt_smt_bool_inner(
+    expr: &BoolExpr,
+    rename: Option<&BTreeMap<String, String>>,
+    next_temp: &mut usize,
+) -> String {
     match expr {
         BoolExpr::Const(true) => "true".to_string(),
         BoolExpr::Const(false) => "false".to_string(),
-        BoolExpr::Not(a) => format!("(not {})", fmt_smt_bool(a, rename)),
+        BoolExpr::Not(a) => format!("(not {})", fmt_smt_bool_inner(a, rename, next_temp)),
         BoolExpr::And(a, b) => format!(
             "(and {} {})",
-            fmt_smt_bool(a, rename),
-            fmt_smt_bool(b, rename)
+            fmt_smt_bool_inner(a, rename, next_temp),
+            fmt_smt_bool_inner(b, rename, next_temp)
         ),
         BoolExpr::Or(a, b) => format!(
             "(or {} {})",
-            fmt_smt_bool(a, rename),
-            fmt_smt_bool(b, rename)
+            fmt_smt_bool_inner(a, rename, next_temp),
+            fmt_smt_bool_inner(b, rename, next_temp)
         ),
         BoolExpr::Implies(a, b) => format!(
             "(=> {} {})",
-            fmt_smt_bool(a, rename),
-            fmt_smt_bool(b, rename)
+            fmt_smt_bool_inner(a, rename, next_temp),
+            fmt_smt_bool_inner(b, rename, next_temp)
         ),
         BoolExpr::Cmp(op, a, b) => {
-            let fa = fmt_smt_int_expr(a, rename);
-            let fb = fmt_smt_int_expr(b, rename);
+            let fa = fmt_smt_int_expr_inner(a, rename, next_temp);
+            let fb = fmt_smt_int_expr_inner(b, rename, next_temp);
             match op {
                 CmpOp::Eq => format!("(= {fa} {fb})"),
                 CmpOp::Ne => format!("(not (= {fa} {fb}))"),

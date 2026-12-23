@@ -10,8 +10,8 @@ use super::expr::{
     has_nonlinear_bool, has_nonlinear_int, validate_var_name,
 };
 use super::interval::{
-    Interval, IntervalEnv, TriBool, eval_bool_interval, eval_int_interval, infeasible_reason,
-    initial_interval_env, is_env_feasible, refine_all,
+    Interval, IntervalEnv, TriBool, WorkBudget, eval_bool_interval, eval_int_interval,
+    infeasible_reason, initial_interval_env, is_env_feasible, refine_all,
 };
 use super::probe::{
     build_candidates, enumerate_small_domain, eval_bool_concrete, eval_next_concrete,
@@ -814,7 +814,8 @@ impl SmtProof {
             .iter()
             .map(|v| (v.name.clone(), Interval::TOP))
             .collect();
-        if !refine_all(&self.inits, &mut init_env, deadline) {
+        let mut init_budget = WorkBudget::new(deadline);
+        if !refine_all(&self.inits, &mut init_env, &mut init_budget) {
             return InitSatResult::Unknown(
                 "timed out during initial-state satisfiability check".to_string(),
             );
@@ -823,7 +824,13 @@ impl SmtProof {
             return InitSatResult::Vacuous(reason);
         }
         for cond in &self.inits {
-            if eval_bool_interval(cond, &init_env) == TriBool::False {
+            let res = eval_bool_interval(cond, &init_env, &mut init_budget);
+            if init_budget.is_timed_out() {
+                return InitSatResult::Unknown(
+                    "timed out during initial-state satisfiability check".to_string(),
+                );
+            }
+            if res == TriBool::False {
                 return InitSatResult::Vacuous(
                     "an initial constraint evaluates to false under the refined init bounds"
                         .to_string(),
@@ -1230,7 +1237,10 @@ impl SmtProof {
             .iter()
             .map(|v| (v.name.clone(), Interval::TOP))
             .collect();
-        if !refine_all(&self.inits, &mut base_env, deadline) {
+        let mut base_refine_budget = WorkBudget::new(deadline);
+        if !refine_all(&self.inits, &mut base_env, &mut base_refine_budget)
+            && base_refine_budget.is_timed_out()
+        {
             return Stage2Result::TimedOut {
                 phase: "base".to_string(),
                 invariant: eff_invs[0].name.clone(),
@@ -1245,7 +1255,16 @@ impl SmtProof {
                 };
             }
             *obligations_checked += 1;
-            if base_feasible && eval_bool_interval(&inv.cond, &base_env) != TriBool::True {
+            let mut ob_budget = WorkBudget::new(deadline);
+            let proved = !base_feasible
+                || eval_bool_interval(&inv.cond, &base_env, &mut ob_budget) == TriBool::True;
+            if ob_budget.is_timed_out() {
+                return Stage2Result::TimedOut {
+                    phase: "base".to_string(),
+                    invariant: inv.name.clone(),
+                };
+            }
+            if !proved {
                 unresolved.push(UnresolvedObligation {
                     kind: ObligationKind::Base,
                     inv_idx,
@@ -1267,7 +1286,10 @@ impl SmtProof {
             let mut step_env = base_bounds.clone();
             let mut assumptions = inv_conds.clone();
             assumptions.push(tr.guard.clone());
-            if !refine_all(&assumptions, &mut step_env, deadline) {
+            let mut step_budget = WorkBudget::new(deadline);
+            if !refine_all(&assumptions, &mut step_env, &mut step_budget)
+                && step_budget.is_timed_out()
+            {
                 return Stage2Result::TimedOut {
                     phase: format!("step:{}", tr.name),
                     invariant: eff_invs[0].name.clone(),
@@ -1278,7 +1300,14 @@ impl SmtProof {
             let next_env = if step_feasible {
                 let mut next = step_env.clone();
                 for (name, expr) in &tr.updates {
-                    let iv = eval_int_interval(expr, &step_env);
+                    let mut upd_budget = WorkBudget::new(deadline);
+                    let iv = eval_int_interval(expr, &step_env, &mut upd_budget);
+                    if upd_budget.is_timed_out() {
+                        return Stage2Result::TimedOut {
+                            phase: format!("step:{}", tr.name),
+                            invariant: eff_invs[0].name.clone(),
+                        };
+                    }
                     next.insert(name.clone(), iv);
                 }
                 next
@@ -1294,7 +1323,16 @@ impl SmtProof {
                     };
                 }
                 *obligations_checked += 1;
-                if step_feasible && eval_bool_interval(&inv.cond, &next_env) != TriBool::True {
+                let mut ob_budget = WorkBudget::new(deadline);
+                let proved = !step_feasible
+                    || eval_bool_interval(&inv.cond, &next_env, &mut ob_budget) == TriBool::True;
+                if ob_budget.is_timed_out() {
+                    return Stage2Result::TimedOut {
+                        phase: format!("step:{}", tr.name),
+                        invariant: inv.name.clone(),
+                    };
+                }
+                if !proved {
                     unresolved.push(UnresolvedObligation {
                         kind: ObligationKind::Step(t_idx),
                         inv_idx,

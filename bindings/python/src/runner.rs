@@ -5,6 +5,7 @@ use pyo3::exceptions::{PyAssertionError, PyIndexError, PyTypeError, PyValueError
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
+use crate::convert::{snapshot_state_key, verify_state_unmutated};
 use crate::rules::{
     EffectRequiresRule, NamedRule, PhaseRule, TransitionRule, interpret_rule_result,
 };
@@ -202,7 +203,9 @@ impl PyRunner {
             }
         }
 
+        let before_key = snapshot_state_key(py, cur_state)?;
         let res = self.transition.bind(py).call1((cur_state, event))?;
+        verify_state_unmutated(py, cur_state, before_key.as_deref())?;
         let (next_state, effects_vec, rejected) = if res.is_none() {
             (cur_state.clone(), Vec::new(), true)
         } else {
