@@ -485,31 +485,56 @@ fn extract_z3_binary(
     inner_bin: &str,
     cache_dir: &Path,
 ) -> Result<PathBuf, String> {
-    let zip_escaped = zip_path.to_string_lossy().replace('\'', "''");
-    let dir_escaped = extract_dir.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "$ProgressPreference = 'SilentlyContinue'; Expand-Archive -Path '{zip_escaped}' -DestinationPath '{dir_escaped}' -Force"
-    );
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .map_err(|e| format!("failed to run PowerShell Expand-Archive on Z3 archive: {e}"))?;
+    let bin_dir_prefix = inner_bin.rsplit_once('/').map(|(dir, _)| dir);
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "failed to extract Z3 archive (status {}): {}",
-            output.status,
-            stderr.trim()
-        ));
+    // Prefer Windows' built-in `tar` (bsdtar), which extracts ZIP archives
+    // reliably and much faster than Windows PowerShell's `Expand-Archive`.
+    let mut tar_cmd = Command::new("tar");
+    tar_cmd.arg("-xf").arg(zip_path).arg("-C").arg(extract_dir);
+    if let Some(prefix) = bin_dir_prefix {
+        tar_cmd.arg(prefix);
+    }
+    let tar_ok = tar_cmd
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+
+    let expected_path = inner_bin
+        .split('/')
+        .fold(extract_dir.to_path_buf(), |acc, seg| acc.join(seg));
+
+    if !tar_ok || !expected_path.is_file() {
+        let zip_escaped = zip_path.to_string_lossy().replace('\'', "''");
+        let dir_escaped = extract_dir.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('{zip_escaped}', '{dir_escaped}')"
+        );
+        let output = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .map_err(|e| {
+                format!("failed to run PowerShell ZipFile extraction on Z3 archive: {e}")
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "failed to extract Z3 archive (status {}): {}",
+                output.status,
+                stderr.trim()
+            ));
+        }
     }
 
-    let extracted = extract_dir.join(inner_bin);
-    if !extracted.is_file() {
+    let extracted = if expected_path.is_file() {
+        expected_path
+    } else if let Some(found) = find_file_named(extract_dir, "z3.exe") {
+        found
+    } else {
         return Err(format!(
             "extracted Z3 archive did not contain expected binary '{inner_bin}'"
         ));
-    }
+    };
 
     // Copy bundled MSVC runtime DLLs alongside `z3.exe` if present so it runs
     // on clean Windows hosts without a separately installed VC++ redistributable.
@@ -533,6 +558,27 @@ fn extract_z3_binary(
     }
 
     Ok(extracted)
+}
+
+#[cfg(windows)]
+fn find_file_named(dir: &Path, target_lower: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file_named(&path, target_lower) {
+                return Some(found);
+            }
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case(target_lower))
+            .unwrap_or(false)
+        {
+            return Some(path);
+        }
+    }
+    None
 }
 
 #[cfg(unix)]
