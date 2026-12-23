@@ -149,6 +149,7 @@ impl<R: Clone + Ord> LockOrderGraph<R> {
 ///
 /// Shares the same diagnostic API (`format_pretty`, `format_compact`, `format_json`,
 /// and `Display`) as `VerifyReport` and `SmtReport`.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockOrderReport<L> {
     /// Directed resource acquisition graph captured during lock-order checking.

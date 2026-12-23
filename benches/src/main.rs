@@ -300,10 +300,7 @@ mod tests {
     #[cfg(feature = "smt")]
     #[test]
     fn dogfood_smt_order_cap_proofs() {
-        let cfg = SmtConfig {
-            backend: SmtBackend::HeuristicOnly,
-            ..SmtConfig::default()
-        };
+        let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
 
         let valid_report = smt_order_cap_valid().verify(&cfg);
         assert!(

@@ -194,14 +194,20 @@ describe("RuleSet utility wrappers on Model", () => {
 
   test("allowPhaseTransitions: tuple allowlist and predicate forms", () => {
     const mOk = makeModel().allowPhaseTransitions([
+      ["Init", "Init"],
       ["Init", "Active"],
+      ["Active", "Active"],
       ["Active", "Done"],
+      ["Done", "Done"],
     ]);
     expect(mOk.verify(1_000).assertOk().ok).toBe(true);
 
     const mFail = makeModel({ allowInitToDone: true }).allowPhaseTransitions([
+      ["Init", "Init"],
       ["Init", "Active"],
+      ["Active", "Active"],
       ["Active", "Done"],
+      ["Done", "Done"],
     ]);
     const repFail = mFail.verify({ maxStates: 1_000, fuzz: false });
     expect(repFail.ok).toBe(false);

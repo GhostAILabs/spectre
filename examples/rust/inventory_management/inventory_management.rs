@@ -50,10 +50,7 @@ fn buggy_inventory_proof() -> SmtProof {
 }
 
 fn main() {
-    let cfg = SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        ..SmtConfig::default()
-    };
+    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
 
     println!("=== Valid Warehouse Inventory Proof (0 <= stock <= {MAX_STOCK}) ===");
     let valid_report = valid_inventory_proof().verify(&cfg);
@@ -76,10 +73,7 @@ mod tests {
 
     #[test]
     fn proves_one_billion_stock_bounds_via_interval_refinement() {
-        let cfg = SmtConfig {
-            backend: SmtBackend::HeuristicOnly,
-            ..SmtConfig::default()
-        };
+        let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
         let report = valid_inventory_proof().verify(&cfg);
         assert_eq!(
             report.outcome,
@@ -91,10 +85,7 @@ mod tests {
 
     #[test]
     fn catches_off_by_one_restock_bug_via_boundary_refuter() {
-        let cfg = SmtConfig {
-            backend: SmtBackend::HeuristicOnly,
-            ..SmtConfig::default()
-        };
+        let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
         let report = buggy_inventory_proof().verify(&cfg);
         match report.outcome {
             SmtOutcome::Counterexample {

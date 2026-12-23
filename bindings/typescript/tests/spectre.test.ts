@@ -1140,4 +1140,166 @@ describe("spectre-fsm", () => {
     expect(rep.exhaustive).toBe(false);
     expect(rep.deadEndStates).toBe(1);
   });
+
+  test("symbol-keyed plain object state throws TypeError instead of false pass", () => {
+    const SECRET = Symbol("secret");
+    const model = new Model<Record<symbol, number>, string>({
+      init: { [SECRET]: 0 },
+      transition: (s, ev) => {
+        if (ev === "inc") return [{ [SECRET]: s[SECRET] + 1 }, []];
+        return null;
+      },
+      events: ["inc"],
+    }).invariant("under_limit", (s) => s[SECRET] < 2);
+
+    expect(() => model.verify(100)).toThrow(TypeError);
+    expect(() => model.verify(100)).toThrow(
+      "symbol-keyed properties cannot be safely canonicalized; use string keys or a custom stateKey"
+    );
+  });
+
+  test("allowPhaseTransitions matches Rust semantics on same-phase effect and rejected steps", () => {
+    // Effect-emitting A -> A must fail when only [A -> B] is allowed (tuple form)
+    const mEffectTuple = new Model<string, string, string>({
+      init: "A",
+      transition: (s, ev) => {
+        if (s === "A" && ev === "emit") return ["A", ["ping"]];
+        if (s === "A" && ev === "go") return ["B", []];
+        return null;
+      },
+      events: (s) => (s === "A" ? ["emit", "go"] : []),
+      phase: (s) => s,
+    }).allowPhaseTransitions([["A", "B"]]);
+    const repEffectTuple = mEffectTuple.verify(100);
+    expect(repEffectTuple.ok).toBe(false);
+    expect(repEffectTuple.violation?.kind).toBe("post");
+    expect(repEffectTuple.violation?.rule).toBe("allow_phase_transitions");
+    expect(repEffectTuple.violation?.trace).toEqual(["emit"]);
+
+    // Effect-emitting A -> A must also fail in predicate form
+    const mEffectPred = new Model<string, string, string>({
+      init: "A",
+      transition: (s, ev) => {
+        if (s === "A" && ev === "emit") return ["A", ["ping"]];
+        if (s === "A" && ev === "go") return ["B", []];
+        return null;
+      },
+      events: (s) => (s === "A" ? ["emit", "go"] : []),
+      phase: (s) => s,
+    }).allowPhaseTransitions((from, to) => from === "A" && to === "B");
+    const repEffectPred = mEffectPred.verify(100);
+    expect(repEffectPred.ok).toBe(false);
+    expect(repEffectPred.violation?.rule).toBe("allow_phase_transitions");
+
+    // Rejected event in A (returns null -> post sees A -> A) must fail when only [A -> B] is allowed
+    const mRejectTuple = new Model<string, string>({
+      init: "A",
+      transition: (s, ev) => (s === "A" && ev === "go" ? ["B", []] : null),
+      events: (s) => (s === "A" ? ["noop", "go"] : []),
+      phase: (s) => s,
+    }).allowPhaseTransitions([["A", "B"]]);
+    const repRejectTuple = mRejectTuple.verify(100);
+    expect(repRejectTuple.ok).toBe(false);
+    expect(repRejectTuple.violation?.kind).toBe("post");
+    expect(repRejectTuple.violation?.rule).toBe("allow_phase_transitions");
+    expect(repRejectTuple.violation?.trace).toEqual(["noop"]);
+
+    // Rejected event in A must also fail in predicate form
+    const mRejectPred = new Model<string, string>({
+      init: "A",
+      transition: (s, ev) => (s === "A" && ev === "go" ? ["B", []] : null),
+      events: (s) => (s === "A" ? ["noop", "go"] : []),
+      phase: (s) => s,
+    }).allowPhaseTransitions((from, to) => from === "A" && to === "B");
+    const repRejectPred = mRejectPred.verify(100);
+    expect(repRejectPred.ok).toBe(false);
+    expect(repRejectPred.violation?.rule).toBe("allow_phase_transitions");
+  });
+
+  test("numeric phases work cleanly with transitions map", () => {
+    const model = new Model<number, string, never, undefined, number>({
+      init: 0,
+      phases: [0, 1],
+      phase: (s) => s,
+      terminal: (s) => s === 1,
+      events: ["advance"],
+      transitions: {
+        0: (_s, ev) => (ev === "advance" ? [1, []] : null),
+        1: () => null,
+      },
+    }).requirePhases([0, 1]);
+
+    const rep = model.verify(100).assertOk();
+    expect(rep.statesExplored).toBe(2);
+
+    // Unknown numeric phase in transitions map still throws
+    expect(
+      () =>
+        new Model<number, string, never, undefined, number>({
+          init: 0,
+          phases: [0, 1],
+          phase: (s) => s,
+          events: ["advance"],
+          transitions: {
+            0: () => [1, []],
+            2: () => null,
+          },
+        })
+    ).toThrow("unknown phase '2'");
+  });
+
+  test("verify validates maxStates and maxDepth and throws RangeError on invalid values", () => {
+    const model = new Model<number, string>({
+      init: 0,
+      transition: (s) => [s, []],
+      events: ["noop"],
+    });
+
+    expect(() => model.verify(-1)).toThrow(RangeError);
+    expect(() => model.verify(0)).toThrow(RangeError);
+    expect(() => model.verify(2.9)).toThrow(RangeError);
+    expect(() => model.verify(Number.NaN)).toThrow(RangeError);
+    expect(() => model.verify(Number.POSITIVE_INFINITY)).toThrow(RangeError);
+    expect(() => model.verify({ maxStates: 0, fuzz: false })).toThrow(RangeError);
+    expect(() => model.verify({ maxStates: 10, maxDepth: -1 })).toThrow(RangeError);
+    expect(() => model.verify({ maxStates: 10, maxDepth: 1.5 })).toThrow(RangeError);
+    expect(() => model.graph(0)).toThrow(RangeError);
+    expect(() => model.graph(-5)).toThrow(RangeError);
+  });
+
+  test("getNative wraps native load failure with friendly platform guidance", () => {
+    const fs = require("node:fs");
+    const os = require("node:os");
+    const path = require("node:path");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "spectre-native-test-"));
+    try {
+      fs.copyFileSync(path.join(__dirname, "..", "index.js"), path.join(tmpDir, "index.js"));
+      fs.writeFileSync(path.join(tmpDir, "spectre_js.node"), "not a valid ELF/Mach-O binary");
+      const proc = Bun.spawnSync(
+        [
+          process.execPath,
+          "-e",
+          `
+            const { Model } = require("./index.js");
+            const m = new Model({ init: 0, transition: (s) => [s, []], events: ["noop"] });
+            try {
+              m.verify(10);
+              process.exit(2);
+            } catch (err) {
+              console.log(err.message);
+            }
+          `,
+        ],
+        { cwd: tmpDir }
+      );
+      expect(proc.exitCode).toBe(0);
+      const msg = proc.stdout.toString();
+      expect(msg).toMatch(/Linux x64/);
+      expect(msg).toMatch(/Runner/);
+      expect(msg).toMatch(/Actor/);
+      expect(msg).toMatch(/replay/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

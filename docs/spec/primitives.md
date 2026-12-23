@@ -2,17 +2,17 @@
 
 Use `invariant` for facts you can check from a snapshot. Use `post` when you need to know what changed or what the machine asked the driver to do. For example, a refund limit belongs in an invariant; “a duplicate request emits no second refund” needs a postcondition.
 
-Rust `RuleSet` methods take `(name, callback)` and return the updated rule set. In Python and TypeScript, names without `()` below are options accepting named callbacks; the other three are model methods taking `(name, callback)`.
+Rust `RuleSet` methods and Python/TypeScript `Model` methods all chain with `(name, callback)` and return the updated rule set or model.
 
 | Rust | Python | TypeScript | Callback and meaning |
 | --- | --- | --- | --- |
-| `invariant` | `invariants` | `invariants` | `check(state)` must pass for every initial state and every checked successor. |
-| `pre` | `pre` | `pre` | `check(state, event)` must pass before the transition runs. Failure reports a violation; it does **not** filter out the event. |
-| `post` | `post` | `post` | `check(prev, event, next, effects)` must pass after the transition, even for a self-loop. |
-| `can_always_reach` | `can_always_reach()` | `canAlwaysReach()` | `target(state)` marks acceptable destinations. Every reachable state must have a path to one. |
-| `count_transitions` | `count_transitions()` | `countTransitions()` | `pred(prev, event, next, effects)` adds one to `report.counters[name]` when true. |
-| `track_max` | `track_max()` | `trackMax()` | `metric(state)` supplies a nonnegative integer (`u64` in Rust). `report.maxima[name]` holds the largest observed value. |
-| `lint` | `lints` | `lints` | `check(report)` runs on a passing report after statistics are available. A warning goes into `report.lints`, not a violation. |
+| `invariant` | `.invariant()` | `.invariant()` | `check(state)` must pass for every initial state and every checked successor. |
+| `pre` | `.pre()` | `.pre()` | `check(state, event)` must pass before the transition runs. Failure reports a violation; it does **not** filter out the event. |
+| `post` | `.post()` | `.post()` | `check(prev, event, next, effects)` must pass after the transition, even for a self-loop. |
+| `can_always_reach` | `.can_always_reach()` | `.canAlwaysReach()` | `target(state)` marks acceptable destinations. Every reachable state must have a path to one. |
+| `count_transitions` | `.count_transitions()` | `.countTransitions()` | `pred(prev, event, next, effects)` adds one to `report.counters[name]` when true. |
+| `track_max` | `.track_max()` | `.trackMax()` | `metric(state)` supplies a nonnegative integer (`u64` in Rust). `report.maxima[name]` holds the largest observed value. |
+| `lint` | `.lint()` | `.lint()` | `check(report)` runs on a passing report after statistics are available. A warning goes into `report.lints`, not a violation. |
 
 ## What runs on a step
 

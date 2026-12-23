@@ -47,10 +47,7 @@ pub(crate) fn bench_smt(markdown: bool) {
 
     let valid_proof = smt_order_cap_valid();
     let buggy_proof = smt_order_cap_off_by_one();
-    let cfg = SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        ..SmtConfig::default()
-    };
+    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
 
     println!();
     println!(

@@ -17,10 +17,7 @@ fn proves_billion_order_bound_via_interval_refinement() {
         .invariant("orders_in_bounds", orders.ge(0).and(orders.le(BILLION)))
         .transition_always("add_order", [("orders", next_orders)]);
 
-    let cfg = SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        ..SmtConfig::default()
-    };
+    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
 
     let report = proof.verify(&cfg);
     assert!(report.is_proved(), "expected proved, got {report:?}");
@@ -44,10 +41,7 @@ fn catches_subtle_billion_scale_off_by_one_bug() {
         .invariant("orders_in_bounds", orders.ge(0).and(orders.le(BILLION)))
         .transition_always("add_two", [("orders", buggy_next)]);
 
-    let cfg = SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        ..SmtConfig::default()
-    };
+    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
 
     let report = proof.verify(&cfg);
     assert!(
@@ -79,10 +73,7 @@ fn catches_base_case_violation() {
         .init(balance.eq(-5))
         .invariant("non_negative", balance.ge(0));
 
-    let cfg = SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        ..SmtConfig::default()
-    };
+    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
 
     let report = proof.verify(&cfg);
     assert!(report.is_counterexample());
@@ -114,10 +105,7 @@ fn proves_declared_bounds_as_implicit_invariants_step_and_base() {
         .invariant("not_twelve", x.ne(12))
         .transition_always("inc", [("x", &x + 1)]);
 
-    let cfg = SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        ..SmtConfig::default()
-    };
+    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
 
     let step_report = step_proof.verify(&cfg);
     assert!(
@@ -217,10 +205,7 @@ fn emits_valid_smtlib2_linear_and_nonlinear() {
 #[test]
 fn rejects_undeclared_invalid_and_duplicate_variables() {
     let orders = SymInt::var("orders");
-    let cfg = SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        ..SmtConfig::default()
-    };
+    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
 
     // Typo "order" instead of "orders" in transition update MUST NOT return Proved.
     let typo_proof = SmtProof::new()
@@ -279,10 +264,7 @@ fn deep_ast_returns_unknown_without_stack_overflow() {
         .init(x.eq(0))
         .invariant("deep", expr.ge(0));
 
-    let cfg = SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        ..SmtConfig::default()
-    };
+    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
 
     let report = proof.verify(&cfg);
     assert!(report.is_unknown(), "expected Unknown, got {report:?}");
@@ -306,10 +288,7 @@ fn extreme_i128_bounds_do_not_panic_or_unsoundly_saturate() {
         .invariant("bounded", x.ge(i128::MIN).and(x.le(i128::MAX)))
         .transition_always("add_one", [("x", &x + 1)]);
 
-    let cfg = SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        ..SmtConfig::default()
-    };
+    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
 
     // Must not panic in debug or release builds, and must NOT falsely prove
     // x + 1 <= i128::MAX over mathematical Int when x can be i128::MAX.
@@ -335,11 +314,9 @@ fn enforces_zero_timeout_in_stage1_and_stage2() {
             )],
         );
 
-    let cfg = SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        timeout_ms: 0,
-        ..SmtConfig::default()
-    };
+    let cfg = SmtConfig::default()
+        .with_backend(SmtBackend::HeuristicOnly)
+        .with_timeout_ms(0);
 
     let report = proof.verify(&cfg);
     assert!(
@@ -378,10 +355,7 @@ fn relational_conservation_proof() -> SmtProof {
 #[test]
 fn heuristic_only_returns_unknown_on_relational_invariant() {
     let proof = relational_conservation_proof();
-    let cfg = SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        ..SmtConfig::default()
-    };
+    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
     let report = proof.verify(&cfg);
     assert!(report.is_unknown(), "expected unknown, got {report:?}");
     match report.outcome {
@@ -404,14 +378,12 @@ fn custom_solver_unsat_sat_negative_model_timeout_and_grandchild_pipe() {
     let proof = relational_conservation_proof();
 
     // 1. Mock `unsat` -> Proved via "custom"
-    let cfg_unsat = SmtConfig {
-        backend: SmtBackend::Custom {
+    let cfg_unsat = SmtConfig::default()
+        .with_backend(SmtBackend::Custom {
             program: "/bin/sh".to_string(),
             args: vec!["-c".to_string(), "cat >/dev/null; echo unsat".to_string()],
-        },
-        timeout_ms: 2_000,
-        ..SmtConfig::default()
-    };
+        })
+        .with_timeout_ms(2_000);
     let report = proof.verify(&cfg_unsat);
     assert_eq!(report.outcome, SmtOutcome::Proved { method: "custom" });
 
@@ -419,14 +391,12 @@ fn custom_solver_unsat_sat_negative_model_timeout_and_grandchild_pipe() {
     let mock_sat = r#"cat >/dev/null
 printf 'sat\n(model\n  (define-fun x () Int (- 5))\n  (define-fun |y| () Int 15)\n  (define-fun |__spectre_next_0_x| () Int (- 4))\n)\n'
 "#;
-    let cfg_sat = SmtConfig {
-        backend: SmtBackend::Custom {
+    let cfg_sat = SmtConfig::default()
+        .with_backend(SmtBackend::Custom {
             program: "/bin/sh".to_string(),
             args: vec!["-c".to_string(), mock_sat.to_string()],
-        },
-        timeout_ms: 2_000,
-        ..SmtConfig::default()
-    };
+        })
+        .with_timeout_ms(2_000);
     let report = proof.verify(&cfg_sat);
     let expected_vals = BTreeMap::from([("x".to_string(), -5_i128), ("y".to_string(), 15_i128)]);
     assert_eq!(
@@ -440,17 +410,15 @@ printf 'sat\n(model\n  (define-fun x () Int (- 5))\n  (define-fun |y| () Int 15)
     );
 
     // 3. Mock timeout -> Unknown with timeout reason, killed promptly
-    let cfg_timeout = SmtConfig {
-        backend: SmtBackend::Custom {
+    let cfg_timeout = SmtConfig::default()
+        .with_backend(SmtBackend::Custom {
             program: "/bin/sh".to_string(),
             args: vec![
                 "-c".to_string(),
                 "cat >/dev/null; sleep 5; echo unsat".to_string(),
             ],
-        },
-        timeout_ms: 100,
-        ..SmtConfig::default()
-    };
+        })
+        .with_timeout_ms(100);
     let report = proof.verify(&cfg_timeout);
     assert!(
         report.is_unknown(),
@@ -472,17 +440,15 @@ printf 'sat\n(model\n  (define-fun x () Int (- 5))\n  (define-fun |y| () Int 15)
     }
 
     // 4. Grandchild holding stdout pipe open after child exits must NOT block past deadline.
-    let cfg_grandchild = SmtConfig {
-        backend: SmtBackend::Custom {
+    let cfg_grandchild = SmtConfig::default()
+        .with_backend(SmtBackend::Custom {
             program: "/bin/sh".to_string(),
             args: vec![
                 "-c".to_string(),
                 "sleep 3 & cat >/dev/null; echo unknown".to_string(),
             ],
-        },
-        timeout_ms: 250,
-        ..SmtConfig::default()
-    };
+        })
+        .with_timeout_ms(250);
     let report = proof.verify(&cfg_grandchild);
     assert!(
         report.is_unknown(),
@@ -495,22 +461,18 @@ printf 'sat\n(model\n  (define-fun x () Int (- 5))\n  (define-fun |y| () Int 15)
     );
 
     // 5. Mock `unknown` -> Unknown
-    let cfg_unknown = SmtConfig {
-        backend: SmtBackend::Custom {
+    let cfg_unknown = SmtConfig::default()
+        .with_backend(SmtBackend::Custom {
             program: "/bin/sh".to_string(),
             args: vec!["-c".to_string(), "cat >/dev/null; echo unknown".to_string()],
-        },
-        timeout_ms: 2_000,
-        ..SmtConfig::default()
-    };
+        })
+        .with_timeout_ms(2_000);
     let report = proof.verify(&cfg_unknown);
     assert!(report.is_unknown());
 }
 
 #[test]
 fn smt_report_unified_formatters_proved_counterexample_and_unknown() {
-    use spectre::smt::SmtReport;
-
     // 1. Proved report
     let orders = SymInt::var("orders");
     let proved_proof = SmtProof::new()
@@ -527,10 +489,7 @@ fn smt_report_unified_formatters_proved_counterexample_and_unknown() {
                 SymInt::ite(orders.lt(1_000_000_000), &orders + 1, &orders),
             )],
         );
-    let proved = proved_proof.verify(&SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        ..SmtConfig::default()
-    });
+    let proved = proved_proof.verify(&SmtConfig::default().with_backend(SmtBackend::HeuristicOnly));
     assert!(proved.is_proved());
     let expected_proved_pretty = format!(
         "ok[smt]: proved via interval-refinement ({} queries)",
@@ -553,16 +512,13 @@ fn smt_report_unified_formatters_proved_counterexample_and_unknown() {
         )
     );
 
-    // 2. Counterexample report (deterministic synthetic check + real boundary refuter check)
+    // 2. Counterexample report (real boundary refuter check)
     let buggy_proof = SmtProof::new()
         .var("x", 0, 10)
         .init(SymInt::var("x").eq(0))
         .invariant("x_max", SymInt::var("x").le(10))
         .transition_always("inc", [("x", SymInt::var("x") + 1)]);
-    let cex = buggy_proof.verify(&SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        ..SmtConfig::default()
-    });
+    let cex = buggy_proof.verify(&SmtConfig::default().with_backend(SmtBackend::HeuristicOnly));
     assert!(cex.is_counterexample());
     let cex_pretty = cex.format_pretty();
     assert_eq!(cex.to_string(), cex_pretty);
@@ -584,62 +540,11 @@ fn smt_report_unified_formatters_proved_counterexample_and_unknown() {
     assert!(cex_json.starts_with("{\"status\":\"counterexample\",\"phase\":\"step:inc\""));
     assert!(cex_json.contains("\"values\":{\"x\":10}"));
     assert!(cex_json.ends_with(&format!(",\"queries_run\":{}}}", cex.obligations_checked)));
-
-    // Multi-variable negative counterexample formatting
-    let multi_cex = SmtReport {
-        outcome: SmtOutcome::Counterexample {
-            phase: "step:transfer".to_string(),
-            invariant: "conservation".to_string(),
-            values: BTreeMap::from([("x".to_string(), -5_i128), ("y".to_string(), 15_i128)]),
-            method: "z3",
-        },
-        obligations_checked: 3,
-        elapsed_ms: 12,
-    };
-    assert_eq!(
-        multi_cex.format_pretty(),
-        "error[smt]: conservation\n  = phase: step:transfer\n  = method: z3\n  = counterexample:\n      x = -5\n      y = 15\n  = note: 3 queries run (step counterexamples witness failed induction)"
-    );
-    assert_eq!(
-        multi_cex.format_compact(),
-        "FAIL [smt] conservation (step:transfer): x=-5, y=15 [method=z3]"
-    );
-    assert_eq!(
-        multi_cex.format_json(),
-        "{\"status\":\"counterexample\",\"phase\":\"step:transfer\",\"invariant\":\"conservation\",\"method\":\"z3\",\"values\":{\"x\":-5,\"y\":15},\"queries_run\":3}"
-    );
-
-    // 3. Unknown report (including JSON escaping of quotes, backslashes, and newlines)
-    let unknown = SmtReport {
-        outcome: SmtOutcome::Unknown {
-            phase: "step:settle".to_string(),
-            invariant: "balance_ok".to_string(),
-            reason: "solver \"z3\" timed out\nafter \\5000ms".to_string(),
-        },
-        obligations_checked: 4,
-        elapsed_ms: 5000,
-    };
-    assert_eq!(
-        unknown.format_pretty(),
-        "warning[smt]: balance_ok\n  = phase: step:settle\n  = reason: solver \"z3\" timed out\nafter \\5000ms\n  = note: 4 queries run (simplify the proof, raise timeout_ms, or try VerifyConfig::fuzz)"
-    );
-    assert_eq!(unknown.to_string(), unknown.format_pretty());
-    assert_eq!(
-        unknown.format_compact(),
-        "UNKNOWN [smt] balance_ok (step:settle): solver \"z3\" timed out\nafter \\5000ms"
-    );
-    assert_eq!(
-        unknown.format_json(),
-        "{\"status\":\"unknown\",\"phase\":\"step:settle\",\"invariant\":\"balance_ok\",\"reason\":\"solver \\\"z3\\\" timed out\\nafter \\\\5000ms\",\"queries_run\":4}"
-    );
 }
 
 #[test]
 fn contradictory_init_fails_fast_as_vacuous() {
-    let cfg = SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        ..SmtConfig::default()
-    };
+    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
 
     // 1. Contradictory range bounds: x > 5 && x < 3
     let x = SymInt::var("x");
@@ -710,19 +615,13 @@ fn assert_proved_panics_loudly_on_vacuous_init() {
         .var("x", 0, 10)
         .init(x.gt(5).and(x.lt(3)))
         .invariant("vacuous", x.eq(999))
-        .verify(&SmtConfig {
-            backend: SmtBackend::HeuristicOnly,
-            ..SmtConfig::default()
-        })
+        .verify(&SmtConfig::default().with_backend(SmtBackend::HeuristicOnly))
         .assert_proved();
 }
 
 #[test]
 fn satisfiable_large_domain_init_returns_unknown_not_vacuous() {
-    let cfg = SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        ..SmtConfig::default()
-    };
+    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
     // Unique solution is (a = 444444, b = 333333), which bounded heuristic probing
     // will not hit; without an external solver this MUST return `Unknown`, never `Vacuous`.
     let a = SymInt::var("a");
@@ -746,10 +645,7 @@ fn satisfiable_large_domain_init_returns_unknown_not_vacuous() {
 
 #[test]
 fn inverted_var_bounds_return_vacuous() {
-    let cfg = SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        ..SmtConfig::default()
-    };
+    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
     let a = SymInt::var("a");
     let report = SmtProof::new()
         .var("a", 10, 0)
@@ -775,10 +671,7 @@ fn inverted_var_bounds_return_vacuous() {
 
 #[test]
 fn zero_invariant_proof_does_not_report_proved() {
-    let cfg = SmtConfig {
-        backend: SmtBackend::HeuristicOnly,
-        ..SmtConfig::default()
-    };
+    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
     let x = SymInt::var("x");
     let report = SmtProof::new().var("x", 0, 10).init(x.eq(0)).verify(&cfg);
     assert!(

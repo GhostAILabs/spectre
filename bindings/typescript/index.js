@@ -5,6 +5,25 @@ const path = require("node:path");
 
 let _nativeCache = null;
 
+function loadNativeFromPath(nativePath, useDlopen = false) {
+  try {
+    if (useDlopen) {
+      const mod = { exports: {} };
+      process.dlopen(mod, nativePath);
+      return mod.exports;
+    }
+    return require(nativePath);
+  } catch (err) {
+    const detail = err && err.message ? err.message : String(err);
+    throw new Error(
+      `Failed to load Spectre native verification addon at ${nativePath} on ${process.platform}-${process.arch}: ${detail}. ` +
+        `Native verification binaries currently target Linux x64 only, while pure-JS runtime APIs (Model, Runner, Actor, replay) work on all platforms. ` +
+        `On other platforms, build the native addon locally with \`cargo build --manifest-path bindings/typescript/Cargo.toml --release\`.`,
+      { cause: err }
+    );
+  }
+}
+
 function getNative() {
   if (_nativeCache !== null) {
     return _nativeCache;
@@ -12,7 +31,7 @@ function getNative() {
 
   const localNode = path.join(__dirname, "spectre_js.node");
   if (fs.existsSync(localNode)) {
-    _nativeCache = require(localNode);
+    _nativeCache = loadNativeFromPath(localNode, false);
     return _nativeCache;
   }
 
@@ -30,18 +49,16 @@ function getNative() {
 
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
-      const mod = { exports: {} };
-      process.dlopen(mod, candidate);
-      _nativeCache = mod.exports;
+      _nativeCache = loadNativeFromPath(candidate, true);
       return _nativeCache;
     }
   }
 
   throw new Error(
     `Spectre native verification addon is not available for ${process.platform}-${process.arch}. ` +
-      `Runtime APIs (Model, Runner, Actor) work in pure JS without native binaries; ` +
+      `Native verification binaries currently target Linux x64 only, while pure-JS runtime APIs (Model, Runner, Actor, replay) work on all platforms. ` +
       `verify(), graph(), and checkLockOrder() require a native prebuild for this platform ` +
-      `(or build locally with \`cargo build --manifest-path bindings/typescript/Cargo.toml\`).`
+      `(or build locally with \`cargo build --manifest-path bindings/typescript/Cargo.toml --release\`).`
   );
 }
 
@@ -141,6 +158,11 @@ function canonicalize(value) {
           : "Object";
       throw new TypeError(
         `custom class instance (${ctorName}) cannot be safely canonicalized because class instances may hold #private fields or methods; use plain objects or provide a custom stateKey`
+      );
+    }
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      throw new TypeError(
+        "symbol-keyed properties cannot be safely canonicalized; use string keys or a custom stateKey"
       );
     }
     const keys = Object.keys(value);
@@ -794,6 +816,31 @@ function hydrateReport(raw, bridge, isFuzzing = false) {
   return report;
 }
 
+function validateMaxStates(value, allowZero = false) {
+  if (value === undefined) return;
+  const min = allowZero ? 0 : 1;
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < min
+  ) {
+    throw new RangeError(
+      allowZero
+        ? `maxStates must be a non-negative safe integer (got ${String(value)})`
+        : `maxStates must be a positive safe integer >= 1 (got ${String(value)})`
+    );
+  }
+}
+
+function validateMaxDepth(value) {
+  if (value === undefined) return;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(
+      `maxDepth must be a non-negative safe integer (got ${String(value)})`
+    );
+  }
+}
+
 function normalizeFuzzOption(fuzz) {
   if (fuzz === undefined || fuzz === false || fuzz === null) {
     return undefined;
@@ -1017,8 +1064,11 @@ class Model {
       typeof spec.transitions === "object" &&
       !Array.isArray(spec.transitions)
     ) {
+      const allowedTransitionKeys = new Set(spec.phases.map(String));
       for (const k of Object.keys(spec.transitions)) {
-        this._validatePhase(k);
+        if (!allowedTransitionKeys.has(k)) {
+          throw new Error(`unknown phase '${k}'`);
+        }
       }
     }
 
@@ -1246,7 +1296,7 @@ class Model {
         const nextP = this._phase(next);
         const oldKey = canonicalize(oldP);
         const nextKey = canonicalize(nextP);
-        if (oldKey === nextKey || pairSet.has(`${oldKey}\0${nextKey}`)) {
+        if (pairSet.has(`${oldKey}\0${nextKey}`)) {
           return true;
         }
         return `disallowed phase transition ${String(oldP)} -> ${String(nextP)}`;
@@ -1317,6 +1367,9 @@ class Model {
         "Model.verify: expected a maxStates number or options object"
       );
     }
+    const fuzz = normalizeFuzzOption(options.fuzz);
+    validateMaxStates(options.maxStates, fuzz !== undefined);
+    validateMaxDepth(options.maxDepth);
     const expectedDeadEvents = this._warnDeadEventsExpected;
     const bridge = buildMachineBridge(
       {
@@ -1379,7 +1432,6 @@ class Model {
       (fn) => (rawSnap) => fn(buildLintReportView(rawSnap, bridge.phases))
     );
 
-    const fuzz = normalizeFuzzOption(options.fuzz);
     const raw = getNative().verifyRaw({
       seeds: bridge.seedKeys,
       transition: bridge.transition,
@@ -1419,6 +1471,7 @@ class Model {
   }
 
   graph(maxStates) {
+    validateMaxStates(maxStates, false);
     const bridge = buildMachineBridge(
       {
         init: this._init,
@@ -1806,6 +1859,7 @@ class Model {
 }
 
 function checkLockOrder(opts) {
+  validateMaxStates(opts && opts.maxStates, false);
   const bridge = buildMachineBridge(opts, "checkLockOrder");
   const resources = new Map();
 

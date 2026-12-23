@@ -72,6 +72,7 @@ pub struct SmtProof {
 }
 
 /// Solver backend selection for [`SmtProof::verify`].
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum SmtBackend {
     /// Run pure-Rust Stage 1 (boundary refuter) and Stage 2 (interval prover),
@@ -94,6 +95,7 @@ pub enum SmtBackend {
 }
 
 /// Configuration for [`SmtProof::verify`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmtConfig {
     /// Solver backend strategy (default: [`SmtBackend::Auto`]).
@@ -104,6 +106,36 @@ pub struct SmtConfig {
     pub heuristic_probes: usize,
     /// Seed for the deterministic SplitMix64 PRNG in Stage 1 (default: `0x5EED_5A17`).
     pub rng_seed: u64,
+}
+
+impl SmtConfig {
+    /// Set the solver backend strategy.
+    #[must_use]
+    pub fn with_backend(mut self, backend: SmtBackend) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    /// Set the overall wall-clock timeout in milliseconds.
+    #[must_use]
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Set the number of deterministic random probes used in Stage 1.
+    #[must_use]
+    pub fn with_heuristic_probes(mut self, heuristic_probes: usize) -> Self {
+        self.heuristic_probes = heuristic_probes;
+        self
+    }
+
+    /// Set the deterministic PRNG seed used in Stage 1.
+    #[must_use]
+    pub fn with_rng_seed(mut self, rng_seed: u64) -> Self {
+        self.rng_seed = rng_seed;
+        self
+    }
 }
 
 impl Default for SmtConfig {
@@ -155,6 +187,7 @@ pub enum SmtOutcome {
 }
 
 /// Summary report returned by [`SmtProof::verify`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmtReport {
     /// Final proof outcome.
@@ -1437,5 +1470,59 @@ fn collect_diff_edges(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smt_report_synthetic_counterexample_and_unknown_formatters() {
+        let multi_cex = SmtReport {
+            outcome: SmtOutcome::Counterexample {
+                phase: "step:transfer".to_string(),
+                invariant: "conservation".to_string(),
+                values: BTreeMap::from([("x".to_string(), -5_i128), ("y".to_string(), 15_i128)]),
+                method: "z3",
+            },
+            obligations_checked: 3,
+            elapsed_ms: 12,
+        };
+        assert_eq!(
+            multi_cex.format_pretty(),
+            "error[smt]: conservation\n  = phase: step:transfer\n  = method: z3\n  = counterexample:\n      x = -5\n      y = 15\n  = note: 3 queries run (step counterexamples witness failed induction)"
+        );
+        assert_eq!(
+            multi_cex.format_compact(),
+            "FAIL [smt] conservation (step:transfer): x=-5, y=15 [method=z3]"
+        );
+        assert_eq!(
+            multi_cex.format_json(),
+            "{\"status\":\"counterexample\",\"phase\":\"step:transfer\",\"invariant\":\"conservation\",\"method\":\"z3\",\"values\":{\"x\":-5,\"y\":15},\"queries_run\":3}"
+        );
+
+        let unknown = SmtReport {
+            outcome: SmtOutcome::Unknown {
+                phase: "step:settle".to_string(),
+                invariant: "balance_ok".to_string(),
+                reason: "solver \"z3\" timed out\nafter \\5000ms".to_string(),
+            },
+            obligations_checked: 4,
+            elapsed_ms: 5000,
+        };
+        assert_eq!(
+            unknown.format_pretty(),
+            "warning[smt]: balance_ok\n  = phase: step:settle\n  = reason: solver \"z3\" timed out\nafter \\5000ms\n  = note: 4 queries run (simplify the proof, raise timeout_ms, or try VerifyConfig::fuzz)"
+        );
+        assert_eq!(unknown.to_string(), unknown.format_pretty());
+        assert_eq!(
+            unknown.format_compact(),
+            "UNKNOWN [smt] balance_ok (step:settle): solver \"z3\" timed out\nafter \\5000ms"
+        );
+        assert_eq!(
+            unknown.format_json(),
+            "{\"status\":\"unknown\",\"phase\":\"step:settle\",\"invariant\":\"balance_ok\",\"reason\":\"solver \\\"z3\\\" timed out\\nafter \\\\5000ms\",\"queries_run\":4}"
+        );
     }
 }

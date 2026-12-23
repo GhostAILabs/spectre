@@ -45,7 +45,7 @@ For lock-order checks, require both an acyclic result and an [exhaustive search]
 These settings sample 500 traces of up to 24 steps with seed 7:
 
 - Rust: `model.verify(VerifyConfig::fuzz(500, 24, 7))`
-- Python: `model.verify(max_states=0, fuzz={"iterations": 500, "max_steps": 24, "rng_seed": 7})`
+- Python: `model.verify(max_states=0, fuzz=FuzzOptions(iterations=500, max_steps=24, rng_seed=7))`
 - TypeScript: `model.verify({ maxStates: 0, fuzz: { iterations: 500, maxSteps: 24, rngSeed: 7 } })`
 
 Record the seed, starting states and search limits. A passing fuzz test means no violation was found within that budget. Do not report it as an exhaustive proof.

@@ -1290,6 +1290,35 @@ class TestTransitionNoneRejection(unittest.TestCase):
         self.assertFalse(rep.exhaustive)
         self.assertEqual(rep.dead_end_states, 1)
 
+    def test_allow_phase_transitions_matches_rust_on_same_phase_steps(self):
+        # Effect-emitting A -> A must fail when only [("A", "B")] is allowed
+        m_effect = spectre.Model(
+            init="A",
+            transition=lambda s, ev: ("A", ["ping"]) if (s == "A" and ev == "emit") else (("B", []) if (s == "A" and ev == "go") else None),
+            events=lambda s: ["emit", "go"] if s == "A" else [],
+            phase=lambda s: s,
+        ).allow_phase_transitions([("A", "B")])
+        rep_effect = m_effect.verify(100)
+        self.assertFalse(rep_effect.ok)
+        assert rep_effect.violation is not None
+        self.assertEqual(rep_effect.violation.kind, "post")
+        self.assertEqual(rep_effect.violation.rule, "allow_phase_transitions")
+        self.assertEqual(rep_effect.violation.trace, ["emit"])
+
+        # Rejected event in A (returns None -> post sees A -> A) must fail when only [("A", "B")] is allowed
+        m_reject = spectre.Model(
+            init="A",
+            transition=lambda s, ev: ("B", []) if (s == "A" and ev == "go") else None,
+            events=lambda s: ["noop", "go"] if s == "A" else [],
+            phase=lambda s: s,
+        ).allow_phase_transitions([("A", "B")])
+        rep_reject = m_reject.verify(100)
+        self.assertFalse(rep_reject.ok)
+        assert rep_reject.violation is not None
+        self.assertEqual(rep_reject.violation.kind, "post")
+        self.assertEqual(rep_reject.violation.rule, "allow_phase_transitions")
+        self.assertEqual(rep_reject.violation.trace, ["noop"])
+
 
 if __name__ == "__main__":
     unittest.main()
