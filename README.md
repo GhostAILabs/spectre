@@ -95,13 +95,13 @@ See complete runnable examples in [Rust](examples/rust/payment_saga/), [Python](
 
 ## Features
 
-- **Verification** — Explore a finite model with breadth-first search (BFS) or sample longer traces with seeded fuzzing. Scope rules to phases and transitions. Use `can_always_reach_terminal` to check that every reachable state has a path to a terminal state.
-- **[State abstraction](docs/guide.md#state-abstraction)** — Group equivalent states with `.state_key(...)` in Rust, `state_key` in Python, or `stateKey` in TypeScript. Python and TypeScript also accept `ignore` for fields such as a request ID that never affects behavior or rules.
-- **Runtime** — In Rust, implement `Driver<M>` and await `Actor::new(init, ctx, driver)`, or step synchronously with `Actor::standalone(init, ctx)`. In Python and TypeScript, use `await model.actor(init, driver)`.
-- **Diagnostics** — Replay a failing trace, inspect effects one step at a time with `Runner`, and check warnings for missed phases, dead ends, and unused rules.
-- **Lock ordering** — Use `check_lock_order` to find acquisition cycles that could cause deadlocks.
-- **Symbolic proofs** — Enable Rust’s `smt` feature to prove integer bounds by induction without enumerating every value.
-- **Diagrams** — Export a Rust `PhaseGraph` to Mermaid, Graphviz DOT, or LaTeX.
+- **Exhaustive & fuzz verification** — Prove invariants, phase rules, and terminal reachability across every reachable state (`verify`, `can_always_reach_terminal`).
+- **[State abstraction](docs/guide.md#state-abstraction)** — Verify protocol state while ignoring raw payloads or IDs (`.state_key(...)`, `ignore`).
+- **Zero-overhead runtime** — Connect any verified `Machine` to real async or sync I/O (`Driver`, `Actor`).
+- **Counterexamples & lints** — Get minimal failing traces, step-by-step replay, and warnings for dead phases or unused rules (`replay`, `Runner`).
+- **Deadlock detection** — Catch lock-acquisition cycles before shipping (`check_lock_order`).
+- **Symbolic proofs (`smt`)** — Prove integer bounds over huge ranges by induction without enumerating states (`smt` feature).
+- **Diagrams** — Render state graphs straight to Mermaid, Graphviz DOT, or LaTeX (`PhaseGraph`).
 
 ## Performance
 
