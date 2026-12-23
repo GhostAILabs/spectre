@@ -1,31 +1,26 @@
 # Access Controls (Python)
 
-Step-up authentication with expiring grants and failure lockout. A session logs in as read-only or owner, can step up to `Elevated` for a bounded `MAX_TTL` window to reveal secrets, drops privilege on expiry or explicit drop, and transitions to `Locked` on revocation or repeated step-up failures.
+Minimal role-based access-control state machine. A session starts `SignedOut`, logs in as a read-only `Viewer` or read-write `Editor`, can make a one-way downgrade from `Editor` to `Viewer` via `DropToViewer`, and transitions to the terminal `Revoked` state on `Revoke`.
 
 ```mermaid
 stateDiagram-v2
     [*] --> SignedOut
-    SignedOut --> ReadOnly: LoginOwner, LoginReadOnly
-    SignedOut --> Locked: Revoke
-    ReadOnly --> ReadOnly: Read
-    ReadOnly --> StepUpPending: RequestStepUp
-    ReadOnly --> Locked: Revoke
-    StepUpPending --> ReadOnly: DropPrivilege
-    StepUpPending --> StepUpPending: StepUpFail
-    StepUpPending --> Elevated: StepUpOk
-    StepUpPending --> Locked: Revoke, StepUpFail
-    Elevated --> ReadOnly: DropPrivilege, Tick
-    Elevated --> Elevated: Read, RevealSecret, Tick
-    Elevated --> Locked: Revoke
-    Locked --> [*]
+    SignedOut --> Viewer: LoginViewer
+    SignedOut --> Editor: LoginEditor
+    SignedOut --> Revoked: Revoke
+    Viewer --> Viewer: Read
+    Viewer --> Revoked: Revoke
+    Editor --> Viewer: DropToViewer
+    Editor --> Editor: Read, Write
+    Editor --> Revoked: Revoke
+    Revoked --> [*]
 ```
 
 ## What the model checks
 
-- Sensitive actions (`SecretRevealed`) require an active, non-expired `Elevated` step-up grant (`ttl > 0`).
-- Step-up TTL stays within `1..=MAX_TTL` and failed attempts stay strictly below `MAX_FAILURES` before lockout.
-- `Locked` sessions never mutate state or emit actions, and every reachable state can reach `Locked`.
-- Starting directly in `ReadOnly { can_step_up: False }` with all events can never escalate to `StepUpPending`/`Elevated` or reveal secrets.
+- Viewers never escalate to `Editor` or emit `WriteOk` (verified both from `SignedOut` and starting directly in `Viewer`).
+- `Revoked` sessions never mutate state or emit actions.
+- Every reachable state can reach `Revoked` (`can_always_reach_terminal`), and all 4 phases are reachable from `SignedOut`.
 - Runs the verified machine end-to-end with `MODEL.actor(init, driver)`.
 
 ## Run

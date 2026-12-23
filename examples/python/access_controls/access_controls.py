@@ -1,7 +1,6 @@
-"""Step-up auth & access-control state machine (Python).
+"""Minimal role-based access-control state machine (Python).
 
-Models expiring step-up grants and failure lockout, proving secret-reveal
-authorization, TTL/failure bounds, terminal lockout, and read-only isolation.
+Proves viewers never escalate to Editor or write, and revoked sessions stay silent.
 """
 
 from __future__ import annotations
@@ -16,135 +15,46 @@ except ImportError:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "bindings/python/python"))
     import spectre
 
-MAX_TTL = 2
-MAX_FAILURES = 2
-ALL_PHASES = ("SignedOut", "ReadOnly", "StepUpPending", "Elevated", "Locked")
-EVENTS = (
-    "LoginReadOnly",
-    "LoginOwner",
-    "Read",
-    "RequestStepUp",
-    "StepUpOk",
-    "StepUpFail",
-    "RevealSecret",
-    "Tick",
-    "DropPrivilege",
-    "Revoke",
-)
+ALL_PHASES = ("SignedOut", "Viewer", "Editor", "Revoked")
+EVENTS = ("LoginViewer", "LoginEditor", "Read", "Write", "DropToViewer", "Revoke")
 
 
-def signed_out() -> dict:
-    return {"phase": "SignedOut"}
+def on_signed_out(s: str, ev: str) -> tuple[str, list[str]]:
+    if ev == "LoginViewer":
+        return "Viewer", []
+    if ev == "LoginEditor":
+        return "Editor", []
+    return ("Revoked", []) if ev == "Revoke" else (s, [])
 
 
-def read_only(can_step_up: bool) -> dict:
-    return {"phase": "ReadOnly", "can_step_up": can_step_up}
-
-
-def step_up_pending(failures: int) -> dict:
-    return {"phase": "StepUpPending", "failures": failures}
-
-
-def elevated(ttl: int) -> dict:
-    return {"phase": "Elevated", "ttl": ttl}
-
-
-def locked() -> dict:
-    return {"phase": "Locked"}
-
-
-def on_signed_out(s: dict, ev: str) -> tuple[dict, list[str]]:
-    if ev == "LoginReadOnly":
-        return read_only(False), []
-    if ev == "LoginOwner":
-        return read_only(True), []
-    if ev == "Revoke":
-        return locked(), []
-    return s, []
-
-
-def on_read_only(s: dict, ev: str) -> tuple[dict, list[str]]:
+def on_viewer(s: str, ev: str) -> tuple[str, list[str]]:
     if ev == "Read":
-        return s, ["ReadAllowed"]
-    if ev == "RequestStepUp" and s["can_step_up"]:
-        return step_up_pending(0), []
-    if ev == "Revoke":
-        return locked(), []
-    return s, []
+        return s, ["ReadOk"]
+    return ("Revoked", []) if ev == "Revoke" else (s, [])
 
 
-def on_step_up_pending(s: dict, ev: str) -> tuple[dict, list[str]]:
-    if ev == "StepUpOk":
-        return elevated(MAX_TTL), []
-    if ev == "StepUpFail":
-        nxt = s["failures"] + 1
-        return (locked() if nxt >= MAX_FAILURES else step_up_pending(nxt)), []
-    if ev == "DropPrivilege":
-        return read_only(True), []
-    if ev == "Revoke":
-        return locked(), []
-    return s, []
-
-
-def on_elevated(s: dict, ev: str) -> tuple[dict, list[str]]:
+def on_editor(s: str, ev: str) -> tuple[str, list[str]]:
     if ev == "Read":
-        return s, ["ReadAllowed"]
-    if ev == "RevealSecret" and s["ttl"] > 0:
-        return s, ["SecretRevealed"]
-    if ev == "Tick":
-        return (read_only(True) if s["ttl"] <= 1 else elevated(s["ttl"] - 1)), []
-    if ev == "DropPrivilege":
-        return read_only(True), []
-    if ev == "Revoke":
-        return locked(), []
-    return s, []
+        return s, ["ReadOk"]
+    if ev == "Write":
+        return s, ["WriteOk"]
+    if ev == "DropToViewer":
+        return "Viewer", []
+    return ("Revoked", []) if ev == "Revoke" else (s, [])
 
-
-TRANSITIONS = {
-    "SignedOut": on_signed_out,
-    "ReadOnly": on_read_only,
-    "StepUpPending": on_step_up_pending,
-    "Elevated": on_elevated,
-}
-
-BASE_INVARIANTS = {
-    "step-up TTL never exceeds MAX_TTL": lambda s: (
-        s["phase"] != "Elevated" or 0 < s["ttl"] <= MAX_TTL
-    ) or "Elevated TTL out of bounds (1..=MAX_TTL)",
-    "step-up failures stay below MAX_FAILURES before lockout": lambda s: (
-        s["phase"] != "StepUpPending" or s["failures"] < MAX_FAILURES
-    ) or "StepUpPending failures reached or exceeded MAX_FAILURES",
-}
-
-BASE_POST = {
-    "sensitive actions require an active, non-expired step-up grant": lambda old, _e, _n, fx: (
-        "SecretRevealed" not in fx or (old["phase"] == "Elevated" and old["ttl"] > 0)
-    ) or "SecretRevealed emitted without an active Elevated grant",
-    "locked sessions never emit actions": lambda old, _e, nxt, fx: (
-        old["phase"] != "Locked" or (nxt == old and not fx)
-    ) or "locked session mutated or emitted actions",
-}
 
 MODEL = spectre.Model(
-    transitions=TRANSITIONS,
+    transitions={"SignedOut": on_signed_out, "Viewer": on_viewer, "Editor": on_editor},
     events=lambda _s: EVENTS,
-    phase=lambda s: s["phase"],
-    is_terminal=lambda s: s["phase"] == "Locked",
-    invariants=BASE_INVARIANTS,
-    post=BASE_POST,
-).can_always_reach_terminal()
-
-READ_ONLY_MODEL = spectre.Model(
-    transitions=TRANSITIONS,
-    events=lambda _s: EVENTS,
-    phase=lambda s: s["phase"],
-    is_terminal=lambda s: s["phase"] == "Locked",
-    invariants=BASE_INVARIANTS,
+    phase=lambda s: s,
+    is_terminal=lambda s: s == "Revoked",
     post={
-        **BASE_POST,
-        "read-only sessions never escalate to Elevated or reveal secrets": lambda _o, _e, nxt, fx: (
-            nxt["phase"] not in ("StepUpPending", "Elevated") and "SecretRevealed" not in fx
-        ) or "read-only session escalated or revealed a secret",
+        "viewers never escalate to Editor or emit WriteOk": lambda o, _e, n, fx: (
+            o != "Viewer" or (n != "Editor" and "WriteOk" not in fx)
+        ) or "viewer escalated to Editor or emitted WriteOk",
+        "revoked sessions never emit actions": lambda o, _e, n, fx: (
+            o != "Revoked" or (n == o and not fx)
+        ) or "revoked session mutated or emitted actions",
     },
 ).can_always_reach_terminal()
 
@@ -154,7 +64,7 @@ class SessionDriver:
         self._events = iter(script)
         self.effects: list[str] = []
 
-    def next_event(self, _state: dict) -> str | None:
+    def next_event(self, _state: str) -> str | None:
         return next(self._events, None)
 
     def handle(self, effect: str) -> None:
@@ -163,35 +73,20 @@ class SessionDriver:
 
 async def main() -> None:
     report = MODEL.verify(
-        signed_out(), max_states=1_000, fuzz=False, require_phases=ALL_PHASES
+        "SignedOut", max_states=100, fuzz=False, require_phases=ALL_PHASES
     ).assert_ok(exhaustive=True)
     assert report.phases_reached == len(ALL_PHASES) and not report.has_lints(), report
     print(f"PASS [Access Controls]: {report.format_compact()}")
 
-    ro_report = READ_ONLY_MODEL.verify(
-        read_only(False), max_states=1_000, fuzz=False
-    ).assert_ok(exhaustive=True)
-    assert not ro_report.has_lints(), ro_report
-    print(f"PASS [Read-Only Isolation]: {ro_report.format_compact()}")
+    viewer_report = MODEL.verify("Viewer", max_states=100, fuzz=False).assert_ok(exhaustive=True)
+    assert not viewer_report.has_lints(), viewer_report
+    print(f"PASS [Viewer Isolation]: {viewer_report.format_compact()}")
 
-    script = [
-        "LoginOwner",
-        "Read",
-        "RequestStepUp",
-        "StepUpOk",
-        "RevealSecret",
-        "Tick",
-        "Tick",
-        "RevealSecret",
-        "RequestStepUp",
-        "StepUpFail",
-        "StepUpFail",
-        "Read",
-    ]
+    script = ["LoginEditor", "Read", "Write", "DropToViewer", "Write", "Read", "Revoke", "Read"]
     driver = SessionDriver(script)
-    final_state = await MODEL.actor(signed_out(), driver)
-    assert final_state["phase"] == "Locked" and driver.effects == ["ReadAllowed", "SecretRevealed"]
-    print(f"Actor finished: {final_state['phase']} (effects={driver.effects})")
+    final_state = await MODEL.actor("SignedOut", driver)
+    assert final_state == "Revoked" and driver.effects == ["ReadOk", "WriteOk", "ReadOk"]
+    print(f"Actor finished: {final_state} (effects={driver.effects})")
 
 
 if __name__ == "__main__":
