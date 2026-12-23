@@ -118,7 +118,7 @@ function canonicalize(value) {
     return `#map([${entries.join(",")}])`;
   }
   if (t === "object") {
-    const keys = Object.keys(value).sort();
+    const keys = Object.keys(value);
     let out = "{";
     for (let i = 0; i < keys.length; i++) {
       if (i > 0) out += ",";
@@ -1667,6 +1667,17 @@ class Model {
       return { next: nextState, effects: fxList };
     };
 
+    let revision = 0;
+
+    const recordEvent = (event) => {
+      if (historyLimit > 0) {
+        if (history.length >= historyLimit) {
+          history.splice(0, history.length - historyLimit + 1);
+        }
+        history.push(event);
+      }
+    };
+
     return {
       get state() {
         return currentState;
@@ -1678,13 +1689,33 @@ class Model {
         return history.slice();
       },
       preview(event) {
-        return evaluate(event);
+        const { next, effects } = evaluate(event);
+        return { event, next, effects, revision };
       },
-      commit(nextState) {
-        currentState = nextState;
+      commit(preview) {
+        if (
+          !preview ||
+          typeof preview !== "object" ||
+          typeof preview.revision !== "number" ||
+          !("next" in preview) ||
+          !("event" in preview)
+        ) {
+          throw new TypeError(
+            "commit(preview) expects the Preview object returned by runner.preview(event)"
+          );
+        }
+        if (preview.revision !== revision) {
+          throw new Error(
+            `cannot commit stale Preview (preview revision ${preview.revision}, runner revision ${revision})`
+          );
+        }
+        currentState = preview.next;
+        revision += 1;
+        recordEvent(preview.event);
       },
       rollback(prevState) {
         currentState = prevState;
+        revision += 1;
       },
       validate(state) {
         self._checkInvariants(state, history);
@@ -1692,12 +1723,8 @@ class Model {
       step(event) {
         const { next, effects } = evaluate(event);
         currentState = next;
-        if (historyLimit > 0) {
-          if (history.length >= historyLimit) {
-            history.splice(0, history.length - historyLimit + 1);
-          }
-          history.push(event);
-        }
+        revision += 1;
+        recordEvent(event);
         return { state: next, effects };
       },
     };

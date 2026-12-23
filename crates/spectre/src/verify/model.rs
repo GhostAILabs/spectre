@@ -47,6 +47,69 @@ where
     }
 }
 
+/// Result of a non-mutating [`Runner::preview`] evaluation.
+///
+/// Execute external I/O for [`Preview::effects`], then pass this handle to
+/// [`Runner::commit`] so the runner verifies the preview is not stale,
+/// advances its state, and records [`Preview::event`] in its trace history.
+pub struct Preview<M: Machine> {
+    /// Event that was evaluated.
+    pub event: M::Event,
+    /// Resulting machine state if committed.
+    pub next: M::State,
+    /// Effects emitted during the previewed transition.
+    pub effects: Vec<M::Effect>,
+    /// Runner revision at the time `preview` was computed.
+    pub revision: u64,
+}
+
+impl<M: Machine> Clone for Preview<M> {
+    fn clone(&self) -> Self {
+        Self {
+            event: self.event.clone(),
+            next: self.next.clone(),
+            effects: self.effects.clone(),
+            revision: self.revision,
+        }
+    }
+}
+
+impl<M: Machine> PartialEq for Preview<M>
+where
+    M::Event: PartialEq,
+    M::Effect: PartialEq,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.event == other.event
+            && self.next == other.next
+            && self.effects == other.effects
+            && self.revision == other.revision
+    }
+}
+
+impl<M: Machine> Eq for Preview<M>
+where
+    M::Event: Eq,
+    M::Effect: Eq,
+{
+}
+
+impl<M: Machine> fmt::Debug for Preview<M>
+where
+    M::State: fmt::Debug,
+    M::Event: fmt::Debug,
+    M::Effect: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Preview")
+            .field("event", &self.event)
+            .field("next", &self.next)
+            .field("effects", &self.effects)
+            .field("revision", &self.revision)
+            .finish()
+    }
+}
+
 /// Default maximum number of events retained in a [`Runner`]'s trace history.
 ///
 /// Bounded by default so long-running production daemons cannot leak memory unboundedly.
@@ -68,6 +131,7 @@ pub struct Runner<'a, M: Machine> {
     rules: &'a RuleSet<M>,
     trace: Vec<M::Event>,
     history_limit: usize,
+    revision: u64,
 }
 
 impl<'a, M: Machine> Runner<'a, M> {
@@ -84,6 +148,7 @@ impl<'a, M: Machine> Runner<'a, M> {
             rules,
             trace: Vec::new(),
             history_limit: DEFAULT_RUNNER_HISTORY_LIMIT,
+            revision: 0,
         })
     }
 
@@ -102,16 +167,35 @@ impl<'a, M: Machine> Runner<'a, M> {
         self
     }
 
+    fn record_event(&mut self, event: M::Event) {
+        if self.history_limit > 0 {
+            if self.trace.len() >= self.history_limit {
+                let excess = self.trace.len() - self.history_limit + 1;
+                self.trace.drain(..excess);
+            }
+            self.trace.push(event);
+        }
+    }
+
     /// Evaluate `event` against `self.state` and `self.rules` WITHOUT mutating
     /// `self.state` or recording history.
     ///
     /// Intended for transactional I/O workflows: call `preview(&event)`, execute the
-    /// returned effects, and only call [`Runner::commit`] once I/O succeeds.
-    #[allow(clippy::type_complexity)]
-    pub fn preview(&self, event: &M::Event) -> Result<(M::State, Vec<M::Effect>), Violation<M>> {
+    /// returned `preview.effects`, and only call [`Runner::commit`] once I/O succeeds.
+    pub fn preview(&self, event: &M::Event) -> Result<Preview<M>, Violation<M>> {
         match self.rules.check_step(&self.state, event, self.ctx) {
-            Ok(Some((next, effects))) => Ok((next, effects)),
-            Ok(None) => Ok((self.state.clone(), Vec::new())),
+            Ok(Some((next, effects))) => Ok(Preview {
+                event: event.clone(),
+                next,
+                effects,
+                revision: self.revision,
+            }),
+            Ok(None) => Ok(Preview {
+                event: event.clone(),
+                next: self.state.clone(),
+                effects: Vec::new(),
+                revision: self.revision,
+            }),
             Err(mut violation) => {
                 let mut full_trace = Vec::with_capacity(self.trace.len() + 1);
                 full_trace.extend_from_slice(&self.trace);
@@ -122,14 +206,32 @@ impl<'a, M: Machine> Runner<'a, M> {
         }
     }
 
-    /// Commit a previously previewed next state after side effects / I/O succeed.
-    pub fn commit(&mut self, next: M::State) {
-        self.state = next;
+    /// Commit a previously previewed transition after side effects / I/O succeed.
+    ///
+    /// Advances `self.state`, increments the internal revision, and records
+    /// `preview.event` in `self.trace` (respecting `history_limit`) so subsequent
+    /// traces and violation counterexamples remain replayable from `init`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `preview` is stale (i.e. another `commit`, `step`, or `rollback`
+    /// occurred since [`Runner::preview`] was called).
+    pub fn commit(&mut self, preview: Preview<M>) {
+        assert_eq!(
+            preview.revision, self.revision,
+            "cannot commit stale Preview (preview revision {}, runner revision {})",
+            preview.revision, self.revision
+        );
+        self.state = preview.next;
+        self.revision = self.revision.wrapping_add(1);
+        self.record_event(preview.event);
     }
 
-    /// Roll back `self.state` to a previously saved state snapshot.
+    /// Roll back `self.state` to a previously saved state snapshot, invalidating any
+    /// outstanding [`Preview`] handles.
     pub fn rollback(&mut self, prev: M::State) {
         self.state = prev;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Validate all registered state invariants against `state`.
@@ -165,13 +267,8 @@ impl<'a, M: Machine> Runner<'a, M> {
             }
         };
 
-        if self.history_limit > 0 {
-            if self.trace.len() >= self.history_limit {
-                let excess = self.trace.len() - self.history_limit + 1;
-                self.trace.drain(..excess);
-            }
-            self.trace.push(event);
-        }
+        self.revision = self.revision.wrapping_add(1);
+        self.record_event(event);
         Ok(outcome)
     }
 

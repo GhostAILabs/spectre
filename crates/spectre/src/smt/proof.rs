@@ -842,21 +842,27 @@ impl SmtProof {
         }
 
         // 3. External SMT-LIB2 satisfiability check if an external solver is available.
-        if config.backend != SmtBackend::HeuristicOnly
-            && let Some((program, args, method)) = resolve_solver(&config.backend)
-        {
-            let declared_names: BTreeSet<String> =
-                all_vars.iter().map(|v| v.name.clone()).collect();
-            let script = self.emit_init_sat_query();
-            return match run_external_solver(&program, &args, &script, deadline, &declared_names) {
-                ExternalResult::Sat(_) => InitSatResult::Satisfiable,
-                ExternalResult::Unsat => InitSatResult::Vacuous(format!(
-                    "external solver ({method}) proved initial constraints unsatisfiable"
-                )),
-                ExternalResult::Unknown(reason) => InitSatResult::Unknown(format!(
-                    "could not confirm initial constraints are satisfiable: {reason}"
-                )),
-            };
+        if config.backend != SmtBackend::HeuristicOnly {
+            if let Some((program, args, method)) = resolve_solver(&config.backend) {
+                let declared_names: BTreeSet<String> =
+                    all_vars.iter().map(|v| v.name.clone()).collect();
+                let script = self.emit_init_sat_query();
+                return match run_external_solver(
+                    &program,
+                    &args,
+                    &script,
+                    deadline,
+                    &declared_names,
+                ) {
+                    ExternalResult::Sat(_) => InitSatResult::Satisfiable,
+                    ExternalResult::Unsat => InitSatResult::Vacuous(format!(
+                        "external solver ({method}) proved initial constraints unsatisfiable"
+                    )),
+                    ExternalResult::Unknown(reason) => InitSatResult::Unknown(format!(
+                        "could not confirm initial constraints are satisfiable: {reason}"
+                    )),
+                };
+            }
         }
 
         InitSatResult::Vacuous(

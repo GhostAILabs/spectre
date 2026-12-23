@@ -384,6 +384,34 @@ fn run_batched_bfs_py(
         }
     }
 
+    let mut lints = Vec::new();
+    if !seeds.is_empty() && transitions_checked == 0 {
+        let all_terminal = match ctx.is_terminal {
+            Some(ref cb) => {
+                let mut all = true;
+                for &sid in seeds {
+                    if !cb
+                        .bind(py)
+                        .call1((ctx.id_to_py[sid.0].bind(py),))?
+                        .is_truthy()?
+                    {
+                        all = false;
+                        break;
+                    }
+                }
+                all
+            }
+            None => false,
+        };
+        if !all_terminal {
+            lints.push(spectre::verify::LintWarning {
+                rule: "empty_exploration".to_owned(),
+                message: "0 transitions explored — check that your events generator returns events for the initial state"
+                    .to_owned(),
+            });
+        }
+    }
+
     Ok(Ok(SpectreVerifyReport {
         states_explored,
         transitions_checked,
@@ -391,6 +419,7 @@ fn run_batched_bfs_py(
         exhaustive,
         dead_end_states,
         max_branching,
+        lints,
         ..SpectreVerifyReport::default()
     }))
 }
@@ -1866,6 +1895,7 @@ impl PyModel {
             state: init_state.unbind(),
             trace: Vec::new(),
             history_limit,
+            revision: 0,
             check_rules,
             transition: self.transition.clone_ref(py),
             phase: self.phase.clone_ref(py),

@@ -58,6 +58,8 @@
 //! assert_eq!(effects, vec!["beep"]);
 //! ```
 
+#![forbid(unsafe_code)]
+
 pub mod driver;
 mod machine;
 

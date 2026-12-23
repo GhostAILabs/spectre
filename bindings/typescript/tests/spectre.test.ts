@@ -814,21 +814,49 @@ describe("spectre-fsm", () => {
     const tx = model.runner({ init: { count: 5 } });
     expect(tx.state.count).toBe(5);
     const prev = tx.state;
-    const { next, effects } = tx.preview("inc");
-    expect(next).toEqual({ count: 6 });
-    expect(effects).toEqual(["inc_fx"]);
+    const p1 = tx.preview("inc");
+    expect(p1.next).toEqual({ count: 6 });
+    expect(p1.effects).toEqual(["inc_fx"]);
+    expect(p1.event).toBe("inc");
+    expect(p1.revision).toBe(0);
     // preview must not mutate state or trace
     expect(tx.state).toEqual({ count: 5 });
     expect(tx.trace).toEqual([]);
 
-    tx.commit(next);
+    tx.commit(p1);
     expect(tx.state).toEqual({ count: 6 });
+    expect(tx.trace).toEqual(["inc"]);
 
-    expect(() => tx.preview("bad")).toThrow(/FAIL \[invariant\] non_negative/);
-    expect(tx.state).toEqual({ count: 6 });
+    // Second preview + commit records both events and produces replayable violation trace
+    const p2 = tx.preview("inc");
+    expect(p2.revision).toBe(1);
+    tx.commit(p2);
+    expect(tx.state).toEqual({ count: 7 });
+    expect(tx.trace).toEqual(["inc", "inc"]);
 
+    expect(() => tx.preview("bad")).toThrow(
+      /FAIL \[invariant\] non_negative[\s\S]*1\. "inc"[\s\S]*2\. "inc"[\s\S]*3\. "bad"/
+    );
+    expect(tx.state).toEqual({ count: 7 });
+
+    // Replaying trace from init reproduces the committed state
+    const replayRunner = model.runner({ init: { count: 5 } });
+    for (const ev of tx.trace) {
+      replayRunner.step(ev);
+    }
+    expect(replayRunner.state).toEqual(tx.state);
+
+    // Stale preview must be rejected by commit
+    const stale = tx.preview("dec");
     tx.rollback(prev);
     expect(tx.state).toEqual({ count: 5 });
+    expect(() => tx.commit(stale)).toThrow(/stale Preview/);
+
+    // historyLimit is respected by commit
+    const boundedTx = model.runner({ init: { count: 5 }, historyLimit: 1 });
+    boundedTx.commit(boundedTx.preview("inc"));
+    boundedTx.commit(boundedTx.preview("dec"));
+    expect(boundedTx.trace).toEqual(["dec"]);
 
     expect(() => tx.validate({ count: 0 })).not.toThrow();
     expect(() => tx.validate({ count: -1 })).toThrow(/FAIL \[invariant\] non_negative/);
@@ -911,5 +939,58 @@ describe("spectre-fsm", () => {
     expect(rep.ok).toBe(true);
     expect(rep.exhaustive).toBe(true);
     expect(rep.statesExplored).toBe(5);
+  });
+
+  test("empty_exploration lint fires in default batched BFS without stateKey", () => {
+    const emptyModel = new Model({
+      init: "idle",
+      transition: (s) => [s, []],
+      events: () => [],
+      phase: (s) => s,
+    });
+    const rep = emptyModel.verify(100);
+    expect(rep.ok).toBe(true);
+    expect(rep.transitionsExplored).toBe(0);
+    expect(rep.hasLints).toBe(true);
+    expect(rep.lints.map((w) => w.rule)).toEqual(["empty_exploration"]);
+    expect(() => rep.assertOk()).toThrow(/empty_exploration/);
+
+    // Terminal initial state must NOT emit empty_exploration
+    const termModel = new Model({
+      init: "done",
+      transition: (s) => [s, []],
+      events: () => [],
+      phase: (s) => s,
+      terminal: (s) => s === "done",
+    });
+    const termRep = termModel.verify(100);
+    expect(termRep.ok).toBe(true);
+    expect(termRep.hasLints).toBe(false);
+    expect(() => termRep.assertOk()).not.toThrow();
+  });
+
+  test("canonicalize preserves JS object insertion order", () => {
+    const model = new Model({
+      init: {} as Record<string, number | boolean>,
+      transition: (s, ev: string) => {
+        if (ev === "ab") return [{ a: 1, b: 1 }, []];
+        if (ev === "ba") return [{ b: 1, a: 1 }, []];
+        if (ev === "boom") {
+          const keys = Object.keys(s);
+          if (keys.length === 2 && keys[0] === "b" && keys[1] === "a") {
+            return [{ boom: true }, []];
+          }
+          return [s, []];
+        }
+        return [s, []];
+      },
+      events: () => ["ab", "ba", "boom"],
+      phase: (s) => ("boom" in s ? "boom" : "ok"),
+    }).invariant("no_boom", (s) => !("boom" in s));
+
+    const rep = model.verify(100);
+    expect(rep.ok).toBe(false);
+    expect(rep.violation?.rule).toBe("no_boom");
+    expect(rep.violation?.trace).toEqual(["ba", "boom"]);
   });
 });

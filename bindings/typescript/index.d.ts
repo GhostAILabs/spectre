@@ -118,9 +118,11 @@ export interface StepOutcome<S, Fx = unknown> {
   effects: Fx[];
 }
 
-export interface PreviewOutcome<S, Fx = unknown> {
+export interface PreviewOutcome<S, Fx = unknown, E = unknown> {
+  event: E;
   next: S;
   effects: Fx[];
+  revision: number;
 }
 
 export interface RunnerOptions<S = unknown> {
@@ -150,8 +152,8 @@ export interface MachineRunner<S, E, Fx = unknown, Phase = unknown> {
   readonly phase: Phase;
   readonly trace: E[];
   step(event: E): StepOutcome<S, Fx>;
-  preview(event: E): PreviewOutcome<S, Fx>;
-  commit(nextState: S): void;
+  preview(event: E): PreviewOutcome<S, Fx, E>;
+  commit(preview: PreviewOutcome<S, Fx, E>): void;
   rollback(prevState: S): void;
   validate(state: S): void;
 }

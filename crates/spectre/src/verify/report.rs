@@ -179,68 +179,6 @@ impl<M: Machine> Violation<M> {
             .map_or(self.state.as_ref(), |first| &first.prev_state)
     }
 
-    /// Replay the shrunk counterexample trace from `init` and render a human-scannable
-    /// step-by-step phase and effect trace.
-    #[allow(dead_code)]
-    #[must_use]
-    pub(crate) fn format_trace(&self, init: &M::State, ctx: &M::Ctx) -> String
-    where
-        M::Event: fmt::Debug,
-        MachinePhase<M>: fmt::Debug,
-        M::Effect: fmt::Debug,
-    {
-        let mut out = String::new();
-        let _ = writeln!(
-            out,
-            "FAIL [{}] {}: {}",
-            self.kind.as_str(),
-            self.rule,
-            self.message
-        );
-        if self.seed_index > 0 {
-            let _ = writeln!(out, "  seed #{}", self.seed_index);
-        }
-
-        let init_phase = HasPhase::phase(init);
-        if self.trace.is_empty() {
-            let _ = write!(out, "  init: {init_phase:?}  <-- violated here");
-            return out;
-        }
-
-        let _ = writeln!(out, "  init: {init_phase:?}");
-
-        let mut current = init.clone();
-        let last_idx = self.trace.len() - 1;
-        for (idx, event) in self.trace.iter().enumerate() {
-            let step = idx + 1;
-            let is_last = idx == last_idx;
-            let old_phase = HasPhase::phase(&current);
-            let marker = if is_last { "  <-- violated here" } else { "" };
-
-            if is_last && self.kind == ViolationKind::PreCondition {
-                let _ = write!(
-                    out,
-                    "  {step}. {event:?}  =>  {old_phase:?} -> (blocked)  effects: []{marker}"
-                );
-            } else {
-                let (next, effects) = M::transition(&current, event, ctx)
-                    .unwrap_or_else(|| (current.clone(), Vec::new()));
-                let next_phase = HasPhase::phase(&next);
-                let _ = write!(
-                    out,
-                    "  {step}. {event:?}  =>  {old_phase:?} -> {next_phase:?}  effects: {effects:?}{marker}"
-                );
-                current = next;
-            }
-
-            if !is_last {
-                out.push('\n');
-            }
-        }
-
-        out
-    }
-
     /// Render a `rustc`-style step-by-step diagnostic for this violation.
     #[must_use]
     pub fn format_pretty(&self) -> String
@@ -519,26 +457,6 @@ impl<M: Machine> VerifyReport<M> {
                 violation: Some(violation),
                 ..Self::default()
             },
-        }
-    }
-
-    /// Render a rich, replayed failure report when `result` is `Err(violation)`,
-    /// or `None` when verification passed.
-    #[allow(dead_code)]
-    #[must_use]
-    pub(crate) fn render_failure(
-        result: &Result<Self, Violation<M>>,
-        init: &M::State,
-        ctx: &M::Ctx,
-    ) -> Option<String>
-    where
-        M::Event: fmt::Debug,
-        MachinePhase<M>: fmt::Debug,
-        M::Effect: fmt::Debug,
-    {
-        match result {
-            Ok(_) => None,
-            Err(violation) => Some(violation.format_trace(init, ctx)),
         }
     }
 

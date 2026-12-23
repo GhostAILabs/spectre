@@ -445,25 +445,22 @@ fn parse_int_tokens(tokens: &[String]) -> Option<(i128, usize)> {
     }
     // Parenthesized negative integer: `( - 5 )` or `( -5 )`.
     if tokens[0] == "(" {
-        if tokens.len() >= 4
-            && tokens[1] == "-"
-            && tokens[3] == ")"
-            && let Ok(v) = tokens[2].parse::<u128>()
-        {
-            let neg = if v == (i128::MAX as u128) + 1 {
-                i128::MIN
-            } else if v <= i128::MAX as u128 {
-                -(v as i128)
-            } else {
-                return None;
-            };
-            return Some((neg, 4));
+        if tokens.len() >= 4 && tokens[1] == "-" && tokens[3] == ")" {
+            if let Ok(v) = tokens[2].parse::<u128>() {
+                let neg = if v == (i128::MAX as u128) + 1 {
+                    i128::MIN
+                } else if v <= i128::MAX as u128 {
+                    -(v as i128)
+                } else {
+                    return None;
+                };
+                return Some((neg, 4));
+            }
         }
-        if tokens.len() >= 3
-            && tokens[2] == ")"
-            && let Ok(v) = tokens[1].parse::<i128>()
-        {
-            return Some((v, 3));
+        if tokens.len() >= 3 && tokens[2] == ")" {
+            if let Ok(v) = tokens[1].parse::<i128>() {
+                return Some((v, 3));
+            }
         }
     }
     None

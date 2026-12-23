@@ -1589,6 +1589,28 @@ fn run_batched_bfs(
         }
     }
 
+    let mut lints = Vec::new();
+    if !seeds.is_empty() && transitions_checked == 0 {
+        let mut all_terminal = true;
+        for seed in seeds {
+            let is_term = call_is_terminal(seed);
+            if let Some(err) = take_runtime_error() {
+                return Err(err);
+            }
+            if !is_term {
+                all_terminal = false;
+                break;
+            }
+        }
+        if !all_terminal {
+            lints.push(spectre::verify::LintWarning {
+                rule: "empty_exploration".to_owned(),
+                message: "0 transitions explored — check that your events generator returns events for the initial state"
+                    .to_owned(),
+            });
+        }
+    }
+
     Ok(Ok(SpectreVerifyReport {
         states_explored,
         transitions_checked,
@@ -1600,7 +1622,7 @@ fn run_batched_bfs(
         max_branching,
         counters: BTreeMap::new(),
         maxima: BTreeMap::new(),
-        lints: Vec::new(),
+        lints,
         violation: None,
     }))
 }

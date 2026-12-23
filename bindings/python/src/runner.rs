@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use pyo3::exceptions::{PyAssertionError, PyTypeError};
+use pyo3::exceptions::{PyAssertionError, PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
@@ -74,12 +74,83 @@ pub(crate) fn check_py_invariants(
     Ok(())
 }
 
+/// Result of a non-mutating `Runner.preview(event)` evaluation.
+///
+/// Execute external I/O for `preview.effects`, then pass this handle to
+/// `runner.commit(preview)` so the runner verifies the preview is not stale,
+/// advances its state, and records `preview.event` in `runner.trace`.
+///
+/// Supports 2-tuple unpacking (`next_state, effects = runner.preview(event)`)
+/// as well as attribute access (`preview.next`, `preview.effects`, `preview.event`,
+/// `preview.revision`).
+#[pyclass(name = "Preview")]
+pub struct PyPreview {
+    pub(crate) event: Py<PyAny>,
+    pub(crate) next: Py<PyAny>,
+    pub(crate) effects: Py<PyList>,
+    pub(crate) revision: u64,
+}
+
+#[pymethods]
+impl PyPreview {
+    #[getter]
+    fn event(&self, py: Python<'_>) -> Py<PyAny> {
+        self.event.clone_ref(py)
+    }
+
+    #[getter]
+    fn next(&self, py: Python<'_>) -> Py<PyAny> {
+        self.next.clone_ref(py)
+    }
+
+    #[getter]
+    fn effects(&self, py: Python<'_>) -> Py<PyList> {
+        self.effects.clone_ref(py)
+    }
+
+    #[getter]
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn __len__(&self) -> usize {
+        2
+    }
+
+    fn __getitem__(&self, py: Python<'_>, idx: isize) -> PyResult<Py<PyAny>> {
+        match idx {
+            0 | -2 => Ok(self.next.clone_ref(py)),
+            1 | -1 => Ok(self.effects.clone_ref(py).into_any()),
+            _ => Err(PyIndexError::new_err("Preview index out of range")),
+        }
+    }
+
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let tuple = PyTuple::new(
+            py,
+            [self.next.bind(py).as_any(), self.effects.bind(py).as_any()],
+        )?;
+        Ok(tuple.call_method0("__iter__")?.unbind())
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let ev_repr: String = self.event.bind(py).repr()?.extract()?;
+        let nxt_repr: String = self.next.bind(py).repr()?.extract()?;
+        let fx_repr: String = self.effects.bind(py).repr()?.extract()?;
+        Ok(format!(
+            "Preview(event={ev_repr}, next={nxt_repr}, effects={fx_repr}, revision={})",
+            self.revision
+        ))
+    }
+}
+
 /// Stateful, rule-checked runner created via `Model.runner(init)`.
 #[pyclass(name = "Runner")]
 pub struct PyRunner {
     pub(crate) state: Py<PyAny>,
     pub(crate) trace: Vec<Py<PyAny>>,
     pub(crate) history_limit: usize,
+    pub(crate) revision: u64,
     pub(crate) check_rules: bool,
     pub(crate) transition: Py<PyAny>,
     pub(crate) phase: Py<PyAny>,
@@ -345,6 +416,16 @@ impl PyRunner {
         Ok((next_state.unbind(), effects_vec))
     }
 
+    fn record_event(&mut self, event: Py<PyAny>) {
+        if self.history_limit > 0 {
+            if self.trace.len() >= self.history_limit {
+                let excess = self.trace.len() - self.history_limit + 1;
+                self.trace.drain(..excess);
+            }
+            self.trace.push(event);
+        }
+    }
+
     pub(crate) fn step_inner(
         &mut self,
         py: Python<'_>,
@@ -352,13 +433,8 @@ impl PyRunner {
     ) -> PyResult<(Py<PyAny>, Vec<Py<PyAny>>)> {
         let (next_py, effects_vec) = self.preview_inner(py, event)?;
         self.state = next_py.clone_ref(py);
-        if self.history_limit > 0 {
-            if self.trace.len() >= self.history_limit {
-                let excess = self.trace.len() - self.history_limit + 1;
-                self.trace.drain(..excess);
-            }
-            self.trace.push(event.clone().unbind());
-        }
+        self.revision = self.revision.wrapping_add(1);
+        self.record_event(event.clone().unbind());
         Ok((next_py, effects_vec))
     }
 }
@@ -380,22 +456,33 @@ impl PyRunner {
         Ok(PyList::new(py, self.trace.iter().map(|e| e.clone_ref(py)))?.unbind())
     }
 
-    fn preview(
-        &self,
-        py: Python<'_>,
-        event: Bound<'_, PyAny>,
-    ) -> PyResult<(Py<PyAny>, Py<PyList>)> {
+    fn preview(&self, py: Python<'_>, event: Bound<'_, PyAny>) -> PyResult<PyPreview> {
         let (next_state, effects) = self.preview_inner(py, &event)?;
         let effects_list = PyList::new(py, effects)?.unbind();
-        Ok((next_state, effects_list))
+        Ok(PyPreview {
+            event: event.unbind(),
+            next: next_state,
+            effects: effects_list,
+            revision: self.revision,
+        })
     }
 
-    fn commit(&mut self, next_state: Py<PyAny>) {
-        self.state = next_state;
+    fn commit(&mut self, py: Python<'_>, preview: &PyPreview) -> PyResult<()> {
+        if preview.revision != self.revision {
+            return Err(PyValueError::new_err(format!(
+                "cannot commit stale Preview (preview revision {}, runner revision {})",
+                preview.revision, self.revision
+            )));
+        }
+        self.state = preview.next.clone_ref(py);
+        self.revision = self.revision.wrapping_add(1);
+        self.record_event(preview.event.clone_ref(py));
+        Ok(())
     }
 
     fn rollback(&mut self, prev_state: Py<PyAny>) {
         self.state = prev_state;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn validate(&self, py: Python<'_>, state: Bound<'_, PyAny>) -> PyResult<()> {

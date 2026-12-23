@@ -28,18 +28,19 @@ pub fn shrink_trace<M: Machine>(
             candidate.extend_from_slice(&best.trace[..idx]);
             candidate.extend_from_slice(&best.trace[end..]);
 
-            if let Err(violation) = rules.check_trace(init, &candidate, ctx)
-                && violation.kind == target_kind
-                && violation.rule == target_rule
-                && violation.trace.len() < best.trace.len()
-            {
-                best = violation;
-                improved = true;
-                chunk_size = chunk_size.min(best.trace.len() / 2).max(1);
-                if best.trace.len() <= 1 {
-                    return Some(best);
+            if let Err(violation) = rules.check_trace(init, &candidate, ctx) {
+                if violation.kind == target_kind
+                    && violation.rule == target_rule
+                    && violation.trace.len() < best.trace.len()
+                {
+                    best = violation;
+                    improved = true;
+                    chunk_size = chunk_size.min(best.trace.len() / 2).max(1);
+                    if best.trace.len() <= 1 {
+                        return Some(best);
+                    }
+                    continue;
                 }
-                continue;
             }
 
             idx += chunk_size;
@@ -117,13 +118,12 @@ where
                     return None;
                 }
                 for ev in enabled {
-                    if let Err(mut ev_violation) = rules.check_step(&cur_state, &ev, ctx)
-                        && ev_violation.kind == target_kind
-                        && ev_violation.rule == target_rule
-                    {
-                        verified_trace.push(ev);
-                        ev_violation.trace = verified_trace;
-                        return Some(ev_violation);
+                    if let Err(mut ev_violation) = rules.check_step(&cur_state, &ev, ctx) {
+                        if ev_violation.kind == target_kind && ev_violation.rule == target_rule {
+                            verified_trace.push(ev);
+                            ev_violation.trace = verified_trace;
+                            return Some(ev_violation);
+                        }
                     }
                 }
                 return None;
@@ -173,15 +173,16 @@ where
                 &events,
                 target_kind,
                 &target_rule,
-            ) && violation.trace.len() < best.trace.len()
-            {
-                best = violation;
-                improved = true;
-                chunk_size = chunk_size.min(best.trace.len() / 2).max(1);
-                if best.trace.len() <= 1 {
-                    return Some(best);
+            ) {
+                if violation.trace.len() < best.trace.len() {
+                    best = violation;
+                    improved = true;
+                    chunk_size = chunk_size.min(best.trace.len() / 2).max(1);
+                    if best.trace.len() <= 1 {
+                        return Some(best);
+                    }
+                    continue;
                 }
-                continue;
             }
 
             idx += chunk_size;

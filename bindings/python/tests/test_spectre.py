@@ -466,10 +466,11 @@ class TestSpectrePy(unittest.TestCase):
         self.assertEqual(report.violation.rule, "reach_end")
         self.assertEqual(len(report.violation.trace), len(chain) - 1)
 
-    def test_canonical_dict_key_order_deduplication(self):
+    def test_canonical_dict_key_order_preservation(self):
         def transition(state: dict, _event: str) -> tuple[dict, list]:
             return {"b": state["b"], "a": state["a"]}, []
 
+        # Default canonicalization preserves Python dict insertion order.
         report = (
             spectre.Model(
                 {"a": 1, "b": 2},
@@ -480,7 +481,21 @@ class TestSpectrePy(unittest.TestCase):
             .verify(100)
             .assert_ok()
         )
-        self.assertEqual(report.states_explored, 1)
+        self.assertEqual(report.states_explored, 2)
+
+        # Callers who want order-insensitive deduplication can opt in via state_key.
+        keyed_report = (
+            spectre.Model(
+                {"a": 1, "b": 2},
+                transition=transition,
+                events=lambda _s: ["noop"],
+                phase=lambda _s: "same",
+                state_key=lambda s: tuple(sorted(s.items())),
+            )
+            .verify(100)
+            .assert_ok()
+        )
+        self.assertEqual(keyed_report.states_explored, 1)
 
     def test_python_exception_propagates_and_recovers(self):
         def exploding_transition(_state, _event):
@@ -779,22 +794,59 @@ class TestSpectrePy(unittest.TestCase):
         # Transactional preview -> commit / rollback + validate
         tx = model.runner({"count": 5})
         prev = tx.state
-        nxt, fx = tx.preview("inc")
+        p1 = tx.preview("inc")
+        self.assertEqual(p1.next, {"count": 6})
+        self.assertEqual(p1.effects, ["inc_fx"])
+        self.assertEqual(p1.event, "inc")
+        self.assertEqual(p1.revision, 0)
+        # 2-tuple unpacking still works
+        nxt, fx = p1
         self.assertEqual(nxt, {"count": 6})
         self.assertEqual(fx, ["inc_fx"])
         # preview must not mutate state or trace
         self.assertEqual(tx.state, {"count": 5})
         self.assertEqual(tx.trace, [])
 
-        tx.commit(nxt)
+        tx.commit(p1)
         self.assertEqual(tx.state, {"count": 6})
+        self.assertEqual(tx.trace, ["inc"])
 
-        with self.assertRaisesRegex(AssertionError, r"FAIL \[invariant\] non_negative"):
+        # Second preview + commit records both events and produces replayable violation trace
+        p2 = tx.preview("inc")
+        self.assertEqual(p2.revision, 1)
+        tx.commit(p2)
+        self.assertEqual(tx.state, {"count": 7})
+        self.assertEqual(tx.trace, ["inc", "inc"])
+
+        with self.assertRaisesRegex(
+            AssertionError,
+            r"FAIL \[invariant\] non_negative[\s\S]*1\. 'inc'[\s\S]*2\. 'inc'[\s\S]*3\. 'bad'",
+        ):
             tx.preview("bad")
-        self.assertEqual(tx.state, {"count": 6})
+        self.assertEqual(tx.state, {"count": 7})
 
+        # Replay from init matches the 2 preview+commit steps
+        replayed_state, _ = model.runner({"count": 5}).step("inc")
+        self.assertEqual(replayed_state, {"count": 6})
+        replay_runner = model.runner({"count": 5})
+        for ev in tx.trace:
+            replay_runner.step(ev)
+        self.assertEqual(replay_runner.state, tx.state)
+
+        # Stale preview must be rejected by commit
+        stale = tx.preview("dec")
         tx.rollback(prev)
         self.assertEqual(tx.state, {"count": 5})
+        with self.assertRaisesRegex(ValueError, r"stale Preview"):
+            tx.commit(stale)
+
+        # history_limit is respected by commit
+        bounded_tx = model.runner({"count": 5}, history_limit=1)
+        bp1 = bounded_tx.preview("inc")
+        bounded_tx.commit(bp1)
+        bp2 = bounded_tx.preview("dec")
+        bounded_tx.commit(bp2)
+        self.assertEqual(bounded_tx.trace, ["dec"])
 
         tx.validate({"count": 0})
         with self.assertRaisesRegex(AssertionError, r"FAIL \[invariant\] non_negative"):
@@ -982,6 +1034,59 @@ class TestTransitionNoneRejection(unittest.TestCase):
         self.assertEqual(rep_fail.violation.rule, "must_handle_ignored")
         with self.assertRaises(AssertionError):
             strict.runner().step("ignored")
+
+    def test_empty_exploration_lint_without_state_key(self) -> None:
+        empty_model = spectre.Model(
+            init="idle",
+            transition=lambda s, _ev: (s, []),
+            events=lambda _s: [],
+            phase=lambda s: s,
+        )
+        rep = empty_model.verify(100)
+        self.assertTrue(rep.ok)
+        self.assertEqual(rep.transitions_checked, 0)
+        self.assertTrue(rep.has_lints())
+        self.assertEqual([w.rule for w in rep.lints], ["empty_exploration"])
+        with self.assertRaisesRegex(AssertionError, r"empty_exploration"):
+            rep.assert_ok()
+
+        # Terminal initial state must NOT emit empty_exploration
+        term_model = spectre.Model(
+            init="done",
+            transition=lambda s, _ev: (s, []),
+            events=lambda _s: [],
+            phase=lambda s: s,
+            terminal=lambda s: s == "done",
+        )
+        term_rep = term_model.verify(100)
+        self.assertTrue(term_rep.ok)
+        self.assertFalse(term_rep.has_lints())
+        term_rep.assert_ok()
+
+    def test_canonicalize_preserves_dict_insertion_order(self) -> None:
+        def transition(s: dict, ev: str) -> tuple[dict, list]:
+            if ev == "ab":
+                return ({"a": 1, "b": 1}, [])
+            if ev == "ba":
+                return ({"b": 1, "a": 1}, [])
+            if ev == "boom":
+                if list(s.keys()) == ["b", "a"]:
+                    return ({"boom": True}, [])
+                return (s, [])
+            return (s, [])
+
+        model = spectre.Model(
+            init={},
+            transition=transition,
+            events=lambda _s: ["ab", "ba", "boom"],
+            phase=lambda s: "boom" if "boom" in s else "ok",
+        ).invariant("no_boom", lambda s: "boom" not in s)
+
+        rep = model.verify(100)
+        self.assertFalse(rep.ok)
+        self.assertIsNotNone(rep.violation)
+        self.assertEqual(rep.violation.rule, "no_boom")
+        self.assertEqual(rep.violation.trace, ["ba", "boom"])
 
 
 if __name__ == "__main__":

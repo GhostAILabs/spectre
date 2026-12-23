@@ -257,10 +257,7 @@ impl<M: Machine> RuleSet<M> {
     pub(crate) fn record_state_vacuity(&self, hits: &mut [bool], state: &M::State) {
         let phase = HasPhase::phase(state);
         for (hit, (_name, trigger)) in hits.iter_mut().zip(&self.phase_rule_triggers) {
-            if !*hit
-                && let PhaseRuleTrigger::InPhase(ref p) = *trigger
-                && phase == *p
-            {
+            if !*hit && matches!(trigger, PhaseRuleTrigger::InPhase(p) if *p == phase) {
                 *hit = true;
             }
         }

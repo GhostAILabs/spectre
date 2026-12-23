@@ -94,10 +94,10 @@ pub(crate) fn payment_events(_: &Payment) -> Vec<Action> {
 pub(crate) fn payment_rules() -> RuleSet<Payment> {
     RuleSet::new()
         .in_phase(PaymentPhase::Captured, "refund_bounded", |state| {
-            if let Payment::Captured { amount, refunded } = *state
-                && refunded > amount
-            {
-                return Err(format!("refunded ({refunded}) exceeded amount ({amount})"));
+            if let Payment::Captured { amount, refunded } = *state {
+                if refunded > amount {
+                    return Err(format!("refunded ({refunded}) exceeded amount ({amount})"));
+                }
             }
             Ok(())
         })

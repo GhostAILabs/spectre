@@ -612,13 +612,13 @@ mod tests {
                     },
                     HttpEvent::Bytes(chunk),
                 ) = (state, event)
-                    && buf == b"\r"
-                    && chunk == b"\n"
                 {
-                    return Some((
-                        HttpState::Complete { body: Vec::new() },
-                        ok_response(b"ok".to_vec()),
-                    ));
+                    if buf == b"\r" && chunk == b"\n" {
+                        return Some((
+                            HttpState::Complete { body: Vec::new() },
+                            ok_response(b"ok".to_vec()),
+                        ));
+                    }
                 }
                 HttpMachine::transition(state, event, ctx)
             }

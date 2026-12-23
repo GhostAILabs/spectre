@@ -193,13 +193,13 @@ mod tests {
             type Ctx = ();
 
             fn transition(s: &S, ev: &Ev, ctx: &()) -> Step {
-                if let (S::Draft(a), Ev::Submit) = (*s, *ev)
-                    && a > 0
-                {
-                    return Some((
-                        S::Authorizing(a, 1),
-                        vec![Fx::Lock(L::Account), Fx::Charge(a), Fx::Charge(a)],
-                    ));
+                if let (S::Draft(a), Ev::Submit) = (*s, *ev) {
+                    if a > 0 {
+                        return Some((
+                            S::Authorizing(a, 1),
+                            vec![Fx::Lock(L::Account), Fx::Charge(a), Fx::Charge(a)],
+                        ));
+                    }
                 }
                 M::transition(s, ev, ctx)
             }

@@ -311,49 +311,19 @@ fn canonicalize_dict(
     out: &mut String,
     json_dumps: &Py<PyAny>,
 ) -> PyResult<()> {
-    let mut str_entries = Vec::with_capacity(dict.len());
-    let mut all_str_keys = true;
-    for (k, v) in dict.iter() {
-        if let Ok(ks) = k.cast_exact::<PyString>() {
-            str_entries.push((ks.to_cow()?.into_owned(), v));
-        } else {
-            all_str_keys = false;
-            break;
-        }
-    }
-    if all_str_keys {
-        str_entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-        out.push('{');
-        for (idx, (k, v)) in str_entries.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            out.push_str("s:");
-            write_json_str(k, out);
-            out.push(':');
-            canonicalize_py(py, v, out, json_dumps)?;
-        }
-        out.push('}');
-        return Ok(());
-    }
-
-    let mut entries = Vec::with_capacity(dict.len());
-    for (k, v) in dict.iter() {
-        let mut k_buf = String::new();
-        canonicalize_py(py, &k, &mut k_buf, json_dumps)?;
-        let mut v_buf = String::new();
-        canonicalize_py(py, &v, &mut v_buf, json_dumps)?;
-        entries.push((k_buf, v_buf));
-    }
-    entries.sort();
     out.push('{');
-    for (idx, (k, v)) in entries.iter().enumerate() {
+    for (idx, (k, v)) in dict.iter().enumerate() {
         if idx > 0 {
             out.push(',');
         }
-        out.push_str(k);
+        if let Ok(ks) = k.cast_exact::<PyString>() {
+            out.push_str("s:");
+            write_json_str(&ks.to_cow()?, out);
+        } else {
+            canonicalize_py(py, &k, out, json_dumps)?;
+        }
         out.push(':');
-        out.push_str(v);
+        canonicalize_py(py, &v, out, json_dumps)?;
     }
     out.push('}');
     Ok(())

@@ -36,7 +36,7 @@ pub(crate) type SeededRunResult<M> =
     Result<(VerifyReport<M>, FxHashSet<MachinePhase<M>>, RunDiagnostics), (usize, Violation<M>)>;
 
 pub use crate::assert_verified;
-pub use model::{DEFAULT_RUNNER_HISTORY_LIMIT, KeyedModel, Model, Runner, StepOutcome};
+pub use model::{DEFAULT_RUNNER_HISTORY_LIMIT, KeyedModel, Model, Preview, Runner, StepOutcome};
 pub use report::{LintWarning, TraceStep, VerifyReport, VerifyResultExt, Violation, ViolationKind};
 pub use rules::RuleSet;
 

@@ -16,7 +16,7 @@ use model::PyModel;
 use report::{
     PyFuzzOptions, PyLintWarning, PyPhaseGraph, PyTraceStep, PyVerifyReport, PyViolation,
 };
-use runner::PyRunner;
+use runner::{PyPreview, PyRunner};
 
 /// Native Python extension module exposing `spectre::verify` in-process.
 #[pymodule]
@@ -26,6 +26,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLockOrderReport>()?;
     m.add_class::<PyModel>()?;
     m.add_class::<PyPhaseGraph>()?;
+    m.add_class::<PyPreview>()?;
     m.add_class::<PyRunner>()?;
     m.add_class::<PyTraceStep>()?;
     m.add_class::<PyVerifyReport>()?;

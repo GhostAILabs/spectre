@@ -1065,10 +1065,10 @@ where
 
         for (shard_id, out) in outputs.into_iter().enumerate() {
             all_nodes[shard_id] = out.nodes;
-            if first_violation.is_none()
-                && let Some((node_idx, event, violation)) = out.violation
-            {
-                first_violation = Some((shard_id, node_idx, event, violation));
+            if first_violation.is_none() {
+                if let Some((node_idx, event, violation)) = out.violation {
+                    first_violation = Some((shard_id, node_idx, event, violation));
+                }
             }
         }
 

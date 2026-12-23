@@ -484,30 +484,65 @@ fn runner_bounded_history_and_transactional_preview_commit() {
     // Transactional preview -> commit / rollback + validate.
     let mut tx = model.runner().expect("valid init");
     let prev = tx.state().clone();
-    let (next, effects) = tx.preview(&VaultEvent::Unlock).expect("preview unlock");
-    assert_eq!(next.phase, VaultPhase::Unlocked);
-    assert!(effects.is_empty());
+    let p1 = tx.preview(&VaultEvent::Unlock).expect("preview unlock");
+    assert_eq!(p1.next.phase, VaultPhase::Unlocked);
+    assert!(p1.effects.is_empty());
+    assert_eq!(p1.event, VaultEvent::Unlock);
+    assert_eq!(p1.revision, 0);
     // Preview must not mutate state or history.
     assert_eq!(tx.state(), &prev);
     assert!(tx.trace().is_empty());
 
-    // Commit advances state after external I/O succeeds.
-    tx.commit(next);
+    // Commit advances state and records the committed event in trace.
+    tx.commit(p1);
     assert_eq!(tx.state().phase, VaultPhase::Unlocked);
+    assert_eq!(tx.trace(), &[VaultEvent::Unlock]);
 
-    // Preview catches invariant violations without mutating state.
+    // Preview catches invariant violations without mutating state, and carries the full replayable trace.
     let saved = tx.state().clone();
-    let (big_next, _) = tx.preview(&VaultEvent::Deposit(6)).expect("deposit 6");
-    tx.commit(big_next);
+    let p2 = tx.preview(&VaultEvent::Deposit(6)).expect("deposit 6");
+    assert_eq!(p2.revision, 1);
+    tx.commit(p2);
+    assert_eq!(tx.trace(), &[VaultEvent::Unlock, VaultEvent::Deposit(6)]);
     let err = tx
         .preview(&VaultEvent::Deposit(6))
         .expect_err("deposit 6 again violates max_balance=10");
     assert_eq!(err.kind, ViolationKind::Invariant);
+    assert_eq!(
+        err.trace,
+        vec![
+            VaultEvent::Unlock,
+            VaultEvent::Deposit(6),
+            VaultEvent::Deposit(6)
+        ]
+    );
     assert_eq!(tx.state().balance, 6);
+    // Replay the violation trace from init to prove it reproduces the exact failure.
+    let replayed_err = model
+        .replay(&err.trace)
+        .expect_err("replaying preview+commit violation trace from init must fail");
+    assert_eq!(replayed_err.kind, err.kind);
+    assert_eq!(replayed_err.rule, err.rule);
+    assert_eq!(replayed_err.trace, err.trace);
 
-    // Rollback restores prior state snapshot.
+    // Stale preview must be rejected by commit.
+    let stale = tx.preview(&VaultEvent::Lock).expect("preview lock");
     tx.rollback(saved);
     assert_eq!(tx.state().balance, 0);
+    let stale_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tx.commit(stale);
+    }));
+    assert!(stale_result.is_err(), "committing stale preview must panic");
+
+    // history_limit is respected by commit.
+    let mut bounded_tx = model.runner().expect("valid init").with_history_limit(1);
+    let bp1 = bounded_tx.preview(&VaultEvent::Unlock).expect("unlock");
+    bounded_tx.commit(bp1);
+    let bp2 = bounded_tx
+        .preview(&VaultEvent::Deposit(2))
+        .expect("deposit 2");
+    bounded_tx.commit(bp2);
+    assert_eq!(bounded_tx.trace(), &[VaultEvent::Deposit(2)]);
 
     // Validate checks invariants on arbitrary states.
     tx.validate(tx.state()).expect("current state is valid");
