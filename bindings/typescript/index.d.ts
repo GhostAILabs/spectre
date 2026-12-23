@@ -6,22 +6,36 @@
  */
 export type RuleResult = boolean | string;
 
+type IsUnion<T, U = T> = T extends unknown
+  ? [U] extends [T]
+    ? false
+    : true
+  : never;
+
+type MembersMatchingPhase<S, P, K extends keyof S> = S extends unknown
+  ? [Extract<S[K], P>] extends [never]
+    ? never
+    : S
+  : never;
+
 /**
- * Soundly narrows a discriminated-union state `S` to the member(s) where
- * `S[PhaseKey]` matches phase `P`.
+ * Soundly narrows a discriminated-union state `S` to the member(s) whose
+ * `S[PhaseKey]` property overlaps phase `P`.
  *
- * Only narrows when `PhaseKey` is bound via a property-key `phase` option
- * (e.g. `phase: "phase"` or `phase: "status"`), guaranteeing 100% alignment
- * with runtime phase dispatch. When `PhaseKey` is `never` (custom `phase`
- * function), returns `S` unchanged.
+ * Only narrows when `PhaseKey` is a single literal property key of `S` bound
+ * via `phase: "phase"` (or similar), keeping any union member whose property
+ * type overlaps `P` (including broader unions or optional fields) and falling
+ * back to `S` for union keys or custom `phase` functions.
  */
 export type NarrowState<S, P, PhaseKey = never> = [PhaseKey] extends [never]
   ? S
-  : [PhaseKey] extends [keyof S]
-    ? [Extract<S, Record<PhaseKey, P>>] extends [never]
-      ? S
-      : Extract<S, Record<PhaseKey, P>>
-    : S;
+  : IsUnion<PhaseKey> extends true
+    ? S
+    : [PhaseKey] extends [keyof S]
+      ? [MembersMatchingPhase<S, P, PhaseKey>] extends [never]
+        ? S
+        : MembersMatchingPhase<S, P, PhaseKey>
+      : S;
 
 type ResolvedPhase<S, Phase, PhaseKey> = [PhaseKey] extends [never]
   ? Phase
@@ -235,9 +249,11 @@ interface ModelOptionsBase<S, E, Ctx, Phase> {
   stateKey?: (state: NoInfer<S>) => unknown;
 }
 
-type PhaseSelector<S, Phase, PhaseKey> =
-  | (PhaseKey & keyof S & string)
-  | ((state: NoInfer<S>) => Phase);
+type PhaseSelector<S, Phase, PhaseKey> = [PhaseKey] extends [never]
+  ? (state: NoInfer<S>) => Phase
+  : [PhaseKey] extends [keyof S]
+    ? PhaseKey & keyof S & string
+    : (PhaseKey & keyof S & string) | ((state: NoInfer<S>) => Phase);
 
 export type ModelOptions<
   S,

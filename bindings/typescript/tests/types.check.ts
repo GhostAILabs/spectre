@@ -322,6 +322,37 @@ type Expect<T extends true> = T;
     amount: number;
   }
   type _Flat = Expect<Equal<NarrowState<FlatState, "Draft", "status">, FlatState>>;
+
+  // Overlapping discriminant union members are KEPT (never unsafely dropped)
+  type OverlapState =
+    | { phase: "A"; a: number }
+    | { phase: "A" | "B"; shared: boolean }
+    | { phase?: "A"; opt: string }
+    | { phase: "C"; c: number };
+  type _Overlap = Expect<
+    Equal<
+      NarrowState<OverlapState, "A", "phase">,
+      | { phase: "A"; a: number }
+      | { phase: "A" | "B"; shared: boolean }
+      | { phase?: "A"; opt: string }
+    >
+  >;
+
+  // Union of property keys falls back safely to S
+  type DualKeyState =
+    | { phase: "A"; status: "B" }
+    | { phase: "B"; status: "A" };
+  type _UnionKey = Expect<
+    Equal<NarrowState<DualKeyState, "A", "phase" | "status">, DualKeyState>
+  >;
+
+  // Explicitly bound PhaseKey rejects a custom phase function
+  new Model<PayState, "go", never, undefined, "Draft" | "Captured", "status">({
+    init: { status: "Draft", amount: 1 },
+    // @ts-expect-error custom phase function rejected when PhaseKey is explicitly "status"
+    phase: () => "Draft",
+    transition: (s) => [s, []],
+  });
 }
 
 // ---------------------------------------------------------------------------
