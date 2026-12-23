@@ -310,7 +310,59 @@ async fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spectre::verify::{Model, RuleSet, VerifyConfig, VerifyReport, Violation, assert_verified};
+    use spectre::verify::{
+        Model, RuleSet, VerifyConfig, VerifyReport, Violation, assert_verified, ensure,
+    };
+
+    #[derive(PartialEq, Eq, Hash)]
+    struct Key {
+        phase: HttpPhase,
+        has_host: bool,
+        content_length: Option<usize>,
+        has_te: bool,
+        body_len: usize,
+    }
+
+    fn state_key(s: &HttpState) -> Key {
+        match s {
+            HttpState::Headers {
+                host,
+                content_length,
+                transfer_encoding,
+                ..
+            } => Key {
+                phase: s.phase(),
+                has_host: host.is_some(),
+                content_length: *content_length,
+                has_te: transfer_encoding.is_some(),
+                body_len: 0,
+            },
+            HttpState::Body {
+                content_length,
+                body,
+            } => Key {
+                phase: s.phase(),
+                has_host: true,
+                content_length: Some(*content_length),
+                has_te: false,
+                body_len: body.len(),
+            },
+            HttpState::Complete { body } => Key {
+                phase: s.phase(),
+                has_host: true,
+                content_length: None,
+                has_te: false,
+                body_len: body.len(),
+            },
+            HttpState::RequestLine { .. } | HttpState::Error => Key {
+                phase: s.phase(),
+                has_host: false,
+                content_length: None,
+                has_te: false,
+                body_len: 0,
+            },
+        }
+    }
 
     #[allow(clippy::result_large_err)]
     fn run_verify(
@@ -330,30 +382,7 @@ mod tests {
             HttpEvent::Eof,
         ];
 
-        // Project real header strings down to booleans/lengths so runtime state
-        // carries full header values while the verified state space stays tiny.
-        let state_key = |s: &HttpState| match s {
-            HttpState::Headers {
-                host,
-                content_length,
-                transfer_encoding,
-                ..
-            } => (
-                s.phase(),
-                host.is_some(),
-                *content_length,
-                transfer_encoding.is_some(),
-                0,
-            ),
-            HttpState::Body {
-                content_length,
-                body,
-            } => (s.phase(), true, Some(*content_length), false, body.len()),
-            HttpState::Complete { body } => (s.phase(), true, None, false, body.len()),
-            HttpState::RequestLine { .. } | HttpState::Error => (s.phase(), false, None, false, 0),
-        };
-
-        Model::new(max_body, move |_state: &HttpState| chunks.clone(), rules)
+        Model::new(max_body, move |_: &HttpState| chunks.clone(), rules)
             .state_key(state_key)
             .verify(&HttpState::default(), VerifyConfig::exhaustive(10_000))
     }
@@ -363,82 +392,81 @@ mod tests {
         let max_body = 4;
 
         let rules = RuleSet::<HttpMachine>::new()
-            .invariant("no_cl_te_smuggling", |state| match state {
-                HttpState::Headers {
-                    content_length: Some(_),
-                    transfer_encoding: Some(_),
-                    ..
-                } => Err("both Content-Length and Transfer-Encoding accepted"),
-                _ => Ok(()),
+            .invariant("no_cl_te_smuggling", |s| {
+                ensure(
+                    !matches!(
+                        s,
+                        HttpState::Headers {
+                            content_length: Some(_),
+                            transfer_encoding: Some(_),
+                            ..
+                        }
+                    ),
+                    "both Content-Length and Transfer-Encoding accepted",
+                )
             })
-            .invariant("bounded_body", move |state| match state {
+            .invariant("bounded_body", move |s| match s {
                 HttpState::Headers {
                     content_length: Some(cl),
                     ..
-                } if *cl > max_body => Err("Content-Length exceeds max_body"),
+                } => ensure(*cl <= max_body, "Content-Length exceeds max_body"),
                 HttpState::Body {
                     content_length,
                     body,
-                } if body.len() > *content_length || *content_length > max_body => {
-                    Err("body length exceeds content_length or max_body")
-                }
-                HttpState::Complete { body } if body.len() > max_body => {
-                    Err("completed body exceeds max_body")
+                } => ensure(
+                    body.len() <= *content_length && *content_length <= max_body,
+                    "body length exceeds content_length or max_body",
+                ),
+                HttpState::Complete { body } => {
+                    ensure(body.len() <= max_body, "completed body exceeds max_body")
                 }
                 _ => Ok(()),
             })
             .on_exit(
                 HttpPhase::Headers,
                 "mandatory_host_and_no_te",
-                |prev, _ev, next, _fx| {
-                    if matches!(next, HttpState::Error) {
-                        return Ok(());
-                    }
-                    match prev {
-                        HttpState::Headers {
-                            host: Some(_),
-                            transfer_encoding: None,
-                            ..
-                        } => Ok(()),
-                        _ => Err("left Headers without Host or with Transfer-Encoding"),
-                    }
+                |prev, _, next, _| {
+                    ensure(
+                        matches!(next, HttpState::Error)
+                            || matches!(
+                                prev,
+                                HttpState::Headers {
+                                    host: Some(_),
+                                    transfer_encoding: None,
+                                    ..
+                                }
+                            ),
+                        "left Headers without Host or with Transfer-Encoding",
+                    )
                 },
             )
-            .post("effect_matches_phase", |prev, _ev, next, effects| {
-                let has_200 = effects
+            .post("effect_matches_phase", |prev, _, next, fx| {
+                let has_200 = fx
                     .iter()
                     .any(|e| matches!(e, HttpEffect::Respond { status: 200, .. }));
                 let entering_complete = !matches!(prev, HttpState::Complete { .. })
                     && matches!(next, HttpState::Complete { .. });
-                if has_200 && !entering_complete {
-                    return Err("200 OK emitted outside transition into Complete");
-                }
-                if entering_complete && !has_200 {
-                    return Err("entered Complete without emitting 200 OK");
-                }
-                Ok(())
+                ensure(
+                    has_200 == entering_complete,
+                    "200 OK must be emitted iff entering Complete",
+                )
             })
             .can_always_reach_terminal()
             .terminal_immutable()
             .require_phases(HttpPhase::ALL);
 
         let report = assert_verified!(run_verify(max_body, rules), exhaustive);
-        assert!(
-            report.lints.is_empty(),
-            "unexpected lints: {:?}",
-            report.lints
-        );
+        assert!(report.lints.is_empty(), "lints: {:?}", report.lints);
         assert_eq!(report.phases_covered, HttpPhase::ALL.len());
     }
 
     #[test]
     fn catches_protocol_violation_with_counterexample() {
-        let rules = RuleSet::<HttpMachine>::new().invariant("non_empty_body_only", |state| {
-            if matches!(state, HttpState::Complete { body } if body.is_empty()) {
-                Err("completed request with empty body")
-            } else {
-                Ok(())
-            }
+        let rules = RuleSet::<HttpMachine>::new().invariant("non_empty_body_only", |s| {
+            ensure(
+                !matches!(s, HttpState::Complete { body } if body.is_empty()),
+                "completed request with empty body",
+            )
         });
 
         let report = VerifyReport::from_result(run_verify(4, rules));
