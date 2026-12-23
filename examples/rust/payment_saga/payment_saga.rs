@@ -4,7 +4,7 @@
 //! and proves no double-charge, no over-refund, exact full refund, and terminal immutability.
 
 use spectre::verify::{RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify};
-use spectre::{HasPhase, Machine, Phase};
+use spectre::{Driver, HasPhase, Machine, Phase};
 
 // ---------------------------------------------------------------------------
 // State, Event, Effect, Context
@@ -330,27 +330,29 @@ fn print_report(label: &str, res: Result<VerifyReport<PaymentMachine>, Violation
 
 fn main() {
     println!("=== Payment & Refund Saga Demo ===");
-    let mut state = PaymentState::new(100);
+    let mut driver = Driver::<PaymentMachine>::new(PaymentState::new(100), PaymentCtx);
     for event in [
         PaymentEvent::Submit,
         PaymentEvent::Submit,
-        PaymentEvent::ChargeSucceeded,
-        PaymentEvent::ChargeSucceeded,
         PaymentEvent::RequestRefund { cents: 40 },
-        PaymentEvent::RefundSucceeded,
         PaymentEvent::RequestRefund { cents: 80 },
         PaymentEvent::RequestRefund { cents: 60 },
-        PaymentEvent::RefundSucceeded,
     ] {
-        let (next, effects) = PaymentMachine::transition(&state, &event, &PaymentCtx);
+        driver.drive(event, |effect| {
+            println!("  effect {effect:?}");
+            match effect {
+                PaymentEffect::Charge { .. } => Some(PaymentEvent::ChargeSucceeded),
+                PaymentEffect::Refund { .. } => Some(PaymentEvent::RefundSucceeded),
+            }
+        });
+        let s = driver.state();
         println!(
-            "  {event:?} -> {:?} (captured={}, refunded={}, charges={}) fx={effects:?}",
-            next.phase(),
-            next.captured_cents,
-            next.refunded_cents,
-            next.charges_emitted
+            "  after {event:?} -> {:?} (captured={}, refunded={}, charges={})",
+            driver.phase(),
+            s.captured_cents,
+            s.refunded_cents,
+            s.charges_emitted
         );
-        state = next;
     }
     println!();
     print_report("Exhaustive BFS Verification", verify_payment_bfs());

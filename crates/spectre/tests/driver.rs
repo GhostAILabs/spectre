@@ -158,6 +158,65 @@ fn sync_driver_propagates_effect_error() {
 }
 
 #[test]
+fn sync_driver_drive_accepts_option_and_vec_followups() {
+    // Option<JobEvent> follow-ups (Some / None), stopping cleanly at terminal state
+    let mut opt_driver = Driver::<JobMachine>::new(
+        JobState {
+            count: 0,
+            done: false,
+        },
+        3,
+    );
+    let mut opt_seen = Vec::new();
+    opt_driver.drive(JobEvent::Step(1), |effect| {
+        opt_seen.push(effect.clone());
+        match effect {
+            JobEffect::EmitFollowUp(n) => Some(JobEvent::Step(n)),
+            // Even if Some is returned after terminal, Driver::drive stops cleanly.
+            JobEffect::NotifyDone(_) => Some(JobEvent::Tick),
+            JobEffect::Fail => None,
+        }
+    });
+    assert!(opt_driver.is_terminal());
+    assert_eq!(opt_driver.state().count, 3);
+    assert_eq!(
+        opt_seen,
+        vec![
+            JobEffect::EmitFollowUp(1),
+            JobEffect::EmitFollowUp(1),
+            JobEffect::NotifyDone(3),
+        ]
+    );
+
+    // Vec<JobEvent> follow-ups (multiple events from a single effect)
+    let mut vec_driver = Driver::<JobMachine>::new(
+        JobState {
+            count: 0,
+            done: false,
+        },
+        4,
+    );
+    let mut vec_seen = Vec::new();
+    vec_driver.drive(JobEvent::Step(1), |effect| {
+        vec_seen.push(effect.clone());
+        match effect {
+            JobEffect::EmitFollowUp(n) => vec![JobEvent::Tick, JobEvent::Step(n)],
+            JobEffect::NotifyDone(_) | JobEffect::Fail => Vec::new(),
+        }
+    });
+    assert!(vec_driver.is_terminal());
+    assert_eq!(vec_driver.state().count, 4);
+    assert_eq!(
+        vec_seen,
+        vec![
+            JobEffect::EmitFollowUp(1),
+            JobEffect::EmitFollowUp(1),
+            JobEffect::NotifyDone(4),
+        ]
+    );
+}
+
+#[test]
 fn run_async_works_without_tokio_runtime() {
     let mut driver = Driver::<JobMachine>::new(
         JobState {

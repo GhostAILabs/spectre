@@ -4,7 +4,7 @@
 //! and session revocation, and proves no privilege escalation or unauthorized admin effects.
 
 use spectre::verify::{RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify};
-use spectre::{HasPhase, Machine, Phase};
+use spectre::{Driver, HasPhase, Machine, Phase};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Phase)]
 #[phase(name = AuthPhase)]
@@ -328,7 +328,7 @@ fn verify_auth_hybrid(seed: u64) -> Result<VerifyReport<AuthMachine>, Violation<
 fn run_demo(label: &str, ctx: &AuthCtx, user: &str, action: &str) {
     use AuthEvent::{Login, Logout, RequestAdmin, RunAdminAction, VerifyMfa};
     println!("=== {label} ===");
-    let mut s = AuthState::new(ctx);
+    let mut driver = Driver::<AuthMachine>::new(AuthState::new(ctx), ctx.clone());
     for ev in [
         Login { user: user.into() },
         VerifyMfa,
@@ -338,14 +338,14 @@ fn run_demo(label: &str, ctx: &AuthCtx, user: &str, action: &str) {
         },
         Logout,
     ] {
-        let (n, fx) = AuthMachine::transition(&s, &ev, ctx);
+        let fx = driver.dispatch(&ev);
+        let s = driver.state();
         println!(
             "  {ev:?} -> {:?} {:?} mfa={} fx={fx:?}",
-            n.phase(),
-            n.role,
-            n.mfa_verified()
+            driver.phase(),
+            s.role,
+            s.mfa_verified()
         );
-        s = n;
     }
     println!();
 }

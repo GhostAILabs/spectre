@@ -3,7 +3,7 @@
 //! Spectre separates the **verified pure core** ([`Machine::transition`]) from the
 //! **unverified runtime shell** (I/O, observation, timers, and effect execution):
 //!
-//! - [`Driver`]: zero-dependency synchronous (`dispatch`, `run`) and runtime-agnostic
+//! - [`Driver`]: zero-dependency synchronous (`dispatch`, `run`, `drive`) and runtime-agnostic
 //!   async (`run_async`) event/effect loop.
 //! - [`ReconcileDriver`]: zero-dependency Kubernetes-style `Observe -> Verified Transition -> Act`
 //!   reconciliation loop with bounded effect steps and bounded rounds.
@@ -70,7 +70,7 @@ pub enum ReconcileOutcome {
 /// Production state-machine driver with zero external dependencies.
 ///
 /// Wraps a verified [`Machine`]'s current state and read-only context, providing
-/// synchronous (`dispatch`, `run`) and runtime-agnostic asynchronous (`run_async`)
+/// synchronous (`dispatch`, `run`, `drive`) and runtime-agnostic asynchronous (`run_async`)
 /// event/effect loops.
 pub struct Driver<M: Machine> {
     state: M::State,
@@ -146,6 +146,27 @@ impl<M: Machine> Driver<M> {
         }
 
         Ok(())
+    }
+
+    /// Infallible shorthand for [`Self::run`]: drives `event` and any follow-up events
+    /// returned by `handle_effect` (e.g. `Option<M::Event>`, `Vec<M::Event>`, or `[M::Event; N]`)
+    /// until the queue drains or the machine reaches a terminal state.
+    pub fn drive<I, F>(&mut self, event: M::Event, mut handle_effect: F)
+    where
+        I: IntoIterator<Item = M::Event>,
+        F: FnMut(M::Effect) -> I,
+    {
+        let mut queue = VecDeque::new();
+        queue.push_back(event);
+
+        while let Some(ev) = queue.pop_front() {
+            if self.is_terminal() {
+                break;
+            }
+            for effect in self.dispatch(&ev) {
+                queue.extend(handle_effect(effect));
+            }
+        }
     }
 
     /// Runtime-agnostic async variant of [`Self::run`].

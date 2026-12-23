@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import {
   assertVerified,
+  defineMachine,
   verify,
   type InvariantFn,
   type PhaseRule,
@@ -236,23 +237,59 @@ function eventsFor(refunds: number[]): PaymentEvent[] {
 const BFS_EVENTS = eventsFor([0, 20, 40, 60, 100, 150]);
 const FUZZ_EVENTS = eventsFor([0, 1, 15, 25, 40, 50, 60, 100, 200]);
 
+const paymentModel = defineMachine<
+  PaymentState,
+  PaymentEvent,
+  PaymentEffect,
+  PaymentPhase
+>({
+  transitions: TRANSITIONS,
+  events: () => BFS_EVENTS,
+  phase: (s) => s.status,
+  isTerminal,
+  invariants: INVARIANTS,
+  inPhase: IN_PHASE,
+  onEnter: ON_ENTER,
+  onTransition: ON_TRANSITION,
+  post: POST_CONDITIONS,
+  canAlwaysReachTerminal: true,
+  requirePhases: ALL_PHASES,
+});
+
 console.log("=== Payment & Refund Saga (TypeScript) ===");
+
+// 0. Runtime AsyncDriver demo (mirrors Rust Driver::drive and Python AsyncDriver)
+const driver = paymentModel.driver(makePayment(100));
+const handledEffects: PaymentEffect[] = [];
+const handleEffect = async (
+  effect: PaymentEffect
+): Promise<PaymentEvent | undefined> => {
+  handledEffects.push(effect);
+  if (effect.type === "Charge") return { type: "ChargeSucceeded" };
+  if (effect.type === "Refund") return { type: "RefundSucceeded" };
+  return undefined;
+};
+
+for (const event of [
+  { type: "Submit" },
+  { type: "Submit" },
+  { type: "RequestRefund", cents: 40 },
+  { type: "RequestRefund", cents: 80 },
+  { type: "RequestRefund", cents: 60 },
+] as const) {
+  await driver.dispatch(event, handleEffect);
+  console.log(
+    `  after ${event.type} -> ${driver.phase} (captured=${driver.state.capturedCents}, refunded=${driver.state.refundedCents}, charges=${driver.state.chargesEmitted})`
+  );
+}
+assert.equal(driver.phase, "Refunded");
+assert.equal(driver.isTerminal, true);
+assert.equal(driver.state.refundedCents, 100);
+assert.equal(handledEffects.length, 3);
 
 // 1. Exhaustive BFS verification (fuzz: false) with liveness & phase coverage
 const bfs = assertVerified(
-  verify<PaymentState, PaymentEvent, PaymentEffect, PaymentPhase>({
-    init: makePayment(100),
-    transitions: TRANSITIONS,
-    events: () => BFS_EVENTS,
-    phase: (s) => s.status,
-    isTerminal,
-    invariants: INVARIANTS,
-    inPhase: IN_PHASE,
-    onEnter: ON_ENTER,
-    onTransition: ON_TRANSITION,
-    post: POST_CONDITIONS,
-    canAlwaysReachTerminal: true,
-    requirePhases: ALL_PHASES,
+  paymentModel.verify(makePayment(100), {
     maxStates: 10_000,
     fuzz: false,
   }),
