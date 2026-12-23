@@ -6,6 +6,12 @@
   "repository": "https://github.com/GhostAILabs/spectre",
   "main": "index.js",
   "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
   "files": [
     "LICENSE",
     "index.js",
@@ -15,6 +21,7 @@
   "scripts": {
     "build": "cargo build && node -e \"const fs=require('fs'),p=process.platform;const src=p==='darwin'?'target/debug/libspectre_js.dylib':p==='win32'?'target/debug/spectre_js.dll':'target/debug/libspectre_js.so';fs.copyFileSync(src,'spectre_js.node')\"",
     "build:release": "cargo build --release && node -e \"const fs=require('fs'),p=process.platform;const src=p==='darwin'?'target/release/libspectre_js.dylib':p==='win32'?'target/release/spectre_js.dll':'target/release/libspectre_js.so';fs.copyFileSync(src,'spectre_js.node')\"",
+    "typecheck": "tsc -p tsconfig.json",
     "test": "bun test"
   }
 }

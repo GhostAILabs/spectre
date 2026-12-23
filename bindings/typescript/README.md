@@ -16,11 +16,9 @@ A job can retry twice. Finishing the job must stop further retries.
 import { Model } from "spectre-fsm";
 
 type Job = { retries: number; done: boolean };
-type Event = "retry" | "finish";
-
-const model = new Model<Job, Event, never, undefined, "running" | "done">({
-  init: { retries: 0, done: false },
-  events: ["retry", "finish"],
+const model = new Model({
+  init: { retries: 0, done: false } as Job,
+  events: ["retry", "finish"] as const,
   phase: (job) => (job.done ? "done" : "running"),
   terminal: (job) => job.done,
   transition(job, event) {
