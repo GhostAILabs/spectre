@@ -14,12 +14,9 @@ All Rust examples live in the `spectre-examples` workspace package.
 From the repository root:
 
 ```bash
-# Run all example verification tests (including SMT)
+# Run all verification proofs (exhaustive BFS, lock-order, and SMT)
 cargo test -p spectre-examples --all-features
 
-# Run individual examples
-cargo run -p spectre-examples --bin concurrent-payments
-cargo run -p spectre-examples --bin access-controls
-cargo run -p spectre-examples --features smt --bin inventory-management
+# Run the live HTTP/1.1 echo server
 cargo run -p spectre-examples --bin http-server
 ```
