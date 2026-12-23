@@ -121,7 +121,10 @@ class AsyncioDriver:
         return bool(self._is_terminal(self._state)) if self._is_terminal is not None else False
 
     def dispatch(self, event: Any) -> list[Any]:
-        next_state, effects = self._transition(self._state, event)
+        res = self._transition(self._state, event)
+        if res is None:
+            return []
+        next_state, effects = res
         self._state = next_state
         return list(effects)
 
@@ -323,7 +326,10 @@ class Actor:
                 if self.is_terminal:
                     break
                 current_ev = pending.popleft()
-                next_state, effects = self._transition(self._state, current_ev)
+                res = self._transition(self._state, current_ev)
+                if res is None:
+                    continue
+                next_state, effects = res
                 self._state = next_state
                 for effect in effects:
                     result = self._driver.handle(effect)

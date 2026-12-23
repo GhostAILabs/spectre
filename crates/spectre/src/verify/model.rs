@@ -109,7 +109,7 @@ impl<'a, M: Machine> Runner<'a, M> {
     /// returned effects, and only call [`Runner::commit`] once I/O succeeds.
     #[allow(clippy::type_complexity)]
     pub fn preview(&self, event: &M::Event) -> Result<(M::State, Vec<M::Effect>), Violation<M>> {
-        match self.rules.try_check_step(&self.state, event, self.ctx) {
+        match self.rules.check_step(&self.state, event, self.ctx) {
             Ok(Some((next, effects))) => Ok((next, effects)),
             Ok(None) => Ok((self.state.clone(), Vec::new())),
             Err(mut violation) => {
@@ -137,16 +137,25 @@ impl<'a, M: Machine> Runner<'a, M> {
         self.rules.check_invariants(state)
     }
 
-    /// Apply `event` through `rules.try_check_step`.
+    /// Apply `event` through `rules.check_step`.
     ///
     /// On success, advances `self.state`, appends `event` to `self.trace` (subject to
     /// `history_limit`), and returns the resulting [`StepOutcome`]. On failure, leaves
     /// `self.state` and `self.trace` unchanged and returns the [`Violation`] with the
     /// retained trace including `event`.
     pub fn step(&mut self, event: M::Event) -> Result<StepOutcome<M>, Violation<M>> {
-        let (next, effects) = match self.rules.try_check_step(&self.state, &event, self.ctx) {
-            Ok(Some((next, effects))) => (next, effects),
-            Ok(None) => (self.state.clone(), Vec::new()),
+        let outcome = match self.rules.check_step(&self.state, &event, self.ctx) {
+            Ok(Some((next, effects))) => {
+                self.state = next.clone();
+                StepOutcome {
+                    state: next,
+                    effects,
+                }
+            }
+            Ok(None) => StepOutcome {
+                state: self.state.clone(),
+                effects: Vec::new(),
+            },
             Err(mut violation) => {
                 let mut full_trace = Vec::with_capacity(self.trace.len() + 1);
                 full_trace.extend_from_slice(&self.trace);
@@ -156,7 +165,6 @@ impl<'a, M: Machine> Runner<'a, M> {
             }
         };
 
-        self.state = next.clone();
         if self.history_limit > 0 {
             if self.trace.len() >= self.history_limit {
                 let excess = self.trace.len() - self.history_limit + 1;
@@ -164,10 +172,7 @@ impl<'a, M: Machine> Runner<'a, M> {
             }
             self.trace.push(event);
         }
-        Ok(StepOutcome {
-            state: next,
-            effects,
-        })
+        Ok(outcome)
     }
 
     /// Current machine state.

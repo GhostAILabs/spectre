@@ -128,7 +128,7 @@ impl Machine for EqMachine {
         state: &Self::State,
         event: &Self::Event,
         ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         match (*state, *event) {
             (EqState::Init(n), EqEvent::Start) => {
                 let fx = if ctx.emit_on_exit_init {
@@ -136,10 +136,10 @@ impl Machine for EqMachine {
                 } else {
                     vec![]
                 };
-                (EqState::Active(n), fx)
+                Some((EqState::Active(n), fx))
             }
             (EqState::Init(n), EqEvent::EmitSafe) if ctx.emit_in_init => {
-                (EqState::Init(n), vec![EqEffect::Safe])
+                Some((EqState::Init(n), vec![EqEffect::Safe]))
             }
             (EqState::Init(n), EqEvent::Finish) if ctx.allow_init_to_done => {
                 let fx = if ctx.emit_on_enter_done {
@@ -147,30 +147,32 @@ impl Machine for EqMachine {
                 } else {
                     vec![]
                 };
-                (EqState::Done(n), fx)
+                Some((EqState::Done(n), fx))
             }
             (EqState::Active(n), EqEvent::Step) if n < 2 || (ctx.allow_high_active && n < 3) => {
-                (EqState::Active(n + 1), vec![])
+                Some((EqState::Active(n + 1), vec![]))
             }
             (EqState::Active(n), EqEvent::EmitBad) if ctx.emit_bad_in_active => {
-                (EqState::Active(n), vec![EqEffect::Bad])
+                Some((EqState::Active(n), vec![EqEffect::Bad]))
             }
-            (EqState::Active(n), EqEvent::Fail) if ctx.allow_fault => (EqState::Fault(n), vec![]),
+            (EqState::Active(n), EqEvent::Fail) if ctx.allow_fault => {
+                Some((EqState::Fault(n), vec![]))
+            }
             (EqState::Active(n), EqEvent::Finish) => {
                 let fx = if ctx.emit_on_enter_done {
                     vec![EqEffect::Safe]
                 } else {
                     vec![]
                 };
-                (EqState::Done(n), fx)
+                Some((EqState::Done(n), fx))
             }
             (EqState::Fault(n), EqEvent::Finish) if !ctx.livelock_fault => {
-                (EqState::Done(n), vec![])
+                Some((EqState::Done(n), vec![]))
             }
             (EqState::Done(n), EqEvent::PokeDone) if ctx.mutate_done => {
-                (EqState::Done(n.saturating_add(1)), vec![])
+                Some((EqState::Done(n.saturating_add(1)), vec![]))
             }
-            _ => (*state, vec![]),
+            _ => None,
         }
     }
 }
@@ -524,22 +526,22 @@ impl Machine for CyclicDaemon {
         state: &Self::State,
         event: &Self::Event,
         ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<()>) {
+    ) -> Option<(Self::State, Vec<()>)> {
         match (*state, *event) {
             (DaemonState::Idle, DaemonEvent::Accept(id)) if id < ctx.fanout => {
-                (DaemonState::Working(id), vec![])
+                Some((DaemonState::Working(id), vec![]))
             }
-            (DaemonState::Working(_), DaemonEvent::Complete) => (DaemonState::Idle, vec![]),
+            (DaemonState::Working(_), DaemonEvent::Complete) => Some((DaemonState::Idle, vec![])),
             (DaemonState::Working(id), DaemonEvent::Fault) => {
                 if ctx.inject_stuck_cycle && id == ctx.fanout.saturating_sub(1) {
-                    (DaemonState::Stuck(0), vec![])
+                    Some((DaemonState::Stuck(0), vec![]))
                 } else {
-                    (DaemonState::Recovering(id), vec![])
+                    Some((DaemonState::Recovering(id), vec![]))
                 }
             }
-            (DaemonState::Recovering(_), DaemonEvent::Recover) => (DaemonState::Idle, vec![]),
-            (DaemonState::Stuck(b), DaemonEvent::Spin) => (DaemonState::Stuck(1 - b), vec![]),
-            _ => (*state, vec![]),
+            (DaemonState::Recovering(_), DaemonEvent::Recover) => Some((DaemonState::Idle, vec![])),
+            (DaemonState::Stuck(b), DaemonEvent::Spin) => Some((DaemonState::Stuck(1 - b), vec![])),
+            _ => None,
         }
     }
 }
@@ -708,14 +710,14 @@ impl Machine for WideGridMachine {
         state: &Self::State,
         event: &Self::Event,
         _ctx: &(),
-    ) -> (Self::State, Vec<GridEffect>) {
+    ) -> Option<(Self::State, Vec<GridEffect>)> {
         match (*state, *event) {
-            (GridState::Start, GridEvent::Fan(i)) => (GridState::Layer1(i), vec![]),
+            (GridState::Start, GridEvent::Fan(i)) => Some((GridState::Layer1(i), vec![])),
             (GridState::Layer1(i), GridEvent::Bump(w)) => {
-                (GridState::Layer2(i, w), vec![GridEffect::Emit])
+                Some((GridState::Layer2(i, w), vec![GridEffect::Emit]))
             }
-            (GridState::Layer2(i, _), GridEvent::Finish) => (GridState::Done(i), vec![]),
-            _ => (*state, vec![]),
+            (GridState::Layer2(i, _), GridEvent::Finish) => Some((GridState::Done(i), vec![])),
+            _ => None,
         }
     }
 }
@@ -887,7 +889,11 @@ impl Machine for LockMachine {
     type Effect = ();
     type Ctx = bool; // true => allow acquiring A while holding B (deadlock cycle)
 
-    fn transition(s: &Self::State, e: &Self::Event, allow_cycle: &bool) -> (Self::State, Vec<()>) {
+    fn transition(
+        s: &Self::State,
+        e: &Self::Event,
+        allow_cycle: &bool,
+    ) -> Option<(Self::State, Vec<()>)> {
         let mut next = *s;
         match e {
             LockEvent::AcqA if !s.held_a && (*allow_cycle || !s.held_b) => next.held_a = true,
@@ -896,9 +902,9 @@ impl Machine for LockMachine {
                 next.held_a = false;
                 next.held_b = false;
             }
-            _ => {}
+            _ => return None,
         }
-        (next, vec![])
+        Some((next, vec![]))
     }
 }
 
@@ -968,8 +974,8 @@ impl Machine for GatedJumpMachine {
     type Effect = ();
     type Ctx = ();
 
-    fn transition(_s: &Self::State, e: &Self::Event, _ctx: &()) -> (Self::State, Vec<()>) {
-        (JumpState(*e), vec![])
+    fn transition(_s: &Self::State, e: &Self::Event, _ctx: &()) -> Option<(Self::State, Vec<()>)> {
+        Some((JumpState(*e), vec![]))
     }
 }
 
@@ -1037,25 +1043,25 @@ impl Machine for KeyedAuditMachine {
     type Effect = ();
     type Ctx = ();
 
-    fn transition(s: &Self::State, e: &Self::Event, _ctx: &()) -> (Self::State, Vec<()>) {
+    fn transition(_s: &Self::State, e: &Self::Event, _ctx: &()) -> Option<(Self::State, Vec<()>)> {
         match *e {
             // Moves into bucket 1 with score 10 (first representative for key=1).
-            1 => (
+            1 => Some((
                 KeyedState {
                     bucket: 1,
                     score: 10,
                 },
                 vec![],
-            ),
+            )),
             // Collides on bucket 1 with a much higher score 50!
-            2 => (
+            2 => Some((
                 KeyedState {
                     bucket: 1,
                     score: 50,
                 },
                 vec![],
-            ),
-            _ => (*s, vec![]),
+            )),
+            _ => None,
         }
     }
 }
@@ -1140,8 +1146,8 @@ impl Machine for ChainMachine {
     type Effect = ();
     type Ctx = ();
 
-    fn transition(s: &Self::State, e: &Self::Event, _ctx: &()) -> (Self::State, Vec<()>) {
-        (ChainState(s.0 + u32::from(*e)), vec![])
+    fn transition(s: &Self::State, e: &Self::Event, _ctx: &()) -> Option<(Self::State, Vec<()>)> {
+        Some((ChainState(s.0 + u32::from(*e)), vec![]))
     }
 }
 

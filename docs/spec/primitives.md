@@ -16,7 +16,7 @@ Rust `RuleSet` methods take `(name, callback)` and return the updated rule set. 
 
 ## What runs on a step
 
-Rust checks `pre`, runs `Machine::transition`, checks `post`, then checks the next state's invariants. Checks stop at the first failure. The three safety callbacks take references (effects are a slice) and return a `RuleOutcome`:
+Rust checks `pre`, runs `Machine::transition` (returning `Option<(NextState, Vec<Effect>)>`), checks `post` (even when `transition` returns `None`, using `(state, event, state, &[])`), then checks the next state's invariants when `Some`. Checks stop at the first failure. The three safety callbacks take references (effects are a slice) and return a `RuleOutcome`:
 
 - `bool`: `true` passes; `false` uses the rule name as the failure message.
 - `Result<(), E>` where `E: Into<String>`: `Ok(())` passes; `Err(e)` supplies the message.

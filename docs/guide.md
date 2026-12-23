@@ -71,7 +71,7 @@ let rules = payment_rules::<M>().post("duplicate submit cannot charge", |prev, e
 Model::new(INIT, events, rules).verify(10_000).assert_ok();
 ```
 
-For non-unit context, use `Model::with_ctx(init, ctx, events, rules)`. For large machines, use `phase_transitions!` to dispatch to one handler per phase. Its `terminal:` arm returns the original state and no effects.
+For non-unit context, use `Model::with_ctx(init, ctx, events, rules)`. For large machines, use `phase_transitions!` to dispatch to one handler per phase. Its `terminal:` arm returns `None` (no state change and no effects, without cloning state).
 
 ### [Python payment test](../examples/python/concurrent_payments/concurrent_payments.py)
 

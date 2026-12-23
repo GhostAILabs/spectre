@@ -62,31 +62,31 @@ impl Machine for ConformanceMachine {
         state: &Self::State,
         event: &Self::Event,
         _ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         if state.done {
-            return (*state, Vec::new());
+            return None;
         }
         match event {
             ConformanceEvent::Inc => {
                 if state.count < LIMIT {
-                    (
+                    Some((
                         ConformanceState {
                             count: state.count + 1,
                             done: false,
                         },
                         Vec::new(),
-                    )
+                    ))
                 } else {
-                    (*state, Vec::new())
+                    Some((*state, Vec::new()))
                 }
             }
-            ConformanceEvent::Finish => (
+            ConformanceEvent::Finish => Some((
                 ConformanceState {
                     count: state.count,
                     done: true,
                 },
                 Vec::new(),
-            ),
+            )),
         }
     }
 }

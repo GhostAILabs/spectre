@@ -107,14 +107,14 @@ function canonicalize(value) {
       : `#date(${JSON.stringify(value.toISOString())})`;
   }
   if (value instanceof Set) {
-    const items = Array.from(value, canonicalize).sort();
+    const items = Array.from(value, canonicalize);
     return `#set([${items.join(",")}])`;
   }
   if (value instanceof Map) {
     const entries = Array.from(
       value.entries(),
       ([k, v]) => `[${canonicalize(k)},${canonicalize(v)}]`
-    ).sort();
+    );
     return `#map([${entries.join(",")}])`;
   }
   if (t === "object") {
@@ -357,9 +357,12 @@ function buildMachineBridge(opts, callerName = "Model") {
     const state = states.get(stateId);
     const event = events.get(eventId);
     const res = userTransition(state, event, ctx);
+    if (res === null) {
+      return null;
+    }
     if (!Array.isArray(res) || res.length < 1) {
       throw new TypeError(
-        "transition(state, event) must return a tuple [nextState, effects]"
+        "transition(state, event) must return a tuple [nextState, effects] or null"
       );
     }
     const nextState = res[0];
@@ -509,9 +512,30 @@ function buildMachineBridge(opts, callerName = "Model") {
           }
         }
         const res = userTransition(state, ev, ctx);
+        if (res === null) {
+          if (rawPost !== null) {
+            for (let r = 0; r < rawPost.length; r++) {
+              const rule = rawPost[r];
+              const msg = evalRuleJs(
+                rule.check(state, ev, state, EMPTY_ARRAY),
+                rule.name
+              );
+              if (msg !== null) {
+                return {
+                  batchIdx: i,
+                  eventId: evId,
+                  kind: "post",
+                  rule: rule.name,
+                  message: msg,
+                };
+              }
+            }
+          }
+          continue;
+        }
         if (!Array.isArray(res) || res.length < 1) {
           throw new TypeError(
-            "transition(state, event) must return a tuple [nextState, effects]"
+            "transition(state, event) must return a tuple [nextState, effects] or null"
           );
         }
         const nextState = res[0];
@@ -854,9 +878,12 @@ class Actor {
         }
         const ev = queue[head++];
         const result = this._transition(this._state, ev, this._ctx);
+        if (result === null) {
+          continue;
+        }
         if (!Array.isArray(result) || result.length !== 2) {
           throw new TypeError(
-            "Actor: transition must return a [nextState, effects] tuple"
+            "Actor: transition must return a [nextState, effects] tuple or null"
           );
         }
         const [nextState, effects] = result;
@@ -1461,17 +1488,26 @@ class Model {
       }
 
       const res = self._transition(currentState, event, self._ctx);
-      if (!Array.isArray(res) || res.length < 1) {
-        throw new TypeError(
-          "transition(state, event) must return a tuple [nextState, effects]"
-        );
-      }
-      const nextState = res[0];
-      const fxList = res[1] === undefined ? [] : res[1];
-      if (!Array.isArray(fxList)) {
-        throw new TypeError(
-          "transition(state, event) second tuple element (effects) must be an array"
-        );
+      let nextState;
+      let fxList;
+      let rejected = false;
+      if (res === null) {
+        nextState = currentState;
+        fxList = [];
+        rejected = true;
+      } else {
+        if (!Array.isArray(res) || res.length < 1) {
+          throw new TypeError(
+            "transition(state, event) must return a tuple [nextState, effects] or null"
+          );
+        }
+        nextState = res[0];
+        fxList = res[1] === undefined ? [] : res[1];
+        if (!Array.isArray(fxList)) {
+          throw new TypeError(
+            "transition(state, event) second tuple element (effects) must be an array"
+          );
+        }
       }
 
       if (checkRules) {
@@ -1623,7 +1659,9 @@ class Model {
           );
         }
 
-        self._checkInvariants(nextState, failTrace());
+        if (!rejected) {
+          self._checkInvariants(nextState, failTrace());
+        }
       }
 
       return { next: nextState, effects: fxList };

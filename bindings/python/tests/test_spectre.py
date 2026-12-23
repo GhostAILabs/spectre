@@ -939,5 +939,50 @@ class TestAsyncioDriver(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class TestTransitionNoneRejection(unittest.TestCase):
+    def test_transition_returning_none_works_in_verify_runner_and_checks_post(self):
+        def transition(state: tuple[str, int], ev: str):
+            phase, n = state
+            if phase == "open" and ev == "inc" and n < 2:
+                return (("open", n + 1), ["inc_fx"])
+            if phase == "open" and ev == "close":
+                return (("closed", n), [])
+            return None
+
+        model = spectre.Model(
+            init=("open", 0),
+            transition=transition,
+            events=lambda _s: ["inc", "close", "ignored"],
+            phase=lambda s: s[0],
+            terminal=lambda s: s[0] == "closed",
+        ).invariant("bounded", lambda s: s[1] <= 2)
+
+        rep = model.verify(100)
+        self.assertTrue(rep.ok)
+        self.assertTrue(rep.exhaustive)
+        self.assertEqual(rep.states_explored, 6)
+        self.assertEqual(rep.transitions_checked, 5)
+
+        runner = model.runner()
+        nxt, fx = runner.step("ignored")
+        self.assertEqual(nxt, ("open", 0))
+        self.assertEqual(fx, [])
+        nxt, fx = runner.step("inc")
+        self.assertEqual(nxt, ("open", 1))
+        self.assertEqual(fx, ["inc_fx"])
+
+        # Soundness: post rules still run when transition returns None
+        strict = model.post(
+            "must_handle_ignored",
+            lambda prev, ev, nxt, _fx: ev != "ignored" or nxt != prev,
+        )
+        rep_fail = strict.verify(100)
+        self.assertFalse(rep_fail.ok)
+        self.assertEqual(rep_fail.violation.kind, "post")
+        self.assertEqual(rep_fail.violation.rule, "must_handle_ignored")
+        with self.assertRaises(AssertionError):
+            strict.runner().step("ignored")
+
+
 if __name__ == "__main__":
     unittest.main()

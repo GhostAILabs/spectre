@@ -118,7 +118,9 @@ where
         if HasPhase::is_terminal(state) {
             break;
         }
-        let (next, effects) = M::transition(state, &ev, ctx);
+        let Some((next, effects)) = M::transition(state, &ev, ctx) else {
+            continue;
+        };
         *state = next;
         transitions += 1;
 
@@ -205,7 +207,9 @@ where
         if HasPhase::is_terminal(state) {
             break;
         }
-        let (next, effects) = M::transition(state, &ev, ctx);
+        let Some((next, effects)) = M::transition(state, &ev, ctx) else {
+            continue;
+        };
         *state = next;
 
         for effect in effects {

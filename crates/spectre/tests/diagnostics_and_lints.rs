@@ -88,19 +88,19 @@ impl Machine for JobMachine {
         state: &Self::State,
         event: &Self::Event,
         ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         match (*state, *event) {
-            (Job::Running(n), JobEvent::Retry) if n < 2 || ctx.allow_retry_bug => (
+            (Job::Running(n), JobEvent::Retry) if n < 2 || ctx.allow_retry_bug => Some((
                 Job::Running(n.saturating_add(1)),
                 vec![JobEffect::Log("retry")],
-            ),
-            (Job::Running(_), JobEvent::Stall) if ctx.allow_stall => (Job::Stalled, vec![]),
-            (Job::Running(_), JobEvent::Finish) => (Job::Done, vec![JobEffect::Log("done")]),
+            )),
+            (Job::Running(_), JobEvent::Stall) if ctx.allow_stall => Some((Job::Stalled, vec![])),
+            (Job::Running(_), JobEvent::Finish) => Some((Job::Done, vec![JobEffect::Log("done")])),
             (Job::Done, JobEvent::MutateAfterDone) if ctx.allow_terminal_bug => {
-                (Job::Running(0), vec![JobEffect::Log("corrupt\"\\\n")])
+                Some((Job::Running(0), vec![JobEffect::Log("corrupt\"\\\n")]))
             }
-            (Job::Stalled, JobEvent::Finish) if ctx.allow_abort => (Job::Aborted, vec![]),
-            _ => (*state, vec![]),
+            (Job::Stalled, JobEvent::Finish) if ctx.allow_abort => Some((Job::Aborted, vec![])),
+            _ => None,
         }
     }
 }
@@ -521,15 +521,15 @@ impl Machine for LivelockMachine {
         state: &Self::State,
         event: &Self::Event,
         allow_cycle: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         match (*state, *event) {
-            (LivelockState::Start, LivelockEvent::Finish) => (LivelockState::Done, vec![]),
+            (LivelockState::Start, LivelockEvent::Finish) => Some((LivelockState::Done, vec![])),
             (LivelockState::Start, LivelockEvent::EnterLoop) if *allow_cycle => {
-                (LivelockState::LoopA, vec![])
+                Some((LivelockState::LoopA, vec![]))
             }
-            (LivelockState::LoopA, LivelockEvent::Ping) => (LivelockState::LoopB, vec![]),
-            (LivelockState::LoopB, LivelockEvent::Pong) => (LivelockState::LoopA, vec![]),
-            _ => (*state, vec![]),
+            (LivelockState::LoopA, LivelockEvent::Ping) => Some((LivelockState::LoopB, vec![])),
+            (LivelockState::LoopB, LivelockEvent::Pong) => Some((LivelockState::LoopA, vec![])),
+            _ => None,
         }
     }
 }
@@ -870,20 +870,20 @@ impl Machine for WideMachine {
         state: &Self::State,
         event: &Self::Event,
         ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         match *event {
             WideEvent::Branch(k) => {
                 let next = state.0.saturating_mul(2).saturating_add(u16::from(k));
                 if next < 256 {
-                    (WideState(next), vec![])
+                    Some((WideState(next), vec![]))
                 } else {
-                    (*state, vec![])
+                    None
                 }
             }
             // Effect-only transition: state unchanged, but emits an effect -> NOT dead!
-            WideEvent::Ping => (*state, vec!["pong"]),
-            WideEvent::DeadNoop if *ctx => (*state, vec!["activated"]),
-            WideEvent::DeadNoop => (*state, vec![]),
+            WideEvent::Ping => Some((*state, vec!["pong"])),
+            WideEvent::DeadNoop if *ctx => Some((*state, vec!["activated"])),
+            WideEvent::DeadNoop => None,
         }
     }
 }

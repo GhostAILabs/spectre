@@ -92,9 +92,9 @@ impl Machine for VaultMachine {
         state: &Self::State,
         event: &Self::Event,
         ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         if state.phase == VaultPhase::Alarm {
-            return (state.clone(), Vec::new());
+            return None;
         }
 
         let mut next = state.clone();
@@ -125,7 +125,7 @@ impl Machine for VaultMachine {
             _ => {}
         }
 
-        (next, Vec::new())
+        Some((next, Vec::new()))
     }
 }
 
@@ -187,10 +187,10 @@ impl Machine for WideGrid {
     type Effect = ();
     type Ctx = u8;
 
-    fn transition(state: &Self::State, axis: &usize, side: &u8) -> (Self::State, Vec<()>) {
+    fn transition(state: &Self::State, axis: &usize, side: &u8) -> Option<(Self::State, Vec<()>)> {
         let mut next = state.0;
         next[*axis] = (next[*axis] + 1) % side;
-        (GridCoord(next), Vec::new())
+        Some((GridCoord(next), Vec::new()))
     }
 }
 
@@ -432,11 +432,11 @@ impl Machine for WideFanout {
     type Effect = ();
     type Ctx = ();
 
-    fn transition(state: &FanoutId, event: &u16, _ctx: &()) -> (FanoutId, Vec<()>) {
+    fn transition(state: &FanoutId, event: &u16, _ctx: &()) -> Option<(FanoutId, Vec<()>)> {
         if state.0 == 0 {
-            (FanoutId(*event), Vec::new())
+            Some((FanoutId(*event), Vec::new()))
         } else {
-            (FanoutId(state.0.saturating_add(1000)), Vec::new())
+            Some((FanoutId(state.0.saturating_add(1000)), Vec::new()))
         }
     }
 }
@@ -574,24 +574,24 @@ impl Machine for WideLivenessMachine {
         state: &Self::State,
         event: &Self::Event,
         inject_cycle: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         match (*state, *event) {
             (WideLivenessState::Root, WideLivenessEvent::Fanout(i)) => {
-                (WideLivenessState::Branch(i), vec![])
+                Some((WideLivenessState::Branch(i), vec![]))
             }
             (WideLivenessState::Branch(_), WideLivenessEvent::Finish) => {
-                (WideLivenessState::Done, vec![])
+                Some((WideLivenessState::Done, vec![]))
             }
             (WideLivenessState::Branch(150), WideLivenessEvent::EnterCycle) if *inject_cycle => {
-                (WideLivenessState::CycleA, vec![])
+                Some((WideLivenessState::CycleA, vec![]))
             }
             (WideLivenessState::CycleA, WideLivenessEvent::Flip) => {
-                (WideLivenessState::CycleB, vec![])
+                Some((WideLivenessState::CycleB, vec![]))
             }
             (WideLivenessState::CycleB, WideLivenessEvent::Flip) => {
-                (WideLivenessState::CycleA, vec![])
+                Some((WideLivenessState::CycleA, vec![]))
             }
-            _ => (*state, vec![]),
+            _ => None,
         }
     }
 }

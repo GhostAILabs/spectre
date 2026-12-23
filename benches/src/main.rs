@@ -193,7 +193,7 @@ mod tests {
             exhaustive
         );
         assert_eq!(report.states_explored, 23);
-        assert_eq!(report.transitions_checked, 184);
+        assert_eq!(report.transitions_checked, 23);
     }
 
     #[test]
@@ -235,7 +235,7 @@ mod tests {
             exhaustive
         );
         assert_eq!(report.states_explored, 10_000);
-        assert_eq!(report.transitions_checked, 20_000);
+        assert_eq!(report.transitions_checked, 19_800);
     }
 
     #[test]

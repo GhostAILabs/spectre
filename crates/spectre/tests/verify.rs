@@ -93,9 +93,9 @@ impl Machine for VaultMachine {
         state: &Self::State,
         event: &Self::Event,
         ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         if state.phase == VaultPhase::Alarm {
-            return (state.clone(), Vec::new());
+            return None;
         }
 
         let mut next = state.clone();
@@ -126,7 +126,7 @@ impl Machine for VaultMachine {
             _ => {}
         }
 
-        (next, Vec::new())
+        Some((next, Vec::new()))
     }
 }
 
@@ -826,23 +826,23 @@ impl Machine for HelperMachine {
         state: &Self::State,
         event: &Self::Event,
         ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         match (*state, *event) {
-            (HelperPhase::Draft, HelperEvent::Activate) => (HelperPhase::Active, Vec::new()),
-            (HelperPhase::Active, HelperEvent::Finish) => (HelperPhase::Done, Vec::new()),
+            (HelperPhase::Draft, HelperEvent::Activate) => Some((HelperPhase::Active, Vec::new())),
+            (HelperPhase::Active, HelperEvent::Finish) => Some((HelperPhase::Done, Vec::new())),
             (HelperPhase::Active, HelperEvent::Regress) if ctx.allow_regress => {
-                (HelperPhase::Draft, Vec::new())
+                Some((HelperPhase::Draft, Vec::new()))
             }
             (HelperPhase::Active, HelperEvent::Corrupt) if ctx.allow_corrupted => {
-                (HelperPhase::Corrupted, Vec::new())
+                Some((HelperPhase::Corrupted, Vec::new()))
             }
             (HelperPhase::Done, HelperEvent::PokeTerminal) if ctx.mutate_terminal => {
-                (HelperPhase::Active, Vec::new())
+                Some((HelperPhase::Active, Vec::new()))
             }
             (HelperPhase::Done, HelperEvent::PokeTerminal) if ctx.emit_in_terminal => {
-                (HelperPhase::Done, vec!["unexpected"])
+                Some((HelperPhase::Done, vec!["unexpected"]))
             }
-            _ => (*state, Vec::new()),
+            _ => None,
         }
     }
 }

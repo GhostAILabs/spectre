@@ -66,14 +66,14 @@ fn take_line(buf: &mut Vec<u8>) -> Option<String> {
     Some(line)
 }
 
-fn bad_request() -> (HttpState, Vec<HttpEffect>) {
-    (
+fn bad_request() -> Option<(HttpState, Vec<HttpEffect>)> {
+    Some((
         HttpState::Error,
         vec![HttpEffect::Respond {
             status: 400,
             body: b"bad request".to_vec(),
         }],
-    )
+    ))
 }
 
 fn ok_response(body: Vec<u8>) -> Vec<HttpEffect> {
@@ -91,14 +91,14 @@ impl HttpMachine {
         state: &HttpState,
         event: &HttpEvent,
         max_body: &usize,
-    ) -> (HttpState, Vec<HttpEffect>) {
+    ) -> Option<(HttpState, Vec<HttpEffect>)> {
         let (HttpState::RequestLine { buf }, HttpEvent::Bytes(chunk)) = (state, event) else {
             return bad_request();
         };
         let mut buf = buf.clone();
         buf.extend_from_slice(chunk);
         let Some(line) = take_line(&mut buf) else {
-            return (HttpState::RequestLine { buf }, Vec::new());
+            return Some((HttpState::RequestLine { buf }, Vec::new()));
         };
         let valid = matches!(
             line.split(' ').collect::<Vec<_>>().as_slice(),
@@ -114,7 +114,7 @@ impl HttpMachine {
             transfer_encoding: None,
         };
         if buf.is_empty() {
-            (headers, Vec::new())
+            Some((headers, Vec::new()))
         } else {
             Self::on_headers(&headers, &HttpEvent::Bytes(buf), max_body)
         }
@@ -124,7 +124,7 @@ impl HttpMachine {
         state: &HttpState,
         event: &HttpEvent,
         max_body: &usize,
-    ) -> (HttpState, Vec<HttpEffect>) {
+    ) -> Option<(HttpState, Vec<HttpEffect>)> {
         let (
             HttpState::Headers {
                 mut buf,
@@ -146,17 +146,17 @@ impl HttpMachine {
                 }
                 return match content_length.unwrap_or(0) {
                     0 if !buf.is_empty() => bad_request(),
-                    0 => (
+                    0 => Some((
                         HttpState::Complete { body: Vec::new() },
                         ok_response(b"ok".to_vec()),
-                    ),
+                    )),
                     cl => {
                         let next = HttpState::Body {
                             content_length: cl,
                             body: Vec::with_capacity(cl),
                         };
                         if buf.is_empty() {
-                            (next, Vec::new())
+                            Some((next, Vec::new()))
                         } else {
                             Self::on_body(&next, &HttpEvent::Bytes(buf), max_body)
                         }
@@ -181,7 +181,7 @@ impl HttpMachine {
                 _ => {}
             }
         }
-        (
+        Some((
             HttpState::Headers {
                 buf,
                 host,
@@ -189,14 +189,14 @@ impl HttpMachine {
                 transfer_encoding,
             },
             Vec::new(),
-        )
+        ))
     }
 
     fn on_body(
         state: &HttpState,
         event: &HttpEvent,
         _max_body: &usize,
-    ) -> (HttpState, Vec<HttpEffect>) {
+    ) -> Option<(HttpState, Vec<HttpEffect>)> {
         let (
             HttpState::Body {
                 content_length,
@@ -212,18 +212,18 @@ impl HttpMachine {
         }
         body.extend_from_slice(chunk);
         if body.len() == content_length {
-            (
+            Some((
                 HttpState::Complete { body: body.clone() },
                 ok_response(body),
-            )
+            ))
         } else {
-            (
+            Some((
                 HttpState::Body {
                     content_length,
                     body,
                 },
                 Vec::new(),
-            )
+            ))
         }
     }
 }
@@ -238,7 +238,7 @@ impl Machine for HttpMachine {
         state: &HttpState,
         event: &HttpEvent,
         ctx: &usize,
-    ) -> (HttpState, Vec<HttpEffect>) {
+    ) -> Option<(HttpState, Vec<HttpEffect>)> {
         spectre::phase_transitions!(state.phase(), state, event, ctx; {
             HttpPhase::RequestLine => Self::on_request_line,
             HttpPhase::Headers     => Self::on_headers,
@@ -593,7 +593,7 @@ mod tests {
                 state: &HttpState,
                 event: &HttpEvent,
                 ctx: &usize,
-            ) -> (HttpState, Vec<HttpEffect>) {
+            ) -> Option<(HttpState, Vec<HttpEffect>)> {
                 if let (
                     HttpState::Headers {
                         buf,
@@ -606,10 +606,10 @@ mod tests {
                     && buf == b"\r"
                     && chunk == b"\n"
                 {
-                    return (
+                    return Some((
                         HttpState::Complete { body: Vec::new() },
                         ok_response(b"ok".to_vec()),
-                    );
+                    ));
                 }
                 HttpMachine::transition(state, event, ctx)
             }

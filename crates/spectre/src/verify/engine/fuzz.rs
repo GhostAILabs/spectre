@@ -111,7 +111,7 @@ where
 
         let event = candidates.swap_remove(rng.gen_index(candidates.len()));
 
-        let (next, effects) = match rules.try_check_step(&state, &event, ctx) {
+        let (next, effects) = match rules.check_step(&state, &event, ctx) {
             Ok(Some(res)) => res,
             Ok(None) => {
                 if track_dead_events {

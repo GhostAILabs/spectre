@@ -41,12 +41,12 @@ impl Machine for Job {
     type Effect = ();
     type Ctx = ();
 
-    fn transition(s: &Job, e: &Event, _ctx: &()) -> (Job, Vec<()>) {
+    fn transition(s: &Job, e: &Event, _ctx: &()) -> Option<(Job, Vec<()>)> {
         match (*s, e) {
             (Job::Running(attempts), Event::Retry) if attempts < 2 =>
-                (Job::Running(attempts + 1), vec![]),
-            (_, Event::Finish) => (Job::Done, vec![]),
-            _ => (*s, vec![]),
+                Some((Job::Running(attempts + 1), vec![])),
+            (_, Event::Finish) => Some((Job::Done, vec![])),
+            _ => None,
         }
     }
 }
@@ -64,7 +64,7 @@ fn retries_are_bounded() {
 }
 ```
 
-**Pass: 4 reachable states, 8 transitions.** Both events were checked in every state, even `Done`. No third retry, no reopening a finished job. `.assert_ok()` fails on a broken rule, an incomplete search or any lint warning.
+**Pass: 4 reachable states, 6 transitions.** Both events were checked in every state, even `Done`. Rejected events return `None` with zero state cloning; no third retry, no reopening a finished job. `.assert_ok()` fails on a broken rule, an incomplete search or any lint warning.
 
 In production, a `Driver` supplies events and performs effects. An `Actor` runs it with the same `Machine`. [Write your first proof](docs/guide.md) and test the driver's I/O separately.
 

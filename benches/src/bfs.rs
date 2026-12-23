@@ -57,7 +57,7 @@ impl Machine for Payment {
     type Effect = ();
     type Ctx = ();
 
-    fn transition(state: &Self, event: &Action, _: &()) -> (Self, Vec<()>) {
+    fn transition(state: &Self, event: &Action, _: &()) -> Option<(Self, Vec<()>)> {
         let next = match (*state, *event) {
             (Self::Pending, Action::Authorize) => Self::Authorized,
             (Self::Pending | Self::Authorized, Action::Void) => Self::Voided,
@@ -71,9 +71,9 @@ impl Machine for Payment {
                     refunded: refunded + 1,
                 }
             }
-            _ => *state,
+            _ => return None,
         };
-        (next, vec![])
+        Some((next, vec![]))
     }
 }
 
@@ -136,10 +136,10 @@ impl<const N: usize> Machine for Grid<N> {
     type Effect = ();
     type Ctx = u8;
 
-    fn transition(state: &Self::State, axis: &usize, side: &u8) -> (Self::State, Vec<()>) {
+    fn transition(state: &Self::State, axis: &usize, side: &u8) -> Option<(Self::State, Vec<()>)> {
         let mut next = state.0;
         next[*axis] = (next[*axis] + 1) % side;
-        (GridState(next), vec![])
+        Some((GridState(next), vec![]))
     }
 }
 
@@ -191,15 +191,15 @@ impl Machine for AcyclicPipeline {
     type Effect = ();
     type Ctx = u8;
 
-    fn transition(state: &Self::State, axis: &u8, side: &u8) -> (Self::State, Vec<()>) {
+    fn transition(state: &Self::State, axis: &u8, side: &u8) -> Option<(Self::State, Vec<()>)> {
         let PipelineState(x, y) = *state;
         let max = side - 1;
         let next = match axis {
             0 if x < max => PipelineState(x + 1, y),
             1 if y < max => PipelineState(x, y + 1),
-            _ => PipelineState(x, y),
+            _ => return None,
         };
-        (next, vec![])
+        Some((next, vec![]))
     }
 }
 

@@ -19,7 +19,9 @@ pub type MachinePhase<M> = <<M as Machine>::State as HasPhase>::Phase;
 
 /// Pure, deterministic state machine definition.
 ///
-/// Transitions take `(&State, &Event, &Ctx)` and return `(NextState, Vec<Effect>)`.
+/// Transitions take `(&State, &Event, &Ctx)` and return `Option<(NextState, Vec<Effect>)>`:
+/// `Some((next_state, effects))` when the event is accepted, or `None` when the event is
+/// rejected / ignored in the current state (no state change and no effects).
 pub trait Machine {
     /// Complete state representation (may carry domain data).
     ///
@@ -33,26 +35,17 @@ pub trait Machine {
     /// Read-only context supplied to transitions (e.g. clock, configuration).
     type Ctx;
 
-    /// Pure transition function mapping `(state, event, ctx)` to `(next_state, effects)`.
+    /// Pure transition function mapping `(state, event, ctx)` to
+    /// `Some((next_state, effects))` when `event` is accepted, or `None` when
+    /// `event` is rejected / ignored in `state` (no state change and no effects).
+    ///
+    /// Returning `None` lets drivers avoid cloning `State` and lets the verifier
+    /// skip `state_key`, hashing, visited-table lookup, and invariant re-evaluation.
     fn transition(
         state: &Self::State,
         event: &Self::Event,
         ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>);
-
-    /// Optional fast-path for partial/fallible transitions.
-    ///
-    /// Return `None` when `event` is rejected in `state` (no state change and no
-    /// effects) so BFS and parallel exploration skip cloning `State`, computing
-    /// `state_key`, hashing, visited-table lookup, and re-running invariants.
-    #[inline]
-    fn try_transition(
-        state: &Self::State,
-        event: &Self::Event,
-        ctx: &Self::Ctx,
-    ) -> Option<(Self::State, Vec<Self::Effect>)> {
-        Some(Self::transition(state, event, ctx))
-    }
+    ) -> Option<(Self::State, Vec<Self::Effect>)>;
 }
 
 #[cfg(test)]
@@ -96,14 +89,14 @@ mod tests {
             state: &Self::State,
             event: &Self::Event,
             _ctx: &Self::Ctx,
-        ) -> (Self::State, Vec<Self::Effect>) {
+        ) -> Option<(Self::State, Vec<Self::Effect>)> {
             match (state, event) {
-                (SwitchState::Off, SwitchEvent::Toggle) => (SwitchState::On, vec!["on"]),
-                (SwitchState::On, SwitchEvent::Toggle) => (SwitchState::Off, vec!["off"]),
+                (SwitchState::Off, SwitchEvent::Toggle) => Some((SwitchState::On, vec!["on"])),
+                (SwitchState::On, SwitchEvent::Toggle) => Some((SwitchState::Off, vec!["off"])),
                 (SwitchState::Off | SwitchState::On, SwitchEvent::Break) => {
-                    (SwitchState::Broken, vec!["broken"])
+                    Some((SwitchState::Broken, vec!["broken"]))
                 }
-                _ => (*state, Vec::new()),
+                _ => None,
             }
         }
     }
@@ -111,14 +104,16 @@ mod tests {
     #[test]
     fn core_machine_works_without_macros_or_verifier() {
         let s = SwitchState::Off;
-        let (s, fx) = SwitchMachine::transition(&s, &SwitchEvent::Toggle, &());
+        let (s, fx) = SwitchMachine::transition(&s, &SwitchEvent::Toggle, &()).expect("toggle on");
         assert_eq!(s.phase(), SwitchState::On);
         assert_eq!(fx, vec!["on"]);
         assert!(!s.is_terminal());
 
-        let (s, fx) = SwitchMachine::transition(&s, &SwitchEvent::Break, &());
+        let (s, fx) = SwitchMachine::transition(&s, &SwitchEvent::Break, &()).expect("break");
         assert_eq!(s, SwitchState::Broken);
         assert_eq!(fx, vec!["broken"]);
         assert!(s.is_terminal());
+
+        assert!(SwitchMachine::transition(&s, &SwitchEvent::Toggle, &()).is_none());
     }
 }

@@ -98,10 +98,17 @@ impl<M: Machine> Actor<M, ()> {
     }
 
     /// Applies a single event, advances the internal state, and returns emitted effects.
+    ///
+    /// When [`Machine::transition`] returns `None`, `self.state` is left untouched in place
+    /// and an empty `Vec` is returned.
     pub fn dispatch(&mut self, event: &M::Event) -> Vec<M::Effect> {
-        let (next, effects) = M::transition(&self.state, event, &self.ctx);
-        self.state = next;
-        effects
+        match M::transition(&self.state, event, &self.ctx) {
+            Some((next, effects)) => {
+                self.state = next;
+                effects
+            }
+            None => Vec::new(),
+        }
     }
 
     /// Drives `event` and any follow-up events returned by `handle_effect`

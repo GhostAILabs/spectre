@@ -39,11 +39,15 @@
 //!     type Effect = &'static str;
 //!     type Ctx = ();
 //!
-//!     fn transition(state: &Self::State, event: &Self::Event, _ctx: &()) -> (Self::State, Vec<Self::Effect>) {
+//!     fn transition(
+//!         state: &Self::State,
+//!         event: &Self::Event,
+//!         _ctx: &(),
+//!     ) -> Option<(Self::State, Vec<Self::Effect>)> {
 //!         match (state, event) {
-//!             (Door::Locked, Event::Unlock) => (Door::Open, vec!["beep"]),
-//!             (Door::Open, Event::Lock) => (Door::Locked, vec![]),
-//!             _ => (state.clone(), vec![]),
+//!             (Door::Locked, Event::Unlock) => Some((Door::Open, vec!["beep"])),
+//!             (Door::Open, Event::Lock) => Some((Door::Locked, vec![])),
+//!             _ => None,
 //!         }
 //!     }
 //! }
@@ -83,7 +87,7 @@ pub use verify::VerifyResultExt;
 /// Expands directly to a `match` on `$phase`, so the Rust compiler verifies that
 /// every [`HasPhase::Phase`] variant is handled. Standard arms `Pattern => handler`
 /// call `(handler)(state, event, ctx)`. Optional `terminal: Pattern` arms return
-/// `(state.clone(), Vec::new())`.
+/// `None` (no state change and no effects, without cloning `state`).
 ///
 /// # Example
 ///
@@ -105,18 +109,18 @@ pub use verify::VerifyResultExt;
 /// struct JobMachine;
 ///
 /// impl JobMachine {
-///     fn on_pending(s: &JobPhase, e: &JobEvent, _ctx: &()) -> (JobPhase, Vec<&'static str>) {
+///     fn on_pending(_s: &JobPhase, e: &JobEvent, _ctx: &()) -> Option<(JobPhase, Vec<&'static str>)> {
 ///         match e {
-///             JobEvent::Start => (JobPhase::Running, vec!["started"]),
-///             _ => (*s, Vec::new()),
+///             JobEvent::Start => Some((JobPhase::Running, vec!["started"])),
+///             _ => None,
 ///         }
 ///     }
 ///
-///     fn on_running(s: &JobPhase, e: &JobEvent, _ctx: &()) -> (JobPhase, Vec<&'static str>) {
+///     fn on_running(_s: &JobPhase, e: &JobEvent, _ctx: &()) -> Option<(JobPhase, Vec<&'static str>)> {
 ///         match e {
-///             JobEvent::Finish => (JobPhase::Done, vec!["done"]),
-///             JobEvent::Fail => (JobPhase::Failed, vec!["failed"]),
-///             _ => (*s, Vec::new()),
+///             JobEvent::Finish => Some((JobPhase::Done, vec!["done"])),
+///             JobEvent::Fail => Some((JobPhase::Failed, vec!["failed"])),
+///             _ => None,
 ///         }
 ///     }
 /// }
@@ -131,7 +135,7 @@ pub use verify::VerifyResultExt;
 ///         state: &Self::State,
 ///         event: &Self::Event,
 ///         ctx: &Self::Ctx,
-///     ) -> (Self::State, Vec<Self::Effect>) {
+///     ) -> Option<(Self::State, Vec<Self::Effect>)> {
 ///         phase_transitions!(state.phase(), state, event, ctx; {
 ///             JobPhase::Pending => Self::on_pending,
 ///             JobPhase::Running => Self::on_running,
@@ -170,7 +174,7 @@ macro_rules! phase_transitions {
             @munch ($phase, $state, $event, $ctx)
             [
                 $($arms)*
-                $pat => (::core::clone::Clone::clone($state), ::std::vec::Vec::new()),
+                $pat => ::core::option::Option::None,
             ]
             $($($rest)*)?
         )
@@ -221,19 +225,27 @@ mod phase_transitions_tests {
     struct OrderMachine;
 
     impl OrderMachine {
-        fn on_draft(s: &OrderPhase, e: &OrderEvent, _ctx: &()) -> (OrderPhase, Vec<&'static str>) {
+        fn on_draft(
+            _s: &OrderPhase,
+            e: &OrderEvent,
+            _ctx: &(),
+        ) -> Option<(OrderPhase, Vec<&'static str>)> {
             match e {
-                OrderEvent::Activate => (OrderPhase::Active, vec!["activated"]),
-                OrderEvent::Cancel => (OrderPhase::Cancelled, vec!["cancelled"]),
-                OrderEvent::Complete => (s.clone(), Vec::new()),
+                OrderEvent::Activate => Some((OrderPhase::Active, vec!["activated"])),
+                OrderEvent::Cancel => Some((OrderPhase::Cancelled, vec!["cancelled"])),
+                OrderEvent::Complete => None,
             }
         }
 
-        fn on_active(s: &OrderPhase, e: &OrderEvent, _ctx: &()) -> (OrderPhase, Vec<&'static str>) {
+        fn on_active(
+            _s: &OrderPhase,
+            e: &OrderEvent,
+            _ctx: &(),
+        ) -> Option<(OrderPhase, Vec<&'static str>)> {
             match e {
-                OrderEvent::Complete => (OrderPhase::Completed, vec!["completed"]),
-                OrderEvent::Cancel => (OrderPhase::Cancelled, vec!["cancelled"]),
-                OrderEvent::Activate => (s.clone(), Vec::new()),
+                OrderEvent::Complete => Some((OrderPhase::Completed, vec!["completed"])),
+                OrderEvent::Cancel => Some((OrderPhase::Cancelled, vec!["cancelled"])),
+                OrderEvent::Activate => None,
             }
         }
     }
@@ -248,7 +260,7 @@ mod phase_transitions_tests {
             state: &Self::State,
             event: &Self::Event,
             ctx: &Self::Ctx,
-        ) -> (Self::State, Vec<Self::Effect>) {
+        ) -> Option<(Self::State, Vec<Self::Effect>)> {
             crate::phase_transitions!(state.phase(), state, event, ctx; {
                 OrderPhase::Draft  => Self::on_draft,
                 OrderPhase::Active => Self::on_active,
@@ -273,12 +285,12 @@ mod phase_transitions_tests {
     struct ToggleMachine;
 
     impl ToggleMachine {
-        fn on_off(_s: &TogglePhase, _e: &(), _ctx: &u8) -> (TogglePhase, Vec<u8>) {
-            (TogglePhase::On, vec![1])
+        fn on_off(_s: &TogglePhase, _e: &(), _ctx: &u8) -> Option<(TogglePhase, Vec<u8>)> {
+            Some((TogglePhase::On, vec![1]))
         }
 
-        fn on_on(_s: &TogglePhase, _e: &(), ctx: &u8) -> (TogglePhase, Vec<u8>) {
-            (TogglePhase::Off, vec![*ctx])
+        fn on_on(_s: &TogglePhase, _e: &(), ctx: &u8) -> Option<(TogglePhase, Vec<u8>)> {
+            Some((TogglePhase::Off, vec![*ctx]))
         }
     }
 
@@ -292,7 +304,7 @@ mod phase_transitions_tests {
             state: &Self::State,
             event: &Self::Event,
             ctx: &Self::Ctx,
-        ) -> (Self::State, Vec<Self::Effect>) {
+        ) -> Option<(Self::State, Vec<Self::Effect>)> {
             // Also exercises omitting trailing comma and having no `terminal:` arm.
             crate::phase_transitions!(state.phase(), state, event, ctx; {
                 TogglePhase::Off => Self::on_off,

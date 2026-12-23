@@ -145,9 +145,11 @@ def expand_fast(batch_states, events_fn, transition_fn):
         n = 0
         for ev in ev_iter:
             res = transition_fn(state, ev)
+            if res is None:
+                continue
             if (type(res) is not tuple and not isinstance(res, tuple)) or len(res) != 2:
                 raise TypeError(
-                    "transition(state, event) must return a (next_state, effects) 2-tuple"
+                    "transition(state, event) must return a (next_state, effects) 2-tuple or None"
                 )
             nxt, fx = res
             if type(fx) is not list and type(fx) is not tuple:
@@ -173,9 +175,15 @@ def expand_rules(batch_states, events_fn, transition_fn, pre_rules, post_rules, 
                 if msg is not None:
                     return (False, idx, ev, "pre", name, msg, len(nxts))
             res = transition_fn(state, ev)
+            if res is None:
+                for name, cb in post_rules:
+                    msg = _check_rule(name, cb(state, ev, state, []))
+                    if msg is not None:
+                        return (False, idx, ev, "post", name, msg, len(nxts))
+                continue
             if (type(res) is not tuple and not isinstance(res, tuple)) or len(res) != 2:
                 raise TypeError(
-                    "transition(state, event) must return a (next_state, effects) 2-tuple"
+                    "transition(state, event) must return a (next_state, effects) 2-tuple or None"
                 )
             nxt, fx = res
             fx_list = fx if type(fx) is list else list(fx)
@@ -801,9 +809,9 @@ impl Machine for PyMachine {
         state: &Self::State,
         event: &Self::Event,
         _ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         Python::attach(|py| {
-            let Some((transition_fn, py_state, py_event)) = ACTIVE_CTX.with(|slot| {
+            let (transition_fn, py_state, py_event) = ACTIVE_CTX.with(|slot| {
                 let borrow = slot.borrow();
                 let ctx = borrow.as_ref()?;
                 if ctx.py_err.is_some() {
@@ -814,20 +822,21 @@ impl Machine for PyMachine {
                     ctx.get_py(py, *state),
                     ctx.get_py(py, *event),
                 ))
-            }) else {
-                return (*state, Vec::new());
-            };
+            })?;
 
-            let result = (|| -> PyResult<(InternedVal, Vec<InternedVal>)> {
+            let result = (|| -> PyResult<Option<(InternedVal, Vec<InternedVal>)>> {
                 let out = transition_fn.bind(py).call1((py_state, py_event))?;
+                if out.is_none() {
+                    return Ok(None);
+                }
                 let tuple = out.cast::<PyTuple>().map_err(|_| {
                     PyTypeError::new_err(
-                        "transition(state, event) must return a (next_state, effects) 2-tuple",
+                        "transition(state, event) must return a (next_state, effects) 2-tuple or None",
                     )
                 })?;
                 if tuple.len() != 2 {
                     return Err(PyTypeError::new_err(
-                        "transition(state, event) must return a (next_state, effects) 2-tuple",
+                        "transition(state, event) must return a (next_state, effects) 2-tuple or None",
                     ));
                 }
                 let next_py = tuple.get_item(0)?;
@@ -842,7 +851,7 @@ impl Machine for PyMachine {
                     for item in effects_py.try_iter()? {
                         effects.push(ctx.intern_py(py, &item?)?);
                     }
-                    Ok((next, effects))
+                    Ok(Some((next, effects)))
                 })
             })();
 
@@ -850,7 +859,7 @@ impl Machine for PyMachine {
                 Ok(pair) => pair,
                 Err(err) => {
                     record_py_err(err);
-                    (*state, Vec::new())
+                    None
                 }
             }
         })

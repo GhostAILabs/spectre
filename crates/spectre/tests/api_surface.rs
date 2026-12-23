@@ -33,11 +33,11 @@ impl Machine for Job {
     type Effect = ();
     type Ctx = ();
 
-    fn transition(s: &Self, e: &Event, _: &()) -> (Self, Vec<()>) {
+    fn transition(s: &Self, e: &Event, _: &()) -> Option<(Self, Vec<()>)> {
         match (*s, e) {
-            (Job::Running(n), Event::Retry) if n < 2 => (Job::Running(n + 1), vec![]),
-            (_, Event::Finish) => (Job::Done, vec![]),
-            _ => (*s, vec![]),
+            (Job::Running(n), Event::Retry) if n < 2 => Some((Job::Running(n + 1), vec![])),
+            (_, Event::Finish) => Some((Job::Done, vec![])),
+            _ => None,
         }
     }
 }
@@ -103,14 +103,20 @@ impl Machine for DriverJob {
     type Effect = DriverEffect;
     type Ctx = ();
 
-    fn transition(s: &Self::State, e: &Self::Event, _: &()) -> (Self::State, Vec<DriverEffect>) {
+    fn transition(
+        s: &Self::State,
+        e: &Self::Event,
+        _: &(),
+    ) -> Option<(Self::State, Vec<DriverEffect>)> {
         match (*s, e) {
             (Job::Running(n), Event::Retry) if n < 1 => {
-                (Job::Running(n + 1), vec![DriverEffect::NextRetry])
+                Some((Job::Running(n + 1), vec![DriverEffect::NextRetry]))
             }
-            (Job::Running(_), Event::Retry) => (Job::Running(2), vec![DriverEffect::Complete]),
-            (_, Event::Finish) => (Job::Done, vec![]),
-            (Job::Done, Event::Retry) => (Job::Done, vec![]),
+            (Job::Running(_), Event::Retry) => {
+                Some((Job::Running(2), vec![DriverEffect::Complete]))
+            }
+            (_, Event::Finish) => Some((Job::Done, vec![])),
+            (Job::Done, Event::Retry) => None,
         }
     }
 }

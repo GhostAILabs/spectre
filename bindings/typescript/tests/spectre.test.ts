@@ -838,4 +838,78 @@ describe("spectre-fsm", () => {
     expect(unchecked.preview("bad").next).toEqual({ count: -1 });
     expect(unchecked.step("bad").state).toEqual({ count: -1 });
   });
+
+  test("transition returning null skips state change, checks post rules, and rejects undefined", () => {
+    const model = new Model({
+      init: { phase: "open", n: 0 },
+      transition: (s, ev) => {
+        if (s.phase === "open" && ev === "inc" && s.n < 2) {
+          return [{ phase: "open", n: s.n + 1 }, ["inc_fx"]];
+        }
+        if (s.phase === "open" && ev === "close") {
+          return [{ phase: "closed", n: s.n }, []];
+        }
+        return null;
+      },
+      events: () => ["inc", "close", "ignored"],
+      phase: (s) => s.phase,
+      terminal: (s) => s.phase === "closed",
+    }).invariant("bounded", (s) => s.n <= 2);
+
+    const rep = model.verify(100);
+    expect(rep.ok).toBe(true);
+    expect(rep.exhaustive).toBe(true);
+    expect(rep.statesExplored).toBe(6);
+    expect(rep.transitionsExplored).toBe(5);
+
+    const runner = model.runner();
+    expect(runner.step("ignored")).toEqual({
+      state: { phase: "open", n: 0 },
+      effects: [],
+    });
+    expect(runner.step("inc")).toEqual({
+      state: { phase: "open", n: 1 },
+      effects: ["inc_fx"],
+    });
+
+    // Soundness: post rules still run when transition returns null
+    const strict = model.post(
+      "must_handle_ignored",
+      (prev, ev, next) => ev !== "ignored" || next !== prev
+    );
+    const failRep = strict.verify(100);
+    expect(failRep.ok).toBe(false);
+    expect(failRep.violation?.kind).toBe("post");
+    expect(failRep.violation?.rule).toBe("must_handle_ignored");
+    expect(() => strict.runner().step("ignored")).toThrow(/FAIL \[post\] must_handle_ignored/);
+
+    // Soundness: returning undefined MUST throw (never silently treated as rejection)
+    const buggyUndef = new Model({
+      init: 0,
+      transition: (_s, _ev) => undefined as unknown as [number, never[]],
+      events: () => ["go"],
+      phase: (s) => String(s),
+    });
+    expect(() => buggyUndef.verify(10)).toThrow(TypeError);
+    expect(() => buggyUndef.runner().step("go")).toThrow(TypeError);
+  });
+
+  test("canonicalize preserves Set and Map insertion order", () => {
+    const model = new Model({
+      init: new Set<string>(),
+      transition: (s, ev: string) => {
+        if (s.has(ev)) return null;
+        const next = new Set(s);
+        next.add(ev);
+        return [next, []];
+      },
+      events: () => ["a", "b"],
+      phase: (s) => Array.from(s).join(","),
+    });
+    // States: {}, {a}, {b}, {a,b}, {b,a} => 5 distinct states (NOT 4!)
+    const rep = model.verify(100);
+    expect(rep.ok).toBe(true);
+    expect(rep.exhaustive).toBe(true);
+    expect(rep.statesExplored).toBe(5);
+  });
 });

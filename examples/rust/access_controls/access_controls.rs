@@ -39,15 +39,15 @@ impl Machine for AccessControlMachine {
     type Effect = SessionEffect;
     type Ctx = ();
 
-    fn transition(s: &S, ev: &Ev, _: &()) -> (S, Vec<Fx>) {
+    fn transition(s: &S, ev: &Ev, _: &()) -> Option<(S, Vec<Fx>)> {
         match (s, ev) {
-            (S::SignedOut, Ev::LoginViewer) => (S::Viewer, vec![]),
-            (S::SignedOut, Ev::LoginEditor) => (S::Editor, vec![]),
-            (S::Viewer | S::Editor, Ev::Read) => (*s, vec![Fx::ReadOk]),
-            (S::Editor, Ev::Write) => (*s, vec![Fx::WriteOk]),
-            (S::Editor, Ev::DropToViewer) => (S::Viewer, vec![]),
-            (S::SignedOut | S::Viewer | S::Editor, Ev::Revoke) => (S::Revoked, vec![]),
-            _ => (*s, vec![]),
+            (S::SignedOut, Ev::LoginViewer) => Some((S::Viewer, vec![])),
+            (S::SignedOut, Ev::LoginEditor) => Some((S::Editor, vec![])),
+            (S::Viewer | S::Editor, Ev::Read) => Some((*s, vec![Fx::ReadOk])),
+            (S::Editor, Ev::Write) => Some((*s, vec![Fx::WriteOk])),
+            (S::Editor, Ev::DropToViewer) => Some((S::Viewer, vec![])),
+            (S::SignedOut | S::Viewer | S::Editor, Ev::Revoke) => Some((S::Revoked, vec![])),
+            _ => None,
         }
     }
 }

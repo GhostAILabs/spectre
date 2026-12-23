@@ -56,9 +56,9 @@ impl Machine for VaultMachine {
         state: &Self::State,
         event: &Self::Event,
         ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         if state.phase == VaultPhase::Alarm {
-            return (state.clone(), Vec::new());
+            return None;
         }
 
         let mut next = state.clone();
@@ -89,7 +89,7 @@ impl Machine for VaultMachine {
             _ => {}
         }
 
-        (next, Vec::new())
+        Some((next, Vec::new()))
     }
 }
 

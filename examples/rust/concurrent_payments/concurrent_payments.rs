@@ -46,40 +46,40 @@ enum PaymentEffect {
     Refund(u64),
 }
 use {PaymentEffect as Fx, PaymentEvent as Ev, PaymentLock as L, PaymentState as S};
-type Step = (S, Vec<Fx>);
+type Step = Option<(S, Vec<Fx>)>;
 struct PaymentMachine;
 
 fn on_draft(s: &S, ev: &Ev, _: &()) -> Step {
     match (*s, *ev) {
-        (S::Draft(a), Ev::Submit) if a > 0 => (
+        (S::Draft(a), Ev::Submit) if a > 0 => Some((
             S::Authorizing(a, 1),
             vec![Fx::Lock(L::Account), Fx::Charge(a)],
-        ),
-        (_, Ev::Cancel) => (S::Cancelled, vec![]),
-        _ => (*s, vec![]),
+        )),
+        (_, Ev::Cancel) => Some((S::Cancelled, vec![])),
+        _ => None,
     }
 }
 fn on_authorizing(s: &S, ev: &Ev, _: &()) -> Step {
     match (*s, *ev) {
-        (S::Authorizing(a, _), Ev::AuthOk) => (S::Captured(a, 0), vec![Fx::Lock(L::Ledger)]),
+        (S::Authorizing(a, _), Ev::AuthOk) => Some((S::Captured(a, 0), vec![Fx::Lock(L::Ledger)])),
         (S::Authorizing(a, n), Ev::AuthFail) if n < MAX_RETRIES => {
-            (S::Authorizing(a, n + 1), vec![Fx::Charge(a)])
+            Some((S::Authorizing(a, n + 1), vec![Fx::Charge(a)]))
         }
-        (S::Authorizing(_, _), Ev::AuthFail) => (S::Cancelled, vec![]),
-        (S::Authorizing(a, _), Ev::Cancel) => (S::Cancelled, vec![Fx::Void(a)]),
-        _ => (*s, vec![]),
+        (S::Authorizing(_, _), Ev::AuthFail) => Some((S::Cancelled, vec![])),
+        (S::Authorizing(a, _), Ev::Cancel) => Some((S::Cancelled, vec![Fx::Void(a)])),
+        _ => None,
     }
 }
 fn on_captured(s: &S, ev: &Ev, _: &()) -> Step {
     match (*s, *ev) {
         (S::Captured(c, r), Ev::Refund(x)) if x > 0 && r + x == c => {
-            (S::Refunded(c), vec![Fx::Lock(L::Audit), Fx::Refund(x)])
+            Some((S::Refunded(c), vec![Fx::Lock(L::Audit), Fx::Refund(x)]))
         }
-        (S::Captured(c, r), Ev::Refund(x)) if x > 0 && r + x < c => (
+        (S::Captured(c, r), Ev::Refund(x)) if x > 0 && r + x < c => Some((
             S::Captured(c, r + x),
             vec![Fx::Lock(L::Audit), Fx::Refund(x)],
-        ),
-        _ => (*s, vec![]),
+        )),
+        _ => None,
     }
 }
 
@@ -196,10 +196,10 @@ mod tests {
                 if let (S::Draft(a), Ev::Submit) = (*s, *ev)
                     && a > 0
                 {
-                    return (
+                    return Some((
                         S::Authorizing(a, 1),
                         vec![Fx::Lock(L::Account), Fx::Charge(a), Fx::Charge(a)],
-                    );
+                    ));
                 }
                 M::transition(s, ev, ctx)
             }
@@ -222,7 +222,7 @@ mod tests {
 
             fn transition(s: &S, ev: &Ev, ctx: &()) -> Step {
                 if matches!((*s, *ev), (S::Authorizing(..), Ev::Cancel)) {
-                    return (S::Cancelled, vec![]);
+                    return Some((S::Cancelled, vec![]));
                 }
                 M::transition(s, ev, ctx)
             }

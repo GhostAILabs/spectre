@@ -123,7 +123,7 @@ pub(crate) fn build_trace_steps<M: Machine>(
                 effects: Vec::new(),
             });
         } else {
-            let (next, effects) = M::try_transition(&current, event, ctx)
+            let (next, effects) = M::transition(&current, event, ctx)
                 .unwrap_or_else(|| (current.clone(), Vec::new()));
             steps.push(TraceStep {
                 step: idx + 1,
@@ -223,7 +223,7 @@ impl<M: Machine> Violation<M> {
                     "  {step}. {event:?}  =>  {old_phase:?} -> (blocked)  effects: []{marker}"
                 );
             } else {
-                let (next, effects) = M::try_transition(&current, event, ctx)
+                let (next, effects) = M::transition(&current, event, ctx)
                     .unwrap_or_else(|| (current.clone(), Vec::new()));
                 let next_phase = HasPhase::phase(&next);
                 let _ = write!(

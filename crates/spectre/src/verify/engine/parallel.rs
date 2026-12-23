@@ -446,7 +446,7 @@ where
                 max_branching = state_events.len();
             }
             for event in state_events {
-                let (next, effects) = match rules.try_check_step(&state, &event, ctx) {
+                let (next, effects) = match rules.check_step(&state, &event, ctx) {
                     Ok(Some(res)) => res,
                     Ok(None) => {
                         if track_dead_events {
@@ -754,7 +754,7 @@ where
                                         break;
                                     }
                                     let (next, effects) =
-                                        match rules.try_check_step(&state, &event, ctx) {
+                                        match rules.check_step(&state, &event, ctx) {
                                             Ok(Some(res)) => res,
                                             Ok(None) => {
                                                 if track_dead_events {

@@ -54,7 +54,10 @@ impl Machine for UploadMachine {
         state: &Self::State,
         event: &Self::Event,
         max_body: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
+        if matches!(state.phase, UploadPhase::Done | UploadPhase::Failed) {
+            return None;
+        }
         let mut next = state.clone();
         // Unbounded monotonic counter that would cause infinite state explosion without state_key
         next.request_id = next.request_id.wrapping_add(1);
@@ -62,28 +65,27 @@ impl Machine for UploadMachine {
         match (state.phase, event) {
             (UploadPhase::Idle, UploadEvent::Start) => {
                 next.phase = UploadPhase::Receiving;
-                (next, vec!["started"])
+                Some((next, vec!["started"]))
             }
             (UploadPhase::Receiving, UploadEvent::Chunk(bytes)) => {
                 if next.body.len() + bytes.len() <= *max_body {
                     next.body.extend_from_slice(bytes);
-                    (next, vec![])
+                    Some((next, vec![]))
                 } else {
                     next.phase = UploadPhase::Failed;
-                    (next, vec!["too_large"])
+                    Some((next, vec!["too_large"]))
                 }
             }
             (UploadPhase::Receiving, UploadEvent::Finish) => {
                 next.phase = UploadPhase::Done;
-                (next, vec!["done"])
+                Some((next, vec!["done"]))
             }
             (UploadPhase::Receiving, UploadEvent::Abort) => {
                 next.phase = UploadPhase::Failed;
-                (next, vec!["aborted"])
+                Some((next, vec!["aborted"]))
             }
-            (UploadPhase::Idle | UploadPhase::Receiving, UploadEvent::Tick) => (next, vec![]),
-            (UploadPhase::Done | UploadPhase::Failed, _) => (state.clone(), vec![]),
-            _ => (next, vec![]),
+            (UploadPhase::Idle | UploadPhase::Receiving, UploadEvent::Tick) => Some((next, vec![])),
+            _ => Some((next, vec![])),
         }
     }
 }
@@ -243,21 +245,21 @@ fn state_key_catches_liveness_violation() {
         type Effect = ();
         type Ctx = ();
 
-        fn transition(s: &Self::State, ev: &Self::Event, _: &()) -> (Self::State, Vec<()>) {
+        fn transition(s: &Self::State, ev: &Self::Event, _: &()) -> Option<(Self::State, Vec<()>)> {
             let mut next = s.clone();
             next.seq = next.seq.wrapping_add(1);
             match (s.phase, ev) {
                 (UploadPhase::Idle, 0) => {
                     next.phase = UploadPhase::Done;
-                    (next, vec![])
+                    Some((next, vec![]))
                 }
                 (UploadPhase::Idle, 1) => {
                     next.phase = UploadPhase::Receiving;
-                    (next, vec![])
+                    Some((next, vec![]))
                 }
                 // Receiving can never reach Done (livelock with incrementing seq!)
-                (UploadPhase::Receiving, _) => (next, vec![]),
-                _ => (s.clone(), vec![]),
+                (UploadPhase::Receiving, _) => Some((next, vec![])),
+                _ => None,
             }
         }
     }

@@ -158,7 +158,7 @@ impl<P> PhaseGraph<P> {
             }
 
             for event in events(&state) {
-                let Some((next, effects)) = M::try_transition(&state, &event, ctx) else {
+                let Some((next, effects)) = M::transition(&state, &event, ctx) else {
                     continue;
                 };
                 let to_phase = HasPhase::phase(&next);

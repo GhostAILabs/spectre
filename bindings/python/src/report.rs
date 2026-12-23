@@ -66,11 +66,11 @@ impl Machine for PyFormattedMachine {
     type Ctx = ();
 
     fn transition(
-        state: &Self::State,
+        _state: &Self::State,
         _event: &Self::Event,
         _ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
-        (state.clone(), Vec::new())
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
+        None
     }
 }
 
@@ -108,7 +108,8 @@ pub(crate) fn build_py_trace_steps(
                 effects: Vec::new(),
             });
         } else {
-            let (next, effects) = PyMachine::transition(&current, event, &());
+            let (next, effects) = PyMachine::transition(&current, event, &())
+                .unwrap_or_else(|| (current, Vec::new()));
             steps.push(SpectreTraceStep {
                 step: idx + 1,
                 event: *event,

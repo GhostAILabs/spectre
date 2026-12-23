@@ -61,14 +61,12 @@ impl Machine for OrderMachine {
         state: &Self::State,
         event: &Self::Event,
         ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         match (state, event) {
             // Zero-amount drafts cannot be submitted
-            (OrderState::Draft { amount_cents: 0 }, OrderEvent::Submit) => {
-                (state.clone(), Vec::new())
-            }
+            (OrderState::Draft { amount_cents: 0 }, OrderEvent::Submit) => None,
             // Draft -> Charging
-            (OrderState::Draft { amount_cents }, OrderEvent::Submit) => (
+            (OrderState::Draft { amount_cents }, OrderEvent::Submit) => Some((
                 OrderState::Charging {
                     amount_cents: *amount_cents,
                     attempt: 1,
@@ -77,25 +75,29 @@ impl Machine for OrderMachine {
                     amount_cents: *amount_cents,
                     attempt: 1,
                 }],
-            ),
-            (OrderState::Draft { .. }, OrderEvent::Cancel) => (OrderState::Cancelled, Vec::new()),
+            )),
+            (OrderState::Draft { .. }, OrderEvent::Cancel) => {
+                Some((OrderState::Cancelled, Vec::new()))
+            }
 
             // Idempotent duplicate Submit while already in-flight
-            (OrderState::Charging { .. }, OrderEvent::Submit) => (state.clone(), Vec::new()),
+            (OrderState::Charging { .. }, OrderEvent::Submit) => None,
 
             // Charging -> Paid
-            (OrderState::Charging { amount_cents, .. }, OrderEvent::ChargeOk { receipt_id }) => (
-                OrderState::Paid {
-                    amount_cents: *amount_cents,
-                    receipt_id: receipt_id.clone(),
-                },
-                vec![
-                    OrderEffect::SendReceipt {
+            (OrderState::Charging { amount_cents, .. }, OrderEvent::ChargeOk { receipt_id }) => {
+                Some((
+                    OrderState::Paid {
+                        amount_cents: *amount_cents,
                         receipt_id: receipt_id.clone(),
                     },
-                    OrderEffect::RecordMetric { name: "order.paid" },
-                ],
-            ),
+                    vec![
+                        OrderEffect::SendReceipt {
+                            receipt_id: receipt_id.clone(),
+                        },
+                        OrderEffect::RecordMetric { name: "order.paid" },
+                    ],
+                ))
+            }
 
             // Charging -> Failed
             (
@@ -104,7 +106,7 @@ impl Machine for OrderMachine {
                     attempt,
                 },
                 OrderEvent::ChargeFailed { error },
-            ) => (
+            ) => Some((
                 OrderState::Failed {
                     amount_cents: *amount_cents,
                     attempts: *attempt,
@@ -113,7 +115,7 @@ impl Machine for OrderMachine {
                 vec![OrderEffect::NotifyFailure {
                     reason: error.clone(),
                 }],
-            ),
+            )),
 
             // Retry from Failed -> Charging if within attempt budget
             (
@@ -125,7 +127,7 @@ impl Machine for OrderMachine {
                 OrderEvent::Retry,
             ) if *attempts < ctx.max_attempts => {
                 let next_attempt = *attempts + 1;
-                (
+                Some((
                     OrderState::Charging {
                         amount_cents: *amount_cents,
                         attempt: next_attempt,
@@ -134,12 +136,14 @@ impl Machine for OrderMachine {
                         amount_cents: *amount_cents,
                         attempt: next_attempt,
                     }],
-                )
+                ))
             }
-            (OrderState::Failed { .. }, OrderEvent::Cancel) => (OrderState::Cancelled, Vec::new()),
+            (OrderState::Failed { .. }, OrderEvent::Cancel) => {
+                Some((OrderState::Cancelled, Vec::new()))
+            }
 
             // Terminal states and disallowed events leave state unchanged with no effects
-            _ => (state.clone(), Vec::new()),
+            _ => None,
         }
     }
 }
@@ -152,7 +156,8 @@ fn happy_path_with_idempotent_duplicates() {
     assert!(!state.is_terminal());
 
     // Draft -> Charging
-    let (state, effects) = OrderMachine::transition(&state, &OrderEvent::Submit, &ctx);
+    let (state, effects) =
+        OrderMachine::transition(&state, &OrderEvent::Submit, &ctx).expect("submit");
     assert_eq!(state.phase(), OrderPhase::Charging);
     assert_eq!(
         effects,
@@ -162,19 +167,18 @@ fn happy_path_with_idempotent_duplicates() {
         }]
     );
 
-    // Duplicate Submit while Charging -> no change, no effects
-    let (next, effects) = OrderMachine::transition(&state, &OrderEvent::Submit, &ctx);
-    assert_eq!(next, state);
-    assert!(effects.is_empty());
+    // Duplicate Submit while Charging -> rejected (None)
+    assert!(OrderMachine::transition(&state, &OrderEvent::Submit, &ctx).is_none());
 
     // Charging -> Paid
     let (state, effects) = OrderMachine::transition(
-        &next,
+        &state,
         &OrderEvent::ChargeOk {
             receipt_id: "rcpt_01".into(),
         },
         &ctx,
-    );
+    )
+    .expect("charge ok");
     assert_eq!(state.phase(), OrderPhase::Paid);
     assert!(state.is_terminal());
     assert_eq!(
@@ -187,16 +191,17 @@ fn happy_path_with_idempotent_duplicates() {
         ]
     );
 
-    // Duplicate ChargeOk once Paid -> no change, no effects
-    let (after_dup, effects) = OrderMachine::transition(
-        &state,
-        &OrderEvent::ChargeOk {
-            receipt_id: "rcpt_01".into(),
-        },
-        &ctx,
+    // Duplicate ChargeOk once Paid -> rejected (None)
+    assert!(
+        OrderMachine::transition(
+            &state,
+            &OrderEvent::ChargeOk {
+                receipt_id: "rcpt_01".into(),
+            },
+            &ctx,
+        )
+        .is_none()
     );
-    assert_eq!(after_dup, state);
-    assert!(effects.is_empty());
 }
 
 #[test]
@@ -205,14 +210,15 @@ fn charge_failure_retry_and_attempt_limit() {
     let state = OrderState::Draft { amount_cents: 1500 };
 
     // Attempt 1
-    let (state, _) = OrderMachine::transition(&state, &OrderEvent::Submit, &ctx);
+    let (state, _) = OrderMachine::transition(&state, &OrderEvent::Submit, &ctx).expect("submit");
     let (state, effects) = OrderMachine::transition(
         &state,
         &OrderEvent::ChargeFailed {
             error: "card declined".into(),
         },
         &ctx,
-    );
+    )
+    .expect("charge failed");
     assert_eq!(state.phase(), OrderPhase::Failed);
     assert!(!state.is_terminal());
     assert_eq!(
@@ -223,7 +229,8 @@ fn charge_failure_retry_and_attempt_limit() {
     );
 
     // Attempt 2 via Retry
-    let (state, effects) = OrderMachine::transition(&state, &OrderEvent::Retry, &ctx);
+    let (state, effects) =
+        OrderMachine::transition(&state, &OrderEvent::Retry, &ctx).expect("retry");
     assert_eq!(
         effects,
         vec![OrderEffect::ChargePayment {
@@ -239,15 +246,15 @@ fn charge_failure_retry_and_attempt_limit() {
             error: "gateway timeout".into(),
         },
         &ctx,
-    );
+    )
+    .expect("charge failed 2");
 
-    // Retry beyond max_attempts -> unchanged, no effects
-    let (state_after, effects) = OrderMachine::transition(&state, &OrderEvent::Retry, &ctx);
-    assert_eq!(state_after, state);
-    assert!(effects.is_empty());
+    // Retry beyond max_attempts -> rejected (None)
+    assert!(OrderMachine::transition(&state, &OrderEvent::Retry, &ctx).is_none());
 
     // Cancel from Failed -> Cancelled (terminal)
-    let (state, effects) = OrderMachine::transition(&state_after, &OrderEvent::Cancel, &ctx);
+    let (state, effects) =
+        OrderMachine::transition(&state, &OrderEvent::Cancel, &ctx).expect("cancel");
     assert_eq!(state.phase(), OrderPhase::Cancelled);
     assert!(state.is_terminal());
     assert!(effects.is_empty());
@@ -258,17 +265,13 @@ fn invalid_transitions_leave_state_unchanged_without_effects() {
     let ctx = OrderCtx { max_attempts: 3 };
 
     let empty_draft = OrderState::Draft { amount_cents: 0 };
-    let (next, effects) = OrderMachine::transition(&empty_draft, &OrderEvent::Submit, &ctx);
-    assert_eq!(next, empty_draft);
-    assert!(effects.is_empty());
+    assert!(OrderMachine::transition(&empty_draft, &OrderEvent::Submit, &ctx).is_none());
 
     let paid = OrderState::Paid {
         amount_cents: 1000,
         receipt_id: "rcpt_99".into(),
     };
-    let (next, effects) = OrderMachine::transition(&paid, &OrderEvent::Cancel, &ctx);
-    assert_eq!(next, paid);
-    assert!(effects.is_empty());
+    assert!(OrderMachine::transition(&paid, &OrderEvent::Cancel, &ctx).is_none());
 }
 
 #[test]

@@ -90,7 +90,7 @@ impl Machine for JsMachine {
         state: &Self::State,
         event: &Self::Event,
         _ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         call_transition(state, event)
     }
 }
@@ -175,7 +175,8 @@ fn build_trace_steps_js(
                 effects: Vec::new(),
             });
         } else {
-            let (next, effects) = call_transition(&current, &event);
+            let (next, effects) =
+                call_transition(&current, &event).unwrap_or_else(|| (current, Vec::new()));
             steps.push(TraceStep {
                 step: idx + 1,
                 event,
@@ -351,24 +352,25 @@ fn call_describe(kind: u32, id: u32) -> String {
     })
 }
 
-fn call_transition(state: &JsState, event: &JsEvent) -> (JsState, Vec<JsEffect>) {
+fn call_transition(state: &JsState, event: &JsEvent) -> Option<(JsState, Vec<JsEffect>)> {
     RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some(rt) = borrow.as_mut() else {
-            return (*state, Vec::new());
-        };
+        let rt = borrow.as_mut()?;
         if rt.error.is_some() {
-            return (*state, Vec::new());
+            return None;
         }
 
-        let res = (|| -> Result<(JsState, Vec<JsEffect>)> {
+        let res = (|| -> Result<Option<(JsState, Vec<JsEffect>)>> {
             let js_state = rt.env.create_uint32(state.0)?.into_unknown();
             let js_event = rt.env.create_uint32(event.0)?.into_unknown();
             let out = rt.transition.call(None, &[js_state, js_event])?;
+            if out.get_type()? == ValueType::Null {
+                return Ok(None);
+            }
             if !out.is_array()? {
                 return Err(Error::new(
                     Status::InvalidArg,
-                    "transition callback must return [nextState, effects]",
+                    "transition callback must return [nextState, effects] or null",
                 ));
             }
             let tuple: JsObject = out.coerce_to_object()?;
@@ -376,7 +378,7 @@ fn call_transition(state: &JsState, event: &JsEvent) -> (JsState, Vec<JsEffect>)
             if len < 2 {
                 return Err(Error::new(
                     Status::InvalidArg,
-                    "transition callback must return a 2-tuple [nextState, effects]",
+                    "transition callback must return a 2-tuple [nextState, effects] or null",
                 ));
             }
             let next_raw: JsUnknown = tuple.get_element(0)?;
@@ -392,14 +394,14 @@ fn call_transition(state: &JsState, event: &JsEvent) -> (JsState, Vec<JsEffect>)
                 .into_iter()
                 .map(JsEffect)
                 .collect();
-            Ok((next_state, effects))
+            Ok(Some((next_state, effects)))
         })();
 
         match res {
             Ok(pair) => pair,
             Err(err) => {
                 rt.error = Some(err);
-                (*state, Vec::new())
+                None
             }
         }
     })

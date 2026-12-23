@@ -60,9 +60,9 @@ impl Machine for JobMachine {
         state: &Self::State,
         event: &Self::Event,
         target: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         if state.done {
-            return (state.clone(), Vec::new());
+            return None;
         }
         let mut next = state.clone();
         let mut fx = Vec::new();
@@ -86,7 +86,7 @@ impl Machine for JobMachine {
                 }
             }
         }
-        (next, fx)
+        Some((next, fx))
     }
 }
 
@@ -740,9 +740,9 @@ mod reconcile_tests {
             state: &Self::State,
             event: &Self::Event,
             max_pods: &Self::Ctx,
-        ) -> (Self::State, Vec<Self::Effect>) {
+        ) -> Option<(Self::State, Vec<Self::Effect>)> {
             if state.terminated {
-                return (state.clone(), Vec::new());
+                return None;
             }
             let mut next = state.clone();
             let mut fx = Vec::new();
@@ -774,7 +774,7 @@ mod reconcile_tests {
                     fx.push(ReplicaEffect::EmitDeletedAudit);
                 }
             }
-            (next, fx)
+            Some((next, fx))
         }
     }
 

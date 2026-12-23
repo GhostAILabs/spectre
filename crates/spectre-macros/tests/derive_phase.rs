@@ -63,21 +63,21 @@ impl Machine for JobMachine {
         state: &Self::State,
         event: &Self::Event,
         _ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         match (state, event) {
             (JobState::Queued, JobEvent::Start { pid, worker }) => {
-                (JobState::Running(*pid, worker.clone()), Vec::new())
+                Some((JobState::Running(*pid, worker.clone()), Vec::new()))
             }
-            (JobState::Running(..), JobEvent::Finish { exit_code }) => (
+            (JobState::Running(..), JobEvent::Finish { exit_code }) => Some((
                 JobState::Completed {
                     exit_code: *exit_code,
                 },
                 Vec::new(),
-            ),
+            )),
             (JobState::Running(..), JobEvent::Crash(reason)) => {
-                (JobState::Failed(reason.clone()), Vec::new())
+                Some((JobState::Failed(reason.clone()), Vec::new()))
             }
-            _ => (state.clone(), Vec::new()),
+            _ => None,
         }
     }
 }
@@ -158,15 +158,18 @@ fn derived_has_phase_works_in_machine_impl() {
             worker: "node-a".into(),
         },
         &(),
-    );
+    )
+    .expect("start");
     assert_eq!(running.phase(), JobStatePhase::Running);
     assert!(!running.is_terminal());
 
-    let (completed, _) = JobMachine::transition(&running, &JobEvent::Finish { exit_code: 0 }, &());
+    let (completed, _) =
+        JobMachine::transition(&running, &JobEvent::Finish { exit_code: 0 }, &()).expect("finish");
     assert_eq!(completed.phase(), JobStatePhase::Completed);
     assert!(completed.is_terminal());
 
-    let (failed, _) = JobMachine::transition(&running, &JobEvent::Crash("sigkill".into()), &());
+    let (failed, _) =
+        JobMachine::transition(&running, &JobEvent::Crash("sigkill".into()), &()).expect("crash");
     assert_eq!(failed.phase(), JobStatePhase::Failed);
     assert!(failed.is_terminal());
 }

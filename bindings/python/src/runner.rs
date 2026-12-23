@@ -123,22 +123,27 @@ impl PyRunner {
         }
 
         let res = self.transition.bind(py).call1((cur_state, event))?;
-        let tuple = res.cast::<PyTuple>().map_err(|_| {
-            PyTypeError::new_err(
-                "transition(state, event) must return a (next_state, effects) 2-tuple",
-            )
-        })?;
-        if tuple.len() != 2 {
-            return Err(PyTypeError::new_err(
-                "transition(state, event) must return a (next_state, effects) 2-tuple",
-            ));
-        }
-        let next_state = tuple.get_item(0)?;
-        let effects_obj = tuple.get_item(1)?;
-        let mut effects_vec = Vec::new();
-        for item in effects_obj.try_iter()? {
-            effects_vec.push(item?.unbind());
-        }
+        let (next_state, effects_vec, rejected) = if res.is_none() {
+            (cur_state.clone(), Vec::new(), true)
+        } else {
+            let tuple = res.cast::<PyTuple>().map_err(|_| {
+                PyTypeError::new_err(
+                    "transition(state, event) must return a (next_state, effects) 2-tuple or None",
+                )
+            })?;
+            if tuple.len() != 2 {
+                return Err(PyTypeError::new_err(
+                    "transition(state, event) must return a (next_state, effects) 2-tuple or None",
+                ));
+            }
+            let next_state = tuple.get_item(0)?;
+            let effects_obj = tuple.get_item(1)?;
+            let mut effects_vec = Vec::new();
+            for item in effects_obj.try_iter()? {
+                effects_vec.push(item?.unbind());
+            }
+            (next_state, effects_vec, false)
+        };
 
         if !self.check_rules {
             return Ok((next_state.unbind(), effects_vec));
@@ -325,15 +330,17 @@ impl PyRunner {
             return Err(PyAssertionError::new_err(formatted));
         }
 
-        check_py_invariants(
-            py,
-            &self.invariants,
-            &self.in_phase,
-            &self.phase,
-            &next_state,
-            &self.trace,
-            Some(event),
-        )?;
+        if !rejected {
+            check_py_invariants(
+                py,
+                &self.invariants,
+                &self.in_phase,
+                &self.phase,
+                &next_state,
+                &self.trace,
+                Some(event),
+            )?;
+        }
 
         Ok((next_state.unbind(), effects_vec))
     }

@@ -26,7 +26,7 @@ impl Machine for OrderedLocks {
     type Effect = ();
     type Ctx = ();
 
-    fn transition(state: &LockMask, lock_id: &u8, _: &()) -> (LockMask, Vec<()>) {
+    fn transition(state: &LockMask, lock_id: &u8, _: &()) -> Option<(LockMask, Vec<()>)> {
         let mask = state.0;
         let bit = 1u16 << lock_id;
         let next = if (mask & bit) != 0 {
@@ -34,9 +34,9 @@ impl Machine for OrderedLocks {
         } else if (mask >> lock_id) == 0 {
             mask | bit
         } else {
-            mask
+            return None;
         };
-        (LockMask(next), vec![])
+        Some((LockMask(next), vec![]))
     }
 }
 

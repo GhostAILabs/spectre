@@ -57,9 +57,9 @@ impl Machine for VaultMachine {
         state: &Self::State,
         event: &Self::Event,
         ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         if state.phase == VaultPhase::Alarm {
-            return (state.clone(), Vec::new());
+            return None;
         }
 
         let mut next = state.clone();
@@ -90,7 +90,7 @@ impl Machine for VaultMachine {
             _ => {}
         }
 
-        (next, Vec::new())
+        Some((next, Vec::new()))
     }
 }
 
@@ -423,13 +423,15 @@ fn derive_phase_supports_graph_to_mermaid() {
         type Effect = ();
         type Ctx = ();
 
-        fn transition(state: &Ticket, event: &TicketEvent, _ctx: &()) -> (Ticket, Vec<()>) {
+        fn transition(state: &Ticket, event: &TicketEvent, _ctx: &()) -> Option<(Ticket, Vec<()>)> {
             match (state, event) {
                 (Ticket::Open, TicketEvent::Assign(owner)) => {
-                    (Ticket::InProgress { owner: *owner }, Vec::new())
+                    Some((Ticket::InProgress { owner: *owner }, Vec::new()))
                 }
-                (Ticket::InProgress { .. }, TicketEvent::Close) => (Ticket::Closed, Vec::new()),
-                _ => (state.clone(), Vec::new()),
+                (Ticket::InProgress { .. }, TicketEvent::Close) => {
+                    Some((Ticket::Closed, Vec::new()))
+                }
+                _ => None,
             }
         }
     }
@@ -521,7 +523,7 @@ fn runner_bounded_history_and_transactional_preview_commit() {
 }
 
 #[test]
-fn try_transition_skips_state_key_and_invariants_on_rejected_events() {
+fn transition_none_skips_state_key_and_invariants_but_checks_post_rules() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -566,11 +568,7 @@ fn try_transition_skips_state_key_and_invariants_on_rejected_events() {
         type Effect = ();
         type Ctx = ();
 
-        fn transition(state: &GateState, event: &GateEvent, ctx: &()) -> (GateState, Vec<()>) {
-            Self::try_transition(state, event, ctx).unwrap_or_else(|| (state.clone(), Vec::new()))
-        }
-
-        fn try_transition(
+        fn transition(
             state: &GateState,
             event: &GateEvent,
             _ctx: &(),
@@ -641,7 +639,7 @@ fn try_transition_skips_state_key_and_invariants_on_rejected_events() {
     //   Open(1) --Tick--> Open(2), --Close--> C1  (2)
     //   Open(2) --Close--> C2                     (1)
     // Total enabled transitions = 6 (out of 7 * 4 = 28 candidate event evaluations).
-    let report = Model::new(init, all_events, rules)
+    let report = Model::new(init.clone(), all_events, rules)
         .state_key(move |s: &GateState| {
             key_counter.fetch_add(1, Ordering::Relaxed);
             (s.phase, s.count)
@@ -667,4 +665,22 @@ fn try_transition_skips_state_key_and_invariants_on_rejected_events() {
         "expected dead_events lint for NeverAllowed, got: {:?}",
         report.lints
     );
+
+    // Soundness check: a post-condition requiring a transition on `NeverAllowed`
+    // MUST fail when `transition()` returns `None` (returning `None` must never
+    // silently bypass `post` rules).
+    let strict_rules =
+        RuleSet::<GateMachine>::new().post("must_handle_never_allowed", |prev, ev, next, _fx| {
+            if *ev == GateEvent::NeverAllowed {
+                ensure(next != prev, "NeverAllowed was silently rejected with None")
+            } else {
+                Ok(())
+            }
+        });
+    let err = Model::new(init, all_events, strict_rules)
+        .verify(100)
+        .expect_err("returning None must still evaluate post-conditions and fail");
+    assert_eq!(err.kind, ViolationKind::PostCondition);
+    assert_eq!(err.rule, "must_handle_never_allowed");
+    assert_eq!(err.trace, vec![GateEvent::NeverAllowed]);
 }

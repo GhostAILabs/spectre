@@ -57,7 +57,7 @@ pub(crate) fn replay_state<M: Machine>(
 ) -> M::State {
     let mut state = seed.clone();
     for event in trace {
-        if let Some((next, _effects)) = M::try_transition(&state, event, ctx) {
+        if let Some((next, _effects)) = M::transition(&state, event, ctx) {
             state = next;
         }
     }
@@ -292,7 +292,7 @@ where
         }
 
         for event in state_events {
-            let (next, effects) = match rules.try_check_step(&state, &event, ctx) {
+            let (next, effects) = match rules.check_step(&state, &event, ctx) {
                 Ok(Some(res)) => res,
                 Ok(None) => {
                     if track_dead_events {
@@ -593,7 +593,7 @@ where
         }
 
         for event in state_events {
-            let (next, effects) = match rules.try_check_step(&state, &event, ctx) {
+            let (next, effects) = match rules.check_step(&state, &event, ctx) {
                 Ok(Some(res)) => res,
                 Ok(None) => {
                     if track_dead_events {

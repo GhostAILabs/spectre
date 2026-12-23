@@ -25,13 +25,13 @@ impl Machine for Job {
     type Effect = ();
     type Ctx = ();
 
-    fn transition(s: &Job, e: &Event, _ctx: &()) -> (Job, Vec<()>) {
+    fn transition(s: &Job, e: &Event, _ctx: &()) -> Option<(Job, Vec<()>)> {
         match (*s, e) {
             (Job::Running(attempts), Event::Retry) if attempts < 2 => {
-                (Job::Running(attempts + 1), vec![])
+                Some((Job::Running(attempts + 1), vec![]))
             }
-            (_, Event::Finish) => (Job::Done, vec![]),
-            _ => (*s, vec![]),
+            (_, Event::Finish) => Some((Job::Done, vec![])),
+            _ => None,
         }
     }
 }
@@ -86,13 +86,13 @@ fn readme_quickstart_buggy_guard_matches_documented_counterexample() {
         type Effect = ();
         type Ctx = ();
 
-        fn transition(s: &Job, e: &Event, _ctx: &()) -> (Job, Vec<()>) {
+        fn transition(s: &Job, e: &Event, _ctx: &()) -> Option<(Job, Vec<()>)> {
             match (*s, e) {
                 (Job::Running(attempts), Event::Retry) if attempts <= 2 => {
-                    (Job::Running(attempts + 1), vec![])
+                    Some((Job::Running(attempts + 1), vec![]))
                 }
-                (_, Event::Finish) => (Job::Done, vec![]),
-                _ => (*s, vec![]),
+                (_, Event::Finish) => Some((Job::Done, vec![])),
+                _ => None,
             }
         }
     }

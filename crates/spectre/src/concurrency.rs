@@ -363,7 +363,10 @@ where
                 }
             }
 
-            let (next, _effects) = M::transition(&state, &event, ctx);
+            let Some((next, _effects)) = M::transition(&state, &event, ctx) else {
+                continue;
+            };
+
             if visited.len() < max_states {
                 if visited.insert(next.clone()) {
                     queue.push_back(next);

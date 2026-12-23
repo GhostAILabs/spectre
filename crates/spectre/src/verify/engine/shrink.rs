@@ -89,14 +89,23 @@ where
         }
 
         match rules.check_step(&cur_state, cand_event, ctx) {
-            Ok((target_next, _)) => {
+            Ok(cand_out) => {
+                let target_next = match &cand_out {
+                    Some((next, _)) => next,
+                    None => &cur_state,
+                };
                 let mut matched = None;
                 for ev in enabled {
-                    if let Ok((ev_next, _)) = rules.check_step(&cur_state, &ev, ctx)
-                        && ev_next == target_next
-                    {
-                        matched = Some((ev, ev_next));
-                        break;
+                    if let Ok(ev_out) = rules.check_step(&cur_state, &ev, ctx) {
+                        let ev_next_ref = match &ev_out {
+                            Some((next, _)) => next,
+                            None => &cur_state,
+                        };
+                        if ev_next_ref == target_next {
+                            let ev_next = ev_out.map_or_else(|| cur_state.clone(), |(n, _)| n);
+                            matched = Some((ev, ev_next));
+                            break;
+                        }
                     }
                 }
                 let (ev, ev_next) = matched?;

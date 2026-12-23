@@ -103,7 +103,7 @@ impl Machine for UtilMachine {
         state: &Self::State,
         event: &Self::Event,
         ctx: &Self::Ctx,
-    ) -> (Self::State, Vec<Self::Effect>) {
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
         match (*state, *event) {
             (UtilState::Init(n), UtilEvent::Start) => {
                 let fx = if ctx.emit_on_exit_init {
@@ -111,13 +111,13 @@ impl Machine for UtilMachine {
                 } else {
                     vec![]
                 };
-                (UtilState::Active(n), fx)
+                Some((UtilState::Active(n), fx))
             }
             (UtilState::Init(n), UtilEvent::EmitAllowed) if ctx.emit_in_init => {
-                (UtilState::Init(n), vec![UtilEffect::Allowed])
+                Some((UtilState::Init(n), vec![UtilEffect::Allowed]))
             }
             (UtilState::Init(n), UtilEvent::EmitForbidden) if ctx.emit_forbidden_in_init => {
-                (UtilState::Init(n), vec![UtilEffect::Forbidden])
+                Some((UtilState::Init(n), vec![UtilEffect::Forbidden]))
             }
             (UtilState::Init(_), UtilEvent::Finish) if ctx.allow_init_to_done => {
                 let fx = if ctx.emit_on_enter_done {
@@ -125,32 +125,32 @@ impl Machine for UtilMachine {
                 } else {
                     vec![]
                 };
-                (UtilState::Done, fx)
+                Some((UtilState::Done, fx))
             }
             (UtilState::Active(n), UtilEvent::Step)
                 if n < 2 || (ctx.allow_step_past_limit && n < 4) =>
             {
-                (UtilState::Active(n + 1), vec![])
+                Some((UtilState::Active(n + 1), vec![]))
             }
             (UtilState::Active(n), UtilEvent::SelfLoop) if ctx.allow_active_self_loop => {
-                (UtilState::Active(n), vec![])
+                Some((UtilState::Active(n), vec![]))
             }
             (UtilState::Active(n), UtilEvent::EmitAllowed) => {
-                (UtilState::Active(n), vec![UtilEffect::Allowed])
+                Some((UtilState::Active(n), vec![UtilEffect::Allowed]))
             }
             (UtilState::Active(n), UtilEvent::EmitForbidden) if ctx.emit_forbidden_in_active => {
-                (UtilState::Active(n), vec![UtilEffect::Forbidden])
+                Some((UtilState::Active(n), vec![UtilEffect::Forbidden]))
             }
-            (UtilState::Active(n), UtilEvent::EmitMixed) if ctx.emit_mixed_in_active => (
+            (UtilState::Active(n), UtilEvent::EmitMixed) if ctx.emit_mixed_in_active => Some((
                 UtilState::Active(n),
                 vec![
                     UtilEffect::Allowed,
                     UtilEffect::Forbidden,
                     UtilEffect::Allowed,
                 ],
-            ),
+            )),
             (UtilState::Active(n), UtilEvent::GoDanger) if ctx.allow_danger && n >= 2 => {
-                (UtilState::Danger(n), vec![])
+                Some((UtilState::Danger(n), vec![]))
             }
             (UtilState::Active(_), UtilEvent::Finish) => {
                 let fx = if ctx.emit_on_enter_done {
@@ -158,13 +158,13 @@ impl Machine for UtilMachine {
                 } else {
                     vec![]
                 };
-                (UtilState::Done, fx)
+                Some((UtilState::Done, fx))
             }
-            (UtilState::Danger(_), UtilEvent::Finish) => (UtilState::Done, vec![]),
+            (UtilState::Danger(_), UtilEvent::Finish) => Some((UtilState::Done, vec![])),
             (UtilState::Done, UtilEvent::PokeDone) if ctx.emit_in_done => {
-                (UtilState::Done, vec![UtilEffect::Allowed])
+                Some((UtilState::Done, vec![UtilEffect::Allowed]))
             }
-            _ => (*state, vec![]),
+            _ => None,
         }
     }
 }
