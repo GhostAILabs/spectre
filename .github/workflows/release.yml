@@ -243,7 +243,7 @@ jobs:
         with:
           working-directory: bindings/python
           command: sdist
-          args: --out dist
+          args: --out dist-sdist
 
       - name: Smoke-test built Python wheel
         run: |
@@ -262,11 +262,18 @@ jobs:
           print(f"Python wheel smoke-test passed: {report.format_compact()}")
           PY
 
-      - name: Upload Python dist artifacts
+      - name: Upload Python wheel artifact
         uses: actions/upload-artifact@v4
         with:
           name: pypi-dist-${{ matrix.artifact_name }}
-          path: bindings/python/dist/*
+          path: bindings/python/dist/*.whl
+
+      - name: Upload Python sdist artifact
+        if: matrix.sdist
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-dist-sdist
+          path: bindings/python/dist-sdist/*.tar.gz
 
   publish-pypi:
     name: Publish to PyPI

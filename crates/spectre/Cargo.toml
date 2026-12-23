@@ -22,7 +22,7 @@ smt = []
 tokio = ["dep:tokio"]
 
 [dependencies]
-spectre-macros = { version = "0.0.1-alpha.1", path = "../spectre-macros", optional = true }
+spectre-macros = { version = "0.0.1-alpha.2", path = "../spectre-macros", optional = true }
 tokio = { version = "1", features = ["sync", "time", "macros", "rt"], optional = true }
 
 [package.metadata.docs.rs]

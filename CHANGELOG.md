@@ -2,7 +2,13 @@
 
 Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.0.1-alpha.1] - Unreleased
+## [0.0.1-alpha.2] - Unreleased
+
+### Fixed
+
+- **Multi-platform PyPI & npm release workflow**: write the Linux Python `sdist` tarball to a separate output directory (`bindings/python/dist-sdist`) to avoid permission conflicts with Docker's root-owned manylinux `dist/` directory, and upload wheel and sdist artifacts cleanly for PyPI publication alongside Linux x64 and macOS arm64 prebuilt binaries.
+
+## [0.0.1-alpha.1] - 2026-04-12
 
 ### Added
 
