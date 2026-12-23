@@ -86,23 +86,23 @@ const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPh
   phase: (s) => s.status,
   isTerminal,
   invariants: {
-    charges_at_most_once: (s) => s.chargesEmitted <= 1 || "more than one charge",
-    refund_within_captured: (s) =>
+    "at most one charge is ever emitted": (s) => s.chargesEmitted <= 1 || "more than one charge",
+    "refunded amount never exceeds captured amount": (s) =>
       s.refundedCents + s.pendingCents <= s.capturedCents || "refund exceeds captured amount",
   },
-  inPhase: [{ phase: "Refunded", name: "exact_full_refund", check: (s) => s.refundedCents === s.capturedCents }],
+  inPhase: [{ phase: "Refunded", name: "refunded payments match the full captured amount", check: (s) => s.refundedCents === s.capturedCents }],
   onTransition: [{
     from: "Captured",
     to: "Refunding",
-    name: "matching_refund_effect",
+    name: "refund effect matches the pending refund amount",
     check: (_o, _e, next, fx) =>
       fx.length === 1 && fx[0]?.type === "Refund" && fx[0].cents === next.pendingCents,
   }],
   post: {
-    no_double_charge: (old, _e, next, fx) =>
+    "payments are never double-charged": (old, _e, next, fx) =>
       next.chargesEmitted <= 1 &&
       (!fx.some((e) => e.type === "Charge") || (old.status === "Draft" && old.chargesEmitted === 0)),
-    terminal_immutable: (old, _e, next, fx) =>
+    "terminal states never change or emit effects": (old, _e, next, fx) =>
       !isTerminal(old) || (JSON.stringify(next) === JSON.stringify(old) && fx.length === 0),
   },
   canAlwaysReachTerminal: true,

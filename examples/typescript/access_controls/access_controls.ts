@@ -58,18 +58,18 @@ const model = defineMachine<SessionState, SessionEvent, SessionEffect, SessionPh
   phase: (s) => s.phase,
   isTerminal: (s) => s.phase === "Revoked",
   invariants: {
-    read_only_never_escalates: (s) =>
+    "read-only sessions never gain write access": (s) =>
       s.entrypoint !== "read_only" || (s.phase !== "ReadWrite" && !s.canWrite) ||
       "read-only entrypoint escalated to write permissions",
-    write_requires_full_entrypoint: (s) =>
+    "write access requires full login": (s) =>
       !s.canWrite || (s.phase === "ReadWrite" && s.entrypoint === "full") ||
       "write permission granted without full entrypoint",
   },
   post: {
-    no_unauthorized_write: (old, _e, _n, fx) =>
+    "write actions require an authorized ReadWrite session": (old, _e, _n, fx) =>
       !fx.includes("AllowWrite") || (old.phase === "ReadWrite" && old.entrypoint === "full") ||
       "AllowWrite emitted outside authorized ReadWrite session",
-    revoked_never_emits: (old, _e, next, fx) =>
+    "revoked sessions never emit actions": (old, _e, next, fx) =>
       old.phase !== "Revoked" || (JSON.stringify(next) === JSON.stringify(old) && fx.length === 0) ||
       "revoked session mutated or emitted actions",
   },

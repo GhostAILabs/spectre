@@ -15,7 +15,10 @@ fn valid_inventory_proof() -> SmtProof {
     SmtProof::new()
         .var("stock", 0, MAX_STOCK)
         .init(stock.eq(0))
-        .invariant("stock_bounds", stock.ge(0).and(stock.le(MAX_STOCK)))
+        .invariant(
+            "stock stays within warehouse capacity",
+            stock.ge(0).and(stock.le(MAX_STOCK)),
+        )
         .transition(
             "restock",
             stock.lt(MAX_STOCK),
@@ -31,7 +34,10 @@ fn buggy_inventory_proof() -> SmtProof {
     SmtProof::new()
         .var("stock", 0, MAX_STOCK)
         .init(stock.eq(0))
-        .invariant("stock_bounds", stock.ge(0).and(stock.le(MAX_STOCK)))
+        .invariant(
+            "stock stays within warehouse capacity",
+            stock.ge(0).and(stock.le(MAX_STOCK)),
+        )
         // Off-by-one bug: `<=` allows restocking when already at MAX_STOCK.
         .transition(
             "restock",

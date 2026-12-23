@@ -114,10 +114,13 @@ mod tests {
         let base = || {
             RuleSet::<M>::new()
                 .post(
-                    "no_read_only_write_escalation",
+                    "read-only sessions never gain write access",
                     no_read_only_write_escalation,
                 )
-                .post("no_action_after_revoke", no_action_after_revoke)
+                .post(
+                    "revoked sessions never emit actions",
+                    no_action_after_revoke,
+                )
                 .can_always_reach_terminal()
                 .terminal_immutable()
         };
@@ -127,7 +130,7 @@ mod tests {
         assert!(r.lints.is_empty() && r.phases_covered == SessionPhase::ALL.len());
 
         // Starting directly in ReadOnly can never reach ReadWrite across any path.
-        let ro = base().invariant("never_read_write", |s| {
+        let ro = base().invariant("sessions starting read-only never reach ReadWrite", |s| {
             ensure(*s != S::ReadWrite, "reached ReadWrite from ReadOnly")
         });
         assert_verified!(verify(&S::ReadOnly, &(), &ro, events, cfg), exhaustive);

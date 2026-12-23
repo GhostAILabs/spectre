@@ -472,14 +472,23 @@ mod tests {
         let max_body = 4;
 
         let rules = RuleSet::<HttpMachine>::new()
-            .invariant("no_cl_te_smuggling", no_cl_te_smuggling)
-            .invariant("bounded_body", move |s| bounded_body(s, max_body))
+            .invariant(
+                "Content-Length and Transfer-Encoding never co-occur",
+                no_cl_te_smuggling,
+            )
+            .invariant(
+                "request body never exceeds declared or maximum length",
+                move |s| bounded_body(s, max_body),
+            )
             .on_exit(
                 HttpPhase::Headers,
-                "mandatory_host_and_no_te",
+                "leaving Headers requires Host and forbids Transfer-Encoding",
                 mandatory_host_and_no_te,
             )
-            .post("effect_matches_phase", effect_matches_phase)
+            .post(
+                "200 OK is emitted only when entering Complete",
+                effect_matches_phase,
+            )
             // Every reachable state has a path to Complete or Error. Not every run must finish.
             .can_always_reach_terminal()
             .terminal_immutable()
@@ -493,7 +502,8 @@ mod tests {
     #[test]
     fn catches_protocol_violation_with_counterexample() {
         // Deliberately reject a valid empty body. A request line, Host and blank line suffice.
-        let rules = RuleSet::<HttpMachine>::new().invariant("non_empty_body_only", |s| {
+        let rule = "completed requests must have a non-empty body";
+        let rules = RuleSet::<HttpMachine>::new().invariant(rule, |s| {
             ensure(
                 !matches!(s, HttpState::Complete { body } if body.is_empty()),
                 "completed request with empty body",
@@ -502,10 +512,10 @@ mod tests {
 
         let report = VerifyReport::from_result(run_verify(4, rules));
         assert!(!report.is_ok());
-        // FAIL [invariant] non_empty_body_only: completed request with empty body
-        assert!(report.format_pretty().contains("non_empty_body_only"));
+        // FAIL [invariant] completed requests must have a non-empty body: completed request with empty body
+        assert!(report.format_pretty().contains(rule));
         let violation = report.violation.expect("expected counterexample");
-        assert_eq!(violation.rule, "non_empty_body_only");
+        assert_eq!(violation.rule, rule);
         assert_eq!(violation.trace.len(), 3);
     }
 

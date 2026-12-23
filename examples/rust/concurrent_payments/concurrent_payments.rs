@@ -127,9 +127,15 @@ mod tests {
     #[test]
     fn verify_concurrent_payments() {
         let rules = RuleSet::<M>::new()
-            .invariant("no_over_refund", no_over_refund)
-            .invariant("bounded_retries", bounded_retries)
-            .post("no_double_charge", no_double_charge)
+            .invariant(
+                "refunded amount never exceeds captured amount",
+                no_over_refund,
+            )
+            .invariant(
+                "authorization attempts never exceed MAX_RETRIES",
+                bounded_retries,
+            )
+            .post("payments are never double-charged", no_double_charge)
             // Every reachable state can reach Refunded/Cancelled, and terminals never change.
             .can_always_reach_terminal()
             .terminal_immutable()

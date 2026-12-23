@@ -93,23 +93,23 @@ MODEL = spectre.Model(
     phase=lambda s: s["status"],
     is_terminal=is_terminal,
     invariants={
-        "charges_at_most_once": lambda s: s["charges_emitted"] <= 1 or "more than one charge",
-        "refund_within_captured": lambda s: (
+        "at most one charge is ever emitted": lambda s: s["charges_emitted"] <= 1 or "more than one charge",
+        "refunded amount never exceeds captured amount": lambda s: (
             s["refunded_cents"] + s["pending_cents"] <= s["captured_cents"]
         ) or "refund exceeds captured amount",
     },
-    in_phase={"Refunded": {"exact_full_refund": lambda s: s["refunded_cents"] == s["captured_cents"]}},
+    in_phase={"Refunded": {"refunded payments match the full captured amount": lambda s: s["refunded_cents"] == s["captured_cents"]}},
     on_transition={
         ("Captured", "Refunding"): {
-            "matching_refund_effect": lambda _o, _e, n, fx: fx == [{"type": "Refund", "cents": n["pending_cents"]}]
+            "refund effect matches the pending refund amount": lambda _o, _e, n, fx: fx == [{"type": "Refund", "cents": n["pending_cents"]}]
         }
     },
     post={
-        "no_double_charge": lambda old, _e, nxt, fx: (
+        "payments are never double-charged": lambda old, _e, nxt, fx: (
             nxt["charges_emitted"] <= 1
             and (not any(e["type"] == "Charge" for e in fx) or (old["status"] == "Draft" and old["charges_emitted"] == 0))
         ) or "duplicate Charge effect",
-        "terminal_immutable": lambda old, _e, nxt, fx: not is_terminal(old) or (nxt == old and not fx),
+        "terminal states never change or emit effects": lambda old, _e, nxt, fx: not is_terminal(old) or (nxt == old and not fx),
     },
 ).can_always_reach_terminal()
 

@@ -74,18 +74,18 @@ MODEL = spectre.Model(
     phase=lambda s: s["phase"],
     is_terminal=lambda s: s["phase"] == "Revoked",
     invariants={
-        "read_only_never_escalates": lambda s: (
+        "read-only sessions never gain write access": lambda s: (
             s["entrypoint"] != "read_only" or (s["phase"] != "ReadWrite" and not s["can_write"])
         ) or "read-only entrypoint escalated to write permissions",
-        "write_requires_full_entrypoint": lambda s: (
+        "write access requires full login": lambda s: (
             not s["can_write"] or (s["phase"] == "ReadWrite" and s["entrypoint"] == "full")
         ) or "write permission granted without full entrypoint",
     },
     post={
-        "no_unauthorized_write": lambda old, _e, _n, fx: (
+        "write actions require an authorized ReadWrite session": lambda old, _e, _n, fx: (
             "AllowWrite" not in fx or (old["phase"] == "ReadWrite" and old["entrypoint"] == "full")
         ) or "AllowWrite emitted outside authorized ReadWrite session",
-        "revoked_never_emits": lambda old, _e, nxt, fx: old["phase"] != "Revoked" or (nxt == old and not fx),
+        "revoked sessions never emit actions": lambda old, _e, nxt, fx: old["phase"] != "Revoked" or (nxt == old and not fx),
     },
 ).can_always_reach_terminal()
 
