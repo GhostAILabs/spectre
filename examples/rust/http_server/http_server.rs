@@ -24,9 +24,9 @@ enum HttpState {
     },
     Headers {
         buf: Vec<u8>,
-        has_host: bool,
+        host: Option<String>,
         content_length: Option<usize>,
-        has_te: bool,
+        transfer_encoding: Option<String>,
     },
     Body {
         content_length: usize,
@@ -61,8 +61,11 @@ enum HttpEffect {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn find_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\r\n")
+fn take_line(buf: &mut Vec<u8>) -> Option<String> {
+    let pos = buf.windows(2).position(|w| w == b"\r\n")?;
+    let line = String::from_utf8_lossy(&buf[..pos]).into_owned();
+    buf.drain(..pos + 2);
+    Some(line)
 }
 
 fn bad_request() -> (HttpState, Vec<HttpEffect>) {
@@ -91,22 +94,13 @@ impl HttpMachine {
         event: &HttpEvent,
         max_body: &usize,
     ) -> (HttpState, Vec<HttpEffect>) {
-        let HttpState::RequestLine { buf } = state else {
+        let (HttpState::RequestLine { buf }, HttpEvent::Bytes(chunk)) = (state, event) else {
             return bad_request();
         };
-        let HttpEvent::Bytes(chunk) = event else {
-            return bad_request();
-        };
-
         let mut buf = buf.clone();
         buf.extend_from_slice(chunk);
-
-        let Some(pos) = find_crlf(&buf) else {
+        let Some(line) = take_line(&mut buf) else {
             return (HttpState::RequestLine { buf }, Vec::new());
-        };
-
-        let Ok(line) = std::str::from_utf8(&buf[..pos]) else {
-            return bad_request();
         };
         let valid = matches!(
             line.split(' ').collect::<Vec<_>>().as_slice(),
@@ -115,18 +109,16 @@ impl HttpMachine {
         if !valid {
             return bad_request();
         }
-
-        let rest = buf[pos + 2..].to_vec();
         let headers = HttpState::Headers {
             buf: Vec::new(),
-            has_host: false,
+            host: None,
             content_length: None,
-            has_te: false,
+            transfer_encoding: None,
         };
-        if rest.is_empty() {
+        if buf.is_empty() {
             (headers, Vec::new())
         } else {
-            Self::on_headers(&headers, &HttpEvent::Bytes(rest), max_body)
+            Self::on_headers(&headers, &HttpEvent::Bytes(buf), max_body)
         }
     }
 
@@ -135,30 +127,23 @@ impl HttpMachine {
         event: &HttpEvent,
         max_body: &usize,
     ) -> (HttpState, Vec<HttpEffect>) {
-        let HttpState::Headers {
-            mut buf,
-            mut has_host,
-            mut content_length,
-            mut has_te,
-        } = state.clone()
+        let (
+            HttpState::Headers {
+                mut buf,
+                mut host,
+                mut content_length,
+                mut transfer_encoding,
+            },
+            HttpEvent::Bytes(chunk),
+        ) = (state.clone(), event)
         else {
             return bad_request();
         };
-        let HttpEvent::Bytes(chunk) = event else {
-            return bad_request();
-        };
-
         buf.extend_from_slice(chunk);
 
-        while let Some(pos) = find_crlf(&buf) {
-            let Ok(line) = std::str::from_utf8(&buf[..pos]) else {
-                return bad_request();
-            };
-            let line = line.to_owned();
-            buf.drain(..pos + 2);
-
+        while let Some(line) = take_line(&mut buf) {
             if line.is_empty() {
-                if !has_host || has_te {
+                if host.is_none() || transfer_encoding.is_some() {
                     return bad_request();
                 }
                 return match content_length.unwrap_or(0) {
@@ -168,52 +153,42 @@ impl HttpMachine {
                         ok_response(b"ok".to_vec()),
                     ),
                     cl => {
-                        let body_state = HttpState::Body {
+                        let next = HttpState::Body {
                             content_length: cl,
                             body: Vec::with_capacity(cl),
                         };
                         if buf.is_empty() {
-                            (body_state, Vec::new())
+                            (next, Vec::new())
                         } else {
-                            Self::on_body(&body_state, &HttpEvent::Bytes(buf), max_body)
+                            Self::on_body(&next, &HttpEvent::Bytes(buf), max_body)
                         }
                     }
                 };
             }
-
-            let Some((name, value)) = line.split_once(':') else {
+            let Some((name, val)) = line.split_once(':') else {
                 return bad_request();
             };
             match name.trim().to_ascii_lowercase().as_str() {
-                "host" => has_host = true,
-                "content-length" => {
-                    if has_te || content_length.is_some() {
-                        return bad_request();
+                "host" => host = Some(val.trim().to_owned()),
+                "content-length" if transfer_encoding.is_none() && content_length.is_none() => {
+                    match val.trim().parse::<usize>() {
+                        Ok(n) if n <= *max_body => content_length = Some(n),
+                        _ => return bad_request(),
                     }
-                    let Ok(n) = value.trim().parse::<usize>() else {
-                        return bad_request();
-                    };
-                    if n > *max_body {
-                        return bad_request();
-                    }
-                    content_length = Some(n);
                 }
-                "transfer-encoding" => {
-                    if has_te || content_length.is_some() {
-                        return bad_request();
-                    }
-                    has_te = true;
+                "transfer-encoding" if transfer_encoding.is_none() && content_length.is_none() => {
+                    transfer_encoding = Some(val.trim().to_owned());
                 }
+                "content-length" | "transfer-encoding" => return bad_request(),
                 _ => {}
             }
         }
-
         (
             HttpState::Headers {
                 buf,
-                has_host,
+                host,
                 content_length,
-                has_te,
+                transfer_encoding,
             },
             Vec::new(),
         )
@@ -224,22 +199,20 @@ impl HttpMachine {
         event: &HttpEvent,
         _max_body: &usize,
     ) -> (HttpState, Vec<HttpEffect>) {
-        let HttpState::Body {
-            content_length,
-            mut body,
-        } = state.clone()
+        let (
+            HttpState::Body {
+                content_length,
+                mut body,
+            },
+            HttpEvent::Bytes(chunk),
+        ) = (state.clone(), event)
         else {
             return bad_request();
         };
-        let HttpEvent::Bytes(chunk) = event else {
-            return bad_request();
-        };
-
         if body.len().saturating_add(chunk.len()) > content_length {
             return bad_request();
         }
         body.extend_from_slice(chunk);
-
         if body.len() == content_length {
             (
                 HttpState::Complete { body: body.clone() },
@@ -339,7 +312,53 @@ async fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spectre::verify::{Model, RuleSet, VerifyConfig, assert_verified};
+    use spectre::verify::{Model, RuleSet, VerifyConfig, VerifyReport, Violation, assert_verified};
+
+    #[allow(clippy::result_large_err)]
+    fn run_verify(
+        max_body: usize,
+        rules: RuleSet<HttpMachine>,
+    ) -> Result<VerifyReport<HttpMachine>, Violation<HttpMachine>> {
+        let chunks = vec![
+            HttpEvent::Bytes(b"POST / HTTP/1.1\r\n".to_vec()),
+            HttpEvent::Bytes(b"Host: example.com\r\n".to_vec()),
+            HttpEvent::Bytes(b"Content-Length: 4\r\n".to_vec()),
+            HttpEvent::Bytes(b"Content-Length: 5\r\n".to_vec()),
+            HttpEvent::Bytes(b"Transfer-Encoding: chunked\r\n".to_vec()),
+            HttpEvent::Bytes(b"\r\n".to_vec()),
+            HttpEvent::Bytes(b"ab".to_vec()),
+            HttpEvent::Bytes(b"abcde".to_vec()),
+            HttpEvent::Bytes(b"bad\r\n".to_vec()),
+            HttpEvent::Eof,
+        ];
+
+        // Project real header strings down to booleans/lengths so runtime state
+        // carries full header values while the verified state space stays tiny.
+        let state_key = |s: &HttpState| match s {
+            HttpState::Headers {
+                host,
+                content_length,
+                transfer_encoding,
+                ..
+            } => (
+                s.phase(),
+                host.is_some(),
+                *content_length,
+                transfer_encoding.is_some(),
+                0,
+            ),
+            HttpState::Body {
+                content_length,
+                body,
+            } => (s.phase(), true, Some(*content_length), false, body.len()),
+            HttpState::Complete { body } => (s.phase(), true, None, false, body.len()),
+            HttpState::RequestLine { .. } | HttpState::Error => (s.phase(), false, None, false, 0),
+        };
+
+        Model::new(max_body, move |_state: &HttpState| chunks.clone(), rules)
+            .state_key(state_key)
+            .verify(&HttpState::default(), VerifyConfig::exhaustive(10_000))
+    }
 
     #[test]
     fn verify_http_protocol() {
@@ -349,7 +368,7 @@ mod tests {
             .invariant("no_cl_te_smuggling", |state| match state {
                 HttpState::Headers {
                     content_length: Some(_),
-                    has_te: true,
+                    transfer_encoding: Some(_),
                     ..
                 } => Err("both Content-Length and Transfer-Encoding accepted"),
                 _ => Ok(()),
@@ -379,66 +398,56 @@ mod tests {
                     }
                     match prev {
                         HttpState::Headers {
-                            has_host: true,
-                            has_te: false,
+                            host: Some(_),
+                            transfer_encoding: None,
                             ..
                         } => Ok(()),
                         _ => Err("left Headers without Host or with Transfer-Encoding"),
                     }
                 },
             )
+            .post("effect_matches_phase", |prev, _ev, next, effects| {
+                let has_200 = effects
+                    .iter()
+                    .any(|e| matches!(e, HttpEffect::Respond { status: 200, .. }));
+                let entering_complete = !matches!(prev, HttpState::Complete { .. })
+                    && matches!(next, HttpState::Complete { .. });
+                if has_200 && !entering_complete {
+                    return Err("200 OK emitted outside transition into Complete");
+                }
+                if entering_complete && !has_200 {
+                    return Err("entered Complete without emitting 200 OK");
+                }
+                Ok(())
+            })
             .can_always_reach_terminal()
             .terminal_immutable()
             .require_phases(HttpPhase::ALL);
 
-        let chunks = vec![
-            HttpEvent::Bytes(b"POST / HTTP/1.1\r\n".to_vec()),
-            HttpEvent::Bytes(b"Host: x\r\n".to_vec()),
-            HttpEvent::Bytes(b"Content-Length: 4\r\n".to_vec()),
-            HttpEvent::Bytes(b"Content-Length: 5\r\n".to_vec()),
-            HttpEvent::Bytes(b"Transfer-Encoding: chunked\r\n".to_vec()),
-            HttpEvent::Bytes(b"\r\n".to_vec()),
-            HttpEvent::Bytes(b"ab".to_vec()),
-            HttpEvent::Bytes(b"abcde".to_vec()),
-            HttpEvent::Bytes(b"bad\r\n".to_vec()),
-            HttpEvent::Eof,
-        ];
-
-        let state_key = |state: &HttpState| match state {
-            HttpState::Headers {
-                has_host,
-                content_length,
-                has_te,
-                ..
-            } => (state.phase(), *has_host, *content_length, *has_te, 0),
-            HttpState::Body {
-                content_length,
-                body,
-            } => (
-                state.phase(),
-                true,
-                Some(*content_length),
-                false,
-                body.len(),
-            ),
-            HttpState::Complete { body } => (state.phase(), true, None, false, body.len()),
-            HttpState::RequestLine { .. } | HttpState::Error => {
-                (state.phase(), false, None, false, 0)
-            }
-        };
-
-        let model = Model::new(max_body, move |_state: &HttpState| chunks.clone(), rules)
-            .state_key(state_key);
-        let report = assert_verified!(
-            model.verify(&HttpState::default(), VerifyConfig::exhaustive(10_000)),
-            exhaustive
-        );
+        let report = assert_verified!(run_verify(max_body, rules), exhaustive);
         assert!(
             report.lints.is_empty(),
             "unexpected lints: {:?}",
             report.lints
         );
         assert_eq!(report.phases_covered, HttpPhase::ALL.len());
+    }
+
+    #[test]
+    fn catches_protocol_violation_with_counterexample() {
+        let rules = RuleSet::<HttpMachine>::new().invariant("non_empty_body_only", |state| {
+            if matches!(state, HttpState::Complete { body } if body.is_empty()) {
+                Err("completed request with empty body")
+            } else {
+                Ok(())
+            }
+        });
+
+        let report = VerifyReport::from_result(run_verify(4, rules));
+        assert!(!report.is_ok());
+        let violation = report.violation.expect("expected counterexample");
+        assert_eq!(violation.rule, "non_empty_body_only");
+        assert_eq!(violation.trace.len(), 3);
     }
 
     #[tokio::test]
