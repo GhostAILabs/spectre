@@ -1,0 +1,20 @@
+# TypeScript Examples
+
+Runnable examples using the `spectre-fsm` TypeScript bindings (`defineMachine`, `verify`, and `model.actor`).
+
+| Example | Source | Guide |
+| --- | --- | --- |
+| Concurrent Payments | [concurrent_payments.ts](concurrent_payments/concurrent_payments.ts) | [README](concurrent_payments/README.md) |
+| Access Controls | [access_controls.ts](access_controls/access_controls.ts) | [README](access_controls/README.md) |
+
+## Run
+
+From the repository root on Linux:
+
+```bash
+cargo build --manifest-path bindings/typescript/Cargo.toml
+cp bindings/typescript/target/debug/libspectre_js.so bindings/typescript/spectre_js.node
+
+bun run examples/typescript/concurrent_payments/concurrent_payments.ts
+bun run examples/typescript/access_controls/access_controls.ts
+```

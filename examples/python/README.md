@@ -1,0 +1,20 @@
+# Python Examples
+
+Runnable examples using the `spectre` Python bindings (`spectre.Model`, `verify`, and `model.actor`).
+
+| Example | Source | Guide |
+| --- | --- | --- |
+| Concurrent Payments | [concurrent_payments.py](concurrent_payments/concurrent_payments.py) | [README](concurrent_payments/README.md) |
+| Access Controls | [access_controls.py](access_controls/access_controls.py) | [README](access_controls/README.md) |
+
+## Run
+
+From the repository root on Linux:
+
+```bash
+cargo build --manifest-path bindings/python/Cargo.toml
+cp bindings/python/target/debug/lib_native.so bindings/python/python/spectre/_native.so
+
+PYTHONPATH=bindings/python/python python3 examples/python/concurrent_payments/concurrent_payments.py
+PYTHONPATH=bindings/python/python python3 examples/python/access_controls/access_controls.py
+```

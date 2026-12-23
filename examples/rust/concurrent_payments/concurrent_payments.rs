@@ -1,4 +1,4 @@
-//! Payment and refund saga state machine built with `Machine` + `Actor`.
+//! Concurrent payment and refund state machine built with `Machine` + `Actor`.
 //! Verifies no double-charge, no over-refund, bounded retries, clean terminals, and lock order.
 
 use spectre::{Actor, HasPhase, Machine, Phase};
@@ -125,7 +125,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_payment_saga() {
+    fn verify_concurrent_payments() {
         let rules = RuleSet::<M>::new()
             .invariant("no_over_refund", no_over_refund)
             .invariant("bounded_retries", bounded_retries)

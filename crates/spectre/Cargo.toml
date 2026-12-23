@@ -28,11 +28,11 @@ tokio = { version = "1", features = ["sync", "time", "macros", "rt"], optional =
 all-features = true
 
 [[example]]
-name = "payment_saga"
-path = "../../examples/rust/payment_saga/payment_saga.rs"
+name = "concurrent_payments"
+path = "../../examples/rust/concurrent_payments/concurrent_payments.rs"
 required-features = ["verify"]
 
 [[example]]
-name = "smt_order_cap"
-path = "../../examples/rust/smt_order_cap/smt_order_cap.rs"
+name = "inventory_management"
+path = "../../examples/rust/inventory_management/inventory_management.rs"
 required-features = ["smt"]

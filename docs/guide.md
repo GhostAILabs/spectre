@@ -90,7 +90,7 @@ actor = model.actor(init, driver)  # equivalent to spectre.Actor(model, init, dr
 final_state = await actor
 ```
 
-For an asyncio queue, use `spectre.AsyncioDriver` with `run(queue, handle_effect)` and optional `on_tick` events. See the [lease example](../examples/python/distributed_lock/distributed_lock.py).
+For an asyncio queue, use `spectre.AsyncioDriver` with `run(queue, handle_effect)` and optional `on_tick` events. See the [concurrent payments example](../examples/python/concurrent_payments/concurrent_payments.py).
 
 ### TypeScript
 
@@ -121,7 +121,7 @@ These snippets use the linked examples’ definitions and rules. Each starts wit
 
 Python and TypeScript accept a fixed list of events or an `events(state)` callback. Use a callback to test boundaries that move with the balance.
 
-### [Rust](../examples/rust/payment_saga/payment_saga.rs)
+### [Rust](../examples/rust/concurrent_payments/concurrent_payments.rs)
 
 Enable `verify` and use the example’s `bfs_events` and `rule_set` test helpers:
 
@@ -165,7 +165,7 @@ let rules = rule_set().on_transition(
 );
 ```
 
-### [Python](../examples/python/payment_saga/payment_saga.py)
+### [Python](../examples/python/concurrent_payments/concurrent_payments.py)
 
 ```python
 init = make_payment(100)
@@ -184,7 +184,7 @@ report = model.verify(init, max_states=10_000, fuzz=False)
 report.assert_ok(exhaustive=True)
 ```
 
-### [TypeScript](../examples/typescript/payment_saga/payment_saga.ts)
+### [TypeScript](../examples/typescript/concurrent_payments/concurrent_payments.ts)
 
 ```ts
 import { assertVerified, defineMachine } from "spectre-fsm";

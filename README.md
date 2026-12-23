@@ -91,7 +91,7 @@ FAIL [invariant] retry_limit: too many retries
   state: Running(3)
 ```
 
-See complete runnable examples in [Rust](examples/rust/payment_saga/), [Python](examples/python/payment_saga/), and [TypeScript](examples/typescript/payment_saga/) (or browse [all examples](examples/)).
+See complete runnable examples in [Rust](examples/rust/concurrent_payments/), [Python](examples/python/concurrent_payments/), and [TypeScript](examples/typescript/concurrent_payments/) (or browse [all examples](examples/README.md)).
 
 ## Features
 
@@ -138,12 +138,11 @@ All three languages use the same compiled Rust verifier core.
 
 | Example | Rust | Python | TypeScript |
 | --- | --- | --- | --- |
-| Payment Saga | [Rust](examples/rust/payment_saga/payment_saga.rs) | [Python](examples/python/payment_saga/payment_saga.py) | [TypeScript](examples/typescript/payment_saga/payment_saga.ts) |
-| Auth & RBAC | [Rust](examples/rust/auth_rbac/auth_rbac.rs) | [Python](examples/python/auth_rbac/auth_rbac.py) | [TypeScript](examples/typescript/auth_rbac/auth_rbac.ts) |
-| Distributed Lock | [Rust](examples/rust/distributed_lock/distributed_lock.rs) | [Python](examples/python/distributed_lock/distributed_lock.py) | [TypeScript](examples/typescript/distributed_lock/distributed_lock.ts) |
+| Concurrent Payments | [Rust](examples/rust/concurrent_payments/concurrent_payments.rs) | [Python](examples/python/concurrent_payments/concurrent_payments.py) | [TypeScript](examples/typescript/concurrent_payments/concurrent_payments.ts) |
+| Access Controls | [Rust](examples/rust/access_controls/access_controls.rs) | [Python](examples/python/access_controls/access_controls.py) | [TypeScript](examples/typescript/access_controls/access_controls.ts) |
+| Inventory Management (`smt` feature) | [Rust](examples/rust/inventory_management/inventory_management.rs) | — | — |
 | HTTP Server | [Rust](examples/rust/http_server/http_server.rs) | — | — |
-| SMT Order Cap (`smt` feature) | [Rust](examples/rust/smt_order_cap/smt_order_cap.rs) | — | — |
 
-[Browse all examples](examples/)
+[Browse all examples](examples/README.md)
 
 [Apache-2.0 license](LICENSE)

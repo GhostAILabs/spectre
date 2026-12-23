@@ -1,4 +1,4 @@
-# Payment Saga (Rust)
+# Concurrent Payments (TypeScript)
 
 A payment can be cancelled before capture. After capture, partial refunds can repeat until the full amount is refunded.
 
@@ -19,17 +19,14 @@ stateDiagram-v2
 - Only a `Draft` payment can emit `Charge`, and only once.
 - Pending and completed refunds together never exceed the captured amount. `Refunded` requires an exact match.
 - `Cancelled` and `Refunded` ignore further events and emit no effects.
+- Runs the verified machine end-to-end with `model.actor(init, driver)`.
 
-A regression test refunds 40 of 100 cents, then checks that the machine rejects an 80-cent request.
+## Run
 
-## Verify & Run
-
-From the repository root:
+From the repository root on Linux:
 
 ```bash
-# Verify the machine
-cargo test -p spectre-examples --bin payment-saga
-
-# Handle effects and follow-up events with Actor::standalone and drive
-cargo run -p spectre-examples --bin payment-saga
+cargo build --manifest-path bindings/typescript/Cargo.toml
+cp bindings/typescript/target/debug/libspectre_js.so bindings/typescript/spectre_js.node
+bun run examples/typescript/concurrent_payments/concurrent_payments.ts
 ```
