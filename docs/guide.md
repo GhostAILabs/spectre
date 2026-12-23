@@ -61,28 +61,42 @@ const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPh
 });
 ```
 
-## The Driver Boundary (`spectre::driver`)
+## The Runtime Model: `Machine` + `Driver` = `Actor`
 
-Spectre intentionally separates the **verified pure core** from the **unverified runtime shell** with a three-layer mental model:
+Spectre separates the **verified pure core** from the **unverified I/O shell** with three concepts:
 
-- **`Machine`** (pure verified logic): Pure, deterministic state transitions `(state, event, ctx) -> (next_state, effects)` that Spectre model-checks exhaustively and fuzzes.
-- **`Driver`** (sync / async / reconcile loop): Runtime-agnostic event and effect execution (`dispatch`, `run`, `drive`, `run_async`, or `ReconcileDriver`).
-- **`Actor`** (`IntoFuture`): Pairs a `Driver` with an async event source and effect handler. Spectre **never** calls `tokio::spawn` behind your back—`.await` an `Actor` directly or spawn it onto *any* async runtime (`tokio::spawn(actor.into_future())`, `smol::spawn(...)`, etc.).
+1. **`Machine`** — your pure, formally verified state machine (`transition`, `phase`, `is_terminal`).
+2. **`Driver`** — your unverified I/O struct or object (e.g. `struct HttpConn { stream: TcpStream }`) that produces events (`next_event` / `nextEvent`) and executes emitted effects (`handle`).
+3. **`Actor`** — pairs a `Machine` with a `Driver` and runs the loop until the machine reaches a terminal state or the driver stops producing events. Spectre **never** spawns tasks behind your back: in Rust `Actor` implements `IntoFuture` (`actor.await` or `tokio::spawn(actor.into_future())`), in Python `Actor` implements `__await__` (`await actor`), and in TypeScript `Actor` implements `PromiseLike` (`await actor`).
 
 Your application still owns persistence, network I/O, and delivery; integration-test adapters against real storage and providers.
 
 ### Rust (`spectre::driver`)
 
-All Rust drivers live under the `spectre::driver` namespace and are also re-exported at the crate root for convenience:
+All Rust runtime types live under `spectre::driver` and are re-exported at the crate root:
 
-- **`spectre::driver::Driver`** (`spectre::Driver`, zero dependencies): Use `dispatch` for one event, `run` / `drive` for a synchronous effect handler, or `run_async` to await the handler on any async runtime. Loops stop when the event queue drains or the machine reaches a terminal state (handling effects from the final transition while skipping remaining queued events).
-- **`spectre::driver::Actor`** (`spectre::Actor`, zero dependencies): Wraps a `Driver` with an async `next_event` source and async `handle_effect` handler, implementing `core::future::IntoFuture` with zero hidden spawning:
+- **`trait Driver<M: Machine>`** (zero dependencies): Implement `next_event(&mut self, state: &M::State)` and `handle(&mut self, effect: M::Effect)` directly on your I/O struct so reading and writing share `&mut self` with zero `Arc<Mutex<_>>` or stream splitting. For quick closure-based drivers, use `driver::fn_driver(next_event, handle_effect)` (`FnDriver`).
+- **`struct Actor<M, D = ()>`** (zero dependencies):
+  - `Actor::new(init, ctx, driver)` pairs a `Machine` with any `impl Driver<M>` (with optional `.with_max_effect_steps(n)`). It implements `core::future::IntoFuture`:
 
 ```rust
 use core::future::IntoFuture;
-use spectre::Driver;
+use spectre::{Actor, Driver};
 
-let actor = Driver::<JobMachine>::new(init, ctx).into_actor(next_event, handle_effect);
+impl Driver<HttpMachine> for HttpConn {
+    type Error = std::io::Error;
+
+    async fn next_event(&mut self, state: &HttpState) -> Option<HttpEvent> {
+        self.read_next_event(state).await
+    }
+
+    async fn handle(&mut self, effect: HttpEffect) -> std::io::Result<Vec<HttpEvent>> {
+        self.write_response(effect).await?;
+        Ok(Vec::new())
+    }
+}
+
+let actor = Actor::<HttpMachine, _>::new(HttpState::default(), max_body, conn);
 
 // Either `.await` directly on any runtime:
 let final_state = actor.await?;
@@ -91,7 +105,8 @@ let final_state = actor.await?;
 // let handle = tokio::spawn(actor.into_future());
 ```
 
-- **`spectre::driver::ReconcileDriver`** (`spectre::ReconcileDriver`, zero dependencies): Kubernetes-style `Observe -> Verified Transition -> Act` control loop with bounded `max_effect_steps` protection (`DriverError::MaxEffectStepsExceeded`) and bounded rounds (`reconcile_until_idle` / `DriverError::MaxRoundsExceeded`):
+  - `Actor::<M>::standalone(init, ctx)` (`Actor<M, ()>`) provides synchronous and single-event driving (`dispatch`, `drive`, `try_drive`, `run_async`), plus `.with_driver(driver)` to upgrade into a full `Actor<M, D>`.
+- **`ReconcileDriver<M>`** (zero dependencies): Kubernetes-style `Observe -> Verified Transition -> Act` control loop with bounded `max_effect_steps` protection (`DriverError::MaxEffectStepsExceeded`) and bounded rounds (`reconcile_until_idle` / `DriverError::MaxRoundsExceeded`):
 
 ```rust
 use spectre::driver::{ReconcileDriver, ReconcileOutcome};
@@ -107,26 +122,29 @@ match driver.reconcile_once(observe_cluster, apply_effect)? {
 }
 ```
 
-- **`spectre::driver::TokioDriver`** (`spectre::TokioDriver`, enabled with `features = ["tokio"]`): Reads events from a Tokio `mpsc::Receiver` until the channel closes or the machine reaches a terminal state. Use `on_tick(interval, make_event)` for periodic events.
+- **`TokioDriver<M>`** (enabled with `features = ["tokio"]`): Reads events from a Tokio `mpsc::Receiver` until the channel closes or the machine reaches a terminal state. Use `on_tick(interval, make_event)` for periodic events.
 
-### Python (`spectre.AsyncioDriver`)
+### Python (`spectre.Actor` & `spectre.AsyncioDriver`)
 
-`spectre.AsyncioDriver` accepts either `transition` or a per-phase `transitions` map. Call `await driver.step_async(event, handle_effect)` for a single event + follow-up chain, or `await driver.run(queue, handle_effect)` to read from an `asyncio.Queue` until it receives `None` or `is_terminal` returns true. Use `on_tick(interval_seconds, make_event)` for periodic events.
+Pair any `Model` (or `transition`/`transitions`) with a driver object exposing `next_event(state)` and `handle(effect)` (sync or async) via `model.actor(init, driver)` or `spectre.Actor(model, init, driver)`:
 
-### TypeScript (`AsyncDriver`)
+```python
+actor = model.actor(init, my_driver)
+final_state = await actor  # or: await actor.run()
+```
 
-Construct a driver with `new AsyncDriver(init, opts)`, `createDriver(init, opts)`, or `model.driver(init, opts?)`. It accepts `transition` or `transitions`, optional `phase`, `isTerminal`, `ctx`, and `maxEffectSteps` (default `1000`):
+For queue + periodic tick loops, `spectre.AsyncioDriver` remains available (`step_async`, `run(queue, handle_effect)`, `on_tick`).
+
+### TypeScript (`Actor` & `AsyncDriver`)
+
+Pair a `defineMachine(...)` model (or `transition`/`transitions`) with a `{ nextEvent(state), handle(effect) }` driver via `model.actor(init, driver)` or `createActor(init, driver, opts)`:
 
 ```ts
-const driver = model.driver(init, { maxEffectSteps: 200 });
-
-await driver.dispatch(event, async (fx) => {
-  // Execute side effect and optionally return follow-up event(s)
-  return await executeEffect(fx);
-});
-
-const outcome = await driver.reconcileOnce(observeWorld, executeEffect);
+const actor = model.actor(init, myDriver);
+const finalState = await actor; // or: await actor.run()
 ```
+
+For direct dispatch and reconciliation loops, `AsyncDriver` / `createDriver` / `model.driver(init, opts?)` remain available (`dispatch`, `reconcileOnce`).
 
 ## Choose the rule that matches the promise
 

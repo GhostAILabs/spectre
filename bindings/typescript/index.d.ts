@@ -337,6 +337,11 @@ export interface MachineModel<
     init: State,
     options?: ModelDriverOptions<Ctx>
   ): AsyncDriver<State, Event, Effect, Phase, Ctx>;
+  actor<Ctx = unknown>(
+    init: State,
+    driver: Driver<State, Event, Effect>,
+    options?: ModelDriverOptions<Ctx>
+  ): Actor<State, Event, Effect, Phase, Ctx>;
 }
 
 export interface ModelDriverOptions<Ctx = unknown> {
@@ -424,6 +429,58 @@ export class AsyncDriver<
     handleEffect?: AsyncEffectHandler<Effect, Event>
   ): Promise<ReconcileOnceOutcome<State>>;
 }
+
+export interface Driver<State, Event, Effect = unknown> {
+  nextEvent(
+    state: State
+  ): Promise<Event | null | undefined | void> | Event | null | undefined | void;
+  handle(
+    effect: Effect
+  ):
+    | Promise<Event | Event[] | void | null | undefined>
+    | Event
+    | Event[]
+    | void
+    | null
+    | undefined;
+}
+
+export class Actor<
+  State,
+  Event,
+  Effect = unknown,
+  Phase = unknown,
+  Ctx = unknown,
+> implements PromiseLike<State>
+{
+  constructor(
+    initialState: State,
+    driver: Driver<State, Event, Effect>,
+    options: AsyncDriverOptions<State, Event, Effect, Phase, Ctx>
+  );
+  readonly state: State;
+  readonly phase: Phase | undefined;
+  readonly isTerminal: boolean;
+  readonly ctx: Ctx | undefined;
+  readonly driver: Driver<State, Event, Effect>;
+  run(): Promise<State>;
+  then<TResult1 = State, TResult2 = never>(
+    onfulfilled?: ((value: State) => TResult1 | PromiseLike<TResult1>) | null,
+    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null
+  ): Promise<TResult1 | TResult2>;
+}
+
+export function createActor<
+  State,
+  Event,
+  Effect = unknown,
+  Phase = unknown,
+  Ctx = unknown,
+>(
+  initialState: State,
+  driver: Driver<State, Event, Effect>,
+  options: AsyncDriverOptions<State, Event, Effect, Phase, Ctx>
+): Actor<State, Event, Effect, Phase, Ctx>;
 
 export function createDriver<
   State,

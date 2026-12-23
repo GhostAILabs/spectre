@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use spectre::verify::{RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify};
-use spectre::{Driver, HasPhase, Machine, Phase, TokioDriver};
+use spectre::{Actor, HasPhase, Machine, Phase, TokioDriver};
 
 // ---------------------------------------------------------------------------
 // State, Event, Effect, Context
@@ -332,7 +332,7 @@ async fn run_tokio_lease_demo() -> (LockState, Vec<LockEffect>) {
 #[tokio::main]
 async fn main() {
     println!("=== Distributed Lock / Fencing Token Demo ===");
-    let mut driver = Driver::<LockMachine>::new(LockState::new(), LockCtx { lease_ttl: 2 });
+    let mut actor = Actor::<LockMachine>::standalone(LockState::new(), LockCtx { lease_ttl: 2 });
     for event in [
         LockEvent::Acquire { owner: 1 },
         LockEvent::Write { owner: 1, token: 1 },
@@ -344,8 +344,8 @@ async fn main() {
         LockEvent::Write { owner: 2, token: 2 },
         LockEvent::Release { owner: 2, token: 2 },
     ] {
-        let effects = driver.dispatch(&event);
-        let s = driver.state();
+        let effects = actor.dispatch(&event);
+        let s = actor.state();
         println!(
             "  {event:?} -> now={} token={} {:?} fx={effects:?}",
             s.now, s.last_token, s.status

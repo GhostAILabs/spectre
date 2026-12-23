@@ -761,6 +761,117 @@ class TestCrossLanguageConformance(unittest.TestCase):
         self.assertEqual(fast_rep.max_branching, 3)
         self.assertFalse(fast_rep.has_lints())
 
+    def test_actor_sync_async_drivers_await_model_and_max_effect_steps(self):
+        import asyncio
+        from collections import deque
+
+        def phase(s: dict) -> str:
+            return s["phase"]
+
+        def is_terminal(s: dict) -> bool:
+            return s["phase"] == "done"
+
+        def on_idle(s: dict, ev: str) -> tuple[dict, list[str]]:
+            if ev == "start":
+                return {"phase": "running", "count": s["count"] + 1}, ["next_step"]
+            return s, []
+
+        def on_running(s: dict, ev: str) -> tuple[dict, list[str]]:
+            if ev == "step":
+                count = s["count"] + 1
+                if count >= 3:
+                    return {"phase": "done", "count": count}, ["notify_done"]
+                return {"phase": "running", "count": count}, ["next_step"]
+            return s, []
+
+        model = spectre.Model(
+            transitions={"idle": on_idle, "running": on_running},
+            events=["start", "step"],
+            phase=phase,
+            is_terminal=is_terminal,
+        )
+
+        class SyncDriver:
+            def __init__(self, events: list[str]) -> None:
+                self.events = deque(events)
+                self.seen: list[str] = []
+
+            def next_event(self, _state: dict):
+                return self.events.popleft() if self.events else None
+
+            def handle(self, effect: str):
+                self.seen.append(effect)
+                if effect == "next_step":
+                    return ["step"]
+                if effect == "notify_done":
+                    return ["step"]  # ignored once terminal
+                return None
+
+        class AsyncDriverObj:
+            def __init__(self, events: list[str]) -> None:
+                self.events = deque(events)
+                self.seen: list[str] = []
+
+            async def next_event(self, _state: dict):
+                await asyncio.sleep(0)
+                return self.events.popleft() if self.events else None
+
+            async def handle(self, effect: str):
+                await asyncio.sleep(0)
+                self.seen.append(effect)
+                if effect == "next_step":
+                    return ["step"]
+                return []
+
+        async def run_all():
+            # 1. model.actor(init, driver) with `await actor` (__await__) and sync driver.
+            d1 = SyncDriver(["start"])
+            actor1 = model.actor({"phase": "idle", "count": 0}, d1)
+            final1 = await actor1
+            self.assertEqual(final1, {"phase": "done", "count": 3})
+            self.assertTrue(actor1.is_terminal)
+            self.assertEqual(actor1.phase, "done")
+            self.assertEqual(d1.seen, ["next_step", "next_step", "notify_done"])
+
+            # 2. spectre.Actor(model, init, driver) with `await actor.run()` and async driver.
+            d2 = AsyncDriverObj(["start"])
+            actor2 = spectre.Actor(model, {"phase": "idle", "count": 0}, d2)
+            final2 = await actor2.run()
+            self.assertEqual(final2, {"phase": "done", "count": 3})
+            self.assertEqual(d2.seen, ["next_step", "next_step", "notify_done"])
+
+            # 3. Direct spectre.Actor(init, driver, transitions=...) exits cleanly on None.
+            d3 = SyncDriver([])
+            actor3 = spectre.Actor(
+                {"phase": "idle", "count": 0},
+                d3,
+                transitions={"idle": on_idle, "running": on_running},
+                phase=phase,
+                is_terminal=is_terminal,
+            )
+            final3 = await actor3
+            self.assertEqual(final3, {"phase": "idle", "count": 0})
+            self.assertFalse(actor3.is_terminal)
+
+            # 4. max_effect_steps guard catches runaway effect cycles.
+            class RunawayDriver:
+                def next_event(self, _s):
+                    return "loop"
+
+                def handle(self, _fx):
+                    return ["loop"]
+
+            runaway = spectre.Actor(
+                0,
+                RunawayDriver(),
+                transition=lambda s, _e: (s + 1, ["again"]),
+                max_effect_steps=3,
+            )
+            with self.assertRaisesRegex(RuntimeError, r"max_effect_steps \(3\) exceeded"):
+                await runaway
+
+        asyncio.run(run_all())
+
 
 if __name__ == "__main__":
     unittest.main()

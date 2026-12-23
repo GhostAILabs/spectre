@@ -1059,6 +1059,14 @@ function defineMachine(spec) {
         ...(options || {}),
       });
     },
+    actor(init, driver, options) {
+      return new Actor(init, driver, {
+        transition: transitionFn,
+        phase: spec.phase,
+        isTerminal: spec.isTerminal,
+        ...(options || {}),
+      });
+    },
     replay(init, trace) {
       const r = runner(init);
       const effects = [];
@@ -1203,6 +1211,124 @@ class AsyncDriver {
   }
 }
 
+class Actor {
+  constructor(initialState, driver, options) {
+    if (!driver || typeof driver !== "object") {
+      throw new TypeError(
+        "Actor(initialState, driver, options) requires a driver object with nextEvent and handle"
+      );
+    }
+    if (typeof driver.nextEvent !== "function") {
+      throw new TypeError("Actor: driver.nextEvent must be a function");
+    }
+    if (typeof driver.handle !== "function") {
+      throw new TypeError("Actor: driver.handle must be a function");
+    }
+    if (!options || typeof options !== "object") {
+      throw new TypeError(
+        "Actor(initialState, driver, options) requires an options object"
+      );
+    }
+    this._state = initialState;
+    this._driver = driver;
+    this._transition = resolveTransition(options, "Actor");
+    this._phase = typeof options.phase === "function" ? options.phase : undefined;
+    this._isTerminal =
+      typeof options.isTerminal === "function" ? options.isTerminal : undefined;
+    this._ctx = options.ctx;
+    const maxSteps =
+      options.maxEffectSteps !== undefined
+        ? options.maxEffectSteps
+        : DEFAULT_MAX_EFFECT_STEPS;
+    if (
+      typeof maxSteps !== "number" ||
+      !Number.isInteger(maxSteps) ||
+      maxSteps < 0
+    ) {
+      throw new RangeError(
+        "Actor: maxEffectSteps must be a non-negative integer"
+      );
+    }
+    this._maxEffectSteps = maxSteps;
+  }
+
+  get state() {
+    return this._state;
+  }
+
+  get phase() {
+    return this._phase ? this._phase(this._state) : undefined;
+  }
+
+  get isTerminal() {
+    return this._isTerminal ? Boolean(this._isTerminal(this._state)) : false;
+  }
+
+  get ctx() {
+    return this._ctx;
+  }
+
+  get driver() {
+    return this._driver;
+  }
+
+  async run() {
+    while (!this.isTerminal) {
+      const event = await this._driver.nextEvent(this._state);
+      if (event === null || event === undefined) {
+        break;
+      }
+
+      const queue = [event];
+      let head = 0;
+      let effectSteps = 0;
+
+      while (head < queue.length) {
+        if (this.isTerminal) {
+          break;
+        }
+        const ev = queue[head++];
+        const result = this._transition(this._state, ev, this._ctx);
+        if (!Array.isArray(result) || result.length !== 2) {
+          throw new TypeError(
+            "Actor: transition must return a [nextState, effects] tuple"
+          );
+        }
+        const [nextState, effects] = result;
+        this._state = nextState;
+
+        if (Array.isArray(effects) && effects.length > 0) {
+          for (let i = 0; i < effects.length; i++) {
+            const out = await this._driver.handle(effects[i]);
+            if (out !== undefined && out !== null && !this.isTerminal) {
+              const followUps = Array.isArray(out) ? out : [out];
+              for (let j = 0; j < followUps.length; j++) {
+                if (effectSteps >= this._maxEffectSteps) {
+                  throw new Error(
+                    `Actor: maxEffectSteps (${this._maxEffectSteps}) exceeded; possible runaway effect cycle`
+                  );
+                }
+                effectSteps += 1;
+                queue.push(followUps[j]);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    return this._state;
+  }
+
+  then(onfulfilled, onrejected) {
+    return this.run().then(onfulfilled, onrejected);
+  }
+}
+
+function createActor(initialState, driver, options) {
+  return new Actor(initialState, driver, options);
+}
+
 function createDriver(initialState, options) {
   return new AsyncDriver(initialState, options);
 }
@@ -1214,6 +1340,8 @@ module.exports = {
   formatReport,
   assertVerified,
   defineMachine,
+  Actor,
+  createActor,
   AsyncDriver,
   createDriver,
 };

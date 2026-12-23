@@ -1,14 +1,17 @@
-//! Verified HTTP/1.1 connection state machine spawned as one [`Actor`] per TCP connection.
+//! Verified HTTP/1.1 connection state machine (`Machine` + `Driver` = `Actor`).
+//!
+//! `HttpMachine` is pure and exhaustively verified; `HttpConn` implements `Driver<HttpMachine>`
+//! borrowing `&mut self` across reading and writing with zero `into_split()` or locks;
+//! each accepted TCP stream is spawned as `tokio::spawn(actor.into_future())`.
 
 use std::future::IntoFuture;
 use std::io;
-use std::sync::Arc;
 
+use spectre::driver::DriverError;
 use spectre::verify::{Model, RuleSet, VerifyConfig, assert_verified};
-use spectre::{Driver, HasPhase, Machine, Phase};
+use spectre::{Actor, Driver, HasPhase, Machine, Phase};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Phase)]
 #[phase(name = HttpPhase)]
@@ -197,70 +200,78 @@ fn verify_http() {
     );
 }
 
-fn decode_event(in_body: bool, want: usize, buf: &mut Vec<u8>) -> Option<HttpEvent> {
-    if in_body {
-        let take = want.min(buf.len());
-        return (take > 0).then(|| HttpEvent::BodyChunk(buf.drain(..take).collect()));
+struct HttpConn {
+    stream: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl HttpConn {
+    fn decode_event(&mut self, in_body: bool, want: usize) -> Option<HttpEvent> {
+        if in_body {
+            let take = want.min(self.buf.len());
+            return (take > 0).then(|| HttpEvent::BodyChunk(self.buf.drain(..take).collect()));
+        }
+        let pos = self.buf.windows(2).position(|w| w == b"\r\n")?;
+        let line: Vec<u8> = self.buf.drain(..pos).collect();
+        self.buf.drain(..2);
+        Some(if line.is_empty() {
+            HttpEvent::EndHeaders
+        } else {
+            HttpEvent::Line(String::from_utf8_lossy(&line).into_owned())
+        })
     }
-    let pos = buf.windows(2).position(|w| w == b"\r\n")?;
-    let line: Vec<u8> = buf.drain(..pos).collect();
-    buf.drain(..2);
-    Some(if line.is_empty() {
-        HttpEvent::EndHeaders
-    } else {
-        HttpEvent::Line(String::from_utf8_lossy(&line).into_owned())
-    })
+}
+
+impl Driver<HttpMachine> for HttpConn {
+    type Error = io::Error;
+
+    async fn next_event(&mut self, s: &HttpState) -> Option<HttpEvent> {
+        let in_body = s.stage.phase() == HttpPhase::Body;
+        let want = s.content_length.unwrap_or(0).saturating_sub(s.body.len());
+        loop {
+            if let Some(ev) = self.decode_event(in_body, want) {
+                return Some(ev);
+            }
+            let mut chunk = [0u8; 512];
+            match self.stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return Some(HttpEvent::Eof),
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+    }
+
+    async fn handle(
+        &mut self,
+        HttpEffect::Respond(code, body): HttpEffect,
+    ) -> io::Result<Vec<HttpEvent>> {
+        let status = if code == 200 {
+            "200 OK"
+        } else {
+            "400 Bad Request"
+        };
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        self.stream.write_all(head.as_bytes()).await?;
+        self.stream.write_all(&body).await?;
+        self.stream.shutdown().await?;
+        Ok(Vec::new())
+    }
 }
 
 fn spawn_connection(
     stream: TcpStream,
     max_body: usize,
-) -> tokio::task::JoinHandle<io::Result<HttpState>> {
-    let (reader, writer) = stream.into_split();
-    let rx = Arc::new(Mutex::new((reader, Vec::<u8>::new())));
-    let tx = Arc::new(Mutex::new(writer));
-
-    let actor = Driver::<HttpMachine>::new(HttpState::default(), max_body).into_actor(
-        move |s: &HttpState| {
-            let in_body = s.stage.phase() == HttpPhase::Body;
-            let want = s.content_length.unwrap_or(0).saturating_sub(s.body.len());
-            let rx = Arc::clone(&rx);
-            async move {
-                let mut g = rx.lock().await;
-                let (reader, buf) = &mut *g;
-                loop {
-                    if let Some(ev) = decode_event(in_body, want, buf) {
-                        return Some(ev);
-                    }
-                    let mut chunk = [0u8; 512];
-                    match reader.read(&mut chunk).await {
-                        Ok(0) | Err(_) => return Some(HttpEvent::Eof),
-                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                    }
-                }
-            }
-        },
-        move |HttpEffect::Respond(code, body)| {
-            let tx = Arc::clone(&tx);
-            async move {
-                let status = if code == 200 {
-                    "200 OK"
-                } else {
-                    "400 Bad Request"
-                };
-                let head = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
-                    body.len()
-                );
-                let mut g = tx.lock().await;
-                g.write_all(head.as_bytes()).await?;
-                g.write_all(&body).await?;
-                g.shutdown().await?;
-                Ok::<_, io::Error>(Vec::new())
-            }
+) -> tokio::task::JoinHandle<Result<HttpState, DriverError<io::Error>>> {
+    let actor = Actor::<HttpMachine, _>::new(
+        HttpState::default(),
+        max_body,
+        HttpConn {
+            stream,
+            buf: Vec::new(),
         },
     );
-
     tokio::spawn(actor.into_future())
 }
 
@@ -269,7 +280,10 @@ async fn roundtrip(wire: &[u8]) -> io::Result<String> {
     let addr = listener.local_addr()?;
     let srv = tokio::spawn(async move {
         let (stream, _) = listener.accept().await?;
-        spawn_connection(stream, 1024).await.unwrap()
+        spawn_connection(stream, 1024)
+            .await
+            .unwrap()
+            .map_err(io::Error::other)
     });
     let mut client = TcpStream::connect(addr).await?;
     client.write_all(wire).await?;

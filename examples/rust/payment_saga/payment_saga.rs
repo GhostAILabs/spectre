@@ -4,7 +4,7 @@
 //! and proves no double-charge, no over-refund, exact full refund, and terminal immutability.
 
 use spectre::verify::{RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify};
-use spectre::{Driver, HasPhase, Machine, Phase};
+use spectre::{Actor, HasPhase, Machine, Phase};
 
 // ---------------------------------------------------------------------------
 // State, Event, Effect, Context
@@ -330,7 +330,7 @@ fn print_report(label: &str, res: Result<VerifyReport<PaymentMachine>, Violation
 
 fn main() {
     println!("=== Payment & Refund Saga Demo ===");
-    let mut driver = Driver::<PaymentMachine>::new(PaymentState::new(100), PaymentCtx);
+    let mut actor = Actor::<PaymentMachine>::standalone(PaymentState::new(100), PaymentCtx);
     for event in [
         PaymentEvent::Submit,
         PaymentEvent::Submit,
@@ -338,17 +338,17 @@ fn main() {
         PaymentEvent::RequestRefund { cents: 80 },
         PaymentEvent::RequestRefund { cents: 60 },
     ] {
-        driver.drive(event, |effect| {
+        actor.drive(event, |effect| {
             println!("  effect {effect:?}");
             match effect {
                 PaymentEffect::Charge { .. } => Some(PaymentEvent::ChargeSucceeded),
                 PaymentEffect::Refund { .. } => Some(PaymentEvent::RefundSucceeded),
             }
         });
-        let s = driver.state();
+        let s = actor.state();
         println!(
             "  after {event:?} -> {:?} (captured={}, refunded={}, charges={})",
-            driver.phase(),
+            actor.phase(),
             s.captured_cents,
             s.refunded_cents,
             s.charges_emitted

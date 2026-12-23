@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from typing import Any, Literal, TypedDict
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
+from typing import Any, Literal, Protocol, TypedDict, overload
 
 RuleResult = bool | str | None
 TransitionFn = Callable[[Any, Any], tuple[Any, Iterable[Any]]]
@@ -206,6 +206,59 @@ class Runner:
     def step(self, event: Any) -> tuple[Any, list[Any]]: ...
 
 
+class Driver(Protocol):
+    """Protocol for unverified I/O drivers passed to `Actor`."""
+
+    def next_event(self, state: Any) -> Any | Awaitable[Any]: ...
+
+    def handle(
+        self, effect: Any
+    ) -> Iterable[Any] | None | Awaitable[Iterable[Any] | None]: ...
+
+
+class Actor:
+    """Pairs a verified state machine (or `Model`) with a `Driver` object."""
+
+    @overload
+    def __init__(
+        self,
+        model: Model,
+        init: Any,
+        driver: Driver,
+        *,
+        max_effect_steps: int = 1000,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        init: Any,
+        driver: Driver,
+        *,
+        transition: TransitionFn | None = None,
+        transitions: PhaseTransitions | None = None,
+        phase: Callable[[Any], Any] | None = None,
+        is_terminal: Callable[[Any], bool] | None = None,
+        max_effect_steps: int = 1000,
+    ) -> None: ...
+
+    @property
+    def state(self) -> Any: ...
+
+    @property
+    def phase(self) -> Any: ...
+
+    @property
+    def is_terminal(self) -> bool: ...
+
+    @property
+    def driver(self) -> Any: ...
+
+    async def run(self) -> Any: ...
+
+    def __await__(self) -> Generator[Any, None, Any]: ...
+
+
 class AsyncioDriver:
     """Asyncio state-machine driver with optional periodic tick events."""
 
@@ -320,6 +373,23 @@ class Model:
         | None = None,
         can_always_reach_terminal: bool | None = None,
     ) -> VerifyReport: ...
+
+    @property
+    def transition(self) -> TransitionFn: ...
+
+    @property
+    def phase(self) -> Callable[[Any], Any]: ...
+
+    @property
+    def is_terminal(self) -> Callable[[Any], bool] | None: ...
+
+    def actor(
+        self,
+        init: Any,
+        driver: Driver,
+        *,
+        max_effect_steps: int = 1000,
+    ) -> Actor: ...
 
     def runner(self, init: Any) -> Runner: ...
 

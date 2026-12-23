@@ -93,7 +93,7 @@ See complete runnable examples in [Rust](examples/rust/payment_saga/), [Python](
 - **Diagnostics & lints** — All Rust reports support `format_pretty()`, `format_compact()`, and `format_json()`. Inspect state diffs for each `TraceStep`, step through transitions with `Runner`, or reproduce failures with `replay()`. Get advisory warnings for missed phases (`require_phases(Phase::ALL)`), dead ends (`warn_dead_ends`), or custom checks (`lint`).
 - **Symbolic proofs / SMT** (Rust, `smt` feature) — Prove bounds such as `0 <= orders <= 1_000_000_000` by induction without enumerating every value. The pure-Rust solver checks boundaries and refines intervals. It can send unresolved queries to `z3` or `cvc5` via SMT-LIB2. Set the time limit with `SmtConfig::timeout_ms`.
 - **Concurrency** — Detect circular lock-order deadlocks with `check_lock_order`. `LockOrderReport` tells you whether the search was exhaustive.
-- **Production runtime & diagrams** — Run machines with the zero-dependency `Driver`, optional `TokioDriver`, or Python’s `AsyncioDriver`. Disable `verify` to remove all verification overhead. Export a `PhaseGraph` to Mermaid, Graphviz DOT, or LaTeX.
+- **Production runtime (`Machine` + `Driver` = `Actor`) & diagrams** — Pair any verified `Machine` with an unverified `Driver` into a zero-dependency `Actor` (`IntoFuture` in Rust, `await actor` in Python and TypeScript) with zero hidden spawning, plus `ReconcileDriver`, `TokioDriver`, `AsyncioDriver`, and `AsyncDriver`. Disable `verify` to remove all verification overhead. Export a `PhaseGraph` to Mermaid, Graphviz DOT, or LaTeX.
 
 ## Performance
 

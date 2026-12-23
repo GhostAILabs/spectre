@@ -9,7 +9,9 @@
 
 import { describe, expect, test } from "bun:test";
 import {
+  Actor,
   AsyncDriver,
+  createActor,
   createDriver,
   defineMachine,
   formatReport,
@@ -941,5 +943,109 @@ describe("diagnostics, formatters, and lints parity", () => {
     });
     expect(observeCalled).toBe(false);
     expect(afterTerminal.reconciled).toBe(false);
+  });
+
+  test("Actor supports sync/async drivers, PromiseLike await, model.actor(), createActor(), and maxEffectSteps", async () => {
+    interface JobState {
+      phase: "idle" | "running" | "done";
+      count: number;
+    }
+    type JobEvent = "start" | "step";
+    type JobEffect = "next_step" | "notify_done";
+
+    const model = defineMachine<JobState, JobEvent, JobEffect, JobState["phase"]>({
+      transitions: {
+        idle: (s, e) =>
+          e === "start"
+            ? [{ phase: "running", count: s.count + 1 }, ["next_step"]]
+            : [s, []],
+        running: (s, e) => {
+          if (e === "step") {
+            const count = s.count + 1;
+            return count >= 3
+              ? [{ phase: "done", count }, ["notify_done"]]
+              : [{ phase: "running", count }, ["next_step"]];
+          }
+          return [s, []];
+        },
+      },
+      events: ["start", "step"],
+      phase: (s) => s.phase,
+      isTerminal: (s) => s.phase === "done",
+    });
+
+    // 1. model.actor(init, driver) + direct `await actor` (PromiseLike) with sync driver.
+    const seen1: JobEffect[] = [];
+    const queue1: JobEvent[] = ["start"];
+    const actor1 = model.actor(
+      { phase: "idle", count: 0 },
+      {
+        nextEvent: () => queue1.shift() ?? null,
+        handle: (fx) => {
+          seen1.push(fx);
+          if (fx === "next_step") return "step";
+          if (fx === "notify_done") return "step"; // ignored once terminal
+          return null;
+        },
+      }
+    );
+    const final1 = await actor1;
+    expect(final1).toEqual({ phase: "done", count: 3 });
+    expect(actor1.isTerminal).toBe(true);
+    expect(actor1.phase).toBe("done");
+    expect(seen1).toEqual(["next_step", "next_step", "notify_done"]);
+
+    // 2. createActor() + `await actor.run()` with async driver and clean exit on null.
+    const seen2: JobEffect[] = [];
+    const queue2: JobEvent[] = ["start"];
+    const actor2 = createActor<JobState, JobEvent, JobEffect, JobState["phase"]>(
+      { phase: "idle", count: 0 },
+      {
+        async nextEvent() {
+          await Promise.resolve();
+          return queue2.shift() ?? null;
+        },
+        async handle(fx) {
+          await Promise.resolve();
+          seen2.push(fx);
+          return fx === "next_step" ? ["step"] : [];
+        },
+      },
+      {
+        transition: (s, e) => {
+          if (s.phase === "idle" && e === "start") {
+            return [{ phase: "running", count: 1 }, ["next_step"]];
+          }
+          if (s.phase === "running" && e === "step") {
+            const count = s.count + 1;
+            return count >= 3
+              ? [{ phase: "done", count }, ["notify_done"]]
+              : [{ phase: "running", count }, ["next_step"]];
+          }
+          return [s, []];
+        },
+        phase: (s) => s.phase,
+        isTerminal: (s) => s.phase === "done",
+      }
+    );
+    const final2 = await actor2.run();
+    expect(final2).toEqual({ phase: "done", count: 3 });
+    expect(seen2).toEqual(["next_step", "next_step", "notify_done"]);
+
+    // 3. Clean exit when driver.nextEvent returns null.
+    const idleActor = model.actor(
+      { phase: "idle", count: 0 },
+      { nextEvent: () => null, handle: () => {} }
+    );
+    expect(await idleActor).toEqual({ phase: "idle", count: 0 });
+    expect(idleActor.isTerminal).toBe(false);
+
+    // 4. maxEffectSteps guard catches runaway effect cycles.
+    const runaway = new Actor<number, "loop", "again">(
+      0,
+      { nextEvent: () => "loop", handle: () => "loop" },
+      { transition: (s) => [s + 1, ["again"]], maxEffectSteps: 3 }
+    );
+    await expect(runaway.run()).rejects.toThrow(/maxEffectSteps \(3\) exceeded/);
   });
 });

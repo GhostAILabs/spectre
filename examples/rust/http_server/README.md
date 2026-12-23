@@ -19,7 +19,7 @@ stateDiagram-v2
 - The model never accepts both `Content-Length` and `Transfer-Encoding` or buffers more than its four-byte limit.
 - A 200 response requires `Complete` and a `Host` header. A 400 response requires `Error`.
 - Both terminal phases ignore further events and emit no more responses.
-- The `Driver::run_async` loopback test checks a successful echo and rejection of conflicting headers.
+- The `Actor` + `Driver<HttpMachine>` loopback test checks a successful echo and rejection of conflicting headers.
 
 ## Run
 

@@ -3539,6 +3539,41 @@ impl PyModel {
         })
     }
 
+    #[getter]
+    fn transition(&self, py: Python<'_>) -> Py<PyAny> {
+        self.transition.clone_ref(py)
+    }
+
+    #[getter]
+    fn phase(&self, py: Python<'_>) -> Py<PyAny> {
+        self.phase.clone_ref(py)
+    }
+
+    #[getter]
+    fn is_terminal(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.is_terminal.as_ref().map(|f| f.clone_ref(py))
+    }
+
+    #[pyo3(signature = (init, driver, *, max_effect_steps = 1000))]
+    fn actor(
+        &self,
+        py: Python<'_>,
+        init: Bound<'_, PyAny>,
+        driver: Bound<'_, PyAny>,
+        max_effect_steps: usize,
+    ) -> PyResult<Py<PyAny>> {
+        let spectre_mod = py.import("spectre")?;
+        let actor_cls = spectre_mod.getattr("Actor")?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("transition", self.transition.bind(py))?;
+        kwargs.set_item("phase", self.phase.bind(py))?;
+        if let Some(ref is_term) = self.is_terminal {
+            kwargs.set_item("is_terminal", is_term.bind(py))?;
+        }
+        kwargs.set_item("max_effect_steps", max_effect_steps)?;
+        Ok(actor_cls.call((init, driver), Some(&kwargs))?.unbind())
+    }
+
     fn replay(
         &self,
         py: Python<'_>,

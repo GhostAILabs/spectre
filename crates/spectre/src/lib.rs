@@ -1,9 +1,10 @@
 //! Pure, deterministic state machines with built-in formal verification.
 //!
 //! Model protocol or workflow logic as a pure transition function via [`Machine`],
-//! drive it synchronously with [`Driver`], run it on any async runtime with [`Actor`]
-//! (or `TokioDriver` with the `tokio` feature), and prove invariants, pre/post-conditions,
-//! phase reachability, and lock-order freedom with the `verify` feature.
+//! connect it to unverified I/O via [`Driver`], run the pair on any async runtime with
+//! [`Actor`] (`IntoFuture`) or synchronously via [`Actor::standalone`], and prove
+//! invariants, pre/post-conditions, phase reachability, and lock-order freedom with
+//! the `verify` feature.
 //!
 //! # Crate Features
 //!
@@ -17,7 +18,7 @@
 //! # Quick Example
 //!
 //! ```
-//! use spectre::{Driver, Machine};
+//! use spectre::{Actor, Machine};
 //!
 //! #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 //! enum Door { Locked, Open }
@@ -47,16 +48,18 @@
 //!     }
 //! }
 //!
-//! let mut driver = Driver::<DoorMachine>::new(Door::Locked, ());
-//! let effects = driver.dispatch(&Event::Unlock);
-//! assert_eq!(driver.state(), &Door::Open);
+//! let mut actor = Actor::<DoorMachine>::standalone(Door::Locked, ());
+//! let effects = actor.dispatch(&Event::Unlock);
+//! assert_eq!(actor.state(), &Door::Open);
 //! assert_eq!(effects, vec!["beep"]);
 //! ```
 
 pub mod driver;
 mod machine;
 
-pub use driver::{Actor, Driver, DriverError, ReconcileDriver, ReconcileOutcome};
+pub use driver::{
+    Actor, Driver, DriverError, FnDriver, ReconcileDriver, ReconcileOutcome, fn_driver,
+};
 pub use machine::{HasPhase, Machine};
 
 #[cfg(feature = "derive")]
@@ -91,7 +94,7 @@ pub mod verify;
 /// # Example
 ///
 /// ```
-/// use spectre::{Driver, Machine, phase_transitions};
+/// use spectre::{Actor, Machine, phase_transitions};
 ///
 /// #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 /// enum JobPhase { Pending, Running, Done, Failed }
@@ -146,11 +149,11 @@ pub mod verify;
 ///     }
 /// }
 ///
-/// let mut driver = Driver::<JobMachine>::new(JobPhase::Pending, ());
-/// assert_eq!(driver.dispatch(&JobEvent::Start), vec!["started"]);
-/// assert_eq!(driver.dispatch(&JobEvent::Finish), vec!["done"]);
-/// assert_eq!(driver.dispatch(&JobEvent::Start), Vec::<&str>::new());
-/// assert_eq!(driver.state(), &JobPhase::Done);
+/// let mut actor = Actor::<JobMachine>::standalone(JobPhase::Pending, ());
+/// assert_eq!(actor.dispatch(&JobEvent::Start), vec!["started"]);
+/// assert_eq!(actor.dispatch(&JobEvent::Finish), vec!["done"]);
+/// assert_eq!(actor.dispatch(&JobEvent::Start), Vec::<&str>::new());
+/// assert_eq!(actor.state(), &JobPhase::Done);
 /// ```
 #[macro_export]
 macro_rules! phase_transitions {
@@ -197,7 +200,7 @@ macro_rules! phase_transitions {
 
 #[cfg(test)]
 mod phase_transitions_tests {
-    use crate::{Driver, Machine};
+    use crate::{Actor, Machine};
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     enum OrderPhase {
@@ -306,17 +309,17 @@ mod phase_transitions_tests {
 
     #[test]
     fn phase_transitions_with_terminal_arms() {
-        let mut driver = Driver::<OrderMachine>::new(OrderPhase::Draft, ());
-        assert_eq!(driver.dispatch(&OrderEvent::Activate), vec!["activated"]);
-        assert_eq!(driver.state(), &OrderPhase::Active);
-        assert_eq!(driver.dispatch(&OrderEvent::Complete), vec!["completed"]);
-        assert_eq!(driver.state(), &OrderPhase::Completed);
+        let mut actor = Actor::<OrderMachine>::standalone(OrderPhase::Draft, ());
+        assert_eq!(actor.dispatch(&OrderEvent::Activate), vec!["activated"]);
+        assert_eq!(actor.state(), &OrderPhase::Active);
+        assert_eq!(actor.dispatch(&OrderEvent::Complete), vec!["completed"]);
+        assert_eq!(actor.state(), &OrderPhase::Completed);
         // Terminal phase stays immutable and emits no effects.
-        assert!(driver.dispatch(&OrderEvent::Cancel).is_empty());
-        assert_eq!(driver.state(), &OrderPhase::Completed);
+        assert!(actor.dispatch(&OrderEvent::Cancel).is_empty());
+        assert_eq!(actor.state(), &OrderPhase::Completed);
 
         // Second terminal variant in the `|` pattern also stays immutable.
-        let mut cancelled = Driver::<OrderMachine>::new(OrderPhase::Draft, ());
+        let mut cancelled = Actor::<OrderMachine>::standalone(OrderPhase::Draft, ());
         assert_eq!(cancelled.dispatch(&OrderEvent::Cancel), vec!["cancelled"]);
         assert!(cancelled.dispatch(&OrderEvent::Activate).is_empty());
         assert_eq!(cancelled.state(), &OrderPhase::Cancelled);
@@ -324,10 +327,10 @@ mod phase_transitions_tests {
 
     #[test]
     fn phase_transitions_without_terminal_arms() {
-        let mut driver = Driver::<ToggleMachine>::new(TogglePhase::Off, 7);
-        assert_eq!(driver.dispatch(&()), vec![1]);
-        assert_eq!(driver.state(), &TogglePhase::On);
-        assert_eq!(driver.dispatch(&()), vec![7]);
-        assert_eq!(driver.state(), &TogglePhase::Off);
+        let mut actor = Actor::<ToggleMachine>::standalone(TogglePhase::Off, 7);
+        assert_eq!(actor.dispatch(&()), vec![1]);
+        assert_eq!(actor.state(), &TogglePhase::On);
+        assert_eq!(actor.dispatch(&()), vec![7]);
+        assert_eq!(actor.state(), &TogglePhase::Off);
     }
 }

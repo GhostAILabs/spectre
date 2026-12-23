@@ -1,7 +1,7 @@
 #![cfg(all(feature = "derive", feature = "verify"))]
 
 //! Compile-time and runtime API surface tests covering the README quickstart,
-//! phase graph export, sync/async `Driver`, shared `RuleSet` across `verify`
+//! phase graph export, sync/async `Actor` + `Driver`, shared `RuleSet` across `verify`
 //! and `verify_parallel`, and `check_lock_order`.
 
 use core::future::Future;
@@ -10,7 +10,7 @@ use core::task::{Context, Poll, Waker};
 
 use spectre::concurrency::check_lock_order;
 use spectre::verify::{Model, RuleSet, VerifyConfig, assert_verified, verify, verify_parallel};
-use spectre::{Driver, HasPhase, Machine, Phase};
+use spectre::{Actor, HasPhase, Machine, Phase};
 
 // Exact README `Job` machine
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Phase)]
@@ -154,36 +154,36 @@ fn block_on_ready<F: Future>(fut: F) -> F::Output {
 }
 
 #[test]
-fn driver_dispatch_run_and_run_async() {
+fn actor_standalone_dispatch_try_drive_and_run_async() {
     // dispatch
-    let mut d1 = Driver::<DriverJob>::new(Job::Running(0), ());
-    let fx = d1.dispatch(&Event::Retry);
-    assert_eq!(*d1.state(), Job::Running(1));
+    let mut a1 = Actor::<DriverJob>::standalone(Job::Running(0), ());
+    let fx = a1.dispatch(&Event::Retry);
+    assert_eq!(*a1.state(), Job::Running(1));
     assert_eq!(fx, vec![DriverEffect::NextRetry]);
 
-    // run
-    let mut d2 = Driver::<DriverJob>::new(Job::Running(0), ());
-    d2.run(Event::Retry, |eff| -> Result<Vec<Event>, ()> {
+    // try_drive
+    let mut a2 = Actor::<DriverJob>::standalone(Job::Running(0), ());
+    a2.try_drive(Event::Retry, |eff| -> Result<Vec<Event>, ()> {
         Ok(match eff {
             DriverEffect::NextRetry => vec![Event::Retry],
             DriverEffect::Complete => vec![Event::Finish],
         })
     })
-    .expect("sync driver run must succeed");
-    assert!(d2.is_terminal());
-    assert_eq!(*d2.state(), Job::Done);
+    .expect("sync actor try_drive must succeed");
+    assert!(a2.is_terminal());
+    assert_eq!(*a2.state(), Job::Done);
 
     // run_async
-    let mut d3 = Driver::<DriverJob>::new(Job::Running(0), ());
-    block_on_ready(d3.run_async(Event::Retry, |eff| async move {
+    let mut a3 = Actor::<DriverJob>::standalone(Job::Running(0), ());
+    block_on_ready(a3.run_async(Event::Retry, |eff| async move {
         Ok::<Vec<Event>, ()>(match eff {
             DriverEffect::NextRetry => vec![Event::Retry],
             DriverEffect::Complete => vec![Event::Finish],
         })
     }))
-    .expect("async driver run_async must succeed");
-    assert!(d3.is_terminal());
-    assert_eq!(*d3.state(), Job::Done);
+    .expect("async actor run_async must succeed");
+    assert!(a3.is_terminal());
+    assert_eq!(*a3.state(), Job::Done);
 }
 
 #[test]

@@ -2,19 +2,27 @@
 
 **Write the machine and rules → run `verify()` → replay the shrunk trace → fix the cause → rerun.** Keep the failing sequence as a regression test. For language-specific calls, see [Writing proofs with Spectre](guide.md#run-the-same-proof-in-three-languages).
 
+## Human + Agent workflow (`Machine` + `Driver` = `Actor`)
+
+Spectre's 3-word runtime split is built for safe human-and-agent collaboration:
+
+- **Humans author or review the small, verified `Machine` + rules/proofs.** Because `Machine::transition` is pure, deterministic, and small, a human can audit the state, events, effects, and safety/liveness rules quickly—and Spectre exhaustively verifies every reachable transition.
+- **Coding agents safely generate and iterate on the unverified `Driver` / I/O shell.** Sockets, SQL queries, retries, and SDK adapters live inside `impl Driver<M>` (or a Python/TypeScript driver object). Even if an agent reorders events, retries a call, or hits an unexpected timeout in the `Driver`, the verified `Machine` enforces every safety and liveness invariant at the boundary before any illegal effect can be emitted.
+- **`Actor` wires them together with zero hidden spawning.** In Rust `Actor::new(init, ctx, driver)` implements `IntoFuture` (`actor.await` or `tokio::spawn(actor.into_future())`); Python (`model.actor(init, driver)`) and TypeScript (`model.actor(init, driver)`) support direct `await actor`.
+
 ## Separate decisions from delivery
 
 Use the same pure `transition` in production and in verification. Pass time, configuration and external outcomes explicitly. Return a new state and effects without mutating the input, reading the clock or making network calls.
 
-Keep persistence, retries and effect delivery in a thin I/O shell. Integration-test that shell. If a retry changes what the application is allowed to do, put that decision in the machine and represent the retry as an event.
+Keep persistence, retries and effect delivery in a thin `Driver` shell. Integration-test that shell. If a retry changes what the application is allowed to do, put that decision in the `Machine` and represent the retry as an event.
 
-Choose a production driver and test how it stops:
+Choose a production runtime and test how it stops:
 
-- Rust’s zero-dependency `Driver` runs synchronously with `run` or awaits effects with `run_async`. Both stop when the queue drains or the state becomes terminal.
-- Enable `features = ["tokio"]` for `TokioDriver`. Its `run` loop stops on channel closure or a terminal state.
-- Python’s `spectre.AsyncioDriver.run` stops on a `None` queue sentinel or a terminal state. Supply `is_terminal` to detect terminal states.
+- **Rust (`Machine` + `Driver` = `Actor`)**: Implement `Driver<M>` on your I/O struct (or use `driver::fn_driver`) and run `Actor::new(init, ctx, driver)` via `actor.await` or `tokio::spawn(actor.into_future())`. For synchronous or single-event driving, use `Actor::standalone(init, ctx)` (`dispatch`, `drive`, `try_drive`, `run_async`). Enable `features = ["tokio"]` for `TokioDriver` (channel + `on_tick` timer), or use `ReconcileDriver` for bounded Kubernetes-style reconciliation.
+- **Python**: Pair a `Model` with any `{next_event, handle}` driver via `model.actor(init, driver)` (`await actor`), or use `spectre.AsyncioDriver` for queue + `on_tick` loops.
+- **TypeScript**: Pair a `defineMachine` model with any `{ nextEvent, handle }` driver via `model.actor(init, driver)` (`await actor`), or use `AsyncDriver` (`dispatch`, `reconcileOnce`).
 
-Both `TokioDriver` and `AsyncioDriver` support `on_tick` for periodic events. Include those events in the proof.
+Include periodic timer events (`on_tick`) in the proof.
 
 ## Define one model for verification and regression tests
 

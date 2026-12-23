@@ -3,13 +3,13 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::Receiver;
 
-use crate::{Driver, Machine};
+use crate::{Actor, Machine};
 
 type TickFactory<E> = Box<dyn FnMut() -> E + Send>;
 
 /// Async Tokio driver for a verified [`Machine`] with optional periodic tick events.
 pub struct TokioDriver<M: Machine> {
-    driver: Driver<M>,
+    actor: Actor<M>,
     tick: Option<(Duration, TickFactory<M::Event>)>,
 }
 
@@ -17,14 +17,14 @@ impl<M: Machine> TokioDriver<M> {
     /// Creates a new Tokio driver initialized at `state` with read-only context `ctx`.
     pub fn new(state: M::State, ctx: M::Ctx) -> Self {
         Self {
-            driver: Driver::new(state, ctx),
+            actor: Actor::standalone(state, ctx),
             tick: None,
         }
     }
 
     /// Returns a reference to the current machine state.
     pub fn state(&self) -> &M::State {
-        self.driver.state()
+        self.actor.state()
     }
 
     /// Configures a periodic tick event emitted every `interval`.
@@ -56,8 +56,8 @@ impl<M: Machine> TokioDriver<M> {
         F: FnMut(M::Effect) -> Fut,
         Fut: Future<Output = Result<Vec<M::Event>, E>>,
     {
-        if self.driver.is_terminal() {
-            return Ok(self.driver.into_state());
+        if self.actor.is_terminal() {
+            return Ok(self.actor.into_state());
         }
 
         if let Some((dur, mut make_event)) = self.tick.take() {
@@ -66,7 +66,7 @@ impl<M: Machine> TokioDriver<M> {
             // Skip the immediate first tick so the first event fires after `dur`.
             interval.tick().await;
 
-            while !self.driver.is_terminal() {
+            while !self.actor.is_terminal() {
                 let event = tokio::select! {
                     maybe_ev = rx.recv() => match maybe_ev {
                         Some(ev) => ev,
@@ -74,17 +74,17 @@ impl<M: Machine> TokioDriver<M> {
                     },
                     _ = interval.tick() => make_event(),
                 };
-                self.driver.run_async(event, &mut handle_effect).await?;
+                self.actor.run_async(event, &mut handle_effect).await?;
             }
         } else {
-            while !self.driver.is_terminal() {
+            while !self.actor.is_terminal() {
                 let Some(event) = rx.recv().await else {
                     break;
                 };
-                self.driver.run_async(event, &mut handle_effect).await?;
+                self.actor.run_async(event, &mut handle_effect).await?;
             }
         }
 
-        Ok(self.driver.into_state())
+        Ok(self.actor.into_state())
     }
 }
