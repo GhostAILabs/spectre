@@ -9,8 +9,8 @@ use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
 use spectre::concurrency::check_lock_order;
-use spectre::verify::{Model, RuleSet, VerifyConfig, assert_verified, verify, verify_parallel};
-use spectre::{Actor, HasPhase, Machine, Phase};
+use spectre::verify::{Model, RuleSet, VerifyConfig, verify, verify_parallel};
+use spectre::{Actor, Machine, Phase};
 
 // Exact README `Job` machine
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Phase)]
@@ -29,17 +29,8 @@ enum Event {
 impl Machine for Job {
     type State = Self;
     type Event = Event;
-    type Phase = JobPhase;
     type Effect = ();
     type Ctx = ();
-
-    fn phase(s: &Self) -> Self::Phase {
-        s.phase()
-    }
-
-    fn is_terminal(s: &Self) -> bool {
-        s.is_terminal()
-    }
 
     fn transition(s: &Self, e: &Event, _: &()) -> (Self, Vec<()>) {
         match (*s, e) {
@@ -68,15 +59,12 @@ fn job_events(_: &Job) -> Vec<Event> {
 
 #[test]
 fn readme_job_machine_and_phase_graph_mermaid() {
-    let init = Job::Running(0);
-    let model = Model::new((), job_events, job_rules());
+    let model = Model::new(Job::Running(0), job_events, job_rules());
 
-    assert_verified!(
-        model.verify(&init, VerifyConfig::exhaustive(100)),
-        exhaustive
-    );
+    let report = model.check(100);
+    assert!(report.exhaustive);
 
-    let mermaid = model.graph(&init).to_mermaid();
+    let mermaid = model.graph().to_mermaid();
     assert!(mermaid.contains("stateDiagram-v2"));
     assert!(mermaid.contains("Running"));
     assert!(mermaid.contains("Done"));
@@ -119,17 +107,8 @@ struct DriverJob;
 impl Machine for DriverJob {
     type State = Job;
     type Event = Event;
-    type Phase = JobPhase;
     type Effect = DriverEffect;
     type Ctx = ();
-
-    fn phase(s: &Self::State) -> Self::Phase {
-        s.phase()
-    }
-
-    fn is_terminal(s: &Self::State) -> bool {
-        s.is_terminal()
-    }
 
     fn transition(s: &Self::State, e: &Self::Event, _: &()) -> (Self::State, Vec<DriverEffect>) {
         match (*s, e) {

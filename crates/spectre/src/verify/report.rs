@@ -1,8 +1,8 @@
 use core::fmt::{self, Write as _};
 use std::collections::BTreeMap;
 
-use crate::Machine;
 pub(crate) use crate::fmt_util::write_json_str;
+use crate::{HasPhase, Machine, MachinePhase};
 
 /// Category of verification rule that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,7 +184,7 @@ impl<M: Machine> Violation<M> {
     pub fn format_trace(&self, init: &M::State, ctx: &M::Ctx) -> String
     where
         M::Event: fmt::Debug,
-        M::Phase: fmt::Debug,
+        MachinePhase<M>: fmt::Debug,
         M::Effect: fmt::Debug,
     {
         let mut out = String::new();
@@ -199,7 +199,7 @@ impl<M: Machine> Violation<M> {
             let _ = writeln!(out, "  seed #{}", self.seed_index);
         }
 
-        let init_phase = M::phase(init);
+        let init_phase = HasPhase::phase(init);
         if self.trace.is_empty() {
             let _ = write!(out, "  init: {init_phase:?}  <-- violated here");
             return out;
@@ -212,7 +212,7 @@ impl<M: Machine> Violation<M> {
         for (idx, event) in self.trace.iter().enumerate() {
             let step = idx + 1;
             let is_last = idx == last_idx;
-            let old_phase = M::phase(&current);
+            let old_phase = HasPhase::phase(&current);
             let marker = if is_last { "  <-- violated here" } else { "" };
 
             if is_last && self.kind == ViolationKind::PreCondition {
@@ -222,7 +222,7 @@ impl<M: Machine> Violation<M> {
                 );
             } else {
                 let (next, effects) = M::transition(&current, event, ctx);
-                let next_phase = M::phase(&next);
+                let next_phase = HasPhase::phase(&next);
                 let _ = write!(
                     out,
                     "  {step}. {event:?}  =>  {old_phase:?} -> {next_phase:?}  effects: {effects:?}{marker}"
@@ -245,7 +245,7 @@ impl<M: Machine> Violation<M> {
         M::State: fmt::Debug,
         M::Event: fmt::Debug,
         M::Effect: fmt::Debug,
-        M::Phase: fmt::Debug,
+        MachinePhase<M>: fmt::Debug,
     {
         format_violation_pretty(self, None)
     }
@@ -354,12 +354,12 @@ pub struct VerifyReport<M: Machine> {
     pub states_explored: usize,
     /// Number of transitions evaluated against rules.
     pub transitions_checked: usize,
-    /// Number of distinct [`Machine::Phase`] values reached.
+    /// Number of distinct [`HasPhase::Phase`] values reached.
     pub phases_covered: usize,
     /// `true` if BFS saturated the entire reachable state space before hitting any bound.
     pub exhaustive: bool,
-    /// Deduplicated list of [`Machine::Phase`] values reached during exploration.
-    pub reached_phases: Vec<M::Phase>,
+    /// Deduplicated list of [`HasPhase::Phase`] values reached during exploration.
+    pub reached_phases: Vec<MachinePhase<M>>,
     /// Number of non-terminal states whose outgoing events were empty or all self-loops.
     pub dead_end_states: usize,
     /// Maximum number of candidate events returned by the event generator for any explored state.
@@ -452,7 +452,7 @@ where
     M::State: fmt::Debug,
     M::Event: fmt::Debug,
     M::Effect: fmt::Debug,
-    M::Phase: fmt::Debug,
+    MachinePhase<M>: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VerifyReport")
@@ -486,9 +486,9 @@ impl<M: Machine> VerifyReport<M> {
 
     /// Returns every phase in `expected` that was not reached during verification.
     #[must_use]
-    pub fn missing_phases(&self, expected: &[M::Phase]) -> Vec<M::Phase>
+    pub fn missing_phases(&self, expected: &[MachinePhase<M>]) -> Vec<MachinePhase<M>>
     where
-        M::Phase: PartialEq + Clone,
+        MachinePhase<M>: PartialEq + Clone,
     {
         let mut missing = Vec::new();
         for phase in expected {
@@ -523,7 +523,7 @@ impl<M: Machine> VerifyReport<M> {
     ) -> Option<String>
     where
         M::Event: fmt::Debug,
-        M::Phase: fmt::Debug,
+        MachinePhase<M>: fmt::Debug,
         M::Effect: fmt::Debug,
     {
         match result {
@@ -543,7 +543,7 @@ impl<M: Machine> VerifyReport<M> {
         M::State: fmt::Debug,
         M::Event: fmt::Debug,
         M::Effect: fmt::Debug,
-        M::Phase: fmt::Debug,
+        MachinePhase<M>: fmt::Debug,
     {
         if let Some(ref violation) = self.violation {
             let stats = if self.states_explored > 0 {
@@ -594,7 +594,7 @@ impl<M: Machine> VerifyReport<M> {
         M::State: fmt::Debug,
         M::Event: fmt::Debug,
         M::Effect: fmt::Debug,
-        M::Phase: fmt::Debug,
+        MachinePhase<M>: fmt::Debug,
     {
         if let Some(ref violation) = self.violation {
             return format_violation_compact(violation);
@@ -628,7 +628,7 @@ impl<M: Machine> VerifyReport<M> {
         M::State: fmt::Debug,
         M::Event: fmt::Debug,
         M::Effect: fmt::Debug,
-        M::Phase: fmt::Debug,
+        MachinePhase<M>: fmt::Debug,
     {
         let mut out = String::with_capacity(256);
         out.push('{');
@@ -697,7 +697,7 @@ where
     M::State: fmt::Debug,
     M::Event: fmt::Debug,
     M::Effect: fmt::Debug,
-    M::Phase: fmt::Debug,
+    MachinePhase<M>: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.format_pretty())
@@ -712,7 +712,7 @@ where
     M::State: fmt::Debug,
     M::Event: fmt::Debug,
     M::Effect: fmt::Debug,
-    M::Phase: fmt::Debug,
+    MachinePhase<M>: fmt::Debug,
 {
     let mut out = String::new();
     let _ = write!(
@@ -727,7 +727,7 @@ where
     }
 
     let init_state = violation.initial_state();
-    let init_phase = M::phase(init_state);
+    let init_phase = HasPhase::phase(init_state);
 
     if violation.steps.is_empty() && violation.trace.is_empty() {
         let _ = write!(
@@ -740,7 +740,7 @@ where
         let last_idx = violation.steps.len() - 1;
         for (idx, step) in violation.steps.iter().enumerate() {
             let is_last = idx == last_idx;
-            let next_phase = M::phase(&step.next_state);
+            let next_phase = HasPhase::phase(&step.next_state);
             if is_last && violation.kind == ViolationKind::PreCondition {
                 let _ = write!(
                     out,
@@ -776,7 +776,7 @@ where
                     out,
                     " -> {:?} [phase: {:?}]  <-- violated `{}`",
                     violation.state,
-                    M::phase(&violation.state),
+                    HasPhase::phase(violation.state.as_ref()),
                     violation.rule
                 );
             }

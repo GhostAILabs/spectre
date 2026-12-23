@@ -9,7 +9,6 @@ use napi::{
     ValueType,
 };
 use napi_derive::napi;
-use spectre::Machine;
 use spectre::concurrency::check_lock_order as spectre_check_lock_order;
 use spectre::verify::{
     DEFAULT_AUTO_MAX_STATES, DEFAULT_FUZZ_ITERATIONS, DEFAULT_FUZZ_MAX_STEPS, DEFAULT_FUZZ_SEED,
@@ -17,6 +16,7 @@ use spectre::verify::{
     ViolationKind, shrink_trace, verify_from_seeds as spectre_verify_from_seeds,
     verify_from_seeds_with_key as spectre_verify_from_seeds_with_key,
 };
+use spectre::{HasPhase, Machine};
 
 const JS_ERROR_MSG: &str = "js_callback_error";
 const BFS_BATCH_SIZE: usize = 256;
@@ -62,6 +62,18 @@ impl std::fmt::Debug for JsPhase {
     }
 }
 
+impl HasPhase for JsState {
+    type Phase = JsPhase;
+
+    fn phase(&self) -> Self::Phase {
+        call_phase(self)
+    }
+
+    fn is_terminal(&self) -> bool {
+        call_is_terminal(self)
+    }
+}
+
 struct JsMachine;
 
 impl Machine for JsMachine {
@@ -69,7 +81,6 @@ impl Machine for JsMachine {
     type Event = JsEvent;
     type Effect = JsEffect;
     type Ctx = ();
-    type Phase = JsPhase;
 
     fn transition(
         state: &Self::State,
@@ -77,14 +88,6 @@ impl Machine for JsMachine {
         _ctx: &Self::Ctx,
     ) -> (Self::State, Vec<Self::Effect>) {
         call_transition(state, event)
-    }
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        call_phase(state)
-    }
-
-    fn is_terminal(state: &Self::State) -> bool {
-        call_is_terminal(state)
     }
 }
 
@@ -205,6 +208,8 @@ struct Runtime {
     invariants: Vec<JsFunction>,
     pre: Vec<JsFunction>,
     post: Vec<JsFunction>,
+    effect_preds: Vec<JsFunction>,
+    effect_allowed: Vec<JsFunction>,
     can_always_reach: Vec<JsFunction>,
     count_transitions: Vec<JsFunction>,
     track_max: Vec<JsFunction>,
@@ -292,7 +297,6 @@ fn js_unknown_to_string_vec(val: JsUnknown, label: &str) -> Result<Vec<String>> 
 
 fn eval_rule_result(res: JsUnknown, rule_name: &str) -> Result<Option<String>> {
     match res.get_type()? {
-        ValueType::Undefined | ValueType::Null => Ok(None),
         ValueType::Boolean => {
             if res.coerce_to_bool()?.get_value()? {
                 Ok(None)
@@ -310,9 +314,7 @@ fn eval_rule_result(res: JsUnknown, rule_name: &str) -> Result<Option<String>> {
         }
         other => Err(Error::new(
             Status::InvalidArg,
-            format!(
-                "rule `{rule_name}` must return boolean, string, null, or undefined (got {other:?})"
-            ),
+            format!("rule `{rule_name}` must return boolean or string (got {other:?})"),
         )),
     }
 }
@@ -656,6 +658,63 @@ fn call_post(
     })
 }
 
+fn call_effect_pred(idx: usize, fx: &JsEffect) -> bool {
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return false;
+        };
+        if rt.error.is_some() {
+            return false;
+        }
+        let res = (|| -> Result<bool> {
+            let js_fx = rt.env.create_uint32(fx.0)?.into_unknown();
+            let out = rt.effect_preds[idx].call(None, &[js_fx])?;
+            out.coerce_to_bool()?.get_value()
+        })();
+        match res {
+            Ok(v) => v,
+            Err(err) => {
+                rt.error = Some(err);
+                false
+            }
+        }
+    })
+}
+
+fn call_effect_allowed(
+    idx: usize,
+    rule_name: &str,
+    prev: &JsState,
+    event: &JsEvent,
+    next: &JsState,
+) -> std::result::Result<(), String> {
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return Ok(());
+        };
+        if rt.error.is_some() {
+            return Err(JS_ERROR_MSG.to_owned());
+        }
+        let res = (|| -> Result<Option<String>> {
+            let js_prev = rt.env.create_uint32(prev.0)?.into_unknown();
+            let js_event = rt.env.create_uint32(event.0)?.into_unknown();
+            let js_next = rt.env.create_uint32(next.0)?.into_unknown();
+            let out = rt.effect_allowed[idx].call(None, &[js_prev, js_event, js_next])?;
+            eval_rule_result(out, rule_name)
+        })();
+        match res {
+            Ok(None) => Ok(()),
+            Ok(Some(msg)) => Err(msg),
+            Err(err) => {
+                rt.error = Some(err);
+                Err(JS_ERROR_MSG.to_owned())
+            }
+        }
+    })
+}
+
 fn call_can_always_reach(idx: usize, state: &JsState) -> bool {
     RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -763,6 +822,8 @@ struct RuleCallbacks {
     invariants: Vec<JsFunction>,
     pre: Vec<JsFunction>,
     post: Vec<JsFunction>,
+    effect_preds: Vec<JsFunction>,
+    effect_allowed: Vec<JsFunction>,
     can_always_reach: Vec<JsFunction>,
     count_transitions: Vec<JsFunction>,
     track_max: Vec<JsFunction>,
@@ -777,6 +838,9 @@ fn build_ruleset(
     on_enter: Option<Vec<JsPhaseRuleEntry>>,
     on_exit: Option<Vec<JsPhaseRuleEntry>>,
     on_transition: Option<Vec<JsTransitionRuleEntry>>,
+    forbid_effect_in: Option<Vec<JsPhaseRuleEntry>>,
+    effect_requires: Option<Vec<JsEffectRequiresEntry>>,
+    terminal_immutable: bool,
     can_always_reach_terminal: bool,
     can_always_reach: Option<Vec<JsRuleEntry>>,
     count_transitions: Option<Vec<JsRuleEntry>>,
@@ -789,6 +853,8 @@ fn build_ruleset(
     let mut inv_fns = Vec::new();
     let mut pre_fns = Vec::new();
     let mut post_fns = Vec::new();
+    let mut effect_preds = Vec::new();
+    let mut effect_allowed = Vec::new();
     let mut can_always_reach_fns = Vec::new();
     let mut count_transitions_fns = Vec::new();
     let mut track_max_fns = Vec::new();
@@ -872,6 +938,33 @@ fn build_ruleset(
         );
     }
 
+    for entry in forbid_effect_in.unwrap_or_default() {
+        let idx = effect_preds.len();
+        effect_preds.push(entry.check);
+        rules = rules.forbid_effect_in(JsPhase(entry.phase), entry.name, move |fx: &JsEffect| {
+            call_effect_pred(idx, fx)
+        });
+    }
+
+    for entry in effect_requires.unwrap_or_default() {
+        let pred_idx = effect_preds.len();
+        effect_preds.push(entry.is_effect);
+        let allowed_idx = effect_allowed.len();
+        effect_allowed.push(entry.allowed_when);
+        let rule_name = entry.name.clone();
+        rules = rules.effect_requires(
+            entry.name,
+            move |fx: &JsEffect| call_effect_pred(pred_idx, fx),
+            move |prev: &JsState, event: &JsEvent, next: &JsState| {
+                call_effect_allowed(allowed_idx, &rule_name, prev, event, next)
+            },
+        );
+    }
+
+    if terminal_immutable {
+        rules = rules.terminal_immutable();
+    }
+
     if can_always_reach_terminal {
         rules = rules.can_always_reach_terminal();
     }
@@ -936,6 +1029,8 @@ fn build_ruleset(
             invariants: inv_fns,
             pre: pre_fns,
             post: post_fns,
+            effect_preds,
+            effect_allowed,
             can_always_reach: can_always_reach_fns,
             count_transitions: count_transitions_fns,
             track_max: track_max_fns,
@@ -1138,6 +1233,19 @@ pub struct JsTransitionRuleEntry {
 }
 
 #[napi(object)]
+pub struct JsForbidTransitionEntry {
+    pub from_phase: u32,
+    pub to_phase: u32,
+}
+
+#[napi(object)]
+pub struct JsEffectRequiresEntry {
+    pub name: String,
+    pub is_effect: JsFunction,
+    pub allowed_when: JsFunction,
+}
+
+#[napi(object)]
 pub struct JsFuzzOptions {
     pub iterations: Option<u32>,
     pub max_steps: Option<u32>,
@@ -1159,6 +1267,11 @@ pub struct JsVerifyOptions {
     pub on_enter: Option<Vec<JsPhaseRuleEntry>>,
     pub on_exit: Option<Vec<JsPhaseRuleEntry>>,
     pub on_transition: Option<Vec<JsTransitionRuleEntry>>,
+    pub forbid_transition: Option<Vec<JsForbidTransitionEntry>>,
+    pub no_effects_in: Option<Vec<u32>>,
+    pub forbid_effect_in: Option<Vec<JsPhaseRuleEntry>>,
+    pub effect_requires: Option<Vec<JsEffectRequiresEntry>>,
+    pub terminal_immutable: Option<bool>,
     pub can_always_reach_terminal: Option<bool>,
     pub can_always_reach: Option<Vec<JsRuleEntry>>,
     pub count_transitions: Option<Vec<JsRuleEntry>>,
@@ -1494,13 +1607,24 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         ));
     }
     let can_always_reach_terminal = opts.can_always_reach_terminal == Some(true);
+    let terminal_immutable = opts.terminal_immutable == Some(true);
     let warn_vacuous_rules = opts.warn_vacuous_rules == Some(true);
     let warn_high_branching = opts.warn_high_branching.map(|v| v as usize);
     let warn_dead_events = opts.warn_dead_events == Some(true);
     let has_phase_rules = opts.in_phase.as_ref().is_some_and(|v| !v.is_empty())
         || opts.on_enter.as_ref().is_some_and(|v| !v.is_empty())
         || opts.on_exit.as_ref().is_some_and(|v| !v.is_empty())
-        || opts.on_transition.as_ref().is_some_and(|v| !v.is_empty());
+        || opts.on_transition.as_ref().is_some_and(|v| !v.is_empty())
+        || opts
+            .forbid_transition
+            .as_ref()
+            .is_some_and(|v| !v.is_empty())
+        || opts.no_effects_in.as_ref().is_some_and(|v| !v.is_empty())
+        || opts
+            .forbid_effect_in
+            .as_ref()
+            .is_some_and(|v| !v.is_empty())
+        || opts.effect_requires.as_ref().is_some_and(|v| !v.is_empty());
     let can_always_reach_names: Vec<String> = opts
         .can_always_reach
         .as_ref()
@@ -1514,6 +1638,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
     let has_track_max = opts.track_max.as_ref().is_some_and(|v| !v.is_empty());
     let has_state_key = opts.state_key.is_some();
     let use_rust_bfs = can_always_reach_terminal
+        || terminal_immutable
         || has_can_always_reach
         || has_count_transitions
         || has_track_max
@@ -1523,7 +1648,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         || warn_dead_events
         || has_state_key;
 
-    let (rules, rule_cbs) = build_ruleset(
+    let (mut rules, rule_cbs) = build_ruleset(
         opts.invariants,
         opts.pre,
         opts.post,
@@ -1531,6 +1656,9 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         opts.on_enter,
         opts.on_exit,
         opts.on_transition,
+        opts.forbid_effect_in,
+        opts.effect_requires,
+        terminal_immutable,
         can_always_reach_terminal,
         opts.can_always_reach,
         opts.count_transitions,
@@ -1567,6 +1695,8 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
     let require_phases = opts.require_phases;
     let warn_dead_ends = opts.warn_dead_ends;
     let lints = opts.lints;
+    let forbid_transition = opts.forbid_transition;
+    let no_effects_in = opts.no_effects_in;
     let _guard = RuntimeGuard::install(Runtime {
         env,
         transition: opts.transition,
@@ -1580,11 +1710,20 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         invariants: rule_cbs.invariants,
         pre: rule_cbs.pre,
         post: rule_cbs.post,
+        effect_preds: rule_cbs.effect_preds,
+        effect_allowed: rule_cbs.effect_allowed,
         can_always_reach: rule_cbs.can_always_reach,
         count_transitions: rule_cbs.count_transitions,
         track_max: rule_cbs.track_max,
         error: None,
     })?;
+
+    for entry in forbid_transition.unwrap_or_default() {
+        rules = rules.forbid_transition(JsPhase(entry.from_phase), JsPhase(entry.to_phase));
+    }
+    for phase in no_effects_in.unwrap_or_default() {
+        rules = rules.no_effects_in(JsPhase(phase));
+    }
 
     let run_bfs = |cap: usize| -> Result<
         std::result::Result<SpectreVerifyReport<JsMachine>, Violation<JsMachine>>,
@@ -1730,6 +1869,8 @@ pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLock
         invariants: Vec::new(),
         pre: Vec::new(),
         post: Vec::new(),
+        effect_preds: Vec::new(),
+        effect_allowed: Vec::new(),
         can_always_reach: Vec::new(),
         count_transitions: Vec::new(),
         track_max: Vec::new(),

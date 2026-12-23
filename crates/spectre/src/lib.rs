@@ -18,10 +18,15 @@
 //! # Quick Example
 //!
 //! ```
-//! use spectre::{Actor, Machine};
+//! use spectre::{Actor, HasPhase, Machine};
 //!
 //! #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 //! enum Door { Locked, Open }
+//!
+//! impl HasPhase for Door {
+//!     type Phase = Self;
+//!     fn phase(&self) -> Self { self.clone() }
+//! }
 //!
 //! #[derive(Clone, Debug)]
 //! enum Event { Unlock, Lock }
@@ -33,11 +38,6 @@
 //!     type Event = Event;
 //!     type Effect = &'static str;
 //!     type Ctx = ();
-//!     type Phase = Door;
-//!
-//!     fn phase(state: &Self::State) -> Self::Phase {
-//!         state.clone()
-//!     }
 //!
 //!     fn transition(state: &Self::State, event: &Self::Event, _ctx: &()) -> (Self::State, Vec<Self::Effect>) {
 //!         match (state, event) {
@@ -60,7 +60,7 @@ mod machine;
 pub use driver::{
     Actor, Driver, DriverError, FnDriver, ReconcileDriver, ReconcileOutcome, fn_driver,
 };
-pub use machine::{HasPhase, Machine};
+pub use machine::{HasPhase, Machine, MachinePhase};
 
 #[cfg(feature = "derive")]
 pub use spectre_macros::Phase;
@@ -87,17 +87,23 @@ pub mod verify;
 /// compile-time exhaustiveness and zero runtime overhead.
 ///
 /// Expands directly to a `match` on `$phase`, so the Rust compiler verifies that
-/// every [`Machine::Phase`] variant is handled. Standard arms `Pattern => handler`
+/// every [`HasPhase::Phase`] variant is handled. Standard arms `Pattern => handler`
 /// call `(handler)(state, event, ctx)`. Optional `terminal: Pattern` arms return
 /// `(state.clone(), Vec::new())`.
 ///
 /// # Example
 ///
 /// ```
-/// use spectre::{Actor, Machine, phase_transitions};
+/// use spectre::{Actor, HasPhase, Machine, phase_transitions};
 ///
 /// #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 /// enum JobPhase { Pending, Running, Done, Failed }
+///
+/// impl HasPhase for JobPhase {
+///     type Phase = Self;
+///     fn phase(&self) -> Self { *self }
+///     fn is_terminal(&self) -> bool { matches!(self, Self::Done | Self::Failed) }
+/// }
 ///
 /// #[derive(Clone, Copy, Debug)]
 /// enum JobEvent { Start, Finish, Fail }
@@ -126,22 +132,13 @@ pub mod verify;
 ///     type Event = JobEvent;
 ///     type Effect = &'static str;
 ///     type Ctx = ();
-///     type Phase = JobPhase;
-///
-///     fn phase(state: &Self::State) -> Self::Phase {
-///         *state
-///     }
-///
-///     fn is_terminal(state: &Self::State) -> bool {
-///         matches!(state, JobPhase::Done | JobPhase::Failed)
-///     }
 ///
 ///     fn transition(
 ///         state: &Self::State,
 ///         event: &Self::Event,
 ///         ctx: &Self::Ctx,
 ///     ) -> (Self::State, Vec<Self::Effect>) {
-///         phase_transitions!(Self::phase(state), state, event, ctx; {
+///         phase_transitions!(state.phase(), state, event, ctx; {
 ///             JobPhase::Pending => Self::on_pending,
 ///             JobPhase::Running => Self::on_running,
 ///             terminal: JobPhase::Done | JobPhase::Failed,
@@ -200,7 +197,7 @@ macro_rules! phase_transitions {
 
 #[cfg(test)]
 mod phase_transitions_tests {
-    use crate::{Actor, Machine};
+    use crate::{Actor, HasPhase, Machine};
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     enum OrderPhase {
@@ -208,6 +205,16 @@ mod phase_transitions_tests {
         Active,
         Completed,
         Cancelled,
+    }
+
+    impl HasPhase for OrderPhase {
+        type Phase = Self;
+        fn phase(&self) -> Self {
+            self.clone()
+        }
+        fn is_terminal(&self) -> bool {
+            matches!(self, Self::Completed | Self::Cancelled)
+        }
     }
 
     #[derive(Debug, Clone)]
@@ -242,22 +249,13 @@ mod phase_transitions_tests {
         type Event = OrderEvent;
         type Effect = &'static str;
         type Ctx = ();
-        type Phase = OrderPhase;
-
-        fn phase(state: &Self::State) -> Self::Phase {
-            state.clone()
-        }
-
-        fn is_terminal(state: &Self::State) -> bool {
-            matches!(state, OrderPhase::Completed | OrderPhase::Cancelled)
-        }
 
         fn transition(
             state: &Self::State,
             event: &Self::Event,
             ctx: &Self::Ctx,
         ) -> (Self::State, Vec<Self::Effect>) {
-            crate::phase_transitions!(Self::phase(state), state, event, ctx; {
+            crate::phase_transitions!(state.phase(), state, event, ctx; {
                 OrderPhase::Draft  => Self::on_draft,
                 OrderPhase::Active => Self::on_active,
                 terminal: OrderPhase::Completed | OrderPhase::Cancelled,
@@ -269,6 +267,13 @@ mod phase_transitions_tests {
     enum TogglePhase {
         Off,
         On,
+    }
+
+    impl HasPhase for TogglePhase {
+        type Phase = Self;
+        fn phase(&self) -> Self {
+            *self
+        }
     }
 
     struct ToggleMachine;
@@ -288,11 +293,6 @@ mod phase_transitions_tests {
         type Event = ();
         type Effect = u8;
         type Ctx = u8;
-        type Phase = TogglePhase;
-
-        fn phase(state: &Self::State) -> Self::Phase {
-            *state
-        }
 
         fn transition(
             state: &Self::State,
@@ -300,7 +300,7 @@ mod phase_transitions_tests {
             ctx: &Self::Ctx,
         ) -> (Self::State, Vec<Self::Effect>) {
             // Also exercises omitting trailing comma and having no `terminal:` arm.
-            crate::phase_transitions!(Self::phase(state), state, event, ctx; {
+            crate::phase_transitions!(state.phase(), state, event, ctx; {
                 TogglePhase::Off => Self::on_off,
                 TogglePhase::On  => Self::on_on
             })

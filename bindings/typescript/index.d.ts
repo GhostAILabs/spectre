@@ -1,10 +1,10 @@
 /**
  * Return value for invariant / pre-condition / post-condition callbacks:
- * - `true`, `null`, or `undefined`: rule passed
+ * - `true`: rule passed
  * - `false`: rule violated (uses default message)
  * - `string`: rule violated with the returned message
  */
-export type RuleResult = boolean | string | null | undefined | void;
+export type RuleResult = boolean | string;
 
 export type TransitionFn<State, Event, Effect = unknown> = (
   state: State,
@@ -255,6 +255,7 @@ export interface MachineSpec<
   transitions?: PhaseTransitions<State, Event, Effect, Phase>;
   events: ((state: State) => Event[]) | readonly Event[];
   phase: (state: State) => Phase;
+  phases?: readonly Phase[];
   invariants?: RuleCollection<InvariantFn<State>>;
   pre?: RuleCollection<PreConditionFn<State, Event>>;
   post?: RuleCollection<PostConditionFn<State, Event, Effect>>;
@@ -264,6 +265,7 @@ export interface MachineSpec<
   onTransition?: Array<
     TransitionRule<Phase, PostConditionFn<State, Event, Effect>>
   >;
+  terminalImmutable?: boolean;
   canAlwaysReachTerminal?: boolean;
   canAlwaysReach?: RuleCollection<(state: State) => boolean>;
   countTransitions?: RuleCollection<
@@ -356,6 +358,15 @@ export interface MachineModel<
     name: string,
     pred: (effect: Effect) => boolean
   ): MachineModel<State, Event, Effect, Phase>;
+  effectRequires(
+    name: string,
+    isEffect: (effect: Effect) => boolean,
+    allowedWhen: (prevState: State, event: Event, nextState: State) => RuleResult
+  ): MachineModel<State, Event, Effect, Phase>;
+  terminalImmutable(): MachineModel<State, Event, Effect, Phase>;
+  requirePhases(
+    phases: readonly Phase[]
+  ): MachineModel<State, Event, Effect, Phase>;
   canAlwaysReachTerminal(): MachineModel<State, Event, Effect, Phase>;
   canAlwaysReach(
     name: string,
@@ -377,6 +388,11 @@ export interface MachineModel<
   warnVacuousRules(): MachineModel<State, Event, Effect, Phase>;
   warnHighBranching(limit: number): MachineModel<State, Event, Effect, Phase>;
   warnDeadEvents(): MachineModel<State, Event, Effect, Phase>;
+  check(
+    init: State,
+    maxStates?: number,
+    options?: Omit<ModelVerifyOptions<State, Event, Effect, Phase>, "maxStates" | "fuzz">
+  ): VerifyReport<Event, State, Effect, Phase>;
   verify(
     init: State,
     options?: ModelVerifyOptions<State, Event, Effect, Phase>

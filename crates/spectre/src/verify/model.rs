@@ -1,11 +1,11 @@
 use core::fmt;
 use core::hash::Hash;
 
-use crate::Machine;
 use crate::graph::PhaseGraph;
+use crate::{HasPhase, Machine, MachinePhase};
 
 use super::{
-    RuleSet, VerifyConfig, VerifyReport, Violation, verify, verify_from_seeds,
+    RuleSet, VerifyConfig, VerifyReport, VerifyResult, Violation, verify, verify_from_seeds,
     verify_from_seeds_with_key, verify_with_key,
 };
 
@@ -111,8 +111,8 @@ impl<'a, M: Machine> Runner<'a, M> {
 
     /// Coarse phase of the current state.
     #[must_use]
-    pub fn phase(&self) -> M::Phase {
-        M::phase(&self.state)
+    pub fn phase(&self) -> MachinePhase<M> {
+        HasPhase::phase(&self.state)
     }
 
     /// Sequence of events successfully applied so far.
@@ -122,11 +122,39 @@ impl<'a, M: Machine> Runner<'a, M> {
     }
 }
 
-/// Reusable bundle pairing a [`Machine`]'s context, event generator, and [`RuleSet`].
+fn assert_check_report<M: Machine>(result: VerifyResult<M>, max_states: usize) -> VerifyReport<M>
+where
+    M::State: fmt::Debug,
+    M::Event: fmt::Debug,
+    M::Effect: fmt::Debug,
+    MachinePhase<M>: fmt::Debug,
+{
+    let report = VerifyReport::from_result(result);
+    assert!(
+        report.is_ok(),
+        "Model::check failed with violation:\n{}",
+        report.format_pretty()
+    );
+    assert!(
+        report.exhaustive,
+        "Model::check did not exhaust state space within max_states={max_states}:\n{}",
+        report.format_pretty()
+    );
+    assert!(
+        report.lints.is_empty(),
+        "Model::check failed with {} lint warning(s):\n{}",
+        report.lints.len(),
+        report.format_pretty()
+    );
+    report
+}
+
+/// Reusable bundle pairing a [`Machine`]'s initial state, context, event generator, and [`RuleSet`].
 ///
-/// Allows running verification, multi-seed verification, phase-graph extraction,
-/// trace replay, and interactive [`Runner`] sessions from a single definition.
+/// Allows running exhaustive checks ([`Model::check`]), raw verification, multi-seed verification,
+/// phase-graph extraction, trace replay, and interactive [`Runner`] sessions from a single definition.
 pub struct Model<M: Machine, F> {
+    init: M::State,
     ctx: M::Ctx,
     events: F,
     rules: RuleSet<M>,
@@ -134,21 +162,70 @@ pub struct Model<M: Machine, F> {
 
 impl<M, F> Model<M, F>
 where
+    M: Machine<Ctx = ()>,
+    F: Fn(&M::State) -> Vec<M::Event>,
+{
+    /// Create a reusable model for a context-free (`Ctx = ()`) machine from its initial state,
+    /// event generator, and rule set.
+    #[must_use]
+    pub fn new(init: M::State, events: F, rules: RuleSet<M>) -> Self {
+        Self {
+            init,
+            ctx: (),
+            events,
+            rules,
+        }
+    }
+}
+
+impl<M, F> Model<M, F>
+where
     M: Machine,
     F: Fn(&M::State) -> Vec<M::Event>,
 {
-    /// Create a reusable model from its context, event generator, and rule set.
+    /// Create a reusable model with an explicit context `ctx` from its initial state,
+    /// context, event generator, and rule set.
     #[must_use]
-    pub fn new(ctx: M::Ctx, events: F, rules: RuleSet<M>) -> Self {
-        Self { ctx, events, rules }
+    pub fn with_ctx(init: M::State, ctx: M::Ctx, events: F, rules: RuleSet<M>) -> Self {
+        Self {
+            init,
+            ctx,
+            events,
+            rules,
+        }
     }
 
-    /// Verify this model starting from a single initial state `init`.
-    pub fn verify(
-        &self,
-        init: &M::State,
-        config: VerifyConfig,
-    ) -> Result<VerifyReport<M>, Violation<M>>
+    /// Run exhaustive BFS verification up to `max_states`, panicking with
+    /// [`VerifyReport::format_pretty`] on any violation, non-exhaustive truncation,
+    /// or lint warning.
+    ///
+    /// # Panics
+    ///
+    /// Panics if verification finds a counterexample, hits `max_states` before exhausting
+    /// the state space, or produces any lint warning.
+    pub fn check(&self, max_states: usize) -> VerifyReport<M>
+    where
+        M::State: Hash + fmt::Debug,
+        M::Event: fmt::Debug,
+        M::Effect: fmt::Debug,
+        MachinePhase<M>: fmt::Debug,
+    {
+        assert_check_report(
+            self.verify(VerifyConfig::exhaustive(max_states)),
+            max_states,
+        )
+    }
+
+    /// Verify this model starting from its configured initial state.
+    pub fn verify(&self, config: VerifyConfig) -> VerifyResult<M>
+    where
+        M::State: Hash,
+    {
+        verify(&self.init, &self.ctx, &self.rules, &self.events, config)
+    }
+
+    /// Verify this model starting from an alternate initial state `init`.
+    pub fn verify_from(&self, init: &M::State, config: VerifyConfig) -> VerifyResult<M>
     where
         M::State: Hash,
     {
@@ -156,49 +233,53 @@ where
     }
 
     /// Verify this model starting from one or more initial `seeds`.
-    pub fn verify_from_seeds(
-        &self,
-        seeds: &[M::State],
-        config: VerifyConfig,
-    ) -> Result<VerifyReport<M>, Violation<M>>
+    pub fn verify_from_seeds(&self, seeds: &[M::State], config: VerifyConfig) -> VerifyResult<M>
     where
         M::State: Hash,
     {
         verify_from_seeds(seeds, &self.ctx, &self.rules, &self.events, config)
     }
 
-    /// Extract a [`PhaseGraph`] starting from `init` using the default state cap.
+    /// Extract a [`PhaseGraph`] starting from this model's initial state using the default state cap.
     #[must_use]
-    pub fn graph(&self, init: &M::State) -> PhaseGraph<M::Phase>
+    pub fn graph(&self) -> PhaseGraph<MachinePhase<M>>
     where
         M::State: Hash,
-        M::Phase: Ord + fmt::Debug,
+        MachinePhase<M>: Ord + fmt::Debug,
         M::Event: fmt::Debug,
     {
-        PhaseGraph::from_machine::<M, _>(init, &self.ctx, &self.events)
+        PhaseGraph::from_machine::<M, _>(&self.init, &self.ctx, &self.events)
     }
 
-    /// Extract a [`PhaseGraph`] starting from `init`, exploring at most `max_states` unique states.
+    /// Extract a [`PhaseGraph`] starting from this model's initial state, exploring at most
+    /// `max_states` unique states.
     #[must_use]
-    pub fn graph_bounded(&self, init: &M::State, max_states: usize) -> PhaseGraph<M::Phase>
+    pub fn graph_bounded(&self, max_states: usize) -> PhaseGraph<MachinePhase<M>>
     where
         M::State: Hash,
-        M::Phase: Ord + fmt::Debug,
+        MachinePhase<M>: Ord + fmt::Debug,
         M::Event: fmt::Debug,
     {
-        PhaseGraph::from_machine_bounded::<M, _>(init, &self.ctx, &self.events, max_states)
+        PhaseGraph::from_machine_bounded::<M, _>(&self.init, &self.ctx, &self.events, max_states)
     }
 
-    /// Replay `trace` from `init`, checking initial invariants and every step's rules.
+    /// Replay `trace` from this model's initial state, checking initial invariants and every
+    /// step's rules.
     ///
     /// Returns the final state together with all effects emitted along the trace, or
     /// the first [`Violation`] carrying the exact prefix trace that failed.
-    pub fn replay(
+    pub fn replay(&self, trace: &[M::Event]) -> Result<StepOutcome<M>, Violation<M>> {
+        self.replay_from(&self.init, trace)
+    }
+
+    /// Replay `trace` from an alternate initial state `init`, checking initial invariants and
+    /// every step's rules.
+    pub fn replay_from(
         &self,
         init: &M::State,
         trace: &[M::Event],
     ) -> Result<StepOutcome<M>, Violation<M>> {
-        let mut runner = self.runner(init.clone())?;
+        let mut runner = self.runner_from(init.clone())?;
         let mut effects = Vec::new();
         for event in trace {
             let step = runner.step(event.clone())?;
@@ -210,16 +291,23 @@ where
         })
     }
 
-    /// Start a checked [`Runner`] from `init`, verifying initial invariants immediately.
-    pub fn runner(&self, init: M::State) -> Result<Runner<'_, M>, Violation<M>> {
+    /// Start a checked [`Runner`] from this model's initial state, verifying initial invariants
+    /// immediately.
+    pub fn runner(&self) -> Result<Runner<'_, M>, Violation<M>> {
+        Runner::new(self.init.clone(), &self.ctx, &self.rules)
+    }
+
+    /// Start a checked [`Runner`] from an alternate initial state `init`, verifying initial
+    /// invariants immediately.
+    pub fn runner_from(&self, init: M::State) -> Result<Runner<'_, M>, Violation<M>> {
         Runner::new(init, &self.ctx, &self.rules)
     }
 
     /// Attach a state-abstraction projection function for BFS deduplication.
     ///
-    /// During verification, visited states are deduplicated by `state_key(&state)`
-    /// instead of hashing the full `M::State`, while transitions, rules, liveness
-    /// checks, and counterexample shrinking still run on the full `M::State`.
+    /// During verification and phase-graph extraction, visited states are deduplicated by
+    /// `state_key(&state)` instead of hashing the full `M::State`, while transitions, rules,
+    /// liveness checks, and counterexample shrinking still run on the full `M::State`.
     #[must_use]
     pub fn state_key<K, KF>(self, state_key: KF) -> KeyedModel<M, F, KF>
     where
@@ -227,6 +315,7 @@ where
         KF: Fn(&M::State) -> K,
     {
         KeyedModel {
+            init: self.init,
             ctx: self.ctx,
             events: self.events,
             rules: self.rules,
@@ -241,6 +330,7 @@ where
 /// while running transitions, rules, liveness checks, and counterexample shrinking on the
 /// full `M::State`.
 pub struct KeyedModel<M: Machine, F, KF> {
+    init: M::State,
     ctx: M::Ctx,
     events: F,
     rules: RuleSet<M>,
@@ -252,12 +342,47 @@ where
     M: Machine,
     F: Fn(&M::State) -> Vec<M::Event>,
 {
-    /// Verify this keyed model starting from a single initial state `init`.
-    pub fn verify<K>(
-        &self,
-        init: &M::State,
-        config: VerifyConfig,
-    ) -> Result<VerifyReport<M>, Violation<M>>
+    /// Run exhaustive BFS verification up to `max_states` abstract states, panicking with
+    /// [`VerifyReport::format_pretty`] on any violation, non-exhaustive truncation,
+    /// or lint warning.
+    ///
+    /// # Panics
+    ///
+    /// Panics if verification finds a counterexample, hits `max_states` before exhausting
+    /// the abstract state space, or produces any lint warning.
+    pub fn check<K>(&self, max_states: usize) -> VerifyReport<M>
+    where
+        K: Eq + Hash,
+        KF: Fn(&M::State) -> K,
+        M::State: fmt::Debug,
+        M::Event: fmt::Debug,
+        M::Effect: fmt::Debug,
+        MachinePhase<M>: fmt::Debug,
+    {
+        assert_check_report(
+            self.verify(VerifyConfig::exhaustive(max_states)),
+            max_states,
+        )
+    }
+
+    /// Verify this keyed model starting from its configured initial state.
+    pub fn verify<K>(&self, config: VerifyConfig) -> VerifyResult<M>
+    where
+        K: Eq + Hash,
+        KF: Fn(&M::State) -> K,
+    {
+        verify_with_key(
+            &self.init,
+            &self.ctx,
+            &self.rules,
+            &self.events,
+            config,
+            &self.state_key,
+        )
+    }
+
+    /// Verify this keyed model starting from an alternate initial state `init`.
+    pub fn verify_from<K>(&self, init: &M::State, config: VerifyConfig) -> VerifyResult<M>
     where
         K: Eq + Hash,
         KF: Fn(&M::State) -> K,
@@ -273,11 +398,7 @@ where
     }
 
     /// Verify this keyed model starting from one or more initial `seeds`.
-    pub fn verify_from_seeds<K>(
-        &self,
-        seeds: &[M::State],
-        config: VerifyConfig,
-    ) -> Result<VerifyReport<M>, Violation<M>>
+    pub fn verify_from_seeds<K>(&self, seeds: &[M::State], config: VerifyConfig) -> VerifyResult<M>
     where
         K: Eq + Hash,
         KF: Fn(&M::State) -> K,
@@ -293,40 +414,79 @@ where
     }
 
     /// Run exhaustive BFS verification up to `max_states` abstract states.
-    pub fn verify_exhaustive<K>(
-        &self,
-        init: &M::State,
-        max_states: usize,
-    ) -> Result<VerifyReport<M>, Violation<M>>
+    pub fn verify_exhaustive<K>(&self, max_states: usize) -> VerifyResult<M>
     where
         K: Eq + Hash,
         KF: Fn(&M::State) -> K,
     {
-        self.verify(init, VerifyConfig::exhaustive(max_states))
+        self.verify(VerifyConfig::exhaustive(max_states))
     }
 
     /// Run deterministic random-walk fuzzing on this model.
     pub fn verify_fuzz<K>(
         &self,
-        init: &M::State,
         iterations: usize,
         max_steps: usize,
         rng_seed: u64,
-    ) -> Result<VerifyReport<M>, Violation<M>>
+    ) -> VerifyResult<M>
     where
         K: Eq + Hash,
         KF: Fn(&M::State) -> K,
     {
-        self.verify(init, VerifyConfig::fuzz(iterations, max_steps, rng_seed))
+        self.verify(VerifyConfig::fuzz(iterations, max_steps, rng_seed))
     }
 
-    /// Replay `trace` from `init`, checking initial invariants and every step's rules.
-    pub fn replay(
+    /// Extract a [`PhaseGraph`] starting from this model's initial state using the default
+    /// state cap, deduplicating visited states by `state_key`.
+    #[must_use]
+    pub fn graph<K>(&self) -> PhaseGraph<MachinePhase<M>>
+    where
+        K: Eq + Hash,
+        KF: Fn(&M::State) -> K,
+        MachinePhase<M>: Ord + fmt::Debug,
+        M::Event: fmt::Debug,
+    {
+        PhaseGraph::from_machine_with_key::<M, _, K, _>(
+            &self.init,
+            &self.ctx,
+            &self.events,
+            &self.state_key,
+        )
+    }
+
+    /// Extract a [`PhaseGraph`] starting from this model's initial state, exploring at most
+    /// `max_states` abstract states deduplicated by `state_key`.
+    #[must_use]
+    pub fn graph_bounded<K>(&self, max_states: usize) -> PhaseGraph<MachinePhase<M>>
+    where
+        K: Eq + Hash,
+        KF: Fn(&M::State) -> K,
+        MachinePhase<M>: Ord + fmt::Debug,
+        M::Event: fmt::Debug,
+    {
+        PhaseGraph::from_machine_bounded_with_key::<M, _, K, _>(
+            &self.init,
+            &self.ctx,
+            &self.events,
+            max_states,
+            &self.state_key,
+        )
+    }
+
+    /// Replay `trace` from this model's initial state, checking initial invariants and every
+    /// step's rules.
+    pub fn replay(&self, trace: &[M::Event]) -> Result<StepOutcome<M>, Violation<M>> {
+        self.replay_from(&self.init, trace)
+    }
+
+    /// Replay `trace` from an alternate initial state `init`, checking initial invariants and
+    /// every step's rules.
+    pub fn replay_from(
         &self,
         init: &M::State,
         trace: &[M::Event],
     ) -> Result<StepOutcome<M>, Violation<M>> {
-        let mut runner = self.runner(init.clone())?;
+        let mut runner = self.runner_from(init.clone())?;
         let mut effects = Vec::new();
         for event in trace {
             let step = runner.step(event.clone())?;
@@ -338,8 +498,15 @@ where
         })
     }
 
-    /// Start a checked [`Runner`] from `init`, verifying initial invariants immediately.
-    pub fn runner(&self, init: M::State) -> Result<Runner<'_, M>, Violation<M>> {
+    /// Start a checked [`Runner`] from this model's initial state, verifying initial invariants
+    /// immediately.
+    pub fn runner(&self) -> Result<Runner<'_, M>, Violation<M>> {
+        Runner::new(self.init.clone(), &self.ctx, &self.rules)
+    }
+
+    /// Start a checked [`Runner`] from an alternate initial state `init`, verifying initial
+    /// invariants immediately.
+    pub fn runner_from(&self, init: M::State) -> Result<Runner<'_, M>, Violation<M>> {
         Runner::new(init, &self.ctx, &self.rules)
     }
 }

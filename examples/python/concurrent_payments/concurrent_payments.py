@@ -92,6 +92,7 @@ MODEL = (
         transitions=TRANSITIONS,
         events=lambda _s: EVENTS,
         phase=lambda s: s["status"],
+        phases=ALL_PHASES,
         is_terminal=is_terminal,
         in_phase={
             "Refunded": {
@@ -103,22 +104,25 @@ MODEL = (
                 "refund effect matches the pending refund amount": lambda _o, _e, n, fx: fx == [{"type": "Refund", "cents": n["pending_cents"]}]
             }
         },
-        post={
-            "payments are never double-charged": lambda old, _e, nxt, fx: (
-                nxt["charges_emitted"] <= 1
-                and (not any(e["type"] == "Charge" for e in fx) or (old["status"] == "Draft" and old["charges_emitted"] == 0))
-            ) or "duplicate Charge effect",
-            "terminal states never change": lambda old, _e, nxt, _fx: not is_terminal(old) or nxt == old,
-        },
     )
     .never("more than one charge is ever emitted", lambda s: s["charges_emitted"] > 1)
     .never(
         "refunded amount exceeds captured amount",
         lambda s: s["refunded_cents"] + s["pending_cents"] > s["captured_cents"],
     )
-    .no_effects_in("Refunded")
-    .no_effects_in("Cancelled")
+    .effect_requires(
+        "payments are never double-charged",
+        lambda e: e["type"] == "Charge",
+        lambda old, _e, nxt: (
+            nxt["charges_emitted"] <= 1
+            and old["status"] == "Draft"
+            and old["charges_emitted"] == 0
+        )
+        or "duplicate Charge effect",
+    )
+    .terminal_immutable()
     .can_always_reach_terminal()
+    .require_phases(ALL_PHASES)
 )
 
 
@@ -140,10 +144,8 @@ class PaymentDriver:
 
 
 async def main() -> None:
-    report = MODEL.verify(
-        make_payment(100), max_states=10_000, fuzz=False, require_phases=ALL_PHASES
-    ).assert_ok(exhaustive=True)
-    assert report.phases_reached == 6 and not report.has_lints(), report
+    report = MODEL.check(make_payment(100), max_states=10_000)
+    assert report.phases_reached == 6
     print(f"PASS [Concurrent Payments]: {report.format_compact()}")
 
     driver = PaymentDriver([

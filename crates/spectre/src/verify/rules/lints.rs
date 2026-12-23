@@ -2,16 +2,16 @@
 
 use core::fmt;
 
-use crate::Machine;
+use crate::{Machine, MachinePhase};
 
 use super::RuleSet;
 
 impl<M: Machine> RuleSet<M> {
     /// Add a lint hook warning if any phase in `expected` was not reached during verification.
     #[must_use]
-    pub fn require_phases(self, expected: &[M::Phase]) -> Self
+    pub fn require_phases(self, expected: &[MachinePhase<M>]) -> Self
     where
-        M::Phase: PartialEq + Clone + fmt::Debug + Send + Sync + 'static,
+        MachinePhase<M>: PartialEq + Clone + fmt::Debug + Send + Sync + 'static,
     {
         let expected = expected.to_vec();
         self.lint("require_phases", move |report| {
@@ -42,8 +42,9 @@ impl<M: Machine> RuleSet<M> {
     }
 
     /// Add a lint hook warning if any phase-scoped rule ([`Self::in_phase`],
-    /// [`Self::on_enter`], [`Self::on_exit`], or [`Self::on_transition`]) was never
-    /// triggered during verification (0 hits).
+    /// [`Self::on_enter`], [`Self::on_exit`], [`Self::on_transition`],
+    /// [`Self::forbid_transition`], [`Self::no_effects_in`], or [`Self::forbid_effect_in`])
+    /// was never triggered during verification (0 hits).
     #[must_use]
     pub fn warn_vacuous_rules(mut self) -> Self {
         self.check_vacuous_rules = true;

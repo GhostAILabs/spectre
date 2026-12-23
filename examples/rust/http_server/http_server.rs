@@ -233,22 +233,13 @@ impl Machine for HttpMachine {
     type Event = HttpEvent;
     type Effect = HttpEffect;
     type Ctx = usize;
-    type Phase = HttpPhase;
-
-    fn phase(state: &HttpState) -> HttpPhase {
-        state.phase()
-    }
-
-    fn is_terminal(state: &HttpState) -> bool {
-        state.is_terminal()
-    }
 
     fn transition(
         state: &HttpState,
         event: &HttpEvent,
         ctx: &usize,
     ) -> (HttpState, Vec<HttpEffect>) {
-        spectre::phase_transitions!(Self::phase(state), state, event, ctx; {
+        spectre::phase_transitions!(state.phase(), state, event, ctx; {
             HttpPhase::RequestLine => Self::on_request_line,
             HttpPhase::Headers     => Self::on_headers,
             HttpPhase::Body        => Self::on_body,
@@ -310,8 +301,7 @@ async fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spectre::graph::PhaseGraph;
-    use spectre::verify::{Model, RuleSet, VerifyConfig, VerifyReport, Violation, assert_verified};
+    use spectre::verify::{Model, RuleSet, VerifyConfig, VerifyReport};
 
     #[derive(PartialEq, Eq, Hash)]
     struct Key {
@@ -378,16 +368,6 @@ mod tests {
             HttpEvent::Bytes(b"bad\r\n".to_vec()),
             HttpEvent::Eof,
         ]
-    }
-
-    #[allow(clippy::result_large_err)]
-    fn run_verify(
-        max_body: usize,
-        rules: RuleSet<HttpMachine>,
-    ) -> Result<VerifyReport<HttpMachine>, Violation<HttpMachine>> {
-        Model::new(max_body, events, rules)
-            .state_key(state_key)
-            .verify(&HttpState::default(), VerifyConfig::exhaustive(10_000))
     }
 
     // Cap the declared size before allocation and catch extra bytes as the body arrives.
@@ -476,8 +456,9 @@ mod tests {
             .terminal_immutable()
             .require_phases(HttpPhase::ALL);
 
-        let report = assert_verified!(run_verify(max_body, rules), exhaustive);
-        assert!(report.lints.is_empty(), "lints: {:?}", report.lints);
+        let report = Model::with_ctx(HttpState::default(), max_body, events, rules)
+            .state_key(state_key)
+            .check(10_000);
         assert_eq!(report.phases_covered, HttpPhase::ALL.len());
     }
 
@@ -490,7 +471,11 @@ mod tests {
             |s| matches!(s, HttpState::Complete { body } if body.is_empty()),
         );
 
-        let report = VerifyReport::from_result(run_verify(4, rules));
+        let report = VerifyReport::from_result(
+            Model::with_ctx(HttpState::default(), 4, events, rules)
+                .state_key(state_key)
+                .verify(VerifyConfig::exhaustive(10_000)),
+        );
         assert!(!report.is_ok());
         // FAIL [invariant] completed requests must have a non-empty body: completed request with empty body
         assert!(report.format_pretty().contains(rule));
@@ -522,12 +507,14 @@ mod tests {
 
     #[test]
     fn readme_mermaid_matches_phase_graph() {
-        let mermaid = PhaseGraph::from_machine_with_key::<HttpMachine, _, _, _>(
-            &HttpState::default(),
-            &4,
+        let mermaid = Model::with_ctx(
+            HttpState::default(),
+            4,
             events,
-            state_key,
+            RuleSet::<HttpMachine>::new(),
         )
+        .state_key(state_key)
+        .graph()
         .to_mermaid();
         let expected = format!("```mermaid\n{mermaid}```");
         assert!(

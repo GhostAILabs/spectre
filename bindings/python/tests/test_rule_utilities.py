@@ -160,7 +160,7 @@ class TestRuleUtilities(unittest.TestCase):
         self.assertFalse(rep_direct.ok)
         assert rep_direct.violation is not None
         self.assertEqual(rep_direct.violation.kind, "post_condition")
-        self.assertEqual(rep_direct.violation.rule, "forbid_transition(Init -> Done)")
+        self.assertEqual(rep_direct.violation.rule, "forbid_transition('Init' -> 'Done')")
         self.assertEqual(rep_direct.violation.trace, ["Finish"])
 
         # 3. Self-loop Active -> Active (triggered by SelfLoop or Step)
@@ -171,7 +171,7 @@ class TestRuleUtilities(unittest.TestCase):
         self.assertFalse(rep_loop.ok)
         assert rep_loop.violation is not None
         self.assertEqual(rep_loop.violation.kind, "post_condition")
-        self.assertEqual(rep_loop.violation.rule, "forbid_transition(Active -> Active)")
+        self.assertEqual(rep_loop.violation.rule, "forbid_transition('Active' -> 'Active')")
         self.assertEqual(len(rep_loop.violation.trace), 2)
         self.assertEqual(rep_loop.violation.trace[0], "Start")
 
@@ -187,7 +187,7 @@ class TestRuleUtilities(unittest.TestCase):
         self.assertFalse(rep_done.ok)
         assert rep_done.violation is not None
         self.assertEqual(rep_done.violation.kind, "post_condition")
-        self.assertEqual(rep_done.violation.rule, "no_effects_in(Done)")
+        self.assertEqual(rep_done.violation.rule, "no_effects_in('Done')")
         self.assertEqual(rep_done.violation.trace, ["Start", "Finish", "PokeDone"])
 
         # 3. Pre-phase semantics: emitting while exiting Init -> Active violates no_effects_in("Init")
@@ -195,7 +195,7 @@ class TestRuleUtilities(unittest.TestCase):
         rep_exit = m_exit.verify(("Init", 0), max_states=1_000, fuzz=False)
         self.assertFalse(rep_exit.ok)
         assert rep_exit.violation is not None
-        self.assertEqual(rep_exit.violation.rule, "no_effects_in(Init)")
+        self.assertEqual(rep_exit.violation.rule, "no_effects_in('Init')")
         self.assertEqual(rep_exit.violation.trace, ["Start"])
 
         # 4. Pre-phase semantics: emitting while entering Done from Active does NOT violate no_effects_in("Done")
@@ -381,6 +381,183 @@ class TestRuleUtilities(unittest.TestCase):
         self.assertIsInstance(rep_fail.maxima, dict)
         self.assertEqual(rep_fail.counters, {})
         self.assertEqual(rep_fail.maxima, {})
+
+    def test_fail_closed_phase_validation(self) -> None:
+        phases = ("SignedOut", "Viewer", "Editor", "Revoked")
+
+        def make_rbac() -> spectre.Model:
+            return spectre.Model(
+                transition=lambda s, _e: (s, []),
+                events=("Noop",),
+                phase=lambda s: s,
+                phases=phases,
+                is_terminal=lambda s: s == "Revoked",
+            )
+
+        with self.assertRaisesRegex(ValueError, "unknown phase 'Veiwer'"):
+            make_rbac().in_phase("Veiwer", "r", lambda _s: True)
+
+        with self.assertRaisesRegex(ValueError, "unknown phase 'Veiwer'"):
+            make_rbac().on_enter("Veiwer", "r", lambda *_: True)
+
+        with self.assertRaisesRegex(ValueError, "unknown phase 'Veiwer'"):
+            make_rbac().on_exit("Veiwer", "r", lambda *_: True)
+
+        with self.assertRaisesRegex(ValueError, "unknown phase 'Veiwer'"):
+            make_rbac().on_transition("Veiwer", "Editor", "r", lambda *_: True)
+
+        with self.assertRaisesRegex(ValueError, "unknown phase 'Veiwer'"):
+            make_rbac().forbid_phase("Veiwer")
+
+        with self.assertRaisesRegex(ValueError, "unknown phase 'Veiwer'"):
+            make_rbac().forbid_transition("Veiwer", "Editor")
+
+        with self.assertRaisesRegex(ValueError, "unknown phase 'Veiwer'"):
+            make_rbac().no_effects_in("Veiwer")
+
+        with self.assertRaisesRegex(ValueError, "unknown phase 'Veiwer'"):
+            make_rbac().forbid_effect_in("Veiwer", "r", lambda _fx: False)
+
+        with self.assertRaisesRegex(ValueError, "unknown phase 'Veiwer'"):
+            make_rbac().require_phases(["SignedOut", "Veiwer"])
+
+        with self.assertRaisesRegex(ValueError, "unknown phase 'Veiwer'"):
+            make_rbac().verify("SignedOut", require_phases=["Veiwer"], fuzz=False)
+
+        with self.assertRaisesRegex(ValueError, "unknown phase 'Veiwer'"):
+            spectre.Model(
+                transition=lambda s, _e: (s, []),
+                events=("Noop",),
+                phase=lambda s: s,
+                phases=phases,
+                in_phase={"Veiwer": {"r": lambda _s: True}},
+            )
+
+    def test_fail_closed_rule_returning_none(self) -> None:
+        def forgot_return(_s: tuple[str, int]):
+            pass
+
+        # Batched BFS path
+        m_fast = spectre.Model(
+            transition=lambda s, _e: (s, []),
+            events=("Noop",),
+            phase=lambda s: s[0],
+            invariants={"forgot": forgot_return},
+        )
+        with self.assertRaises(TypeError):
+            m_fast.verify(("Init", 0), max_states=100, fuzz=False)
+
+        # Rust BFS path (via in_phase)
+        m_rust = make_model().in_phase("Init", "forgot", forgot_return)
+        with self.assertRaises(TypeError):
+            m_rust.verify(("Init", 0), max_states=100, fuzz=False)
+
+        # Runner path
+        with self.assertRaises(TypeError):
+            m_fast.runner(("Init", 0))
+
+    def test_terminal_immutable(self) -> None:
+        # 1. Clean terminal passes
+        rep_ok = make_model().terminal_immutable().check(("Init", 0), max_states=1_000)
+        self.assertTrue(rep_ok.ok)
+
+        # 2. Terminal emitting effects fails
+        m_fx = make_model(emit_in_done=True).terminal_immutable()
+        rep_fx = m_fx.verify(("Init", 0), max_states=1_000, fuzz=False)
+        self.assertFalse(rep_fx.ok)
+        assert rep_fx.violation is not None
+        self.assertEqual(rep_fx.violation.kind, "post_condition")
+        self.assertEqual(rep_fx.violation.rule, "terminal_immutable")
+        self.assertEqual(rep_fx.violation.trace, ["Start", "Finish", "PokeDone"])
+
+        # 3. Terminal mutating state fails
+        def mutating_terminal(s: tuple[str, int], ev: str) -> tuple[tuple[str, int], list[str]]:
+            if s[0] == "Done" and ev == "PokeDone":
+                return ("Done", s[1] + 1), []
+            if s[0] == "Init" and ev == "Finish":
+                return ("Done", 0), []
+            return s, []
+
+        m_mut = spectre.Model(
+            transition=mutating_terminal,
+            events=("Finish", "PokeDone"),
+            phase=lambda s: s[0],
+            is_terminal=lambda s: s[0] == "Done",
+        ).terminal_immutable()
+        rep_mut = m_mut.verify(("Init", 0), max_states=100, fuzz=False)
+        self.assertFalse(rep_mut.ok)
+        assert rep_mut.violation is not None
+        self.assertEqual(rep_mut.violation.rule, "terminal_immutable")
+        self.assertEqual(rep_mut.violation.trace, ["Finish", "PokeDone"])
+
+        # Runner also enforces terminal_immutable
+        r = m_mut.runner(("Init", 0))
+        r.step("Finish")
+        with self.assertRaisesRegex(AssertionError, "terminal_immutable"):
+            r.step("PokeDone")
+
+    def test_effect_requires(self) -> None:
+        # 1. Passing: Allowed is only emitted in Active on EmitAllowed
+        m_ok = make_model().effect_requires(
+            "allowed_only_in_active",
+            lambda fx: fx == "Allowed",
+            lambda prev, ev, _nxt: prev[0] == "Active" and ev == "EmitAllowed",
+        )
+        rep_ok = m_ok.check(("Init", 0), max_states=1_000)
+        self.assertTrue(rep_ok.ok)
+
+        # 2. Violation: Allowed emitted in Init fails
+        m_bad = make_model(emit_in_init=True).effect_requires(
+            "allowed_only_in_active",
+            lambda fx: fx == "Allowed",
+            lambda prev, ev, _nxt: (prev[0] == "Active" and ev == "EmitAllowed")
+            or "Allowed emitted outside Active",
+        )
+        rep_bad = m_bad.verify(("Init", 0), max_states=1_000, fuzz=False)
+        self.assertFalse(rep_bad.ok)
+        assert rep_bad.violation is not None
+        self.assertEqual(rep_bad.violation.kind, "post_condition")
+        self.assertEqual(rep_bad.violation.rule, "allowed_only_in_active")
+        self.assertIn("Allowed emitted outside Active", rep_bad.violation.message)
+        self.assertEqual(rep_bad.violation.trace, ["EmitAllowed"])
+
+        # Runner enforces effect_requires
+        r = m_bad.runner(("Init", 0))
+        with self.assertRaisesRegex(AssertionError, "allowed_only_in_active"):
+            r.step("EmitAllowed")
+
+    def test_warn_vacuous_rules_for_forbid_and_no_effects(self) -> None:
+        # Danger is unreachable in default make_model(), so all 3 should trigger vacuous_rule lints
+        m_ft = make_model().forbid_transition("Danger", "Done").warn_vacuous_rules()
+        rep_ft = m_ft.verify(("Init", 0), max_states=1_000, fuzz=False)
+        self.assertTrue(rep_ft.ok)
+        self.assertTrue(any(w.rule == "vacuous_rule" for w in rep_ft.lints), rep_ft.lints)
+
+        m_ne = make_model().no_effects_in("Danger").warn_vacuous_rules()
+        rep_ne = m_ne.verify(("Init", 0), max_states=1_000, fuzz=False)
+        self.assertTrue(rep_ne.ok)
+        self.assertTrue(any(w.rule == "vacuous_rule" for w in rep_ne.lints), rep_ne.lints)
+
+        m_fe = (
+            make_model()
+            .forbid_effect_in("Danger", "no_fx_danger", lambda fx: fx == "Forbidden")
+            .warn_vacuous_rules()
+        )
+        rep_fe = m_fe.verify(("Init", 0), max_states=1_000, fuzz=False)
+        self.assertTrue(rep_fe.ok)
+        self.assertTrue(any(w.rule == "vacuous_rule" for w in rep_fe.lints), rep_fe.lints)
+
+        # Model.check() fails loudly on lints, violations, and truncation
+        with self.assertRaisesRegex(AssertionError, "lint warning"):
+            m_ft.check(("Init", 0), max_states=1_000)
+
+        with self.assertRaisesRegex(AssertionError, "violation"):
+            make_model(allow_init_to_done=True).forbid_transition("Init", "Done").check(
+                ("Init", 0), max_states=1_000
+            )
+
+        with self.assertRaisesRegex(AssertionError, "did not exhaust"):
+            make_model().check(("Init", 0), max_states=1)
 
 
 if __name__ == "__main__":

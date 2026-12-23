@@ -164,6 +164,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use crate::bfs::{GridState, PipelineState};
     use spectre::assert_verified;
     #[cfg(feature = "smt")]
     use spectre::smt::{SmtBackend, SmtConfig, SmtOutcome};
@@ -199,32 +200,40 @@ mod tests {
     #[test]
     fn dogfood_acyclic_pipeline_liveness_and_phase_invariants() {
         let rules = RuleSet::<AcyclicPipeline>::new()
-            .in_phase(PipelinePhase::Done, "done_at_corner", |&(x, y)| {
-                if (x, y) == (LIVENESS_SIDE - 1, LIVENESS_SIDE - 1) {
-                    Ok(())
-                } else {
-                    Err(format!("unexpected Done state ({x}, {y})"))
-                }
-            })
-            .in_phase(PipelinePhase::Running, "running_in_bounds", |&(x, y)| {
-                if x < LIVENESS_SIDE && y < LIVENESS_SIDE {
-                    Ok(())
-                } else {
-                    Err(format!("out-of-bounds coordinate ({x}, {y})"))
-                }
-            })
+            .in_phase(
+                PipelinePhase::Done,
+                "done_at_corner",
+                |&PipelineState(x, y)| {
+                    if (x, y) == (LIVENESS_SIDE - 1, LIVENESS_SIDE - 1) {
+                        Ok(())
+                    } else {
+                        Err(format!("unexpected Done state ({x}, {y})"))
+                    }
+                },
+            )
+            .in_phase(
+                PipelinePhase::Running,
+                "running_in_bounds",
+                |&PipelineState(x, y)| {
+                    if x < LIVENESS_SIDE && y < LIVENESS_SIDE {
+                        Ok(())
+                    } else {
+                        Err(format!("out-of-bounds coordinate ({x}, {y})"))
+                    }
+                },
+            )
             .terminal_immutable()
             .can_always_reach_terminal();
 
         let report = assert_verified!(
             verify::<AcyclicPipeline, _>(
-                &(0, 0),
+                &PipelineState(0, 0),
                 &LIVENESS_SIDE,
                 &rules,
                 |_| vec![0, 1],
                 VerifyConfig::exhaustive(10_000),
             ),
-            &(0, 0),
+            &PipelineState(0, 0),
             &LIVENESS_SIDE,
             exhaustive
         );
@@ -235,16 +244,17 @@ mod tests {
     #[test]
     fn dogfood_grid_bounds_and_parallel_equivalence() {
         let side = 20u8;
-        let rules = RuleSet::<Grid<2>>::new().invariant("coords_in_bounds", move |&[x, y]| {
-            if x < side && y < side {
-                Ok(())
-            } else {
-                Err(format!("out of bounds: [{x}, {y}] >= {side}"))
-            }
-        });
+        let rules =
+            RuleSet::<Grid<2>>::new().invariant("coords_in_bounds", move |&GridState([x, y])| {
+                if x < side && y < side {
+                    Ok(())
+                } else {
+                    Err(format!("out of bounds: [{x}, {y}] >= {side}"))
+                }
+            });
         let seq = assert_verified!(
             verify::<Grid<2>, _>(
-                &[0, 0],
+                &GridState([0, 0]),
                 &side,
                 &rules,
                 |_| vec![0, 1],
@@ -254,7 +264,7 @@ mod tests {
         );
         let par = assert_verified!(
             verify_parallel::<Grid<2>, _>(
-                &[0, 0],
+                &GridState([0, 0]),
                 &side,
                 &rules,
                 |_| vec![0, 1],

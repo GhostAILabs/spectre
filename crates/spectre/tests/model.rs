@@ -1,7 +1,7 @@
 #![cfg(feature = "verify")]
 
-use spectre::Machine;
 use spectre::verify::{Model, RuleSet, Runner, StepOutcome, VerifyConfig, ViolationKind, ensure};
+use spectre::{HasPhase, Machine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum VaultPhase {
@@ -34,12 +34,23 @@ struct VaultCtx {
 
 struct VaultMachine;
 
+impl HasPhase for VaultState {
+    type Phase = VaultPhase;
+
+    fn phase(&self) -> Self::Phase {
+        self.phase
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.phase == VaultPhase::Alarm
+    }
+}
+
 impl Machine for VaultMachine {
     type State = VaultState;
     type Event = VaultEvent;
     type Effect = ();
     type Ctx = VaultCtx;
-    type Phase = VaultPhase;
 
     fn transition(
         state: &Self::State,
@@ -80,14 +91,6 @@ impl Machine for VaultMachine {
 
         (next, Vec::new())
     }
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        state.phase
-    }
-
-    fn is_terminal(state: &Self::State) -> bool {
-        state.phase == VaultPhase::Alarm
-    }
 }
 
 fn vault_rules(ctx: &VaultCtx) -> RuleSet<VaultMachine> {
@@ -104,7 +107,7 @@ fn vault_rules(ctx: &VaultCtx) -> RuleSet<VaultMachine> {
         })
         .post("alarm_is_terminal", |old, _ev, next, effects| {
             ensure(
-                !VaultMachine::is_terminal(old) || (next == old && effects.is_empty()),
+                !old.is_terminal() || (next == old && effects.is_empty()),
                 "terminal alarm state changed",
             )
         })
@@ -135,14 +138,30 @@ fn model_verify_seeds_graph_replay_and_runner() {
         allow_bug: false,
     };
     let rules = vault_rules(&ctx);
-    let model = Model::new(ctx, vault_events, rules);
+    let model = Model::with_ctx(init.clone(), ctx, vault_events, rules);
 
-    // Model::verify and Model::verify_from_seeds
+    // Model::check, Model::verify, Model::verify_from, and Model::verify_from_seeds
+    let checked = model.check(500);
+    assert!(checked.exhaustive);
+    assert_eq!(checked.phases_covered, 3);
+
     let report = model
-        .verify(&init, VerifyConfig::exhaustive(500))
+        .verify(VerifyConfig::exhaustive(500))
         .expect("valid model should verify");
     assert!(report.exhaustive);
     assert_eq!(report.phases_covered, 3);
+
+    let alt_report = model
+        .verify_from(
+            &VaultState {
+                phase: VaultPhase::Unlocked,
+                balance: 5,
+                failed_attempts: 0,
+            },
+            VerifyConfig::exhaustive(500),
+        )
+        .expect("alternate init should verify");
+    assert!(alt_report.exhaustive);
 
     let seeded = model
         .verify_from_seeds(
@@ -160,16 +179,16 @@ fn model_verify_seeds_graph_replay_and_runner() {
     assert!(seeded.exhaustive);
 
     // Model::graph and Model::graph_bounded
-    let graph = model.graph(&init);
+    let graph = model.graph();
     assert_eq!(graph.initial, VaultPhase::Locked);
     assert_eq!(graph.phases.len(), 3);
     assert!(graph.terminals.contains(&VaultPhase::Alarm));
 
-    let bounded_graph = model.graph_bounded(&init, 1);
+    let bounded_graph = model.graph_bounded(1);
     assert_eq!(bounded_graph.initial, VaultPhase::Locked);
 
     // Model::replay (empty trace and multi-step trace)
-    let empty_out = model.replay(&init, &[]).expect("empty replay should pass");
+    let empty_out = model.replay(&[]).expect("empty replay should pass");
     assert_eq!(
         empty_out,
         StepOutcome {
@@ -183,9 +202,7 @@ fn model_verify_seeds_graph_replay_and_runner() {
         VaultEvent::Deposit(7),
         VaultEvent::Withdraw(2),
     ];
-    let replayed = model
-        .replay(&init, &trace)
-        .expect("valid trace should replay");
+    let replayed = model.replay(&trace).expect("valid trace should replay");
     assert_eq!(replayed.state.phase, VaultPhase::Unlocked);
     assert_eq!(replayed.state.balance, 5);
 
@@ -196,7 +213,7 @@ fn model_verify_seeds_graph_replay_and_runner() {
         failed_attempts: 0,
     };
     let init_err = model
-        .runner(bad_init.clone())
+        .runner_from(bad_init.clone())
         .err()
         .expect("runner must reject invalid initial state");
     assert_eq!(init_err.kind, ViolationKind::Invariant);
@@ -225,10 +242,10 @@ fn model_verify_seeds_graph_replay_and_runner() {
                 "cannot jump directly to alarm",
             )
         });
-    let buggy_model = Model::new(buggy_ctx, vault_events, buggy_rules);
+    let buggy_model = Model::with_ctx(init.clone(), buggy_ctx, vault_events, buggy_rules);
 
     let mut runner = buggy_model
-        .runner(init.clone())
+        .runner()
         .expect("valid init should construct runner");
     assert_eq!(runner.state(), &init);
     assert_eq!(runner.phase(), VaultPhase::Locked);
@@ -306,15 +323,12 @@ fn model_verify_seeds_graph_replay_and_runner() {
 
     // Model::replay returns the exact failing prefix trace
     let replay_err = buggy_model
-        .replay(
-            &init,
-            &[
-                VaultEvent::Unlock,
-                VaultEvent::Deposit(6),
-                VaultEvent::Deposit(6),
-                VaultEvent::Lock,
-            ],
-        )
+        .replay(&[
+            VaultEvent::Unlock,
+            VaultEvent::Deposit(6),
+            VaultEvent::Deposit(6),
+            VaultEvent::Lock,
+        ])
         .expect_err("buggy trace should fail during replay");
     assert_eq!(replay_err.kind, ViolationKind::Invariant);
     assert_eq!(
@@ -327,10 +341,58 @@ fn model_verify_seeds_graph_replay_and_runner() {
     );
 }
 
+#[test]
+#[should_panic(expected = "Model::check failed with violation")]
+fn model_check_panics_on_violation() {
+    let init = VaultState {
+        phase: VaultPhase::Locked,
+        balance: 0,
+        failed_attempts: 0,
+    };
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: true,
+    };
+    let rules = vault_rules(&ctx);
+    let _ = Model::with_ctx(init, ctx, vault_events, rules).check(500);
+}
+
+#[test]
+#[should_panic(expected = "did not exhaust state space")]
+fn model_check_panics_on_non_exhaustive_truncation() {
+    let init = VaultState {
+        phase: VaultPhase::Locked,
+        balance: 0,
+        failed_attempts: 0,
+    };
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: false,
+    };
+    let rules = vault_rules(&ctx);
+    let _ = Model::with_ctx(init, ctx, vault_events, rules).check(2);
+}
+
+#[test]
+#[should_panic(expected = "lint warning")]
+fn model_check_panics_on_lint_warning() {
+    let init = VaultState {
+        phase: VaultPhase::Locked,
+        balance: 0,
+        failed_attempts: 0,
+    };
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: false,
+    };
+    let rules = vault_rules(&ctx).lint("always_warn", |_| Err("synthetic lint".to_owned()));
+    let _ = Model::with_ctx(init, ctx, vault_events, rules).check(500);
+}
+
 #[cfg(feature = "derive")]
 #[test]
 fn derive_phase_supports_graph_to_mermaid() {
-    use spectre::{HasPhase, Phase};
+    use spectre::Phase;
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash, Phase)]
     enum Ticket {
@@ -355,7 +417,6 @@ fn derive_phase_supports_graph_to_mermaid() {
         type Event = TicketEvent;
         type Effect = ();
         type Ctx = ();
-        type Phase = TicketPhase;
 
         fn transition(state: &Ticket, event: &TicketEvent, _ctx: &()) -> (Ticket, Vec<()>) {
             match (state, event) {
@@ -366,22 +427,14 @@ fn derive_phase_supports_graph_to_mermaid() {
                 _ => (state.clone(), Vec::new()),
             }
         }
-
-        fn phase(state: &Ticket) -> TicketPhase {
-            HasPhase::phase(state)
-        }
-
-        fn is_terminal(state: &Ticket) -> bool {
-            HasPhase::is_terminal(state)
-        }
     }
 
     let model = Model::<TicketMachine, _>::new(
-        (),
+        Ticket::Open,
         |_| vec![TicketEvent::Assign(1), TicketEvent::Close],
         RuleSet::new(),
     );
-    let mermaid = model.graph(&Ticket::Open).to_mermaid();
+    let mermaid = model.graph().to_mermaid();
     assert!(mermaid.starts_with("stateDiagram-v2\n"));
     assert!(mermaid.contains("[*] --> Open"));
     assert!(mermaid.contains("Open --> InProgress"));

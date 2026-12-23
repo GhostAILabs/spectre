@@ -48,15 +48,6 @@ impl Machine for JobMachine {
     type Event = JobEvent;
     type Effect = JobEffect;
     type Ctx = JobCtx;
-    type Phase = JobPhase;
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        state.phase()
-    }
-
-    fn is_terminal(state: &Self::State) -> bool {
-        state.is_terminal()
-    }
 
     fn transition(
         state: &Self::State,
@@ -490,15 +481,6 @@ impl Machine for LivelockMachine {
     type Event = LivelockEvent;
     type Effect = ();
     type Ctx = bool; // true => allow entering the A <-> B livelock cycle
-    type Phase = LivelockStatePhase;
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        state.phase()
-    }
-
-    fn is_terminal(state: &Self::State) -> bool {
-        state.is_terminal()
-    }
 
     fn transition(
         state: &Self::State,
@@ -835,16 +817,19 @@ enum WideEvent {
 
 struct WideMachine;
 
+impl HasPhase for WideState {
+    type Phase = u8;
+
+    fn phase(&self) -> Self::Phase {
+        (self.0 % 4) as u8
+    }
+}
+
 impl Machine for WideMachine {
     type State = WideState;
     type Event = WideEvent;
     type Effect = &'static str;
     type Ctx = bool; // true => DeadNoop becomes active
-    type Phase = u8;
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        (state.0 % 4) as u8
-    }
 
     fn transition(
         state: &Self::State,

@@ -58,7 +58,6 @@ impl Machine for JobMachine {
     type Event = JobEvent;
     type Effect = ();
     type Ctx = ();
-    type Phase = JobStatePhase;
 
     fn transition(
         state: &Self::State,
@@ -80,14 +79,6 @@ impl Machine for JobMachine {
             }
             _ => (state.clone(), Vec::new()),
         }
-    }
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        state.phase()
-    }
-
-    fn is_terminal(state: &Self::State) -> bool {
-        state.is_terminal()
     }
 }
 
@@ -157,8 +148,8 @@ fn preserves_visibility_and_supports_generics() {
 #[test]
 fn derived_has_phase_works_in_machine_impl() {
     let state = JobState::Queued;
-    assert_eq!(JobMachine::phase(&state), JobStatePhase::Queued);
-    assert!(!JobMachine::is_terminal(&state));
+    assert_eq!(state.phase(), JobStatePhase::Queued);
+    assert!(!state.is_terminal());
 
     let (running, _) = JobMachine::transition(
         &state,
@@ -168,14 +159,14 @@ fn derived_has_phase_works_in_machine_impl() {
         },
         &(),
     );
-    assert_eq!(JobMachine::phase(&running), JobStatePhase::Running);
-    assert!(!JobMachine::is_terminal(&running));
+    assert_eq!(running.phase(), JobStatePhase::Running);
+    assert!(!running.is_terminal());
 
     let (completed, _) = JobMachine::transition(&running, &JobEvent::Finish { exit_code: 0 }, &());
-    assert_eq!(JobMachine::phase(&completed), JobStatePhase::Completed);
-    assert!(JobMachine::is_terminal(&completed));
+    assert_eq!(completed.phase(), JobStatePhase::Completed);
+    assert!(completed.is_terminal());
 
     let (failed, _) = JobMachine::transition(&running, &JobEvent::Crash("sigkill".into()), &());
-    assert_eq!(JobMachine::phase(&failed), JobStatePhase::Failed);
-    assert!(JobMachine::is_terminal(&failed));
+    assert_eq!(failed.phase(), JobStatePhase::Failed);
+    assert!(failed.is_terminal());
 }

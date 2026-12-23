@@ -242,7 +242,6 @@ function normalizeTransitionRules(rules, phases, wrap) {
 }
 
 function evalRuleJs(res, ruleName) {
-  if (res === undefined || res === null) return null;
   const t = typeof res;
   if (t === "boolean") {
     return res ? null : `${ruleName} violated`;
@@ -251,7 +250,7 @@ function evalRuleJs(res, ruleName) {
     return res.length === 0 ? `${ruleName} violated` : res;
   }
   throw new TypeError(
-    `rule \`${ruleName}\` must return boolean, string, null, or undefined (got ${t})`
+    `rule \`${ruleName}\` must return boolean or string (got ${res === null ? "null" : t})`
   );
 }
 
@@ -477,6 +476,38 @@ function buildMachineBridge(opts, callerName = "verify") {
     phases,
     wrapPost
   );
+  const forbidTransition =
+    opts.forbidTransition && opts.forbidTransition.length > 0
+      ? opts.forbidTransition.map((entry) => ({
+          fromPhase: phases.intern(entry.from),
+          toPhase: phases.intern(entry.to),
+        }))
+      : undefined;
+  const noEffectsIn =
+    opts.noEffectsIn && opts.noEffectsIn.length > 0
+      ? opts.noEffectsIn.map((p) => phases.intern(p))
+      : undefined;
+  const forbidEffectIn =
+    opts.forbidEffectIn && opts.forbidEffectIn.length > 0
+      ? opts.forbidEffectIn.map((entry) => ({
+          phase: phases.intern(entry.phase),
+          name: entry.name,
+          check: (fxId) => Boolean(entry.pred(effects.get(fxId))),
+        }))
+      : undefined;
+  const effectRequires =
+    opts.effectRequires && opts.effectRequires.length > 0
+      ? opts.effectRequires.map((entry) => ({
+          name: entry.name,
+          isEffect: (fxId) => Boolean(entry.isEffect(effects.get(fxId))),
+          allowedWhen: (prevId, eventId, nextId) =>
+            entry.allowedWhen(
+              states.get(prevId),
+              events.get(eventId),
+              states.get(nextId)
+            ),
+        }))
+      : undefined;
   const canAlwaysReach = normalizeRules(opts.canAlwaysReach, wrapInv);
   const countTransitions = normalizeRules(opts.countTransitions, wrapPost);
   const trackMax = normalizeRules(opts.trackMax, wrapInv);
@@ -603,6 +634,10 @@ function buildMachineBridge(opts, callerName = "verify") {
     onEnter,
     onExit,
     onTransition,
+    forbidTransition,
+    noEffectsIn,
+    forbidEffectIn,
+    effectRequires,
     canAlwaysReach,
     countTransitions,
     trackMax,
@@ -770,6 +805,11 @@ function verify(opts) {
     onEnter: bridge.onEnter,
     onExit: bridge.onExit,
     onTransition: bridge.onTransition,
+    forbidTransition: bridge.forbidTransition,
+    noEffectsIn: bridge.noEffectsIn,
+    forbidEffectIn: bridge.forbidEffectIn,
+    effectRequires: bridge.effectRequires,
+    terminalImmutable: opts.terminalImmutable ? true : undefined,
     canAlwaysReachTerminal: opts.canAlwaysReachTerminal ? true : undefined,
     canAlwaysReach: bridge.canAlwaysReach,
     countTransitions: bridge.countTransitions,
@@ -888,6 +928,34 @@ function defineMachine(spec) {
     );
   }
 
+  const allowedPhaseKeys =
+    spec.phases !== undefined
+      ? (() => {
+          if (typeof spec.phases === "string" || !Array.isArray(spec.phases)) {
+            throw new TypeError("defineMachine: phases must be an array of phases");
+          }
+          return new Set(spec.phases.map(canonicalize));
+        })()
+      : null;
+
+  const validatePhase = (p) => {
+    if (allowedPhaseKeys !== null && !allowedPhaseKeys.has(canonicalize(p))) {
+      throw new Error(`unknown phase '${String(p)}'`);
+    }
+  };
+
+  if (
+    allowedPhaseKeys !== null &&
+    spec.transitions !== undefined &&
+    spec.transitions !== null &&
+    typeof spec.transitions === "object" &&
+    !Array.isArray(spec.transitions)
+  ) {
+    for (const k of Object.keys(spec.transitions)) {
+      validatePhase(k);
+    }
+  }
+
   const rawInvariants = normalizeRawRules(spec.invariants);
   const rawPre = normalizeRawRules(spec.pre);
   const rawPost = normalizeRawRules(spec.post);
@@ -899,6 +967,22 @@ function defineMachine(spec) {
   const onTransitionRules = Array.isArray(spec.onTransition)
     ? spec.onTransition.slice()
     : [];
+  const forbidTransitionRules = [];
+  const noEffectsInRules = [];
+  const forbidEffectInRules = [];
+  const effectRequiresRules = [];
+  for (const r of inPhaseRules) validatePhase(r.phase);
+  for (const r of onEnterRules) validatePhase(r.phase);
+  for (const r of onExitRules) validatePhase(r.phase);
+  for (const r of onTransitionRules) {
+    validatePhase(r.from);
+    validatePhase(r.to);
+  }
+  let modelRequirePhases = spec.requirePhases ? Array.from(spec.requirePhases) : undefined;
+  if (modelRequirePhases) {
+    for (const p of modelRequirePhases) validatePhase(p);
+  }
+  let terminalImmutableFlag = Boolean(spec.terminalImmutable);
   const rawCanAlwaysReach = normalizeRawRules(spec.canAlwaysReach);
   const rawCountTransitions = normalizeRawRules(spec.countTransitions);
   const rawTrackMax = normalizeRawRules(spec.trackMax);
@@ -997,7 +1081,10 @@ function defineMachine(spec) {
         if (
           onEnterRules.length > 0 ||
           onExitRules.length > 0 ||
-          onTransitionRules.length > 0
+          onTransitionRules.length > 0 ||
+          forbidTransitionRules.length > 0 ||
+          noEffectsInRules.length > 0 ||
+          forbidEffectInRules.length > 0
         ) {
           const prevPhaseKey = canonicalize(spec.phase(currentState));
           const nextPhaseKey = canonicalize(spec.phase(nextState));
@@ -1048,6 +1135,82 @@ function defineMachine(spec) {
               }
             }
           }
+          for (let i = 0; i < forbidTransitionRules.length; i++) {
+            const rule = forbidTransitionRules[i];
+            if (
+              prevPhaseKey === canonicalize(rule.from) &&
+              nextPhaseKey === canonicalize(rule.to)
+            ) {
+              const fromLabel = canonicalize(rule.from);
+              const toLabel = canonicalize(rule.to);
+              throw new Error(
+                formatRunnerViolation(
+                  "post_condition",
+                  `forbid_transition(${fromLabel} -> ${toLabel})`,
+                  `forbidden transition ${fromLabel} -> ${toLabel}`,
+                  failTrace()
+                )
+              );
+            }
+          }
+          for (let i = 0; i < noEffectsInRules.length; i++) {
+            const p = noEffectsInRules[i];
+            if (prevPhaseKey === canonicalize(p) && fxList.length > 0) {
+              const label = canonicalize(p);
+              throw new Error(
+                formatRunnerViolation(
+                  "post_condition",
+                  `no_effects_in(${label})`,
+                  `emitted effect(s) while in phase ${label}`,
+                  failTrace()
+                )
+              );
+            }
+          }
+          for (let i = 0; i < forbidEffectInRules.length; i++) {
+            const rule = forbidEffectInRules[i];
+            if (prevPhaseKey === canonicalize(rule.phase) && fxList.some(rule.pred)) {
+              throw new Error(
+                formatRunnerViolation(
+                  "post_condition",
+                  rule.name,
+                  `${rule.name} violated`,
+                  failTrace()
+                )
+              );
+            }
+          }
+        }
+
+        for (let i = 0; i < effectRequiresRules.length; i++) {
+          const rule = effectRequiresRules[i];
+          if (fxList.some(rule.isEffect)) {
+            const msg = evalRuleJs(
+              rule.allowedWhen(currentState, event, nextState),
+              rule.name
+            );
+            if (msg !== null) {
+              throw new Error(
+                formatRunnerViolation("post_condition", rule.name, msg, failTrace())
+              );
+            }
+          }
+        }
+
+        if (
+          terminalImmutableFlag &&
+          typeof spec.isTerminal === "function" &&
+          spec.isTerminal(currentState) &&
+          (canonicalize(nextState) !== canonicalize(currentState) || fxList.length > 0)
+        ) {
+          throw new Error(
+            formatRunnerViolation(
+              "post_condition",
+              "terminal_immutable",
+              "terminal state mutated or emitted effects",
+              failTrace()
+            )
+          );
         }
 
         checkInvariants(nextState, failTrace());
@@ -1061,18 +1224,23 @@ function defineMachine(spec) {
 
   const model = {
     inPhase(phase, name, check) {
+      validatePhase(phase);
       inPhaseRules.push({ phase, name, check });
       return model;
     },
     onEnter(phase, name, check) {
+      validatePhase(phase);
       onEnterRules.push({ phase, name, check });
       return model;
     },
     onExit(phase, name, check) {
+      validatePhase(phase);
       onExitRules.push({ phase, name, check });
       return model;
     },
     onTransition(from, to, name, check) {
+      validatePhase(from);
+      validatePhase(to);
       onTransitionRules.push({ from, to, name, check });
       return model;
     },
@@ -1087,6 +1255,7 @@ function defineMachine(spec) {
       return model;
     },
     forbidPhase(phase) {
+      validatePhase(phase);
       const phaseKey = canonicalize(phase);
       const label = String(phase);
       invariantRules.push({
@@ -1098,42 +1267,42 @@ function defineMachine(spec) {
       return model;
     },
     forbidTransition(fromPhase, toPhase) {
-      const fromKey = canonicalize(fromPhase);
-      const toKey = canonicalize(toPhase);
-      const fromLabel = String(fromPhase);
-      const toLabel = String(toPhase);
-      postRules.push({
-        name: `forbidTransition(${fromLabel} -> ${toLabel})`,
-        check: (prev, _event, next) =>
-          !(
-            canonicalize(spec.phase(prev)) === fromKey &&
-            canonicalize(spec.phase(next)) === toKey
-          ) || `forbidden transition ${fromLabel} -> ${toLabel}`,
-      });
+      validatePhase(fromPhase);
+      validatePhase(toPhase);
+      forbidTransitionRules.push({ from: fromPhase, to: toPhase });
       return model;
     },
     noEffectsIn(phase) {
-      const phaseKey = canonicalize(phase);
-      const label = String(phase);
-      postRules.push({
-        name: `noEffectsIn(${label})`,
-        check: (prev, _event, _next, effects) =>
-          canonicalize(spec.phase(prev)) !== phaseKey ||
-          effects.length === 0 ||
-          `emitted effect(s) while in phase ${label}`,
-      });
+      validatePhase(phase);
+      noEffectsInRules.push(phase);
       return model;
     },
     forbidEffectIn(phase, name, pred) {
+      validatePhase(phase);
       if (typeof pred !== "function") {
         throw new TypeError("forbidEffectIn: predicate must be a function");
       }
-      const phaseKey = canonicalize(phase);
-      postRules.push({
-        name,
-        check: (prev, _event, _next, effects) =>
-          canonicalize(spec.phase(prev)) !== phaseKey || !effects.some(pred),
-      });
+      forbidEffectInRules.push({ phase, name, pred });
+      return model;
+    },
+    effectRequires(name, isEffect, allowedWhen) {
+      if (typeof isEffect !== "function") {
+        throw new TypeError("effectRequires: isEffect must be a function");
+      }
+      if (typeof allowedWhen !== "function") {
+        throw new TypeError("effectRequires: allowedWhen must be a function");
+      }
+      effectRequiresRules.push({ name, isEffect, allowedWhen });
+      return model;
+    },
+    terminalImmutable() {
+      terminalImmutableFlag = true;
+      return model;
+    },
+    requirePhases(phases) {
+      const arr = Array.from(phases);
+      for (const p of arr) validatePhase(p);
+      modelRequirePhases = arr;
       return model;
     },
     canAlwaysReachTerminal() {
@@ -1180,6 +1349,9 @@ function defineMachine(spec) {
       return model;
     },
     verify(init, options) {
+      if (options && options.requirePhases !== undefined) {
+        for (const p of options.requirePhases) validatePhase(p);
+      }
       const merged = {
         ...spec,
         transition: transitionFn,
@@ -1191,6 +1363,18 @@ function defineMachine(spec) {
         onEnter: onEnterRules,
         onExit: onExitRules,
         onTransition: onTransitionRules,
+        forbidTransition:
+          forbidTransitionRules.length > 0 ? forbidTransitionRules : undefined,
+        noEffectsIn: noEffectsInRules.length > 0 ? noEffectsInRules : undefined,
+        forbidEffectIn:
+          forbidEffectInRules.length > 0 ? forbidEffectInRules : undefined,
+        effectRequires:
+          effectRequiresRules.length > 0 ? effectRequiresRules : undefined,
+        terminalImmutable: terminalImmutableFlag,
+        requirePhases:
+          options && options.requirePhases !== undefined
+            ? options.requirePhases
+            : modelRequirePhases,
         canAlwaysReach: canAlwaysReachRules.length > 0 ? canAlwaysReachRules : undefined,
         countTransitions: countTransitionsRules.length > 0 ? countTransitionsRules : undefined,
         trackMax: trackMaxRules.length > 0 ? trackMaxRules : undefined,
@@ -1219,6 +1403,29 @@ function defineMachine(spec) {
         delete merged.stateKey;
       }
       return verify(merged);
+    },
+    check(init, maxStates = 10_000, options) {
+      const report = model.verify(init, {
+        ...(options || {}),
+        maxStates,
+        fuzz: false,
+      });
+      if (!report.ok) {
+        throw new Error(
+          `MachineModel.check failed with violation:\n${report.formatPretty()}`
+        );
+      }
+      if (!report.exhaustive) {
+        throw new Error(
+          `MachineModel.check did not exhaust state space within maxStates=${maxStates}:\n${report.formatPretty()}`
+        );
+      }
+      if (report.hasLints) {
+        throw new Error(
+          `MachineModel.check failed with ${report.lints.length} lint warning(s):\n${report.formatPretty()}`
+        );
+      }
+      return report;
     },
     runner,
     driver(init, options) {

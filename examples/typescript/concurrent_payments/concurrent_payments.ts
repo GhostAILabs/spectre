@@ -5,7 +5,7 @@
  */
 
 import assert from "node:assert/strict";
-import { assertVerified, defineMachine, type Driver, type PhaseTransitions } from "../../../bindings/typescript";
+import { defineMachine, type Driver, type PhaseTransitions } from "../../../bindings/typescript";
 
 type PaymentPhase = "Draft" | "Authorizing" | "Captured" | "Refunding" | "Refunded" | "Cancelled";
 
@@ -84,6 +84,7 @@ const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPh
   transitions: TRANSITIONS,
   events: () => EVENTS,
   phase: (s) => s.status,
+  phases: ALL_PHASES,
   isTerminal,
   inPhase: [{ phase: "Refunded", name: "refunded payments match the full captured amount", check: (s) => s.refundedCents === s.capturedCents }],
   onTransition: [{
@@ -93,13 +94,6 @@ const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPh
     check: (_o, _e, next, fx) =>
       fx.length === 1 && fx[0]?.type === "Refund" && fx[0].cents === next.pendingCents,
   }],
-  post: {
-    "payments are never double-charged": (old, _e, next, fx) =>
-      next.chargesEmitted <= 1 &&
-      (!fx.some((e) => e.type === "Charge") || (old.status === "Draft" && old.chargesEmitted === 0)),
-    "terminal states never change": (old, _e, next) =>
-      !isTerminal(old) || JSON.stringify(next) === JSON.stringify(old),
-  },
   canAlwaysReachTerminal: true,
   requirePhases: ALL_PHASES,
 })
@@ -108,14 +102,17 @@ const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPh
     "refunded amount exceeds captured amount",
     (s) => s.refundedCents + s.pendingCents > s.capturedCents,
   )
-  .noEffectsIn("Refunded")
-  .noEffectsIn("Cancelled");
+  .effectRequires(
+    "payments are never double-charged",
+    (e) => e.type === "Charge",
+    (old, _e, next) =>
+      (next.chargesEmitted <= 1 && old.status === "Draft" && old.chargesEmitted === 0) ||
+      "duplicate Charge effect",
+  )
+  .terminalImmutable();
 
-const report = assertVerified(model.verify(makePayment(100), { maxStates: 10_000, fuzz: false }), {
-  exhaustive: true,
-});
+const report = model.check(makePayment(100), 10_000);
 assert.equal(report.phasesReached, 6);
-assert.equal(report.hasLints, false);
 console.log(`PASS [Concurrent Payments]: ${report.formatCompact()}`);
 
 const script: PaymentEvent[] = [

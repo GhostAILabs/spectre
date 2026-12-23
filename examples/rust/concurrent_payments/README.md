@@ -24,7 +24,7 @@ stateDiagram-v2
 - Authorization attempts never exceed `MAX_RETRIES`.
 - Payments are never double-charged.
 - Every reachable state can reach `Refunded` or `Cancelled` (`can_always_reach_terminal`), and terminal states are immutable.
-- Concurrent workers acquiring locks emitted by `PaymentMachine` strictly follow `Account -> Ledger -> Audit` with zero deadlock cycles (`check_lock_order_report`).
+- Concurrent workers acquiring locks emitted by `PaymentMachine` strictly follow `Account < Ledger < Audit` in the same exhaustive verification pass.
 
 ## Verify & Run
 

@@ -25,7 +25,7 @@ use core::future::{Future, IntoFuture};
 use core::pin::Pin;
 use std::collections::VecDeque;
 
-use crate::Machine;
+use crate::{HasPhase, Machine, MachinePhase};
 
 #[cfg(feature = "tokio")]
 pub use crate::tokio_driver::TokioDriver;
@@ -184,13 +184,13 @@ impl<M: Machine, D> Actor<M, D> {
     }
 
     /// Returns the coarse phase projection of the current state.
-    pub fn phase(&self) -> M::Phase {
-        M::phase(&self.state)
+    pub fn phase(&self) -> MachinePhase<M> {
+        HasPhase::phase(&self.state)
     }
 
     /// Returns `true` when the current state is terminal.
     pub fn is_terminal(&self) -> bool {
-        M::is_terminal(&self.state)
+        HasPhase::is_terminal(&self.state)
     }
 
     /// Configures the maximum number of effect-triggered follow-up events permitted
@@ -446,7 +446,7 @@ impl<M: Machine> ReconcileDriver<M> {
     }
 
     /// Returns the coarse phase projection of the current state.
-    pub fn phase(&self) -> M::Phase {
+    pub fn phase(&self) -> MachinePhase<M> {
         self.actor.phase()
     }
 

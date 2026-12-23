@@ -1,8 +1,8 @@
 #![cfg(feature = "verify")]
 
-use spectre::Machine;
 use spectre::concurrency::check_lock_order;
 use spectre::verify::{RuleSet, VerifyConfig, ViolationKind, ensure, verify};
+use spectre::{HasPhase, Machine};
 
 const NUM_WORKERS: usize = 2;
 const MAX_QUEUED: u8 = 4;
@@ -51,19 +51,33 @@ struct CoordinatorCtx {
 
 struct ParallelCoordinator;
 
+impl HasPhase for CoordinatorState {
+    type Phase = TerminationStatus;
+
+    fn phase(&self) -> Self::Phase {
+        self.terminated
+    }
+
+    fn is_terminal(&self) -> bool {
+        matches!(
+            self.terminated,
+            TerminationStatus::DonePassed | TerminationStatus::DoneFailed
+        )
+    }
+}
+
 impl Machine for ParallelCoordinator {
     type State = CoordinatorState;
     type Event = CoordinatorEvent;
     type Effect = ();
     type Ctx = CoordinatorCtx;
-    type Phase = TerminationStatus;
 
     fn transition(
         state: &Self::State,
         event: &Self::Event,
         ctx: &Self::Ctx,
     ) -> (Self::State, Vec<Self::Effect>) {
-        if Self::is_terminal(state) {
+        if state.is_terminal() {
             return (state.clone(), Vec::new());
         }
 
@@ -112,17 +126,6 @@ impl Machine for ParallelCoordinator {
         }
 
         (next, Vec::new())
-    }
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        state.terminated
-    }
-
-    fn is_terminal(state: &Self::State) -> bool {
-        matches!(
-            state.terminated,
-            TerminationStatus::DonePassed | TerminationStatus::DoneFailed
-        )
     }
 }
 
@@ -196,7 +199,7 @@ fn coordinator_rules() -> RuleSet<ParallelCoordinator> {
         })
         .post("terminal_is_absorbing", |old, _ev, next, effects| {
             ensure(
-                !ParallelCoordinator::is_terminal(old)
+                !old.is_terminal()
                     || (next == old && next.terminated == old.terminated && effects.is_empty()),
                 "terminal coordinator state must be absorbing",
             )

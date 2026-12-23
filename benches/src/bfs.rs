@@ -1,5 +1,5 @@
-use spectre::Machine;
 use spectre::verify::{RuleSet, VerifyConfig, VerifyReport, verify, verify_parallel};
+use spectre::{HasPhase, Machine};
 
 // ============================================================================
 // 1. Exhaustive BFS
@@ -29,12 +29,32 @@ pub(crate) enum Action {
     Refund,
 }
 
+impl HasPhase for Payment {
+    type Phase = PaymentPhase;
+
+    fn phase(&self) -> PaymentPhase {
+        match self {
+            Self::Pending => PaymentPhase::Pending,
+            Self::Authorized => PaymentPhase::Authorized,
+            Self::Voided => PaymentPhase::Voided,
+            Self::Captured { .. } => PaymentPhase::Captured,
+        }
+    }
+
+    fn is_terminal(&self) -> bool {
+        match self {
+            Self::Voided => true,
+            Self::Captured { amount, refunded } => refunded == amount,
+            _ => false,
+        }
+    }
+}
+
 impl Machine for Payment {
     type State = Self;
     type Event = Action;
     type Effect = ();
     type Ctx = ();
-    type Phase = PaymentPhase;
 
     fn transition(state: &Self, event: &Action, _: &()) -> (Self, Vec<()>) {
         let next = match (*state, *event) {
@@ -53,23 +73,6 @@ impl Machine for Payment {
             _ => *state,
         };
         (next, vec![])
-    }
-
-    fn phase(state: &Self) -> PaymentPhase {
-        match state {
-            Self::Pending => PaymentPhase::Pending,
-            Self::Authorized => PaymentPhase::Authorized,
-            Self::Voided => PaymentPhase::Voided,
-            Self::Captured { .. } => PaymentPhase::Captured,
-        }
-    }
-
-    fn is_terminal(state: &Self) -> bool {
-        match state {
-            Self::Voided => true,
-            Self::Captured { amount, refunded } => refunded == amount,
-            _ => false,
-        }
     }
 }
 
@@ -114,29 +117,34 @@ pub(crate) fn small_saga() -> VerifyReport<Payment> {
 
 // Independent cyclic counters. Different interleavings converge on the same
 // coordinates; higher dimensions widen the frontier without making traces unbounded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct GridState<const N: usize>(pub(crate) [u8; N]);
+
+impl<const N: usize> HasPhase for GridState<N> {
+    type Phase = Self;
+    fn phase(&self) -> Self {
+        *self
+    }
+}
+
 pub(crate) struct Grid<const N: usize>;
 
 impl<const N: usize> Machine for Grid<N> {
-    type State = [u8; N];
+    type State = GridState<N>;
     type Event = usize;
     type Effect = ();
     type Ctx = u8;
-    type Phase = Self::State;
 
     fn transition(state: &Self::State, axis: &usize, side: &u8) -> (Self::State, Vec<()>) {
-        let mut next = *state;
+        let mut next = state.0;
         next[*axis] = (next[*axis] + 1) % side;
-        (next, vec![])
-    }
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        *state
+        (GridState(next), vec![])
     }
 }
 
 pub(crate) fn grid<const N: usize>(side: u8, config: VerifyConfig) -> VerifyReport<Grid<N>> {
     verify::<Grid<N>, _>(
-        &[0; N],
+        &GridState([0; N]),
         &side,
         &RuleSet::new(),
         |_| (0..N).collect(),
@@ -155,43 +163,49 @@ pub(crate) enum PipelinePhase {
     Done,
 }
 
-pub(crate) struct AcyclicPipeline;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PipelineState(pub(crate) u8, pub(crate) u8);
 
-impl Machine for AcyclicPipeline {
-    type State = (u8, u8);
-    type Event = u8;
-    type Effect = ();
-    type Ctx = u8;
+impl HasPhase for PipelineState {
     type Phase = PipelinePhase;
 
-    fn transition(state: &Self::State, axis: &u8, side: &u8) -> (Self::State, Vec<()>) {
-        let (x, y) = *state;
-        let max = side - 1;
-        let next = match axis {
-            0 if x < max => (x + 1, y),
-            1 if y < max => (x, y + 1),
-            _ => (x, y),
-        };
-        (next, vec![])
-    }
-
-    fn phase(state: &Self::State) -> PipelinePhase {
-        if Self::is_terminal(state) {
+    fn phase(&self) -> PipelinePhase {
+        if self.is_terminal() {
             PipelinePhase::Done
         } else {
             PipelinePhase::Running
         }
     }
 
-    fn is_terminal(state: &Self::State) -> bool {
-        *state == (LIVENESS_SIDE - 1, LIVENESS_SIDE - 1)
+    fn is_terminal(&self) -> bool {
+        *self == PipelineState(LIVENESS_SIDE - 1, LIVENESS_SIDE - 1)
+    }
+}
+
+pub(crate) struct AcyclicPipeline;
+
+impl Machine for AcyclicPipeline {
+    type State = PipelineState;
+    type Event = u8;
+    type Effect = ();
+    type Ctx = u8;
+
+    fn transition(state: &Self::State, axis: &u8, side: &u8) -> (Self::State, Vec<()>) {
+        let PipelineState(x, y) = *state;
+        let max = side - 1;
+        let next = match axis {
+            0 if x < max => PipelineState(x + 1, y),
+            1 if y < max => PipelineState(x, y + 1),
+            _ => PipelineState(x, y),
+        };
+        (next, vec![])
     }
 }
 
 pub(crate) fn liveness_cycle_free() -> VerifyReport<AcyclicPipeline> {
     let rules = RuleSet::<AcyclicPipeline>::new().can_always_reach_terminal();
     verify::<AcyclicPipeline, _>(
-        &(0, 0),
+        &PipelineState(0, 0),
         &LIVENESS_SIDE,
         &rules,
         |_| vec![0, 1],
@@ -209,7 +223,7 @@ pub(crate) fn grid_parallel<const N: usize>(
     config: VerifyConfig,
 ) -> VerifyReport<Grid<N>> {
     verify_parallel::<Grid<N>, _>(
-        &[0; N],
+        &GridState([0; N]),
         &side,
         &RuleSet::new(),
         |_| (0..N).collect(),

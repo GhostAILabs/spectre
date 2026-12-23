@@ -7,8 +7,8 @@
 //! machine so core verification metrics and shrunk counterexample traces stay
 //! locked across Rust, Python, and TypeScript.
 
-use spectre::Machine;
 use spectre::verify::{RuleSet, VerifyConfig, ViolationKind, verify};
+use spectre::{HasPhase, Machine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ConformancePhase {
@@ -33,12 +33,29 @@ struct ConformanceMachine;
 
 const LIMIT: u32 = 5;
 
+impl HasPhase for ConformanceState {
+    type Phase = ConformancePhase;
+
+    fn phase(&self) -> Self::Phase {
+        if self.done {
+            ConformancePhase::Done
+        } else if self.count == 0 {
+            ConformancePhase::Init
+        } else {
+            ConformancePhase::Running
+        }
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.done
+    }
+}
+
 impl Machine for ConformanceMachine {
     type State = ConformanceState;
     type Event = ConformanceEvent;
     type Effect = ();
     type Ctx = ();
-    type Phase = ConformancePhase;
 
     fn transition(
         state: &Self::State,
@@ -70,20 +87,6 @@ impl Machine for ConformanceMachine {
                 Vec::new(),
             ),
         }
-    }
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        if state.done {
-            ConformancePhase::Done
-        } else if state.count == 0 {
-            ConformancePhase::Init
-        } else {
-            ConformancePhase::Running
-        }
-    }
-
-    fn is_terminal(state: &Self::State) -> bool {
-        state.done
     }
 }
 

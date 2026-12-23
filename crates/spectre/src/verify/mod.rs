@@ -24,7 +24,7 @@ pub mod rules;
 
 use core::hash::Hash;
 
-use crate::Machine;
+use crate::{Machine, MachinePhase};
 
 use engine::bfs::{BfsConfig, verify_bfs_seeds, verify_bfs_seeds_with_key};
 use engine::fuzz::{FuzzOptions, verify_fuzz_seeds};
@@ -33,14 +33,12 @@ use engine::parallel::{verify_bfs_parallel_seeds, verify_fuzz_parallel_seeds};
 use report::build_trace_steps;
 use rules::RunDiagnostics;
 
-pub(crate) type SeededRunResult<M> = Result<
-    (
-        VerifyReport<M>,
-        FxHashSet<<M as Machine>::Phase>,
-        RunDiagnostics,
-    ),
-    (usize, Violation<M>),
->;
+/// Result returned by verification entry points: either a passing [`VerifyReport`]
+/// or a minimized counterexample [`Violation`].
+pub type VerifyResult<M> = Result<VerifyReport<M>, Violation<M>>;
+
+pub(crate) type SeededRunResult<M> =
+    Result<(VerifyReport<M>, FxHashSet<MachinePhase<M>>, RunDiagnostics), (usize, Violation<M>)>;
 
 pub use crate::assert_verified;
 pub use engine::shrink::{shrink_trace, shrink_trace_with_events};
@@ -264,7 +262,7 @@ fn dispatch_verify_mode<M: Machine>(
 
                 bfs_phases.extend(fuzz_phases);
                 bfs_diag.merge(fuzz_diag);
-                let reached_phases: Vec<M::Phase> = bfs_phases.into_iter().collect();
+                let reached_phases: Vec<MachinePhase<M>> = bfs_phases.into_iter().collect();
                 let mut maxima = bfs_report.maxima;
                 for (name, val) in fuzz_report.maxima {
                     maxima
@@ -453,7 +451,7 @@ where
     M::State: Hash + Send + Sync,
     M::Event: Send + Sync,
     M::Ctx: Sync,
-    M::Phase: Send + Sync,
+    MachinePhase<M>: Send + Sync,
     F: Fn(&M::State) -> Vec<M::Event> + Sync,
 {
     verify_parallel_from_seeds(core::slice::from_ref(init), ctx, rules, events, config)
@@ -474,7 +472,7 @@ where
     M::State: Hash + Send + Sync,
     M::Event: Send + Sync,
     M::Ctx: Sync,
-    M::Phase: Send + Sync,
+    MachinePhase<M>: Send + Sync,
     F: Fn(&M::State) -> Vec<M::Event> + Sync,
 {
     dispatch_verify_mode(

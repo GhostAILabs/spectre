@@ -1,7 +1,7 @@
 //! Minimal role-based access-control state machine (Rust).
 //! Proves viewers never escalate to Editor or write, and revoked sessions stay silent.
 
-use spectre::{Actor, HasPhase, Machine, Phase};
+use spectre::{Actor, Machine, Phase};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Phase)]
 #[phase(name = SessionPhase)]
@@ -38,14 +38,7 @@ impl Machine for AccessControlMachine {
     type Event = SessionEvent;
     type Effect = SessionEffect;
     type Ctx = ();
-    type Phase = SessionPhase;
 
-    fn phase(s: &S) -> SessionPhase {
-        s.phase()
-    }
-    fn is_terminal(s: &S) -> bool {
-        s.is_terminal()
-    }
     fn transition(s: &S, ev: &Ev, _: &()) -> (S, Vec<Fx>) {
         match (s, ev) {
             (S::SignedOut, Ev::LoginViewer) => (S::Viewer, vec![]),
@@ -72,8 +65,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{AccessControlMachine as M, *};
-    use spectre::graph::PhaseGraph;
-    use spectre::verify::{RuleSet, VerifyConfig, assert_verified, verify};
+    use spectre::verify::{Model, RuleSet};
 
     fn events(_: &S) -> Vec<Ev> {
         use Ev::*;
@@ -82,28 +74,23 @@ mod tests {
 
     #[test]
     fn verify_access_controls() {
-        let base = || {
-            RuleSet::<M>::new()
-                .forbid_transition(SessionPhase::Viewer, SessionPhase::Editor)
-                .forbid_effect_in(SessionPhase::Viewer, "viewers never emit WriteOk", |fx| {
-                    *fx == Fx::WriteOk
-                })
-                .no_effects_in(SessionPhase::Revoked)
-                .can_always_reach_terminal()
-                .terminal_immutable()
-        };
-        let cfg = VerifyConfig::exhaustive(100);
-        let full = base().require_phases(SessionPhase::ALL);
-        let r = assert_verified!(verify(&S::SignedOut, &(), &full, events, cfg), exhaustive);
-        assert!(r.lints.is_empty() && r.phases_covered == SessionPhase::ALL.len());
-
-        let r = assert_verified!(verify(&S::Viewer, &(), &base(), events, cfg), exhaustive);
-        assert!(r.lints.is_empty());
+        let rules = RuleSet::<M>::new()
+            .forbid_transition(SessionPhase::Viewer, SessionPhase::Editor)
+            .forbid_effect_in(SessionPhase::Viewer, "viewers never emit WriteOk", |fx| {
+                *fx == Fx::WriteOk
+            })
+            .can_always_reach_terminal()
+            .terminal_immutable()
+            .require_phases(SessionPhase::ALL);
+        let report = Model::new(S::SignedOut, events, rules).check(10_000);
+        assert_eq!(report.phases_covered, SessionPhase::ALL.len());
     }
 
     #[test]
     fn readme_mermaid_matches_phase_graph() {
-        let mermaid = PhaseGraph::from_machine::<M, _>(&S::SignedOut, &(), events).to_mermaid();
+        let mermaid = Model::new(S::SignedOut, events, RuleSet::<M>::new())
+            .graph()
+            .to_mermaid();
         let expected = format!("```mermaid\n{mermaid}```");
         assert!(
             include_str!("README.md").contains(&expected),

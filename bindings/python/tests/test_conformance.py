@@ -89,7 +89,7 @@ class TestCrossLanguageConformance(unittest.TestCase):
             phase=phase,
             is_terminal=is_terminal,
             invariants={
-                "max_count": lambda s: None if s["count"] <= 2 else "count exceeded 2"
+                "max_count": lambda s: True if s["count"] <= 2 else "count exceeded 2"
             },
             max_states=100,
             fuzz=False,
@@ -167,7 +167,7 @@ class TestCrossLanguageConformance(unittest.TestCase):
             events=lambda s: [] if s["done"] else ["inc", "finish"],
             phase=phase,
             is_terminal=is_terminal,
-            invariants={"max_count": lambda s: None if s["count"] <= 2 else "count exceeded 2"},
+            invariants={"max_count": lambda s: True if s["count"] <= 2 else "count exceeded 2"},
             max_states=100,
             fuzz=False,
         )
@@ -213,7 +213,7 @@ class TestCrossLanguageConformance(unittest.TestCase):
             events=lambda s: [] if s["done"] else ["noop", "noop", "noop", "inc"],
             phase=phase,
             is_terminal=is_terminal,
-            invariants={"max_count": lambda s: None if s["count"] <= 2 else "count exceeded 2"},
+            invariants={"max_count": lambda s: True if s["count"] <= 2 else "count exceeded 2"},
             max_states=0,
             fuzz={"iterations": 200, "max_steps": 32, "rng_seed": 0x1234},
         )

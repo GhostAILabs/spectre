@@ -172,7 +172,7 @@ describe("RuleSet utility wrappers on MachineModel", () => {
     );
     expect(repDirect.ok).toBe(false);
     expect(repDirect.violation?.kind).toBe("PostCondition");
-    expect(repDirect.violation?.rule).toBe("forbidTransition(Init -> Done)");
+    expect(repDirect.violation?.rule).toBe('forbid_transition("Init" -> "Done")');
     expect(repDirect.violation?.trace).toEqual(["Finish"]);
 
     const mLoop = makeModel({ allowActiveSelfLoop: true }).forbidTransition(
@@ -185,7 +185,7 @@ describe("RuleSet utility wrappers on MachineModel", () => {
     );
     expect(repLoop.ok).toBe(false);
     expect(repLoop.violation?.kind).toBe("PostCondition");
-    expect(repLoop.violation?.rule).toBe("forbidTransition(Active -> Active)");
+    expect(repLoop.violation?.rule).toBe('forbid_transition("Active" -> "Active")');
     expect(repLoop.violation?.trace.length).toBe(2);
     expect(repLoop.violation?.trace[0]).toBe("Start");
   });
@@ -202,7 +202,7 @@ describe("RuleSet utility wrappers on MachineModel", () => {
     );
     expect(repDone.ok).toBe(false);
     expect(repDone.violation?.kind).toBe("PostCondition");
-    expect(repDone.violation?.rule).toBe("noEffectsIn(Done)");
+    expect(repDone.violation?.rule).toBe('no_effects_in("Done")');
     expect(repDone.violation?.trace).toEqual(["Start", "Finish", "PokeDone"]);
 
     const mExit = makeModel({ emitOnExitInit: true }).noEffectsIn("Init");
@@ -211,7 +211,7 @@ describe("RuleSet utility wrappers on MachineModel", () => {
       { maxStates: 1_000, fuzz: false }
     );
     expect(repExit.ok).toBe(false);
-    expect(repExit.violation?.rule).toBe("noEffectsIn(Init)");
+    expect(repExit.violation?.rule).toBe('no_effects_in("Init")');
     expect(repExit.violation?.trace).toEqual(["Start"]);
 
     const mEnter = makeModel({ emitOnEnterDone: true }).noEffectsIn("Done");
@@ -398,5 +398,181 @@ describe("RuleSet utility wrappers on MachineModel", () => {
     expect(repFail.ok).toBe(false);
     expect(repFail.counters).toEqual({});
     expect(repFail.maxima).toEqual({});
+  });
+
+  test("fail-closed phase validation rejects unknown phases immediately", () => {
+    const phases = ["SignedOut", "Viewer", "Editor", "Revoked"] as const;
+    const makeRbac = () =>
+      defineMachine<string, string, string, string>({
+        transition: (s) => [s, []],
+        events: ["Noop"],
+        phase: (s) => s,
+        phases,
+        isTerminal: (s) => s === "Revoked",
+      });
+
+    expect(() => makeRbac().inPhase("Veiwer", "r", () => true)).toThrow(
+      "unknown phase 'Veiwer'"
+    );
+    expect(() => makeRbac().onEnter("Veiwer", "r", () => true)).toThrow(
+      "unknown phase 'Veiwer'"
+    );
+    expect(() => makeRbac().onExit("Veiwer", "r", () => true)).toThrow(
+      "unknown phase 'Veiwer'"
+    );
+    expect(() =>
+      makeRbac().onTransition("Veiwer", "Editor", "r", () => true)
+    ).toThrow("unknown phase 'Veiwer'");
+    expect(() => makeRbac().forbidPhase("Veiwer")).toThrow(
+      "unknown phase 'Veiwer'"
+    );
+    expect(() => makeRbac().forbidTransition("Veiwer", "Editor")).toThrow(
+      "unknown phase 'Veiwer'"
+    );
+    expect(() => makeRbac().noEffectsIn("Veiwer")).toThrow(
+      "unknown phase 'Veiwer'"
+    );
+    expect(() =>
+      makeRbac().forbidEffectIn("Veiwer", "r", () => false)
+    ).toThrow("unknown phase 'Veiwer'");
+    expect(() => makeRbac().requirePhases(["SignedOut", "Veiwer"])).toThrow(
+      "unknown phase 'Veiwer'"
+    );
+    expect(() =>
+      makeRbac().verify("SignedOut", { requirePhases: ["Veiwer"], fuzz: false })
+    ).toThrow("unknown phase 'Veiwer'");
+    expect(() =>
+      defineMachine<string, string, string, string>({
+        transition: (s) => [s, []],
+        events: ["Noop"],
+        phase: (s) => s,
+        phases,
+        inPhase: [{ phase: "Veiwer", name: "r", check: () => true }],
+      })
+    ).toThrow("unknown phase 'Veiwer'");
+  });
+
+  test("fail-closed rule return values reject undefined and null", () => {
+    const forgotReturn = (() => {
+      // intentionally returns undefined
+    }) as unknown as () => boolean;
+    const returnsNull = (() => null) as unknown as () => boolean;
+
+    // Fast JS batch BFS path
+    const mFast = defineMachine<UtilState, UtilEvent, UtilEffect, UtilPhase>({
+      transition: (s) => [s, []],
+      events: ["Start"],
+      phase: (s) => s.phase,
+      invariants: { forgot: forgotReturn },
+    });
+    expect(() =>
+      mFast.verify({ phase: "Init", n: 0 }, { maxStates: 100, fuzz: false })
+    ).toThrow(/must return boolean or string/);
+
+    // Rust BFS path (via inPhase)
+    const mRustUndef = makeModel().inPhase("Init", "forgot", forgotReturn);
+    expect(() =>
+      mRustUndef.verify({ phase: "Init", n: 0 }, { maxStates: 100, fuzz: false })
+    ).toThrow(/must return boolean or string/);
+
+    const mRustNull = makeModel().inPhase("Init", "null_ret", returnsNull);
+    expect(() =>
+      mRustNull.verify({ phase: "Init", n: 0 }, { maxStates: 100, fuzz: false })
+    ).toThrow(/must return boolean or string/);
+
+    // Runner path
+    expect(() => mFast.runner({ phase: "Init", n: 0 })).toThrow(TypeError);
+  });
+
+  test("terminalImmutable: passes on clean terminal, catches mutation & effects", () => {
+    const repOk = makeModel().terminalImmutable().check({ phase: "Init", n: 0 }, 1_000);
+    expect(repOk.ok).toBe(true);
+
+    const repFx = makeModel({ emitInDone: true })
+      .terminalImmutable()
+      .verify({ phase: "Init", n: 0 }, { maxStates: 1_000, fuzz: false });
+    expect(repFx.ok).toBe(false);
+    expect(repFx.violation?.kind).toBe("PostCondition");
+    expect(repFx.violation?.rule).toBe("terminal_immutable");
+    expect(repFx.violation?.trace).toEqual(["Start", "Finish", "PokeDone"]);
+
+    const mMut = defineMachine<UtilState, "Finish" | "PokeDone", never, UtilPhase>({
+      transition: (s, ev) => {
+        if (s.phase === "Done" && ev === "PokeDone") {
+          return [{ phase: "Done", n: s.n + 1 }, []];
+        }
+        if (s.phase === "Init" && ev === "Finish") {
+          return [{ phase: "Done", n: 0 }, []];
+        }
+        return [s, []];
+      },
+      events: ["Finish", "PokeDone"],
+      phase: (s) => s.phase,
+      isTerminal: (s) => s.phase === "Done",
+    }).terminalImmutable();
+    const repMut = mMut.verify({ phase: "Init", n: 0 }, { maxStates: 100, fuzz: false });
+    expect(repMut.ok).toBe(false);
+    expect(repMut.violation?.rule).toBe("terminal_immutable");
+    expect(repMut.violation?.trace).toEqual(["Finish", "PokeDone"]);
+
+    const r = mMut.runner({ phase: "Init", n: 0 });
+    r.step("Finish");
+    expect(() => r.step("PokeDone")).toThrow(/terminal_immutable/);
+  });
+
+  test("effectRequires: passes when allowed and catches violations", () => {
+    const mOk = makeModel().effectRequires(
+      "allowed_only_in_active",
+      (fx) => fx === "Allowed",
+      (prev, ev) => prev.phase === "Active" && ev === "EmitAllowed"
+    );
+    const repOk = mOk.check({ phase: "Init", n: 0 }, 1_000);
+    expect(repOk.ok).toBe(true);
+
+    const mBad = makeModel({ emitInInit: true }).effectRequires(
+      "allowed_only_in_active",
+      (fx) => fx === "Allowed",
+      (prev, ev) =>
+        (prev.phase === "Active" && ev === "EmitAllowed") ||
+        "Allowed emitted outside Active"
+    );
+    const repBad = mBad.verify({ phase: "Init", n: 0 }, { maxStates: 1_000, fuzz: false });
+    expect(repBad.ok).toBe(false);
+    expect(repBad.violation?.kind).toBe("PostCondition");
+    expect(repBad.violation?.rule).toBe("allowed_only_in_active");
+    expect(repBad.violation?.message).toContain("Allowed emitted outside Active");
+    expect(repBad.violation?.trace).toEqual(["EmitAllowed"]);
+
+    const r = mBad.runner({ phase: "Init", n: 0 });
+    expect(() => r.step("EmitAllowed")).toThrow(/allowed_only_in_active/);
+  });
+
+  test("warnVacuousRules catches unreachable source phase on forbidTransition, noEffectsIn, forbidEffectIn and check() throws", () => {
+    const mFt = makeModel().forbidTransition("Danger", "Done").warnVacuousRules();
+    const repFt = mFt.verify({ phase: "Init", n: 0 }, { maxStates: 1_000, fuzz: false });
+    expect(repFt.ok).toBe(true);
+    expect(repFt.lints.some((w) => w.rule === "vacuous_rule")).toBe(true);
+
+    const mNe = makeModel().noEffectsIn("Danger").warnVacuousRules();
+    const repNe = mNe.verify({ phase: "Init", n: 0 }, { maxStates: 1_000, fuzz: false });
+    expect(repNe.ok).toBe(true);
+    expect(repNe.lints.some((w) => w.rule === "vacuous_rule")).toBe(true);
+
+    const mFe = makeModel()
+      .forbidEffectIn("Danger", "no_fx_danger", (fx) => fx === "Forbidden")
+      .warnVacuousRules();
+    const repFe = mFe.verify({ phase: "Init", n: 0 }, { maxStates: 1_000, fuzz: false });
+    expect(repFe.ok).toBe(true);
+    expect(repFe.lints.some((w) => w.rule === "vacuous_rule")).toBe(true);
+
+    expect(() => mFt.check({ phase: "Init", n: 0 }, 1_000)).toThrow(/lint warning/);
+    expect(() =>
+      makeModel({ allowInitToDone: true })
+        .forbidTransition("Init", "Done")
+        .check({ phase: "Init", n: 0 }, 1_000)
+    ).toThrow(/violation/);
+    expect(() => makeModel().check({ phase: "Init", n: 0 }, 1)).toThrow(
+      /did not exhaust/
+    );
   });
 });

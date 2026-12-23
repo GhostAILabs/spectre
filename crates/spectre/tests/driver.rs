@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use spectre::driver::{DriverError, fn_driver};
-use spectre::{Actor, Driver, Machine};
+use spectre::{Actor, Driver, HasPhase, Machine};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct JobState {
@@ -34,12 +34,27 @@ enum JobEffect {
 
 struct JobMachine;
 
+impl HasPhase for JobState {
+    type Phase = JobPhase;
+
+    fn phase(&self) -> Self::Phase {
+        if self.done {
+            JobPhase::Done
+        } else {
+            JobPhase::Running
+        }
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.done
+    }
+}
+
 impl Machine for JobMachine {
     type State = JobState;
     type Event = JobEvent;
     type Effect = JobEffect;
     type Ctx = u32; // target count to finish on Tick
-    type Phase = JobPhase;
 
     fn transition(
         state: &Self::State,
@@ -72,18 +87,6 @@ impl Machine for JobMachine {
             }
         }
         (next, fx)
-    }
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        if state.done {
-            JobPhase::Done
-        } else {
-            JobPhase::Running
-        }
-    }
-
-    fn is_terminal(state: &Self::State) -> bool {
-        state.done
     }
 }
 
@@ -639,26 +642,29 @@ mod reconcile_tests {
 
     struct ReplicaSetMachine;
 
-    impl Machine for ReplicaSetMachine {
-        type State = ReplicaSetState;
-        type Event = ReplicaEvent;
-        type Effect = ReplicaEffect;
-        type Ctx = u32; // max pod cap
+    impl spectre::HasPhase for ReplicaSetState {
         type Phase = ReplicaPhase;
 
-        fn phase(state: &Self::State) -> Self::Phase {
-            if state.terminated {
+        fn phase(&self) -> Self::Phase {
+            if self.terminated {
                 ReplicaPhase::Terminated
-            } else if state.ready == state.desired {
+            } else if self.ready == self.desired {
                 ReplicaPhase::Steady
             } else {
                 ReplicaPhase::Scaling
             }
         }
 
-        fn is_terminal(state: &Self::State) -> bool {
-            state.terminated
+        fn is_terminal(&self) -> bool {
+            self.terminated
         }
+    }
+
+    impl Machine for ReplicaSetMachine {
+        type State = ReplicaSetState;
+        type Event = ReplicaEvent;
+        type Effect = ReplicaEffect;
+        type Ctx = u32; // max pod cap
 
         fn transition(
             state: &Self::State,

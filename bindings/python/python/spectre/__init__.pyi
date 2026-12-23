@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from typing import Any, Literal, Protocol, TypedDict, overload
 
-RuleResult = bool | str | None
+RuleResult = bool | str
 TransitionFn = Callable[[Any, Any], tuple[Any, Iterable[Any]]]
 PhaseTransitions = Mapping[Any, TransitionFn]
 InvariantFn = Callable[[Any], RuleResult]
@@ -315,6 +315,7 @@ class Model:
         phase: Callable[[Any], Any] | None = None,
         *,
         transitions: PhaseTransitions | None = None,
+        phases: Iterable[Any] | None = None,
         is_terminal: Callable[[Any], bool] | None = None,
         invariants: Mapping[str, InvariantFn]
         | Sequence[tuple[str, InvariantFn] | InvariantFn]
@@ -332,7 +333,9 @@ class Model:
         on_enter: PhasePostCollection | None = None,
         on_exit: PhasePostCollection | None = None,
         on_transition: TransitionPostCollection | None = None,
+        terminal_immutable: bool = False,
         can_always_reach_terminal: bool = False,
+        require_phases: Iterable[Any] | None = None,
         warn_vacuous_rules: bool = False,
         warn_high_branching: int | None = None,
         warn_dead_events: bool = False,
@@ -369,6 +372,17 @@ class Model:
         pred: Callable[[Any], bool],
     ) -> Model: ...
 
+    def effect_requires(
+        self,
+        name: str,
+        is_effect: Callable[[Any], bool],
+        allowed_when: Callable[[Any, Any, Any], RuleResult],
+    ) -> Model: ...
+
+    def terminal_immutable(self) -> Model: ...
+
+    def require_phases(self, phases: Iterable[Any]) -> Model: ...
+
     def can_always_reach_terminal(self) -> Model: ...
 
     def can_always_reach(self, name: str, pred: Callable[[Any], bool]) -> Model: ...
@@ -388,6 +402,14 @@ class Model:
     def warn_dead_events(self) -> Model: ...
 
     def state_key(self, fn: Callable[[Any], Any]) -> Model: ...
+
+    def check(
+        self,
+        init: Any,
+        max_states: int = 10_000,
+        *,
+        require_phases: Iterable[Any] | None = None,
+    ) -> VerifyReport: ...
 
     def verify(
         self,

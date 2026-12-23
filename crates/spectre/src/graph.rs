@@ -4,8 +4,8 @@ use core::fmt::{self, Write as _};
 use core::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::Machine;
 use crate::verify::engine::fxhash::FxHashSet;
+use crate::{HasPhase, Machine};
 
 /// Maximum number of distinct event labels rendered on a single edge before summarizing.
 const MAX_EDGE_LABELS: usize = 4;
@@ -20,7 +20,7 @@ pub struct PhaseGraph<P> {
     pub initial: P,
     /// All reachable phases.
     pub phases: BTreeSet<P>,
-    /// Reachable terminal phases (where `M::is_terminal` returned `true`).
+    /// Reachable terminal phases (where [`HasPhase::is_terminal`] returned `true`).
     pub terminals: BTreeSet<P>,
     /// Observed `(from_phase, to_phase) -> event labels` transitions.
     pub edges: BTreeMap<(P, P), BTreeSet<String>>,
@@ -35,8 +35,8 @@ impl<P> PhaseGraph<P> {
     #[must_use]
     pub fn from_machine<M, F>(init: &M::State, ctx: &M::Ctx, events: F) -> Self
     where
-        M: Machine<Phase = P>,
-        M::State: Hash,
+        M: Machine,
+        M::State: HasPhase<Phase = P> + Hash,
         P: Eq + Ord + Hash + Clone + fmt::Debug,
         M::Event: fmt::Debug,
         F: Fn(&M::State) -> Vec<M::Event>,
@@ -57,8 +57,8 @@ impl<P> PhaseGraph<P> {
         max_states: usize,
     ) -> Self
     where
-        M: Machine<Phase = P>,
-        M::State: Hash,
+        M: Machine,
+        M::State: HasPhase<Phase = P> + Hash,
         P: Eq + Ord + Hash + Clone + fmt::Debug,
         M::Event: fmt::Debug,
         F: Fn(&M::State) -> Vec<M::Event>,
@@ -85,7 +85,8 @@ impl<P> PhaseGraph<P> {
         state_key: KF,
     ) -> Self
     where
-        M: Machine<Phase = P>,
+        M: Machine,
+        M::State: HasPhase<Phase = P>,
         P: Eq + Ord + Hash + Clone + fmt::Debug,
         M::Event: fmt::Debug,
         F: Fn(&M::State) -> Vec<M::Event>,
@@ -115,20 +116,21 @@ impl<P> PhaseGraph<P> {
         state_key: KF,
     ) -> Self
     where
-        M: Machine<Phase = P>,
+        M: Machine,
+        M::State: HasPhase<Phase = P>,
         P: Eq + Ord + Hash + Clone + fmt::Debug,
         M::Event: fmt::Debug,
         F: Fn(&M::State) -> Vec<M::Event>,
         K: Eq + Hash,
         KF: Fn(&M::State) -> K,
     {
-        let initial = M::phase(init);
+        let initial = HasPhase::phase(init);
         let mut phases = BTreeSet::new();
         let mut terminals = BTreeSet::new();
-        let mut edges: BTreeMap<(M::Phase, M::Phase), BTreeSet<String>> = BTreeMap::new();
+        let mut edges: BTreeMap<(P, P), BTreeSet<String>> = BTreeMap::new();
 
         phases.insert(initial.clone());
-        if M::is_terminal(init) {
+        if HasPhase::is_terminal(init) {
             terminals.insert(initial.clone());
         }
 
@@ -149,17 +151,17 @@ impl<P> PhaseGraph<P> {
         queue.push_back(init.clone());
 
         while let Some(state) = queue.pop_front() {
-            let from_phase = M::phase(&state);
+            let from_phase = HasPhase::phase(&state);
             phases.insert(from_phase.clone());
-            if M::is_terminal(&state) {
+            if HasPhase::is_terminal(&state) {
                 terminals.insert(from_phase.clone());
             }
 
             for event in events(&state) {
                 let (next, effects) = M::transition(&state, &event, ctx);
-                let to_phase = M::phase(&next);
+                let to_phase = HasPhase::phase(&next);
                 phases.insert(to_phase.clone());
-                if M::is_terminal(&next) {
+                if HasPhase::is_terminal(&next) {
                     terminals.insert(to_phase.clone());
                 }
 

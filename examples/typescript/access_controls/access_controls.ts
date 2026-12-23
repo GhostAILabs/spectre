@@ -4,7 +4,7 @@
  */
 
 import assert from "node:assert/strict";
-import { assertVerified, defineMachine, type Driver, type PhaseTransitions } from "../../../bindings/typescript";
+import { defineMachine, type Driver, type PhaseTransitions } from "../../../bindings/typescript";
 
 type SessionPhase = "SignedOut" | "Viewer" | "Editor" | "Revoked";
 type SessionEvent = "LoginViewer" | "LoginEditor" | "Read" | "Write" | "DropToViewer" | "Revoke";
@@ -38,20 +38,12 @@ const TRANSITIONS: PhaseTransitions<SessionPhase, SessionEvent, SessionEffect, S
   },
 };
 
-const post = {
-  "revoked sessions never mutate": (
-    o: SessionPhase,
-    _e: SessionEvent,
-    n: SessionPhase,
-  ) => o !== "Revoked" || n === o || "revoked session mutated",
-};
-
 const baseConfig = {
   transitions: TRANSITIONS,
   events: () => [...EVENTS],
   phase: (s: SessionPhase) => s,
+  phases: ALL_PHASES,
   isTerminal: (s: SessionPhase) => s === "Revoked",
-  post,
   canAlwaysReachTerminal: true,
 };
 
@@ -61,21 +53,22 @@ const model = defineMachine<SessionPhase, SessionEvent, SessionEffect, SessionPh
 })
   .forbidTransition("Viewer", "Editor")
   .forbidEffectIn("Viewer", "viewers never emit WriteOk", (fx) => fx === "WriteOk")
-  .noEffectsIn("Revoked");
+  .effectRequires(
+    "WriteOk only in Editor on Write",
+    (fx) => fx === "WriteOk",
+    (prev, ev) => prev === "Editor" && ev === "Write",
+  )
+  .terminalImmutable();
 const viewerModel = defineMachine<SessionPhase, SessionEvent, SessionEffect, SessionPhase>(baseConfig)
   .forbidPhase("Editor")
   .forbidEffectIn("Viewer", "viewers never emit WriteOk", (fx) => fx === "WriteOk")
-  .noEffectsIn("Revoked");
+  .terminalImmutable();
 
-const report = assertVerified(model.verify("SignedOut", { maxStates: 100, fuzz: false }), { exhaustive: true });
+const report = model.check("SignedOut", 100);
 assert.equal(report.phasesReached, ALL_PHASES.length);
-assert.equal(report.hasLints, false);
 console.log(`PASS [Access Controls]: ${report.formatCompact()}`);
 
-const viewerReport = assertVerified(viewerModel.verify("Viewer", { maxStates: 100, fuzz: false }), {
-  exhaustive: true,
-});
-assert.equal(viewerReport.hasLints, false);
+const viewerReport = viewerModel.check("Viewer", 100);
 console.log(`PASS [Viewer Isolation]: ${viewerReport.formatCompact()}`);
 
 const script: SessionEvent[] = ["LoginEditor", "Read", "Write", "DropToViewer", "Write", "Read", "Revoke", "Read"];

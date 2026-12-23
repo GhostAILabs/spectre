@@ -1,7 +1,7 @@
 use core::hash::Hash;
 use std::collections::VecDeque;
 
-use crate::Machine;
+use crate::{HasPhase, Machine, MachinePhase};
 
 use super::super::SeededRunResult;
 use super::super::report::{LintWarning, VerifyReport, Violation, ViolationKind};
@@ -189,7 +189,7 @@ where
     let initial_cap = config.max_states.min(4096);
     let mut visited: VisitedTable<M::State, usize> =
         VisitedTable::with_capacity(initial_cap, check_liveness);
-    let mut phases: FxHashSet<M::Phase> = FxHashSet::default();
+    let mut phases: FxHashSet<MachinePhase<M>> = FxHashSet::default();
     let mut nodes: Vec<BfsNode<M::Event>> = Vec::with_capacity(initial_cap);
     let mut queue: VecDeque<(usize, M::State)> = VecDeque::with_capacity(initial_cap.min(1024));
     let mut rev_edges: Vec<Vec<usize>> = if check_liveness {
@@ -205,7 +205,7 @@ where
             VisitedTable::Set(set) => {
                 if set.len() < config.max_states {
                     if set.insert(seed.clone()) {
-                        phases.insert(M::phase(seed));
+                        phases.insert(HasPhase::phase(seed));
                         let node_idx = nodes.len();
                         nodes.push(BfsNode {
                             seed_idx,
@@ -223,7 +223,7 @@ where
                     if map.len() < config.max_states {
                         let node_idx = nodes.len();
                         map.insert(seed.clone(), node_idx);
-                        phases.insert(M::phase(seed));
+                        phases.insert(HasPhase::phase(seed));
                         nodes.push(BfsNode {
                             seed_idx,
                             depth: 0,
@@ -274,7 +274,7 @@ where
                 max_branching = state_events.len();
             }
             if state_events.is_empty() {
-                if !M::is_terminal(&state) {
+                if !HasPhase::is_terminal(&state) {
                     dead_end_states += 1;
                 }
             } else {
@@ -283,7 +283,7 @@ where
             continue;
         }
 
-        let is_terminal = M::is_terminal(&state);
+        let is_terminal = HasPhase::is_terminal(&state);
         let mut has_progress = false;
         let state_events = events(&state);
         if state_events.len() > max_branching {
@@ -328,7 +328,7 @@ where
                 VisitedTable::Set(set) => {
                     if set.len() < config.max_states {
                         if set.insert(next.clone()) {
-                            phases.insert(M::phase(&next));
+                            phases.insert(HasPhase::phase(&next));
                             let next_idx = nodes.len();
                             nodes.push(BfsNode {
                                 seed_idx: node_seed_idx,
@@ -338,7 +338,7 @@ where
                             queue.push_back((next_idx, next));
                         }
                     } else if !set.contains(&next) {
-                        phases.insert(M::phase(&next));
+                        phases.insert(HasPhase::phase(&next));
                         exhaustive = false;
                     }
                 }
@@ -350,7 +350,7 @@ where
                     } else if map.len() < config.max_states {
                         let next_idx = nodes.len();
                         map.insert(next.clone(), next_idx);
-                        phases.insert(M::phase(&next));
+                        phases.insert(HasPhase::phase(&next));
                         nodes.push(BfsNode {
                             seed_idx: node_seed_idx,
                             depth: node_depth + 1,
@@ -364,7 +364,7 @@ where
                         }
                         queue.push_back((next_idx, next));
                     } else {
-                        phases.insert(M::phase(&next));
+                        phases.insert(HasPhase::phase(&next));
                         exhaustive = false;
                     }
                 }
@@ -392,7 +392,7 @@ where
         }
     }
 
-    let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
+    let reached_phases: Vec<MachinePhase<M>> = phases.iter().cloned().collect();
     let report = VerifyReport {
         states_explored,
         transitions_checked,
@@ -466,7 +466,7 @@ where
     let initial_cap = config.max_states.min(4096);
     let mut visited: VisitedTable<K, usize> =
         VisitedTable::with_capacity(initial_cap, check_liveness);
-    let mut phases: FxHashSet<M::Phase> = FxHashSet::default();
+    let mut phases: FxHashSet<MachinePhase<M>> = FxHashSet::default();
     let mut nodes: Vec<BfsNode<M::Event>> = Vec::with_capacity(initial_cap);
     let mut queue: VecDeque<(usize, M::State)> = VecDeque::with_capacity(initial_cap.min(1024));
     let mut rev_edges: Vec<Vec<usize>> = if check_liveness {
@@ -493,7 +493,7 @@ where
             VisitedTable::Set(set) => {
                 if set.len() < config.max_states {
                     if set.insert(key) {
-                        phases.insert(M::phase(seed));
+                        phases.insert(HasPhase::phase(seed));
                         let node_idx = nodes.len();
                         nodes.push(BfsNode {
                             seed_idx,
@@ -518,7 +518,7 @@ where
                 } else if map.len() < config.max_states {
                     let node_idx = nodes.len();
                     map.insert(key, node_idx);
-                    phases.insert(M::phase(seed));
+                    phases.insert(HasPhase::phase(seed));
                     nodes.push(BfsNode {
                         seed_idx,
                         depth: 0,
@@ -567,7 +567,7 @@ where
                 max_branching = state_events.len();
             }
             if state_events.is_empty() {
-                if !M::is_terminal(&state) {
+                if !HasPhase::is_terminal(&state) {
                     dead_end_states += 1;
                 }
             } else {
@@ -576,7 +576,7 @@ where
             continue;
         }
 
-        let is_terminal = M::is_terminal(&state);
+        let is_terminal = HasPhase::is_terminal(&state);
         let mut has_progress = false;
         let state_events = events(&state);
         if state_events.len() > max_branching {
@@ -625,7 +625,7 @@ where
                 VisitedTable::Set(set) => {
                     if set.len() < config.max_states {
                         if set.insert(next_key) {
-                            phases.insert(M::phase(&next));
+                            phases.insert(HasPhase::phase(&next));
                             let next_idx = nodes.len();
                             nodes.push(BfsNode {
                                 seed_idx: node_seed_idx,
@@ -635,7 +635,7 @@ where
                             queue.push_back((next_idx, next));
                         }
                     } else if !set.contains(&next_key) {
-                        phases.insert(M::phase(&next));
+                        phases.insert(HasPhase::phase(&next));
                         exhaustive = false;
                     }
                 }
@@ -654,7 +654,7 @@ where
                     } else if map.len() < config.max_states {
                         let next_idx = nodes.len();
                         map.insert(next_key, next_idx);
-                        phases.insert(M::phase(&next));
+                        phases.insert(HasPhase::phase(&next));
                         nodes.push(BfsNode {
                             seed_idx: node_seed_idx,
                             depth: node_depth + 1,
@@ -672,7 +672,7 @@ where
                         node_target_masks.push(mask);
                         queue.push_back((next_idx, next));
                     } else {
-                        phases.insert(M::phase(&next));
+                        phases.insert(HasPhase::phase(&next));
                         exhaustive = false;
                     }
                 }
@@ -712,7 +712,7 @@ where
         }
     }
 
-    let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
+    let reached_phases: Vec<MachinePhase<M>> = phases.iter().cloned().collect();
     let report = VerifyReport {
         states_explored,
         transitions_checked,

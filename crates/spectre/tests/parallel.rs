@@ -1,10 +1,10 @@
 #![cfg(feature = "verify")]
 
-use spectre::Machine;
 use spectre::verify::{
     RuleSet, VerifyConfig, ViolationKind, ensure, verify, verify_parallel,
     verify_parallel_from_seeds,
 };
+use spectre::{HasPhase, Machine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum VaultPhase {
@@ -37,12 +37,23 @@ struct VaultCtx {
 
 struct VaultMachine;
 
+impl HasPhase for VaultState {
+    type Phase = VaultPhase;
+
+    fn phase(&self) -> Self::Phase {
+        self.phase
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.phase == VaultPhase::Alarm
+    }
+}
+
 impl Machine for VaultMachine {
     type State = VaultState;
     type Event = VaultEvent;
     type Effect = ();
     type Ctx = VaultCtx;
-    type Phase = VaultPhase;
 
     fn transition(
         state: &Self::State,
@@ -83,14 +94,6 @@ impl Machine for VaultMachine {
 
         (next, Vec::new())
     }
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        state.phase
-    }
-
-    fn is_terminal(state: &Self::State) -> bool {
-        state.phase == VaultPhase::Alarm
-    }
 }
 
 fn vault_rules(ctx: &VaultCtx) -> RuleSet<VaultMachine> {
@@ -107,7 +110,7 @@ fn vault_rules(ctx: &VaultCtx) -> RuleSet<VaultMachine> {
         })
         .post("alarm_is_terminal", |old, _ev, next, effects| {
             ensure(
-                !VaultMachine::is_terminal(old) || (next == old && effects.is_empty()),
+                !old.is_terminal() || (next == old && effects.is_empty()),
                 "terminal alarm state changed",
             )
         })
@@ -133,23 +136,28 @@ fn init_vault() -> VaultState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GridCoord([u8; 3]);
+
+impl HasPhase for GridCoord {
+    type Phase = [u8; 3];
+    fn phase(&self) -> Self::Phase {
+        self.0
+    }
+}
+
 struct WideGrid;
 
 impl Machine for WideGrid {
-    type State = [u8; 3];
+    type State = GridCoord;
     type Event = usize;
     type Effect = ();
     type Ctx = u8;
-    type Phase = [u8; 3];
 
     fn transition(state: &Self::State, axis: &usize, side: &u8) -> (Self::State, Vec<()>) {
-        let mut next = *state;
+        let mut next = state.0;
         next[*axis] = (next[*axis] + 1) % side;
-        (next, Vec::new())
-    }
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        *state
+        (GridCoord(next), Vec::new())
     }
 }
 
@@ -180,7 +188,7 @@ fn parallel_bfs_matches_single_threaded_counts() {
     // Wide frontier (14^3 = 2,744 states) exercises multi-threaded chunk expansion.
     let side = 14u8;
     let seq_grid = verify::<WideGrid, _>(
-        &[0, 0, 0],
+        &GridCoord([0, 0, 0]),
         &side,
         &RuleSet::new(),
         |_| vec![0, 1, 2],
@@ -188,7 +196,7 @@ fn parallel_bfs_matches_single_threaded_counts() {
     )
     .expect("single-threaded grid BFS must pass");
     let par_grid = verify_parallel::<WideGrid, _>(
-        &[0, 0, 0],
+        &GridCoord([0, 0, 0]),
         &side,
         &RuleSet::new(),
         |_| vec![0, 1, 2],
@@ -204,7 +212,7 @@ fn parallel_bfs_matches_single_threaded_counts() {
     // Bounded depth must also match single-threaded BFS.
     let bounded_cfg = VerifyConfig::exhaustive(3_000).with_max_depth(10);
     let seq_bounded = verify::<WideGrid, _>(
-        &[0, 0, 0],
+        &GridCoord([0, 0, 0]),
         &side,
         &RuleSet::new(),
         |_| vec![0, 1, 2],
@@ -212,7 +220,7 @@ fn parallel_bfs_matches_single_threaded_counts() {
     )
     .expect("single-threaded depth-bounded BFS must pass");
     let par_bounded = verify_parallel::<WideGrid, _>(
-        &[0, 0, 0],
+        &GridCoord([0, 0, 0]),
         &side,
         &RuleSet::new(),
         |_| vec![0, 1, 2],
@@ -312,10 +320,10 @@ fn parallel_bfs_and_fuzz_catch_and_shrink_all_violation_kinds() {
     // 4. Wide-frontier multi-threaded BFS violation catches and shrinks cleanly.
     let side = 14u8;
     let wide_rules = RuleSet::<WideGrid>::new().invariant("avoid_target", |s| {
-        ensure(*s != [5, 5, 5], "reached forbidden coordinate [5, 5, 5]")
+        ensure(s.0 != [5, 5, 5], "reached forbidden coordinate [5, 5, 5]")
     });
     let violation = verify_parallel::<WideGrid, _>(
-        &[0, 0, 0],
+        &GridCoord([0, 0, 0]),
         &side,
         &wide_rules,
         |_| vec![0, 1, 2],
@@ -325,7 +333,7 @@ fn parallel_bfs_and_fuzz_catch_and_shrink_all_violation_kinds() {
     assert_eq!(violation.kind, ViolationKind::Invariant);
     assert_eq!(violation.rule, "avoid_target");
     assert_eq!(violation.trace.len(), 15);
-    assert_eq!(*violation.state, [5, 5, 5]);
+    assert_eq!(*violation.state, GridCoord([5, 5, 5]));
 }
 
 #[test]
@@ -373,25 +381,30 @@ fn parallel_verify_from_seeds_preserves_failing_seed_index() {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FanoutId(u16);
+
+impl HasPhase for FanoutId {
+    type Phase = u16;
+    fn phase(&self) -> u16 {
+        self.0
+    }
+}
+
 struct WideFanout;
 
 impl Machine for WideFanout {
-    type State = u16;
+    type State = FanoutId;
     type Event = u16;
     type Effect = ();
     type Ctx = ();
-    type Phase = u16;
 
-    fn transition(state: &u16, event: &u16, _ctx: &()) -> (u16, Vec<()>) {
-        if *state == 0 {
-            (*event, Vec::new())
+    fn transition(state: &FanoutId, event: &u16, _ctx: &()) -> (FanoutId, Vec<()>) {
+        if state.0 == 0 {
+            (FanoutId(*event), Vec::new())
         } else {
-            (state.saturating_add(1000), Vec::new())
+            (FanoutId(state.0.saturating_add(1000)), Vec::new())
         }
-    }
-
-    fn phase(state: &u16) -> u16 {
-        *state
     }
 }
 
@@ -401,18 +414,18 @@ fn parallel_bfs_propagates_worker_panic_without_deadlock() {
     // Depth 0 expands 0 -> 1..=300 (frontier of 300 >= 256), guaranteeing
     // parallel worker handoff before depth 1 checks state 1200 and panics.
     let rules = RuleSet::<WideFanout>::new().invariant("panic_on_target", |s| {
-        if *s == 1200 {
+        if s.0 == 1200 {
             panic!("boom");
         }
         Ok::<(), &'static str>(())
     });
 
     let _ = verify_parallel::<WideFanout, _>(
-        &0,
+        &FanoutId(0),
         &(),
         &rules,
         |s| {
-            if *s == 0 {
+            if s.0 == 0 {
                 (1..=300).collect()
             } else {
                 vec![0]
@@ -500,15 +513,11 @@ enum WideLivenessEvent {
 
 struct WideLivenessMachine;
 
-impl Machine for WideLivenessMachine {
-    type State = WideLivenessState;
-    type Event = WideLivenessEvent;
-    type Effect = ();
-    type Ctx = bool; // true => attach A <-> B livelock cycle behind a wide-frontier branch
+impl HasPhase for WideLivenessState {
     type Phase = u8;
 
-    fn phase(state: &Self::State) -> Self::Phase {
-        match state {
+    fn phase(&self) -> Self::Phase {
+        match self {
             WideLivenessState::Root => 0,
             WideLivenessState::Branch(_) => 1,
             WideLivenessState::CycleA => 2,
@@ -517,9 +526,16 @@ impl Machine for WideLivenessMachine {
         }
     }
 
-    fn is_terminal(state: &Self::State) -> bool {
-        *state == WideLivenessState::Done
+    fn is_terminal(&self) -> bool {
+        *self == WideLivenessState::Done
     }
+}
+
+impl Machine for WideLivenessMachine {
+    type State = WideLivenessState;
+    type Event = WideLivenessEvent;
+    type Effect = ();
+    type Ctx = bool; // true => attach A <-> B livelock cycle behind a wide-frontier branch
 
     fn transition(
         state: &Self::State,

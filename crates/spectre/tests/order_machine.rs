@@ -56,7 +56,6 @@ impl Machine for OrderMachine {
     type Event = OrderEvent;
     type Effect = OrderEffect;
     type Ctx = OrderCtx;
-    type Phase = OrderPhase;
 
     fn transition(
         state: &Self::State,
@@ -143,26 +142,18 @@ impl Machine for OrderMachine {
             _ => (state.clone(), Vec::new()),
         }
     }
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        state.phase()
-    }
-
-    fn is_terminal(state: &Self::State) -> bool {
-        state.is_terminal()
-    }
 }
 
 #[test]
 fn happy_path_with_idempotent_duplicates() {
     let ctx = OrderCtx { max_attempts: 3 };
     let state = OrderState::Draft { amount_cents: 4200 };
-    assert_eq!(OrderMachine::phase(&state), OrderPhase::Draft);
-    assert!(!OrderMachine::is_terminal(&state));
+    assert_eq!(state.phase(), OrderPhase::Draft);
+    assert!(!state.is_terminal());
 
     // Draft -> Charging
     let (state, effects) = OrderMachine::transition(&state, &OrderEvent::Submit, &ctx);
-    assert_eq!(OrderMachine::phase(&state), OrderPhase::Charging);
+    assert_eq!(state.phase(), OrderPhase::Charging);
     assert_eq!(
         effects,
         vec![OrderEffect::ChargePayment {
@@ -184,8 +175,8 @@ fn happy_path_with_idempotent_duplicates() {
         },
         &ctx,
     );
-    assert_eq!(OrderMachine::phase(&state), OrderPhase::Paid);
-    assert!(OrderMachine::is_terminal(&state));
+    assert_eq!(state.phase(), OrderPhase::Paid);
+    assert!(state.is_terminal());
     assert_eq!(
         effects,
         vec![
@@ -222,8 +213,8 @@ fn charge_failure_retry_and_attempt_limit() {
         },
         &ctx,
     );
-    assert_eq!(OrderMachine::phase(&state), OrderPhase::Failed);
-    assert!(!OrderMachine::is_terminal(&state));
+    assert_eq!(state.phase(), OrderPhase::Failed);
+    assert!(!state.is_terminal());
     assert_eq!(
         effects,
         vec![OrderEffect::NotifyFailure {
@@ -257,8 +248,8 @@ fn charge_failure_retry_and_attempt_limit() {
 
     // Cancel from Failed -> Cancelled (terminal)
     let (state, effects) = OrderMachine::transition(&state_after, &OrderEvent::Cancel, &ctx);
-    assert_eq!(OrderMachine::phase(&state), OrderPhase::Cancelled);
-    assert!(OrderMachine::is_terminal(&state));
+    assert_eq!(state.phase(), OrderPhase::Cancelled);
+    assert!(state.is_terminal());
     assert!(effects.is_empty());
 }
 
@@ -300,7 +291,7 @@ fn phases_are_hashable() {
         OrderState::Cancelled,
     ]
     .iter()
-    .map(OrderMachine::phase)
+    .map(HasPhase::phase)
     .collect();
 
     assert_eq!(phases.len(), 5);

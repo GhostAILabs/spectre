@@ -1,4 +1,4 @@
-use crate::Machine;
+use crate::{HasPhase, Machine, MachinePhase};
 
 use super::super::report::{VerifyReport, Violation};
 use super::super::rules::{RuleSet, RunDiagnostics};
@@ -76,7 +76,7 @@ pub(crate) fn run_fuzz_iteration<M, F>(
     events: &F,
     config: FuzzOptions,
     iter_idx: usize,
-    phases: &mut FxHashSet<M::Phase>,
+    phases: &mut FxHashSet<MachinePhase<M>>,
     trace: &mut Vec<M::Event>,
     local_dead_events: &mut FxHashMap<String, bool>,
     local_phase_hits: &mut [bool],
@@ -142,11 +142,11 @@ where
 
         transitions_checked += 1;
         states_explored += 1;
-        phases.insert(M::phase(&next));
+        phases.insert(HasPhase::phase(&next));
         trace.push(event);
         state = next;
 
-        if M::is_terminal(&state) && rng.gen_index(4) != 0 {
+        if HasPhase::is_terminal(&state) && rng.gen_index(4) != 0 {
             break;
         }
     }
@@ -183,14 +183,14 @@ where
         }
     }
 
-    let mut phases: FxHashSet<M::Phase> = FxHashSet::default();
+    let mut phases: FxHashSet<MachinePhase<M>> = FxHashSet::default();
     let mut local_counters = vec![0u64; rules.transition_counters.len()];
     let mut local_maxima = vec![0u64; rules.state_maxima.len()];
     let mut local_phase_hits = rules.init_phase_hits();
     let track_maxima = rules.has_state_maxima();
     let track_vacuity = rules.tracks_vacuity();
     for seed in seeds {
-        phases.insert(M::phase(seed));
+        phases.insert(HasPhase::phase(seed));
         if track_maxima {
             rules.record_state_maxima(&mut local_maxima, seed);
         }
@@ -227,7 +227,7 @@ where
         }
     }
 
-    let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
+    let reached_phases: Vec<MachinePhase<M>> = phases.iter().cloned().collect();
     let report = VerifyReport {
         states_explored: seeds.len() + local_states,
         transitions_checked,

@@ -48,14 +48,17 @@ MODEL = (
         transitions={"SignedOut": on_signed_out, "Viewer": on_viewer, "Editor": on_editor},
         events=lambda _s: EVENTS,
         phase=lambda s: s,
+        phases=ALL_PHASES,
         is_terminal=lambda s: s == "Revoked",
-        post={
-            "revoked sessions never mutate": lambda o, _e, n, _fx: o != "Revoked" or n == o,
-        },
     )
     .forbid_transition("Viewer", "Editor")
     .forbid_effect_in("Viewer", "viewers never emit WriteOk", lambda fx: fx == "WriteOk")
-    .no_effects_in("Revoked")
+    .effect_requires(
+        "WriteOk only in Editor on Write",
+        lambda fx: fx == "WriteOk",
+        lambda prev, ev, _nxt: prev == "Editor" and ev == "Write",
+    )
+    .terminal_immutable()
     .can_always_reach_terminal()
 )
 
@@ -73,14 +76,11 @@ class SessionDriver:
 
 
 async def main() -> None:
-    report = MODEL.verify(
-        "SignedOut", max_states=100, fuzz=False, require_phases=ALL_PHASES
-    ).assert_ok(exhaustive=True)
-    assert report.phases_reached == len(ALL_PHASES) and not report.has_lints(), report
+    report = MODEL.check("SignedOut", max_states=100, require_phases=ALL_PHASES)
+    assert report.phases_reached == len(ALL_PHASES)
     print(f"PASS [Access Controls]: {report.format_compact()}")
 
-    viewer_report = MODEL.verify("Viewer", max_states=100, fuzz=False).assert_ok(exhaustive=True)
-    assert not viewer_report.has_lints(), viewer_report
+    viewer_report = MODEL.check("Viewer", max_states=100)
     print(f"PASS [Viewer Isolation]: {viewer_report.format_compact()}")
 
     script = ["LoginEditor", "Read", "Write", "DropToViewer", "Write", "Read", "Revoke", "Read"]

@@ -139,7 +139,7 @@ class TestSpectrePy(unittest.TestCase):
         def refunded_within_captured(state: dict):
             if state["refunded"] > state["captured"]:
                 return f"over-refunded: {state['refunded']} > {state['captured']}"
-            return None
+            return True
 
         def post_capture_emits_settle(prev: dict, event: dict, nxt: dict, effects: list):
             if prev["status"] == "authorized" and event["type"] == "capture":
@@ -172,7 +172,7 @@ class TestSpectrePy(unittest.TestCase):
     def test_verify_fuzz_fallback_and_rng_seed_determinism(self):
         invariants = {
             "non_negative": lambda s: s["captured"] >= 0 and s["refunded"] >= 0,
-            "refund_lte_captured": lambda s: None
+            "refund_lte_captured": lambda s: True
             if s["refunded"] <= s["captured"]
             else f"refund {s['refunded']} exceeded capture {s['captured']}",
         }
@@ -263,7 +263,7 @@ class TestSpectrePy(unittest.TestCase):
             events=payment_events,
             phase=payment_phase,
             invariants={
-                "refund_lte_captured": lambda s: None
+                "refund_lte_captured": lambda s: True
                 if s["refunded"] <= s["captured"]
                 else f"refunded {s['refunded']} > captured {s['captured']}",
             },
@@ -283,7 +283,7 @@ class TestSpectrePy(unittest.TestCase):
 
     def test_buggy_machine_returns_shrunk_native_python_trace(self):
         invariants = {
-            "refund_lte_captured": lambda s: None
+            "refund_lte_captured": lambda s: True
             if s["refunded"] <= s["captured"]
             else f"refunded {s['refunded']} > captured {s['captured']}",
         }
@@ -547,7 +547,7 @@ class TestSpectrePy(unittest.TestCase):
 
     def test_str_formatting_for_report_and_violation(self):
         invariants = {
-            "refund_lte_captured": lambda s: None
+            "refund_lte_captured": lambda s: True
             if s["refunded"] <= s["captured"]
             else f"over-refunded: {s['refunded']} > {s['captured']}",
         }

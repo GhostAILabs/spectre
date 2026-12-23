@@ -9,7 +9,7 @@
 //! - `.forbid_effect_in`
 
 use spectre::verify::{RuleOutcome, RuleSet, VerifyConfig, ViolationKind, verify, verify_parallel};
-use spectre::{HasPhase, Machine, Phase};
+use spectre::{Machine, Phase};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Phase)]
 #[phase(name = UtilPhase)]
@@ -62,15 +62,6 @@ impl Machine for UtilMachine {
     type Event = UtilEvent;
     type Effect = UtilEffect;
     type Ctx = UtilCtx;
-    type Phase = UtilPhase;
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        state.phase()
-    }
-
-    fn is_terminal(state: &Self::State) -> bool {
-        state.is_terminal()
-    }
 
     fn transition(
         state: &Self::State,
@@ -718,4 +709,104 @@ fn forbid_effect_in_catches_forbidden_effect_mixed_with_allowed_effects() {
     assert_eq!(v.kind, ViolationKind::PostCondition);
     assert_eq!(v.rule, "active_never_emits_forbidden");
     assert_eq!(v.trace, vec![UtilEvent::Start, UtilEvent::EmitMixed]);
+}
+
+// ---------------------------------------------------------------------------
+// 7. .effect_requires utility
+// ---------------------------------------------------------------------------
+
+#[test]
+fn effect_requires_passes_when_guard_holds() {
+    let rules = RuleSet::<UtilMachine>::new().effect_requires(
+        "allowed_only_on_start_or_emit",
+        |fx| *fx == UtilEffect::Allowed,
+        |_prev, ev, _next| matches!(ev, UtilEvent::Start | UtilEvent::EmitAllowed),
+    );
+    let ctx = UtilCtx {
+        emit_on_exit_init: true,
+        emit_in_init: true,
+        ..UtilCtx::default()
+    };
+
+    let report = verify(&UtilState::Init(0), &ctx, &rules, all_events, CFG).unwrap();
+    assert!(report.exhaustive);
+}
+
+#[test]
+fn effect_requires_catches_disallowed_emission_with_bool_and_result() {
+    let bool_rules = RuleSet::<UtilMachine>::new().effect_requires(
+        "allowed_only_on_start",
+        |fx| *fx == UtilEffect::Allowed,
+        |_prev, ev, _next| *ev == UtilEvent::Start,
+    );
+    let res_rules = RuleSet::<UtilMachine>::new().effect_requires(
+        "allowed_only_on_start",
+        |fx| *fx == UtilEffect::Allowed,
+        |_prev, ev, _next| {
+            if *ev == UtilEvent::Start {
+                Ok(())
+            } else {
+                Err(format!("unexpected Allowed on {ev:?}"))
+            }
+        },
+    );
+    let ctx = UtilCtx {
+        emit_in_init: true,
+        ..UtilCtx::default()
+    };
+
+    let v_bool = verify(&UtilState::Init(0), &ctx, &bool_rules, all_events, CFG).unwrap_err();
+    let v_res = verify(&UtilState::Init(0), &ctx, &res_rules, all_events, CFG).unwrap_err();
+    assert_eq!(v_bool.kind, ViolationKind::PostCondition);
+    assert_eq!(v_bool.rule, "allowed_only_on_start");
+    assert_eq!(v_bool.message, "allowed_only_on_start");
+    assert_eq!(v_bool.trace, vec![UtilEvent::EmitAllowed]);
+    assert_eq!(v_res.kind, ViolationKind::PostCondition);
+    assert_eq!(v_res.trace, v_bool.trace);
+    assert_eq!(v_res.message, "unexpected Allowed on EmitAllowed");
+}
+
+// ---------------------------------------------------------------------------
+// 8. warn_vacuous_rules for forbid_transition, no_effects_in, forbid_effect_in
+// ---------------------------------------------------------------------------
+
+#[test]
+fn warn_vacuous_rules_flags_unreachable_source_phase_for_forbid_and_no_effects() {
+    // Danger is unreachable when allow_danger == false.
+    let rules = RuleSet::<UtilMachine>::new()
+        .forbid_transition(UtilPhase::Danger, UtilPhase::Init)
+        .no_effects_in(UtilPhase::Danger)
+        .forbid_effect_in(UtilPhase::Danger, "no_forbidden_in_danger", |fx| {
+            *fx == UtilEffect::Forbidden
+        })
+        .warn_vacuous_rules();
+
+    let clean = UtilCtx::default();
+    let report = verify(&UtilState::Init(0), &clean, &rules, all_events, CFG).unwrap();
+    let vacuous: Vec<&str> = report
+        .lints
+        .iter()
+        .filter(|w| w.rule == "vacuous_rule")
+        .map(|w| w.message.as_str())
+        .collect();
+    assert_eq!(
+        vacuous.len(),
+        3,
+        "expected 3 vacuous lints, got: {vacuous:?}"
+    );
+    assert!(vacuous.iter().any(|m| m.contains("forbid_transition")));
+    assert!(vacuous.iter().any(|m| m.contains("no_effects_in")));
+    assert!(vacuous.iter().any(|m| m.contains("no_forbidden_in_danger")));
+
+    // When Danger IS reachable (and none of the forbidden behaviors happen), 0 vacuous warnings.
+    let reachable = UtilCtx {
+        allow_danger: true,
+        ..UtilCtx::default()
+    };
+    let report2 = verify(&UtilState::Init(0), &reachable, &rules, all_events, CFG).unwrap();
+    assert!(
+        report2.lints.is_empty(),
+        "expected no vacuous lints when Danger is reached, got: {:?}",
+        report2.lints
+    );
 }

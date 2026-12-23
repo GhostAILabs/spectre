@@ -1,9 +1,9 @@
 #![cfg(feature = "verify")]
 
-use spectre::Machine;
 use spectre::concurrency::{
     LockOrderGraph, LockOrderReport, check_lock_order, check_lock_order_report,
 };
+use spectre::{HasPhase, Machine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum VaultPhase {
@@ -36,12 +36,23 @@ struct VaultCtx {
 
 struct VaultMachine;
 
+impl HasPhase for VaultState {
+    type Phase = VaultPhase;
+
+    fn phase(&self) -> Self::Phase {
+        self.phase
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.phase == VaultPhase::Alarm
+    }
+}
+
 impl Machine for VaultMachine {
     type State = VaultState;
     type Event = VaultEvent;
     type Effect = ();
     type Ctx = VaultCtx;
-    type Phase = VaultPhase;
 
     fn transition(
         state: &Self::State,
@@ -81,14 +92,6 @@ impl Machine for VaultMachine {
         }
 
         (next, Vec::new())
-    }
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        state.phase
-    }
-
-    fn is_terminal(state: &Self::State) -> bool {
-        state.phase == VaultPhase::Alarm
     }
 }
 

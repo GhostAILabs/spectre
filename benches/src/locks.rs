@@ -1,5 +1,5 @@
-use spectre::Machine;
 use spectre::concurrency::{LockOrderReport, check_lock_order_report};
+use spectre::{HasPhase, Machine};
 
 // Ordered lock pool with LOCK_COUNT locks stored as a bitmask.
 // Acquiring lock `id` is permitted only when no lock >= `id` is currently held,
@@ -8,29 +8,35 @@ pub(crate) const LOCK_COUNT: u8 = 12;
 pub(crate) const LOCK_STATES: usize = 1usize << LOCK_COUNT;
 pub(crate) const LOCK_TRANSITIONS: usize = LOCK_STATES * (LOCK_COUNT as usize);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LockMask(pub(crate) u16);
+
+impl HasPhase for LockMask {
+    type Phase = u16;
+    fn phase(&self) -> u16 {
+        self.0
+    }
+}
+
 pub(crate) struct OrderedLocks;
 
 impl Machine for OrderedLocks {
-    type State = u16;
+    type State = LockMask;
     type Event = u8;
     type Effect = ();
     type Ctx = ();
-    type Phase = u16;
 
-    fn transition(state: &u16, lock_id: &u8, _: &()) -> (u16, Vec<()>) {
+    fn transition(state: &LockMask, lock_id: &u8, _: &()) -> (LockMask, Vec<()>) {
+        let mask = state.0;
         let bit = 1u16 << lock_id;
-        let next = if (state & bit) != 0 {
-            state & !bit
-        } else if (state >> lock_id) == 0 {
-            state | bit
+        let next = if (mask & bit) != 0 {
+            mask & !bit
+        } else if (mask >> lock_id) == 0 {
+            mask | bit
         } else {
-            *state
+            mask
         };
-        (next, vec![])
-    }
-
-    fn phase(state: &u16) -> u16 {
-        *state
+        (LockMask(next), vec![])
     }
 }
 
@@ -42,13 +48,13 @@ fn held_locks(mask: u16) -> Vec<u8> {
 
 pub(crate) fn lock_order() -> LockOrderReport<u8> {
     check_lock_order_report::<OrderedLocks, u8, _, _, _>(
-        &0,
+        &LockMask(0),
         &(),
         |_| (0..LOCK_COUNT).collect(),
-        |state, _| held_locks(*state),
+        |state, _| held_locks(state.0),
         |state, lock_id| {
             let bit = 1u16 << lock_id;
-            if (state & bit) == 0 && (state >> lock_id) == 0 {
+            if (state.0 & bit) == 0 && (state.0 >> lock_id) == 0 {
                 vec![*lock_id]
             } else {
                 vec![]

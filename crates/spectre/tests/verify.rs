@@ -1,11 +1,11 @@
 #![cfg(feature = "verify")]
 
-use spectre::Machine;
 use spectre::graph::PhaseGraph;
 use spectre::verify::{
     Mode, RuleSet, VerifyConfig, VerifyReport, ViolationKind, ensure, shrink_trace, verify,
     verify_from_seeds, verify_parallel,
 };
+use spectre::{HasPhase, Machine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum VaultPhase {
@@ -38,12 +38,23 @@ struct VaultCtx {
 
 struct VaultMachine;
 
+impl HasPhase for VaultState {
+    type Phase = VaultPhase;
+
+    fn phase(&self) -> Self::Phase {
+        self.phase
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.phase == VaultPhase::Alarm
+    }
+}
+
 impl Machine for VaultMachine {
     type State = VaultState;
     type Event = VaultEvent;
     type Effect = ();
     type Ctx = VaultCtx;
-    type Phase = VaultPhase;
 
     fn transition(
         state: &Self::State,
@@ -84,14 +95,6 @@ impl Machine for VaultMachine {
 
         (next, Vec::new())
     }
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        state.phase
-    }
-
-    fn is_terminal(state: &Self::State) -> bool {
-        state.phase == VaultPhase::Alarm
-    }
 }
 
 fn vault_rules(ctx: &VaultCtx) -> RuleSet<VaultMachine> {
@@ -108,7 +111,7 @@ fn vault_rules(ctx: &VaultCtx) -> RuleSet<VaultMachine> {
         })
         .post("alarm_is_terminal", |old, _ev, next, effects| {
             ensure(
-                !VaultMachine::is_terminal(old) || (next == old && effects.is_empty()),
+                !old.is_terminal() || (next == old && effects.is_empty()),
                 "terminal alarm state changed",
             )
         })
@@ -829,12 +832,23 @@ struct HelperCtx {
 
 struct HelperMachine;
 
+impl HasPhase for HelperPhase {
+    type Phase = Self;
+
+    fn phase(&self) -> Self::Phase {
+        *self
+    }
+
+    fn is_terminal(&self) -> bool {
+        matches!(self, HelperPhase::Done)
+    }
+}
+
 impl Machine for HelperMachine {
     type State = HelperPhase;
     type Event = HelperEvent;
     type Effect = &'static str;
     type Ctx = HelperCtx;
-    type Phase = HelperPhase;
 
     fn transition(
         state: &Self::State,
@@ -858,14 +872,6 @@ impl Machine for HelperMachine {
             }
             _ => (*state, Vec::new()),
         }
-    }
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        *state
-    }
-
-    fn is_terminal(state: &Self::State) -> bool {
-        matches!(state, HelperPhase::Done)
     }
 }
 

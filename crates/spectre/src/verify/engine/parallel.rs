@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
 
-use crate::Machine;
+use crate::{HasPhase, Machine, MachinePhase};
 
 use super::super::SeededRunResult;
 use super::super::report::{VerifyReport, Violation, ViolationKind};
@@ -271,7 +271,7 @@ struct BfsWorkerOutput<M: Machine> {
     maxima: Vec<u64>,
     dead_events: FxHashMap<String, bool>,
     phase_hits: Vec<bool>,
-    phases: FxHashSet<M::Phase>,
+    phases: FxHashSet<MachinePhase<M>>,
     nodes: Vec<ShardedNode<M::Event>>,
     edges: Vec<(usize, usize, NodeRef)>,
     target_nodes: Vec<Vec<usize>>,
@@ -298,7 +298,7 @@ where
     M::State: Hash + Send + Sync,
     M::Event: Send + Sync,
     M::Ctx: Sync,
-    M::Phase: Send + Sync,
+    MachinePhase<M>: Send + Sync,
     F: Fn(&M::State) -> Vec<M::Event> + Sync,
 {
     if seeds.is_empty() {
@@ -332,7 +332,7 @@ where
     let initial_cap = config.max_states.min(4096);
     let mut visited: VisitedTable<M::State, usize> =
         VisitedTable::with_capacity(initial_cap, check_liveness);
-    let mut phases: FxHashSet<M::Phase> = FxHashSet::default();
+    let mut phases: FxHashSet<MachinePhase<M>> = FxHashSet::default();
     let mut prefix_nodes: Vec<BfsNode<M::Event>> = Vec::with_capacity(initial_cap.min(1024));
     let mut prefix_rev_edges: Vec<Vec<usize>> = if check_liveness {
         Vec::with_capacity(initial_cap.min(1024))
@@ -348,7 +348,7 @@ where
             VisitedTable::Set(set) => {
                 if set.len() < config.max_states {
                     if set.insert(seed.clone()) {
-                        phases.insert(M::phase(seed));
+                        phases.insert(HasPhase::phase(seed));
                         let node_idx = prefix_nodes.len();
                         prefix_nodes.push(BfsNode {
                             seed_idx,
@@ -366,7 +366,7 @@ where
                     if map.len() < config.max_states {
                         let node_idx = prefix_nodes.len();
                         map.insert(seed.clone(), node_idx);
-                        phases.insert(M::phase(seed));
+                        phases.insert(HasPhase::phase(seed));
                         prefix_nodes.push(BfsNode {
                             seed_idx,
                             depth: 0,
@@ -419,7 +419,7 @@ where
                     max_branching = n;
                 }
                 if n == 0 {
-                    if !M::is_terminal(state) {
+                    if !HasPhase::is_terminal(state) {
                         dead_end_states += 1;
                     }
                 } else {
@@ -439,7 +439,7 @@ where
                 rules.record_state_vacuity(&mut inline_phase_hits, &state);
             }
             let node_seed_idx = prefix_nodes[node_idx].seed_idx;
-            let is_terminal = M::is_terminal(&state);
+            let is_terminal = HasPhase::is_terminal(&state);
             let mut has_progress = false;
             let state_events = events(&state);
             if state_events.len() > max_branching {
@@ -483,7 +483,7 @@ where
                     VisitedTable::Set(set) => {
                         if set.len() < config.max_states {
                             if set.insert(next.clone()) {
-                                phases.insert(M::phase(&next));
+                                phases.insert(HasPhase::phase(&next));
                                 let next_idx = prefix_nodes.len();
                                 prefix_nodes.push(BfsNode {
                                     seed_idx: node_seed_idx,
@@ -493,7 +493,7 @@ where
                                 next_frontier.push((next_idx, next));
                             }
                         } else if !set.contains(&next) {
-                            phases.insert(M::phase(&next));
+                            phases.insert(HasPhase::phase(&next));
                             exhaustive_inline = false;
                         }
                     }
@@ -505,7 +505,7 @@ where
                         } else if map.len() < config.max_states {
                             let next_idx = prefix_nodes.len();
                             map.insert(next.clone(), next_idx);
-                            phases.insert(M::phase(&next));
+                            phases.insert(HasPhase::phase(&next));
                             prefix_nodes.push(BfsNode {
                                 seed_idx: node_seed_idx,
                                 depth: current_depth + 1,
@@ -519,7 +519,7 @@ where
                             }
                             next_frontier.push((next_idx, next));
                         } else {
-                            phases.insert(M::phase(&next));
+                            phases.insert(HasPhase::phase(&next));
                             exhaustive_inline = false;
                         }
                     }
@@ -553,7 +553,7 @@ where
             }
         }
 
-        let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
+        let reached_phases: Vec<MachinePhase<M>> = phases.iter().cloned().collect();
         return Ok((
             VerifyReport {
                 states_explored,
@@ -640,7 +640,7 @@ where
 
                 scope.spawn(move || {
                     let mut wave_guard = barrier_ref.guard();
-                    let mut my_phases: FxHashSet<M::Phase> = FxHashSet::default();
+                    let mut my_phases: FxHashSet<MachinePhase<M>> = FxHashSet::default();
                     let mut nodes: Vec<ShardedNode<M::Event>> = Vec::with_capacity(shard_cap);
                     let mut my_edges: Vec<(usize, usize, NodeRef)> = Vec::new();
                     let mut my_target_nodes: Vec<Vec<usize>> =
@@ -695,7 +695,7 @@ where
                                             local_max_branching = n;
                                         }
                                         if n == 0 {
-                                            if !M::is_terminal(state) {
+                                            if !HasPhase::is_terminal(state) {
                                                 local_dead_end_states += 1;
                                             }
                                         } else {
@@ -736,7 +736,7 @@ where
                                     rules.record_state_vacuity(&mut local_phase_hits, &state);
                                 }
                                 let node_seed_idx = nodes[node_idx].seed_idx;
-                                let is_terminal = M::is_terminal(&state);
+                                let is_terminal = HasPhase::is_terminal(&state);
                                 let mut has_progress = false;
                                 let state_events = events(&state);
                                 if state_events.len() > local_max_branching {
@@ -924,7 +924,7 @@ where
                                             }
                                         }
                                     }
-                                    my_phases.insert(M::phase(&next));
+                                    my_phases.insert(HasPhase::phase(&next));
                                     nodes.push(ShardedNode {
                                         seed_idx,
                                         depth: depth + 1,
@@ -936,7 +936,7 @@ where
                                     });
                                     my_frontier.push((next_idx, next));
                                 } else {
-                                    my_phases.insert(M::phase(&next));
+                                    my_phases.insert(HasPhase::phase(&next));
                                     exhaustive_ref.store(false, Ordering::Relaxed);
                                 }
                             }
@@ -1167,7 +1167,7 @@ where
         }
     }
 
-    let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
+    let reached_phases: Vec<MachinePhase<M>> = phases.iter().cloned().collect();
     let report = VerifyReport {
         states_explored,
         transitions_checked,
@@ -1196,7 +1196,7 @@ where
     M::State: Send + Sync,
     M::Event: Send + Sync,
     M::Ctx: Sync,
-    M::Phase: Send + Sync,
+    MachinePhase<M>: Send + Sync,
     F: Fn(&M::State) -> Vec<M::Event> + Sync,
 {
     if seeds.is_empty() {
@@ -1215,13 +1215,13 @@ where
         }
     }
 
-    let mut phases: FxHashSet<M::Phase> = FxHashSet::default();
+    let mut phases: FxHashSet<MachinePhase<M>> = FxHashSet::default();
     let mut seed_maxima = vec![0u64; rules.state_maxima.len()];
     let mut seed_phase_hits = rules.init_phase_hits();
     let track_maxima = rules.has_state_maxima();
     let track_vacuity = rules.tracks_vacuity();
     for seed in seeds {
-        phases.insert(M::phase(seed));
+        phases.insert(HasPhase::phase(seed));
         if track_maxima {
             rules.record_state_maxima(&mut seed_maxima, seed);
         }
@@ -1231,7 +1231,7 @@ where
     }
 
     if config.iterations == 0 {
-        let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
+        let reached_phases: Vec<MachinePhase<M>> = phases.iter().cloned().collect();
         return Ok((
             VerifyReport {
                 states_explored: seeds.len(),
@@ -1286,7 +1286,7 @@ where
                 local_max_branching = mb;
             }
         }
-        let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
+        let reached_phases: Vec<MachinePhase<M>> = phases.iter().cloned().collect();
         let report = VerifyReport {
             states_explored: seeds.len() + local_states,
             transitions_checked: local_transitions,
@@ -1327,11 +1327,11 @@ where
         phase_hits: Vec<bool>,
     }
 
-    let worker_stats: Vec<FuzzWorkerOutput<M::Phase>> = thread::scope(|scope| {
+    let worker_stats: Vec<FuzzWorkerOutput<MachinePhase<M>>> = thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|worker_id| {
                 scope.spawn(move || {
-                    let mut local_phases: FxHashSet<M::Phase> = FxHashSet::default();
+                    let mut local_phases: FxHashSet<MachinePhase<M>> = FxHashSet::default();
                     let mut trace: Vec<M::Event> = Vec::with_capacity(config.max_steps);
                     let mut local_states = 0usize;
                     let mut local_transitions = 0usize;
@@ -1441,7 +1441,7 @@ where
         });
     }
 
-    let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
+    let reached_phases: Vec<MachinePhase<M>> = phases.iter().cloned().collect();
     let report = VerifyReport {
         states_explored,
         transitions_checked,

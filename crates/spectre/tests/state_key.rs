@@ -1,11 +1,11 @@
 #![cfg(feature = "verify")]
 
-use spectre::Machine;
 use spectre::verify::{
     Model, RuleSet, VerifyConfig, ViolationKind, verify_from_seeds_with_key, verify_with_key,
 };
+use spectre::{HasPhase, Machine};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum UploadPhase {
     Idle,
     Receiving,
@@ -33,20 +33,23 @@ enum UploadEvent {
 
 struct UploadMachine;
 
+impl HasPhase for UploadState {
+    type Phase = UploadPhase;
+
+    fn phase(&self) -> Self::Phase {
+        self.phase
+    }
+
+    fn is_terminal(&self) -> bool {
+        matches!(self.phase, UploadPhase::Done | UploadPhase::Failed)
+    }
+}
+
 impl Machine for UploadMachine {
     type State = UploadState;
     type Event = UploadEvent;
     type Effect = &'static str;
     type Ctx = usize; // max_body
-    type Phase = UploadPhase;
-
-    fn phase(state: &Self::State) -> Self::Phase {
-        state.phase
-    }
-
-    fn is_terminal(state: &Self::State) -> bool {
-        matches!(state.phase, UploadPhase::Done | UploadPhase::Failed)
-    }
 
     fn transition(
         state: &Self::State,
@@ -123,12 +126,10 @@ fn state_key_terminates_exhaustively_with_unbounded_payload_and_id() {
         .can_always_reach_terminal()
         .terminal_immutable();
 
-    let model = Model::new(max_body, upload_events, rules)
+    let model = Model::with_ctx(upload_init(), max_body, upload_events, rules)
         .state_key(|s: &UploadState| (s.phase, s.body.len()));
 
-    let report = model
-        .verify_exhaustive(&upload_init(), 100)
-        .expect("should verify exhaustively in finite abstract states");
+    let report = model.check(100);
     assert!(report.exhaustive);
     // Abstract states: Idle(0), Receiving(0..=3), Done(0..=3), Failed(0..=3) => at most 13 states
     assert!(
@@ -137,6 +138,13 @@ fn state_key_terminates_exhaustively_with_unbounded_payload_and_id() {
         report.states_explored
     );
     assert_eq!(report.phases_covered, 4);
+
+    // KeyedModel::graph deduplicates via state_key without turbofish
+    let graph = model.graph();
+    assert_eq!(graph.initial, UploadPhase::Idle);
+    assert_eq!(graph.phases.len(), 4);
+    assert!(graph.terminals.contains(&UploadPhase::Done));
+    assert!(graph.terminals.contains(&UploadPhase::Failed));
 
     // Also test standalone verify_with_key and verify_from_seeds_with_key
     let report2 = verify_with_key(
@@ -173,11 +181,11 @@ fn state_key_catches_invariant_and_phase_scoped_violations() {
                 .ok_or("body exceeded 1 byte")
         });
 
-    let model = Model::new(max_body, upload_events, rules)
+    let model = Model::with_ctx(upload_init(), max_body, upload_events, rules)
         .state_key(|s: &UploadState| (s.phase, s.body.len()));
 
     let err = model
-        .verify(&upload_init(), VerifyConfig::exhaustive(100))
+        .verify(VerifyConfig::exhaustive(100))
         .expect_err("must catch phase-scoped invariant violation");
     assert_eq!(err.kind, ViolationKind::Invariant);
     assert_eq!(err.rule, "max_one_byte");
@@ -198,20 +206,23 @@ fn state_key_catches_liveness_violation() {
 
     struct StuckMachine;
 
+    impl HasPhase for StuckState {
+        type Phase = UploadPhase;
+
+        fn phase(&self) -> Self::Phase {
+            self.phase
+        }
+
+        fn is_terminal(&self) -> bool {
+            self.phase == UploadPhase::Done
+        }
+    }
+
     impl Machine for StuckMachine {
         type State = StuckState;
         type Event = u8;
         type Effect = ();
         type Ctx = ();
-        type Phase = UploadPhase;
-
-        fn phase(s: &Self::State) -> Self::Phase {
-            s.phase
-        }
-
-        fn is_terminal(s: &Self::State) -> bool {
-            s.phase == UploadPhase::Done
-        }
 
         fn transition(s: &Self::State, ev: &Self::Event, _: &()) -> (Self::State, Vec<()>) {
             let mut next = s.clone();
@@ -233,16 +244,17 @@ fn state_key_catches_liveness_violation() {
     }
 
     let rules = RuleSet::<StuckMachine>::new().can_always_reach_terminal();
-    let err = Model::new((), |_| vec![0, 1], rules)
-        .state_key(|s: &StuckState| s.phase)
-        .verify_exhaustive(
-            &StuckState {
-                phase: UploadPhase::Idle,
-                seq: 0,
-            },
-            100,
-        )
-        .expect_err("must detect livelock even with unbounded seq");
+    let err = Model::new(
+        StuckState {
+            phase: UploadPhase::Idle,
+            seq: 0,
+        },
+        |_| vec![0, 1],
+        rules,
+    )
+    .state_key(|s: &StuckState| s.phase)
+    .verify_exhaustive(100)
+    .expect_err("must detect livelock even with unbounded seq");
 
     assert_eq!(err.kind, ViolationKind::Liveness);
     assert_eq!(err.rule, "can_always_reach_terminal");

@@ -67,15 +67,6 @@ impl Machine for EqMachine {
     type Event = EqEvent;
     type Effect = EqEffect;
     type Ctx = EqCtx;
-    type Phase = EqPhase;
-
-    fn phase(s: &Self::State) -> Self::Phase {
-        s.phase()
-    }
-
-    fn is_terminal(s: &Self::State) -> bool {
-        s.is_terminal()
-    }
 
     fn transition(
         state: &Self::State,
@@ -195,7 +186,7 @@ fn layer1_utilities_match_layer0_expansions_on_pass_and_fail() {
         |s| matches!(s, EqState::Active(n) if *n <= 2),
     );
     let l0 = RuleSet::<EqMachine>::new().invariant("active_le_2", |s| {
-        if EqMachine::phase(s) == EqPhase::Active {
+        if HasPhase::phase(s) == EqPhase::Active {
             matches!(s, EqState::Active(n) if *n <= 2)
         } else {
             true
@@ -216,7 +207,7 @@ fn layer1_utilities_match_layer0_expansions_on_pass_and_fail() {
     // 3. forbid_phase
     let l1 = RuleSet::<EqMachine>::new().forbid_phase(EqPhase::Fault);
     let l0 = RuleSet::<EqMachine>::new().invariant("forbid_phase(Fault)", |s| {
-        if EqMachine::phase(s) == EqPhase::Fault {
+        if HasPhase::phase(s) == EqPhase::Fault {
             Err("reached forbidden phase Fault")
         } else {
             Ok(())
@@ -238,7 +229,7 @@ fn layer1_utilities_match_layer0_expansions_on_pass_and_fail() {
     let l1 = RuleSet::<EqMachine>::new()
         .on_enter(EqPhase::Done, "done_emits", |_p, _e, _n, fx| !fx.is_empty());
     let l0 = RuleSet::<EqMachine>::new().post("done_emits", |p, _e, n, fx| {
-        if EqMachine::phase(p) != EqPhase::Done && EqMachine::phase(n) == EqPhase::Done {
+        if HasPhase::phase(p) != EqPhase::Done && HasPhase::phase(n) == EqPhase::Done {
             !fx.is_empty()
         } else {
             true
@@ -262,7 +253,7 @@ fn layer1_utilities_match_layer0_expansions_on_pass_and_fail() {
             !fx.is_empty()
         });
     let l0 = RuleSet::<EqMachine>::new().post("init_exit_emits", |p, _e, n, fx| {
-        if EqMachine::phase(p) == EqPhase::Init && EqMachine::phase(n) != EqPhase::Init {
+        if HasPhase::phase(p) == EqPhase::Init && HasPhase::phase(n) != EqPhase::Init {
             !fx.is_empty()
         } else {
             true
@@ -288,7 +279,7 @@ fn layer1_utilities_match_layer0_expansions_on_pass_and_fail() {
         |_p, _e, _n, fx| !fx.is_empty(),
     );
     let l0 = RuleSet::<EqMachine>::new().post("start_emits", |p, _e, n, fx| {
-        if EqMachine::phase(p) == EqPhase::Init && EqMachine::phase(n) == EqPhase::Active {
+        if HasPhase::phase(p) == EqPhase::Init && HasPhase::phase(n) == EqPhase::Active {
             !fx.is_empty()
         } else {
             true
@@ -317,7 +308,7 @@ fn layer1_utilities_match_layer0_expansions_on_pass_and_fail() {
     let l1 = RuleSet::<EqMachine>::new().allow_phase_transitions("phase_order", allow);
     let l0 = RuleSet::<EqMachine>::new().post("phase_order", move |p, _e, n, _fx| {
         ensure(
-            allow(EqMachine::phase(p), EqMachine::phase(n)),
+            allow(HasPhase::phase(p), HasPhase::phase(n)),
             "disallowed phase transition",
         )
     });
@@ -337,7 +328,7 @@ fn layer1_utilities_match_layer0_expansions_on_pass_and_fail() {
     let l1 = RuleSet::<EqMachine>::new().forbid_transition(EqPhase::Init, EqPhase::Done);
     let l0 =
         RuleSet::<EqMachine>::new().post("forbid_transition(Init -> Done)", |p, _e, n, _fx| {
-            if EqMachine::phase(p) == EqPhase::Init && EqMachine::phase(n) == EqPhase::Done {
+            if HasPhase::phase(p) == EqPhase::Init && HasPhase::phase(n) == EqPhase::Done {
                 Err("forbidden transition Init -> Done")
             } else {
                 Ok(())
@@ -358,7 +349,7 @@ fn layer1_utilities_match_layer0_expansions_on_pass_and_fail() {
     // 9. no_effects_in
     let l1 = RuleSet::<EqMachine>::new().no_effects_in(EqPhase::Init);
     let l0 = RuleSet::<EqMachine>::new().post("no_effects_in(Init)", |p, _e, _n, fx| {
-        if EqMachine::phase(p) == EqPhase::Init && !fx.is_empty() {
+        if HasPhase::phase(p) == EqPhase::Init && !fx.is_empty() {
             Err("emitted effect(s) while in phase Init")
         } else {
             Ok(())
@@ -382,7 +373,7 @@ fn layer1_utilities_match_layer0_expansions_on_pass_and_fail() {
             *fx == EqEffect::Bad
         });
     let l0 = RuleSet::<EqMachine>::new().post("no_bad_in_active", |p, _e, _n, fx| {
-        !(EqMachine::phase(p) == EqPhase::Active && fx.contains(&EqEffect::Bad))
+        !(HasPhase::phase(p) == EqPhase::Active && fx.contains(&EqEffect::Bad))
     });
     assert_equivalent("forbid_effect_in pass", clean, &l1, &l0, true);
     assert_equivalent(
@@ -400,7 +391,7 @@ fn layer1_utilities_match_layer0_expansions_on_pass_and_fail() {
     let l1 = RuleSet::<EqMachine>::new().terminal_immutable();
     let l0 = RuleSet::<EqMachine>::new().post("terminal_immutable", |old, _e, next, fx| {
         ensure(
-            !EqMachine::is_terminal(old) || (next == old && fx.is_empty()),
+            !HasPhase::is_terminal(old) || (next == old && fx.is_empty()),
             "terminal state mutated or emitted effects",
         )
     });
@@ -419,7 +410,7 @@ fn layer1_utilities_match_layer0_expansions_on_pass_and_fail() {
     // 12. can_always_reach_terminal
     let l1 = RuleSet::<EqMachine>::new().can_always_reach_terminal();
     let l0 = RuleSet::<EqMachine>::new()
-        .can_always_reach("can_always_reach_terminal", EqMachine::is_terminal);
+        .can_always_reach("can_always_reach_terminal", HasPhase::is_terminal);
     assert_equivalent("can_always_reach_terminal pass", clean, &l1, &l0, true);
     assert_equivalent(
         "can_always_reach_terminal fail",
@@ -472,11 +463,6 @@ impl Machine for CyclicDaemon {
     type Event = DaemonEvent;
     type Effect = ();
     type Ctx = DaemonCtx;
-    type Phase = DaemonPhase;
-
-    fn phase(s: &Self::State) -> Self::Phase {
-        s.phase()
-    }
 
     fn transition(
         state: &Self::State,
@@ -661,15 +647,6 @@ impl Machine for WideGridMachine {
     type Event = GridEvent;
     type Effect = GridEffect;
     type Ctx = ();
-    type Phase = GridPhase;
-
-    fn phase(s: &Self::State) -> Self::Phase {
-        s.phase()
-    }
-
-    fn is_terminal(s: &Self::State) -> bool {
-        s.is_terminal()
-    }
 
     fn transition(
         state: &Self::State,
@@ -835,6 +812,13 @@ enum LockEvent {
     RelAll,
 }
 
+impl HasPhase for LockState {
+    type Phase = (bool, bool);
+    fn phase(&self) -> Self::Phase {
+        (self.held_a, self.held_b)
+    }
+}
+
 struct LockMachine;
 
 impl Machine for LockMachine {
@@ -842,11 +826,6 @@ impl Machine for LockMachine {
     type Event = LockEvent;
     type Effect = ();
     type Ctx = bool; // true => allow acquiring A while holding B (deadlock cycle)
-    type Phase = (bool, bool);
-
-    fn phase(s: &Self::State) -> Self::Phase {
-        (s.held_a, s.held_b)
-    }
 
     fn transition(s: &Self::State, e: &Self::Event, allow_cycle: &bool) -> (Self::State, Vec<()>) {
         let mut next = *s;
@@ -917,45 +896,62 @@ fn rules_concurrency_reexports_resolve_and_work() {
 
 /// Machine where `transition(_, &ev)` blindly sets state = `*ev`, so if the
 /// shrinker ignores `events(&state)` it would shrink `[1, 2, 9]` to `[9]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct JumpState(u32);
+
+impl HasPhase for JumpState {
+    type Phase = u32;
+    fn phase(&self) -> u32 {
+        self.0
+    }
+}
+
 struct GatedJumpMachine;
 
 impl Machine for GatedJumpMachine {
-    type State = u32;
+    type State = JumpState;
     type Event = u32;
     type Effect = ();
     type Ctx = ();
-    type Phase = u32;
-
-    fn phase(s: &Self::State) -> Self::Phase {
-        *s
-    }
 
     fn transition(_s: &Self::State, e: &Self::Event, _ctx: &()) -> (Self::State, Vec<()>) {
-        (*e, vec![])
+        (JumpState(*e), vec![])
     }
 }
 
 #[test]
 fn shrinker_never_returns_impossible_counterexample_trace() {
-    let rules = RuleSet::<GatedJumpMachine>::new().invariant("not_nine", |&s| s != 9);
-    let events = |s: &u32| match *s {
+    let rules = RuleSet::<GatedJumpMachine>::new().invariant("not_nine", |&s| s.0 != 9);
+    let events = |s: &JumpState| match s.0 {
         0 => vec![1],
         1 => vec![2],
         2 => vec![9],
         _ => vec![],
     };
 
-    let seq_err = verify(&0, &(), &rules, events, VerifyConfig::exhaustive(100))
-        .expect_err("must detect violation at state 9");
+    let seq_err = verify(
+        &JumpState(0),
+        &(),
+        &rules,
+        events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect_err("must detect violation at state 9");
     assert_eq!(seq_err.trace, vec![1, 2, 9]);
     assert_eq!(seq_err.shrunk_from, None);
 
-    let par_err = verify_parallel(&0, &(), &rules, events, VerifyConfig::exhaustive(100))
-        .expect_err("parallel verify must detect violation at state 9");
+    let par_err = verify_parallel(
+        &JumpState(0),
+        &(),
+        &rules,
+        events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect_err("parallel verify must detect violation at state 9");
     assert_eq!(par_err.trace, vec![1, 2, 9]);
 
     let keyed_err = spectre::verify::verify_with_key(
-        &0,
+        &JumpState(0),
         &(),
         &rules,
         events,
@@ -972,6 +968,13 @@ struct KeyedState {
     score: u64,
 }
 
+impl HasPhase for KeyedState {
+    type Phase = u8;
+    fn phase(&self) -> u8 {
+        self.bucket
+    }
+}
+
 struct KeyedAuditMachine;
 
 impl Machine for KeyedAuditMachine {
@@ -979,11 +982,6 @@ impl Machine for KeyedAuditMachine {
     type Event = u8;
     type Effect = ();
     type Ctx = ();
-    type Phase = u8;
-
-    fn phase(s: &Self::State) -> Self::Phase {
-        s.bucket
-    }
 
     fn transition(s: &Self::State, e: &Self::Event, _ctx: &()) -> (Self::State, Vec<()>) {
         match *e {
@@ -1070,21 +1068,26 @@ fn state_key_can_always_reach_warns_on_key_target_mismatch() {
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ChainState(u32);
+
+impl HasPhase for ChainState {
+    type Phase = u32;
+    fn phase(&self) -> u32 {
+        self.0
+    }
+}
+
 struct ChainMachine;
 
 impl Machine for ChainMachine {
-    type State = u32;
+    type State = ChainState;
     type Event = u8;
     type Effect = ();
     type Ctx = ();
-    type Phase = u32;
-
-    fn phase(s: &Self::State) -> Self::Phase {
-        *s
-    }
 
     fn transition(s: &Self::State, e: &Self::Event, _ctx: &()) -> (Self::State, Vec<()>) {
-        (*s + u32::from(*e), vec![])
+        (ChainState(s.0 + u32::from(*e)), vec![])
     }
 }
 
@@ -1092,21 +1095,22 @@ impl Machine for ChainMachine {
 fn warn_dead_ends_detected_at_max_depth_boundary() {
     // 0 -> 1(stuck: zero enabled events, non-terminal) at max_depth: Some(1).
     let rules = RuleSet::<ChainMachine>::new().warn_dead_ends();
-    let events = |s: &u32| match *s {
+    let events = |s: &ChainState| match s.0 {
         0 => vec![1],
         _ => vec![],
     };
     let cfg = VerifyConfig::exhaustive(100).with_max_depth(1);
 
-    let seq = verify(&0, &(), &rules, events, cfg).expect("BFS should pass");
+    let seq = verify(&ChainState(0), &(), &rules, events, cfg).expect("BFS should pass");
     assert_eq!(seq.dead_end_states, 1);
     assert!(seq.lints.iter().any(|w| w.rule == "warn_dead_ends"));
 
-    let par = verify_parallel(&0, &(), &rules, events, cfg).expect("parallel BFS should pass");
+    let par = verify_parallel(&ChainState(0), &(), &rules, events, cfg)
+        .expect("parallel BFS should pass");
     assert_eq!(par.dead_end_states, 1);
     assert!(par.lints.iter().any(|w| w.rule == "warn_dead_ends"));
 
-    let keyed = spectre::verify::verify_with_key(&0, &(), &rules, events, cfg, |&s| s)
+    let keyed = spectre::verify::verify_with_key(&ChainState(0), &(), &rules, events, cfg, |&s| s)
         .expect("keyed BFS should pass");
     assert_eq!(keyed.dead_end_states, 1);
     assert!(keyed.lints.iter().any(|w| w.rule == "warn_dead_ends"));
@@ -1115,10 +1119,10 @@ fn warn_dead_ends_detected_at_max_depth_boundary() {
 #[test]
 fn warn_dead_ends_emits_skipped_warning_in_fuzz_mode() {
     let rules = RuleSet::<ChainMachine>::new().warn_dead_ends();
-    let events = |s: &u32| if *s < 3 { vec![1] } else { vec![] };
+    let events = |s: &ChainState| if s.0 < 3 { vec![1] } else { vec![] };
     let cfg = VerifyConfig::fuzz(32, 8, 42);
 
-    let seq = verify(&0, &(), &rules, events, cfg).expect("fuzz should pass");
+    let seq = verify(&ChainState(0), &(), &rules, events, cfg).expect("fuzz should pass");
     assert!(
         seq.lints
             .iter()
@@ -1127,7 +1131,8 @@ fn warn_dead_ends_emits_skipped_warning_in_fuzz_mode() {
         seq.lints
     );
 
-    let par = verify_parallel(&0, &(), &rules, events, cfg).expect("parallel fuzz should pass");
+    let par = verify_parallel(&ChainState(0), &(), &rules, events, cfg)
+        .expect("parallel fuzz should pass");
     assert!(
         par.lints
             .iter()
@@ -1141,12 +1146,12 @@ fn warn_dead_ends_emits_skipped_warning_in_fuzz_mode() {
 fn mode_auto_does_not_mix_fuzz_counters_into_bfs_counters() {
     let rules = RuleSet::<ChainMachine>::new()
         .count_transitions("steps", |_, _, _, _| true)
-        .track_max("max_state", |&s| u64::from(s));
+        .track_max("max_state", |&s| u64::from(s.0));
     // Unbounded chain so max_depth(2) does not saturate -> Mode::Auto falls back to fuzz.
-    let events = |_: &u32| vec![1];
+    let events = |_: &ChainState| vec![1];
 
     let bfs_only = verify(
-        &0,
+        &ChainState(0),
         &(),
         &rules,
         events,
@@ -1158,7 +1163,7 @@ fn mode_auto_does_not_mix_fuzz_counters_into_bfs_counters() {
     assert_eq!(bfs_only.maxima.get("max_state"), Some(&2));
 
     let auto = verify(
-        &0,
+        &ChainState(0),
         &(),
         &rules,
         events,
@@ -1191,15 +1196,21 @@ fn count_transitions_rejects_duplicate_name() {
 #[should_panic(expected = "duplicate metric name")]
 fn track_max_rejects_duplicate_name() {
     let _ = RuleSet::<ChainMachine>::new()
-        .track_max("dup", |&s| u64::from(s))
-        .track_max("dup", |&s| u64::from(s) + 1);
+        .track_max("dup", |&s| u64::from(s.0))
+        .track_max("dup", |&s| u64::from(s.0) + 1);
 }
 
 #[test]
 fn can_always_reach_initial_state_already_target_with_no_outgoing_events() {
-    let rules = RuleSet::<ChainMachine>::new().can_always_reach("already_zero", |&s| s == 0);
-    let report = verify(&0, &(), &rules, |_| vec![], VerifyConfig::exhaustive(10))
-        .expect("initial state already satisfying target must pass even with 0 outgoing events");
+    let rules = RuleSet::<ChainMachine>::new().can_always_reach("already_zero", |&s| s.0 == 0);
+    let report = verify(
+        &ChainState(0),
+        &(),
+        &rules,
+        |_| vec![],
+        VerifyConfig::exhaustive(10),
+    )
+    .expect("initial state already satisfying target must pass even with 0 outgoing events");
     assert!(report.exhaustive);
     assert_eq!(report.states_explored, 1);
 }
@@ -1209,13 +1220,19 @@ fn can_always_reach_possibility_vs_inevitability() {
     // State 0 can either self-loop forever (event 0 -> 0) OR step to target 1 (event 1 -> 1).
     // Under AG EF (`can_always_reach`), this MUST pass because reaching 1 remains possible
     // from every reachable state even though an infinite loop execution exists.
-    let rules = RuleSet::<ChainMachine>::new().can_always_reach("reach_one", |&s| s == 1);
-    let events = |s: &u32| match *s {
+    let rules = RuleSet::<ChainMachine>::new().can_always_reach("reach_one", |&s| s.0 == 1);
+    let events = |s: &ChainState| match s.0 {
         0 => vec![0, 1],
         _ => vec![],
     };
-    let report = verify(&0, &(), &rules, events, VerifyConfig::exhaustive(100))
-        .expect("AG EF must pass when target remains reachable despite optional self-loop");
+    let report = verify(
+        &ChainState(0),
+        &(),
+        &rules,
+        events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect("AG EF must pass when target remains reachable despite optional self-loop");
     assert!(report.exhaustive);
 }
 
@@ -1240,10 +1257,10 @@ fn vacuity_and_dead_event_tracking_is_thread_safe_across_concurrent_runs() {
                 if i % 2 == 0 {
                     // Reaches phase 5 and uses active event `1` -> ZERO warnings.
                     let report = verify(
-                        &0,
+                        &ChainState(0),
                         &(),
                         &rules,
-                        |s| if *s < 5 { vec![1] } else { vec![] },
+                        |s| if s.0 < 5 { vec![1] } else { vec![] },
                         VerifyConfig::exhaustive(100),
                     )
                     .expect("run reaching phase 5 must pass");
@@ -1255,7 +1272,7 @@ fn vacuity_and_dead_event_tracking_is_thread_safe_across_concurrent_runs() {
                 } else {
                     // Stays at 0 with no-op event `0` -> MUST see BOTH vacuous_rule and dead_events.
                     let report = verify(
-                        &0,
+                        &ChainState(0),
                         &(),
                         &rules,
                         |_| vec![0],
@@ -1280,4 +1297,34 @@ fn vacuity_and_dead_event_tracking_is_thread_safe_across_concurrent_runs() {
     for h in handles {
         h.join().expect("worker thread panicked");
     }
+}
+
+#[test]
+fn layer1_effect_requires_equals_layer0_post() {
+    let layer1 = RuleSet::<EqMachine>::new().effect_requires(
+        "bad_only_on_finish",
+        |fx| *fx == EqEffect::Bad,
+        |_prev, ev, _next| *ev == EqEvent::Finish,
+    );
+    let layer0 = RuleSet::<EqMachine>::new().post("bad_only_on_finish", |_prev, ev, _next, fx| {
+        !fx.contains(&EqEffect::Bad) || *ev == EqEvent::Finish
+    });
+
+    assert_equivalent(
+        "effect_requires(pass)",
+        EqCtx::default(),
+        &layer1,
+        &layer0,
+        true,
+    );
+    assert_equivalent(
+        "effect_requires(fail)",
+        EqCtx {
+            emit_bad_in_active: true,
+            ..EqCtx::default()
+        },
+        &layer1,
+        &layer0,
+        false,
+    );
 }

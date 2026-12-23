@@ -1,6 +1,6 @@
 //! Concurrent payment and refund state machine built with `Machine` + `Actor`.
 //! Verifies no double-charge, no over-refund, bounded retries, clean terminals,
-//! and deadlock-free lock ordering (`Account -> Ledger -> Audit`).
+//! and deadlock-free lock ordering (`Account < Ledger < Audit`).
 
 use spectre::{Actor, HasPhase, Machine, Phase};
 const MAX_RETRIES: u8 = 2;
@@ -81,15 +81,9 @@ impl Machine for PaymentMachine {
     type Event = PaymentEvent;
     type Effect = PaymentEffect;
     type Ctx = ();
-    type Phase = PaymentPhase;
-    fn phase(s: &S) -> PaymentPhase {
-        s.phase()
-    }
-    fn is_terminal(s: &S) -> bool {
-        s.is_terminal()
-    }
+
     fn transition(s: &S, ev: &Ev, ctx: &()) -> Step {
-        spectre::phase_transitions!(Self::phase(s), s, ev, ctx; {
+        spectre::phase_transitions!(s.phase(), s, ev, ctx; {
             PaymentPhase::Draft       => on_draft,
             PaymentPhase::Authorizing => on_authorizing,
             PaymentPhase::Captured    => on_captured,
@@ -110,9 +104,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{PaymentMachine as M, *};
-    use spectre::concurrency::check_lock_order_report;
-    use spectre::graph::PhaseGraph;
-    use spectre::verify::{RuleSet, VerifyConfig, assert_verified, verify};
+    use spectre::verify::{Model, RuleSet};
     const INIT: S = S::Draft(100);
 
     fn events(_: &S) -> Vec<Ev> {
@@ -121,11 +113,12 @@ mod tests {
         v
     }
 
-    // Charge is only emitted on Submit from Draft or a retry from Authorizing.
-    fn no_double_charge(o: &S, e: &Ev, _: &S, fx: &[Fx]) -> bool {
-        !fx.iter().any(|x| matches!(x, Fx::Charge(_)))
-            || matches!(o, S::Draft(_)) && *e == Ev::Submit
-            || matches!(o, S::Authorizing(..)) && *e == Ev::AuthFail
+    fn held_lock(s: &S) -> Option<L> {
+        match s {
+            S::Authorizing(..) => Some(L::Account),
+            S::Captured(..) => Some(L::Ledger),
+            _ => None,
+        }
     }
 
     #[test]
@@ -139,44 +132,34 @@ mod tests {
                 "authorization attempts never exceed MAX_RETRIES",
                 |s| matches!(*s, S::Authorizing(_, n) if n > MAX_RETRIES),
             )
-            .post("payments are never double-charged", no_double_charge)
+            .effect_requires(
+                "charge only on submit or retry",
+                |fx| matches!(fx, Fx::Charge(_)),
+                |prev, ev, _| {
+                    matches!(prev, S::Draft(_)) && *ev == Ev::Submit
+                        || matches!(prev, S::Authorizing(..)) && *ev == Ev::AuthFail
+                },
+            )
+            .post("locks follow Account < Ledger < Audit", |prev, _, _, fx| {
+                let mut cur = held_lock(prev);
+                fx.iter().all(|e| match *e {
+                    Fx::Lock(next) => cur.replace(next).is_none_or(|h| h < next),
+                    _ => true,
+                })
+            })
             // Every reachable state can reach Refunded/Cancelled, and terminals never change.
             .can_always_reach_terminal()
             .terminal_immutable()
             .require_phases(PaymentPhase::ALL);
-        let cfg = VerifyConfig::exhaustive(10_000);
-        let r = assert_verified!(verify(&INIT, &(), &rules, events, cfg), exhaustive);
-        assert!(r.lints.is_empty() && r.phases_covered == PaymentPhase::ALL.len());
-    }
-
-    // Proves concurrent payment workers can never deadlock: every `Fx::Lock(...)`
-    // emitted by `PaymentMachine` strictly follows `Account -> Ledger -> Audit`.
-    #[test]
-    fn verify_no_deadlocks() {
-        let held = |s: &S, _: &Ev| match s {
-            S::Authorizing(..) => vec![L::Account],
-            S::Captured(..) => vec![L::Account, L::Ledger],
-            _ => vec![],
-        };
-        let requested = |s: &S, e: &Ev| {
-            M::transition(s, e, &())
-                .1
-                .into_iter()
-                .filter_map(|fx| match fx {
-                    Fx::Lock(lock) => Some(lock),
-                    _ => None,
-                })
-                .collect()
-        };
-        let report =
-            check_lock_order_report::<M, _, _, _, _>(&INIT, &(), events, held, requested, 10_000);
-        assert!(report.is_ok(), "{}", report.format_pretty());
-        assert!(report.is_exhaustive());
+        let report = Model::new(INIT, events, rules).check(10_000);
+        assert_eq!(report.phases_covered, PaymentPhase::ALL.len());
     }
 
     #[test]
     fn readme_mermaid_matches_phase_graph() {
-        let mermaid = PhaseGraph::from_machine::<M, _>(&INIT, &(), events).to_mermaid();
+        let mermaid = Model::new(INIT, events, RuleSet::<M>::new())
+            .graph()
+            .to_mermaid();
         let expected = format!("```mermaid\n{mermaid}```");
         assert!(
             include_str!("../../../README.md").contains(&expected),

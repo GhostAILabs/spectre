@@ -25,7 +25,7 @@ mod utilities;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use crate::Machine;
+use crate::{HasPhase, Machine, MachinePhase};
 
 use super::engine::fxhash::FxHashMap;
 use super::report::{LintWarning, VerifyReport, Violation, ViolationKind};
@@ -185,7 +185,7 @@ pub struct RuleSet<M: Machine> {
     pub(crate) transition_counters: Vec<(Cow<'static, str>, TransitionCounterFn<M>)>,
     pub(crate) state_maxima: Vec<(Cow<'static, str>, StateMetricFn<M>)>,
     pub(crate) lints: Vec<LintRule<M>>,
-    pub(crate) phase_rule_triggers: Vec<(Cow<'static, str>, PhaseRuleTrigger<M::Phase>)>,
+    pub(crate) phase_rule_triggers: Vec<(Cow<'static, str>, PhaseRuleTrigger<MachinePhase<M>>)>,
     pub(crate) check_vacuous_rules: bool,
     pub(crate) check_dead_ends: bool,
     pub(crate) event_formatter: Option<EventFormatter<M>>,
@@ -355,7 +355,7 @@ impl<M: Machine> RuleSet<M> {
     pub(super) fn register_phase_rule_trigger(
         &mut self,
         name: Cow<'static, str>,
-        trigger: PhaseRuleTrigger<M::Phase>,
+        trigger: PhaseRuleTrigger<MachinePhase<M>>,
     ) {
         self.phase_rule_triggers.push((name, trigger));
     }
@@ -388,10 +388,11 @@ impl<M: Machine> RuleSet<M> {
         }
     }
 
-    /// Record state-level phase-rule hits (`in_phase`) into a run-local slice.
+    /// Record state-level phase-rule hits (`in_phase`, `forbid_transition`,
+    /// `no_effects_in`, `forbid_effect_in`) into a run-local slice.
     #[inline]
     pub(crate) fn record_state_vacuity(&self, hits: &mut [bool], state: &M::State) {
-        let phase = M::phase(state);
+        let phase = HasPhase::phase(state);
         for (hit, (_name, trigger)) in hits.iter_mut().zip(&self.phase_rule_triggers) {
             if !*hit
                 && let PhaseRuleTrigger::InPhase(ref p) = *trigger
@@ -411,8 +412,8 @@ impl<M: Machine> RuleSet<M> {
         prev: &M::State,
         next: &M::State,
     ) {
-        let prev_phase = M::phase(prev);
-        let next_phase = M::phase(next);
+        let prev_phase = HasPhase::phase(prev);
+        let next_phase = HasPhase::phase(next);
         for (hit, (_name, trigger)) in hits.iter_mut().zip(&self.phase_rule_triggers) {
             if *hit {
                 continue;
