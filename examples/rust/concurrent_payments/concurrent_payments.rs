@@ -22,6 +22,7 @@ enum PaymentLock {
 enum PaymentState {
     Draft(u64),           // amount
     Authorizing(u64, u8), // amount, attempts
+    Cancelling(u64),      // amount awaiting void confirmation
     Captured(u64, u64),   // captured, refunded
     #[terminal]
     Refunded(u64),
@@ -35,6 +36,8 @@ enum PaymentEvent {
     Submit,
     AuthOk,
     AuthFail,
+    VoidSucceeded,
+    VoidFailed,
     Refund(u64),
     Cancel,
 }
@@ -66,7 +69,16 @@ fn on_authorizing(s: &S, ev: &Ev, _: &()) -> Step {
             Some((S::Authorizing(a, n + 1), vec![Fx::Charge(a)]))
         }
         (S::Authorizing(_, _), Ev::AuthFail) => Some((S::Cancelled, vec![])),
-        (S::Authorizing(a, _), Ev::Cancel) => Some((S::Cancelled, vec![Fx::Void(a)])),
+        (S::Authorizing(a, _), Ev::Cancel) => Some((S::Cancelling(a), vec![Fx::Void(a)])),
+        _ => None,
+    }
+}
+fn on_cancelling(s: &S, ev: &Ev, _: &()) -> Step {
+    match (*s, *ev) {
+        (S::Cancelling(_), Ev::VoidSucceeded) => Some((S::Cancelled, vec![])),
+        (S::Cancelling(a), Ev::VoidFailed) => Some((S::Cancelling(a), vec![Fx::Void(a)])),
+        // Late-capture race: authorization succeeded before the void landed.
+        (S::Cancelling(a), Ev::AuthOk) => Some((S::Captured(a, 0), vec![Fx::Lock(L::Ledger)])),
         _ => None,
     }
 }
@@ -93,6 +105,7 @@ impl Machine for PaymentMachine {
         spectre::phase_transitions!(s.phase(), s, ev, ctx; {
             PaymentPhase::Draft       => on_draft,
             PaymentPhase::Authorizing => on_authorizing,
+            PaymentPhase::Cancelling  => on_cancelling,
             PaymentPhase::Captured    => on_captured,
             terminal: PaymentPhase::Refunded | PaymentPhase::Cancelled,
         })
@@ -117,14 +130,21 @@ mod tests {
     const INIT: S = S::Draft(100);
 
     fn events(_: &S) -> Vec<Ev> {
-        let mut v = vec![Ev::Submit, Ev::AuthOk, Ev::AuthFail, Ev::Cancel];
+        let mut v = vec![
+            Ev::Submit,
+            Ev::AuthOk,
+            Ev::AuthFail,
+            Ev::VoidSucceeded,
+            Ev::VoidFailed,
+            Ev::Cancel,
+        ];
         v.extend([20, 60, 150].map(Ev::Refund));
         v
     }
 
     fn held_lock(s: &S) -> Option<L> {
         match s {
-            S::Authorizing(..) => Some(L::Account),
+            S::Authorizing(..) | S::Cancelling(..) => Some(L::Account),
             S::Captured(..) => Some(L::Ledger),
             _ => None,
         }
@@ -153,7 +173,7 @@ mod tests {
             )
             .on_transition(
                 PaymentPhase::Authorizing,
-                PaymentPhase::Cancelled,
+                PaymentPhase::Cancelling,
                 "cancelling in-flight authorization emits compensating Void",
                 |prev, ev, _, fx| match (prev, ev) {
                     (S::Authorizing(a, _), Ev::Cancel) => fx == [Fx::Void(*a)],
@@ -221,8 +241,8 @@ mod tests {
             type Ctx = ();
 
             fn transition(s: &S, ev: &Ev, ctx: &()) -> Step {
-                if matches!((*s, *ev), (S::Authorizing(..), Ev::Cancel)) {
-                    return Some((S::Cancelled, vec![]));
+                if let (S::Authorizing(a, _), Ev::Cancel) = (*s, *ev) {
+                    return Some((S::Cancelling(a), vec![]));
                 }
                 M::transition(s, ev, ctx)
             }

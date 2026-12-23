@@ -1338,5 +1338,151 @@ class TestTransitionNoneRejection(unittest.TestCase):
             r2.step("inc")
 
 
+class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
+    def _make_model(self) -> spectre.Model:
+        def transition(s: dict, ev: str):
+            if s["done"]:
+                return None
+            if ev == "emit_two":
+                return ({"step": s["step"] + 1, "done": False}, ["eff1", "eff2"])
+            if ev == "finish":
+                return ({"step": s["step"] + 1, "done": True}, [])
+            return None
+
+        return spectre.Model(
+            init={"step": 0, "done": False},
+            transition=transition,
+            events=["emit_two", "finish"],
+            phase=lambda s: "done" if s["done"] else "active",
+            terminal=lambda s: s["done"],
+        )
+
+    async def test_on_commit_error_leaves_state_untouched_and_skips_handle(self) -> None:
+        model = self._make_model()
+
+        class FailingCommitDriver:
+            def __init__(self) -> None:
+                self.events = ["emit_two"]
+                self.handled: list[str] = []
+
+            def next_event(self, _state: dict):
+                return self.events.pop(0) if self.events else None
+
+            async def on_commit(self, _next_state: dict, _effects: list[str]) -> None:
+                raise RuntimeError("db commit failed")
+
+            def handle(self, effect: str):
+                self.handled.append(effect)
+                return []
+
+        driver = FailingCommitDriver()
+        actor = model.actor(driver)
+        with self.assertRaisesRegex(RuntimeError, "db commit failed"):
+            await actor.run()
+
+        self.assertEqual(actor.state, {"step": 0, "done": False})
+        self.assertEqual(actor.pending_effects, [])
+        self.assertEqual(driver.handled, [])
+
+    async def test_on_commit_runs_before_handle_with_exact_batch(self) -> None:
+        model = self._make_model()
+
+        class OrderingDriver:
+            def __init__(self) -> None:
+                self.events = ["emit_two", "finish"]
+                self.log: list[str] = []
+
+            def next_event(self, _state: dict):
+                return self.events.pop(0) if self.events else None
+
+            def on_commit(self, next_state: dict, effects: list[str]) -> None:
+                self.log.append(f"commit:{next_state['step']}:{effects}")
+
+            def handle(self, effect: str):
+                self.log.append(f"handle:{effect}")
+                return []
+
+        driver = OrderingDriver()
+        actor = model.actor(driver)
+        final_state = await actor.run()
+        self.assertEqual(final_state, {"step": 2, "done": True})
+        self.assertEqual(actor.pending_effects, [])
+        self.assertEqual(
+            driver.log,
+            [
+                "commit:1:['eff1', 'eff2']",
+                "handle:eff1",
+                "handle:eff2",
+                "commit:2:[]",
+            ],
+        )
+
+    async def test_error_and_cancellation_preserve_pending_effects_for_resume(self) -> None:
+        model = self._make_model()
+
+        # 1. Error during eff1 leaves eff2 in pending_effects
+        class FlakyDriver:
+            def __init__(self) -> None:
+                self.events = ["emit_two"]
+                self.fail_first = True
+                self.handled: list[str] = []
+
+            def next_event(self, _state: dict):
+                return self.events.pop(0) if self.events else None
+
+            def handle(self, effect: str):
+                if self.fail_first and effect == "eff1":
+                    self.fail_first = False
+                    raise RuntimeError("boom on eff1")
+                self.handled.append(effect)
+                return ["finish"] if effect == "eff2" else []
+
+        flaky = FlakyDriver()
+        actor1 = model.actor(flaky)
+        with self.assertRaisesRegex(RuntimeError, "boom on eff1"):
+            await actor1.run()
+        self.assertEqual(actor1.state, {"step": 1, "done": False})
+        self.assertEqual(actor1.pending_effects, ["eff2"])
+
+        final1 = await actor1.run()
+        self.assertEqual(final1, {"step": 2, "done": True})
+        self.assertEqual(actor1.pending_effects, [])
+        self.assertEqual(flaky.handled, ["eff2"])
+
+        # 2. Task cancellation while awaiting eff1 leaves eff2 in pending_effects
+        started = asyncio.Event()
+
+        class CancellableDriver:
+            def __init__(self) -> None:
+                self.events = ["emit_two"]
+                self.handled: list[str] = []
+
+            def next_event(self, _state: dict):
+                return self.events.pop(0) if self.events else None
+
+            async def handle(self, effect: str):
+                if effect == "eff1":
+                    started.set()
+                    await asyncio.sleep(10)
+                self.handled.append(effect)
+                return []
+
+        cancellable = CancellableDriver()
+        actor2 = model.actor(cancellable)
+        task = asyncio.create_task(actor2.run())
+        await started.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertEqual(actor2.state, {"step": 1, "done": False})
+        self.assertEqual(actor2.pending_effects, ["eff2"])
+
+        final2 = await actor2.run()
+        self.assertEqual(final2, {"step": 1, "done": False})
+        self.assertEqual(actor2.pending_effects, [])
+        self.assertEqual(cancellable.handled, ["eff2"])
+
+
 if __name__ == "__main__":
     unittest.main()

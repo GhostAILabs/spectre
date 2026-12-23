@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import { Model, type Driver, type PhaseTransitions } from "../../../bindings/typescript";
 
-type PaymentPhase = "Draft" | "Authorizing" | "Captured" | "Refunding" | "Refunded" | "Cancelled";
+type PaymentPhase = "Draft" | "Authorizing" | "Cancelling" | "Captured" | "Refunding" | "Refunded" | "Cancelled";
 
 interface PaymentState {
   status: PaymentPhase;
@@ -26,6 +26,8 @@ type PaymentEvent =
   | { type: "Submit" }
   | { type: "ChargeSucceeded" }
   | { type: "ChargeFailed" }
+  | { type: "VoidSucceeded" }
+  | { type: "VoidFailed" }
   | { type: "RequestRefund"; cents: number }
   | { type: "RefundSucceeded" }
   | { type: "RefundFailed" }
@@ -37,7 +39,7 @@ type PaymentEffect =
   | { type: "Refund"; cents: number };
 
 const ALL_PHASES: readonly PaymentPhase[] = [
-  "Draft", "Authorizing", "Captured", "Refunding", "Refunded", "Cancelled",
+  "Draft", "Authorizing", "Cancelling", "Captured", "Refunding", "Refunded", "Cancelled",
 ];
 
 const makePayment = (amountCents = 100): PaymentState => ({
@@ -60,8 +62,14 @@ const TRANSITIONS: PhaseTransitions<PaymentState, PaymentEvent, PaymentEffect, u
     if (ev.type === "ChargeSucceeded") return [{ ...s, status: "Captured", capturedCents: s.amountCents }, []];
     if (ev.type === "ChargeFailed") return [{ ...s, status: "Cancelled" }, []];
     if (ev.type === "Cancel") {
-      return [{ ...s, status: "Cancelled" }, [{ type: "Void", cents: s.amountCents }]];
+      return [{ ...s, status: "Cancelling" }, [{ type: "Void", cents: s.amountCents }]];
     }
+    return [s, []];
+  },
+  Cancelling(s, ev) {
+    if (ev.type === "VoidSucceeded") return [{ ...s, status: "Cancelled" }, []];
+    if (ev.type === "VoidFailed") return [s, [{ type: "Void", cents: s.amountCents }]];
+    if (ev.type === "ChargeSucceeded") return [{ ...s, status: "Captured", capturedCents: s.amountCents }, []];
     return [s, []];
   },
   Captured(s, ev) {
@@ -84,6 +92,8 @@ const EVENTS: PaymentEvent[] = [
   { type: "Submit" },
   { type: "ChargeSucceeded" },
   { type: "ChargeFailed" },
+  { type: "VoidSucceeded" },
+  { type: "VoidFailed" },
   { type: "RefundSucceeded" },
   { type: "RefundFailed" },
   { type: "Cancel" },
@@ -112,7 +122,7 @@ const model = new Model<PaymentState, PaymentEvent, PaymentEffect, undefined, Pa
   )
   .onTransition(
     "Authorizing",
-    "Cancelled",
+    "Cancelling",
     "cancelling in-flight authorization emits compensating Void",
     (old, ev, _next, fx) =>
       ev.type !== "Cancel" ||
@@ -139,7 +149,7 @@ const model = new Model<PaymentState, PaymentEvent, PaymentEffect, undefined, Pa
   .requirePhases(ALL_PHASES);
 
 const report = model.verify(10_000).assertOk();
-assert.equal(report.phasesReached, 6);
+assert.equal(report.phasesReached, 7);
 console.log(`PASS [Concurrent Payments]: ${report.formatCompact()}`);
 
 const script: PaymentEvent[] = [

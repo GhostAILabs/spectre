@@ -8,8 +8,12 @@ stateDiagram-v2
     Draft --> Authorizing: Submit
     Draft --> Cancelled: Cancel
     Authorizing --> Authorizing: AuthFail
+    Authorizing --> Cancelling: Cancel
     Authorizing --> Captured: AuthOk
-    Authorizing --> Cancelled: AuthFail, Cancel
+    Authorizing --> Cancelled: AuthFail
+    Cancelling --> Cancelling: VoidFailed
+    Cancelling --> Captured: AuthOk
+    Cancelling --> Cancelled: VoidSucceeded
     Captured --> Captured: Refund
     Captured --> Refunded: Refund
     Refunded --> [*]
@@ -23,7 +27,7 @@ stateDiagram-v2
 - Refunded amount never exceeds the captured amount.
 - Authorization attempts never exceed `MAX_ATTEMPTS`.
 - At most one `Charge` effect is emitted per transition, and only on `Submit` from `Draft` or `AuthFail` retry from `Authorizing`.
-- Cancelling an in-flight authorization (`Cancel` in `Authorizing`) emits a compensating `Void` effect for the authorized amount.
+- Cancelling an in-flight authorization (`Cancel` in `Authorizing`) transitions to non-terminal `Cancelling` and emits a compensating `Void` effect; `VoidSucceeded` finishes in `Cancelled` (no effects), `VoidFailed` retries `Void`, and a late `AuthOk` settles into `Captured`.
 - Every reachable state can reach `Refunded` or `Cancelled` (`can_always_reach_terminal`), and terminal states are immutable.
 - Lock acquisitions emitted by `PaymentMachine` strictly follow `Account < Ledger < Audit` in the same exhaustive verification pass.
 

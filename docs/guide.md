@@ -182,7 +182,7 @@ let actor = Actor::new(HttpState::default(), MAX_BODY, HttpConn { stream });
 let final_state = actor.await?;
 ```
 
-`actor.await` consumes the actor and returns its final state. To keep the actor and driver for error recovery, declare `let mut actor` and call `actor.run().await` instead. The actor advances state **before** running effects. If `handle` fails, `actor.state()` already reflects the transition.
+`actor.await` consumes the actor and returns its final state. To keep the actor and driver for error recovery, declare `let mut actor` and call `actor.run().await` instead. Implement the optional `Driver::on_commit(&mut self, next, effects)` hook to persist `(next, effects)` together (e.g. a transactional outbox) **before** `actor.state()` advances; if `on_commit` returns `Err`, the state is left untouched and no effects are queued (`DriverError::Commit`). Once committed, effects are queued in `actor.pending_effects()` and drained one by one — if `handle` fails or `run()` is cancelled mid-batch, any unstarted effects stay in `actor.pending_effects()` and are resumed automatically on the next `actor.run().await`.
 
 For a synchronous test, `Actor::<M>::standalone(init, ctx).dispatch(&event)` returns one step's effects without running a driver.
 
@@ -192,9 +192,11 @@ For a synchronous test, `Actor::<M>::standalone(init, ctx).dispatch(&event)` ret
 | --- | --- | --- |
 | Run | `final_state = await model.actor(driver)` | `const finalState = await model.actor(driver);` |
 | Stop | `next_event(state)` returns `None` | `nextEvent(state)` returns `null` or `undefined` |
+| Persist (optional) | `on_commit(next_state, effects)` before state advances | `onCommit(nextState, effects)` before state advances |
 | Follow up | `handle(effect)` returns an iterable of events or `None` | `handle(effect)` returns one event, an array or nothing |
+| Pending queue | `actor.pending_effects` (drained first on resume) | `actor.pendingEffects` (drained first on resume) |
 
-Both methods can be async. Integration-test the driver separately: what happens if it crashes after the provider accepts a charge but before it records the reply?
+All driver methods can be async. Integration-test the driver separately: what happens if it crashes after the provider accepts a charge but before it records the reply?
 
 ## State abstraction
 

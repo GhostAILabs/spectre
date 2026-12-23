@@ -94,8 +94,12 @@ stateDiagram-v2
     Draft --> Authorizing: Submit
     Draft --> Cancelled: Cancel
     Authorizing --> Authorizing: AuthFail
+    Authorizing --> Cancelling: Cancel
     Authorizing --> Captured: AuthOk
-    Authorizing --> Cancelled: AuthFail, Cancel
+    Authorizing --> Cancelled: AuthFail
+    Cancelling --> Cancelling: VoidFailed
+    Cancelling --> Captured: AuthOk
+    Cancelling --> Cancelled: VoidSucceeded
     Captured --> Captured: Refund
     Captured --> Refunded: Refund
     Refunded --> [*]

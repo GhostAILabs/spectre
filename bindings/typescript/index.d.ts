@@ -319,6 +319,7 @@ export interface Driver<S, E, Fx = unknown> {
   nextEvent(
     state: S
   ): PromiseLike<E | null | undefined | void> | E | null | undefined | void;
+  onCommit?(nextState: S, effects: readonly Fx[]): PromiseLike<void> | void;
   handle(
     effect: Fx
   ):
@@ -349,6 +350,7 @@ export class Actor<
   readonly isTerminal: boolean;
   readonly ctx: Ctx | undefined;
   readonly driver: Driver<S, E, Fx>;
+  readonly pendingEffects: Fx[];
   run(): Promise<S>;
   then<TResult1 = S, TResult2 = never>(
     onfulfilled?: ((value: S) => TResult1 | PromiseLike<TResult1>) | null,

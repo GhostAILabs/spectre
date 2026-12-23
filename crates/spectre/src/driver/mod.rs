@@ -44,16 +44,25 @@ pub const DEFAULT_MAX_EFFECT_STEPS: usize = 1_000;
 ///
 /// # Error Semantics
 ///
-/// Every driver loop advances the machine's state *before* executing the emitted
-/// effects for that transition. If an effect handler returns `Err(e)`, the loop
-/// immediately halts and returns [`DriverError::Driver`] without executing any
-/// remaining effects from that transition or queued follow-up events; the machine
-/// remains in the post-transition state.
+/// When [`Actor::run`] computes a transition, it first awaits [`Driver::on_commit`]
+/// with `(&next, &effects)`. If `on_commit` returns `Err(e)`, the actor's state is
+/// left untouched, no effects are queued, and [`DriverError::Commit`] is returned.
+///
+/// Once `on_commit` succeeds, the actor advances its state and enqueues the
+/// transition's effects into [`Actor::pending_effects`]. Each effect is popped
+/// right before [`Driver::handle`] runs. If `handle` returns `Err(e)`, the loop
+/// immediately halts and returns [`DriverError::Driver`] with the actor in the
+/// post-transition state; any remaining unstarted effects stay in
+/// [`Actor::pending_effects`] and are automatically drained on the next
+/// [`Actor::run`] call.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriverError<E = Infallible> {
     /// The underlying [`Driver::handle`] returned an error.
     Driver(E),
+    /// The underlying [`Driver::on_commit`] hook returned an error before the
+    /// machine state advanced or any effects were queued.
+    Commit(E),
     /// Effect-driven follow-up events exceeded the configured `max_effect_steps` bound.
     MaxEffectStepsExceeded {
         /// Configured maximum number of effect-driven follow-up steps.
@@ -70,6 +79,7 @@ impl<E: fmt::Display> fmt::Display for DriverError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Driver(err) => write!(f, "driver error: {err}"),
+            Self::Commit(err) => write!(f, "driver commit error: {err}"),
             Self::MaxEffectStepsExceeded { max_steps } => write!(
                 f,
                 "driver exceeded max_effect_steps ({max_steps}); possible runaway effect cycle"
@@ -85,7 +95,7 @@ impl<E: fmt::Display> fmt::Display for DriverError<E> {
 impl<E: std::error::Error + 'static> std::error::Error for DriverError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Driver(err) => Some(err),
+            Self::Driver(err) | Self::Commit(err) => Some(err),
             Self::MaxEffectStepsExceeded { .. } | Self::MaxRoundsExceeded { .. } => None,
         }
     }
@@ -99,10 +109,16 @@ impl<E: std::error::Error + 'static> std::error::Error for DriverError<E> {
 ///
 /// # Error Semantics
 ///
-/// When [`Actor::run`] executes a transition, the machine's state advances *before*
-/// [`Driver::handle`] is called for each emitted effect. If `handle` returns `Err(e)`,
-/// remaining effects from that transition are not executed and [`Actor::run`] returns
-/// `Err(DriverError::Driver(e))` while keeping the actor's state and driver intact.
+/// When [`Actor::run`] computes an accepted transition, it first awaits
+/// [`Driver::on_commit`] with `(&next, &effects)`. If `on_commit` returns
+/// `Err(e)`, the machine's state is left untouched, no effects are queued, and
+/// [`Actor::run`] returns `Err(DriverError::Commit(e))`.
+///
+/// Once `on_commit` succeeds, the machine's state advances and emitted effects
+/// are pushed into [`Actor::pending_effects`]. Each effect is popped right
+/// before [`Driver::handle`] runs; if `handle` returns `Err(e)` or `run()` is
+/// cancelled mid-batch, any unstarted effects stay in [`Actor::pending_effects`]
+/// and are drained first on the next [`Actor::run`] call.
 ///
 /// # Example
 ///
@@ -157,6 +173,20 @@ pub trait Driver<M: Machine> {
 
     /// Produces the next event for the machine, or `None` to stop the [`Actor`] cleanly.
     fn next_event(&mut self, state: &M::State) -> impl Future<Output = Option<M::Event>> + Send;
+
+    /// Called after a transition is computed and **before** the actor advances
+    /// its in-memory state or executes effects.
+    ///
+    /// Override this to persist `(next, effects)` together in a single durable
+    /// transaction / outbox write. If this returns `Err`, the actor's state is
+    /// left untouched and no effects are queued.
+    fn on_commit(
+        &mut self,
+        _next: &M::State,
+        _effects: &[M::Effect],
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
 
     /// Executes an emitted effect, returning zero or more follow-up events to feed back
     /// into the machine before polling [`Self::next_event`] again.
@@ -218,6 +248,14 @@ where
 pub(super) trait AsyncEffectHandler<M: Machine> {
     type Error;
 
+    fn on_commit(
+        &mut self,
+        _next: &M::State,
+        _effects: &[M::Effect],
+    ) -> impl Future<Output = Result<(), Self::Error>> {
+        async { Ok(()) }
+    }
+
     fn handle_effect(
         &mut self,
         effect: M::Effect,
@@ -251,6 +289,14 @@ where
 {
     type Error = D::Error;
 
+    fn on_commit(
+        &mut self,
+        next: &M::State,
+        effects: &[M::Effect],
+    ) -> impl Future<Output = Result<(), Self::Error>> {
+        self.0.on_commit(next, effects)
+    }
+
     fn handle_effect(
         &mut self,
         effect: M::Effect,
@@ -262,8 +308,9 @@ where
 pub(super) async fn drive_bounded_async<M, H>(
     state: &mut M::State,
     ctx: &mut M::Ctx,
+    pending_effects: &mut VecDeque<M::Effect>,
     max_effect_steps: usize,
-    event: M::Event,
+    initial_event: Option<M::Event>,
     handler: &mut H,
 ) -> Result<(), DriverError<H::Error>>
 where
@@ -271,19 +318,13 @@ where
     H: AsyncEffectHandler<M>,
 {
     let mut queue = VecDeque::new();
-    queue.push_back(event);
+    if let Some(event) = initial_event {
+        queue.push_back(event);
+    }
     let mut effect_steps = 0usize;
 
-    while let Some(ev) = queue.pop_front() {
-        if HasPhase::is_terminal(state) {
-            break;
-        }
-        let Some((next, effects)) = M::transition(state, &ev, ctx) else {
-            continue;
-        };
-        *state = next;
-
-        for effect in effects {
+    loop {
+        while let Some(effect) = pending_effects.pop_front() {
             let follow_ups = handler
                 .handle_effect(effect)
                 .await
@@ -300,6 +341,22 @@ where
                 }
             }
         }
+
+        let Some(ev) = queue.pop_front() else {
+            break;
+        };
+        if HasPhase::is_terminal(state) {
+            break;
+        }
+        let Some((next, effects)) = M::transition(state, &ev, ctx) else {
+            continue;
+        };
+        handler
+            .on_commit(&next, &effects)
+            .await
+            .map_err(DriverError::Commit)?;
+        *state = next;
+        pending_effects.extend(effects);
     }
 
     Ok(())

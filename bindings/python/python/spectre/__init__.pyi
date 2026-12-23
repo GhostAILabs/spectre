@@ -227,7 +227,11 @@ class Runner:
 
 
 class Driver(Protocol):
-    """Protocol for unverified I/O drivers passed to `Actor`."""
+    """Protocol for unverified I/O drivers passed to `Actor`.
+
+    Drivers may also define an optional `on_commit(next_state, effects)` method
+    (sync or async) that runs before `Actor` advances its state or queues effects.
+    """
 
     def next_event(self, state: Any) -> Any | Awaitable[Any]: ...
 
@@ -283,6 +287,9 @@ class Actor:
 
     @property
     def driver(self) -> Any: ...
+
+    @property
+    def pending_effects(self) -> list[Any]: ...
 
     async def run(self) -> Any: ...
 

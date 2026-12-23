@@ -42,7 +42,11 @@ pub trait Machine {
     type Event: Clone;
     /// Side effect emitted as data by a transition.
     type Effect: Clone;
-    /// Read-only context supplied to transitions (e.g. clock, configuration).
+    /// Read-only static configuration or limits supplied to transitions, fixed
+    /// for the lifetime of verification and execution.
+    ///
+    /// Model wall-clock time, deadlines, or other changing external inputs as
+    /// explicit [`Self::Event`] values rather than mutable fields in `Ctx`.
     type Ctx;
 
     /// Pure transition function mapping `(state, event, ctx)` to

@@ -915,6 +915,12 @@ class Actor {
     if (typeof driver.handle !== "function") {
       throw new TypeError("Actor: driver.handle must be a function");
     }
+    if (
+      driver.onCommit !== undefined &&
+      typeof driver.onCommit !== "function"
+    ) {
+      throw new TypeError("Actor: driver.onCommit must be a function");
+    }
     if (!options || typeof options !== "object") {
       throw new TypeError(
         "Actor(initialState, driver, options) requires an options object"
@@ -928,6 +934,7 @@ class Actor {
     this._terminal =
       typeof options.terminal === "function" ? options.terminal : undefined;
     this._ctx = options.ctx;
+    this._pendingEffects = [];
     const maxSteps =
       options.maxEffectSteps !== undefined
         ? options.maxEffectSteps
@@ -964,52 +971,75 @@ class Actor {
     return this._driver;
   }
 
+  get pendingEffects() {
+    return this._pendingEffects.slice();
+  }
+
+  async _drain(hasEvent, initialEvent) {
+    const queue = hasEvent ? [initialEvent] : [];
+    let head = 0;
+    let effectSteps = 0;
+    const onCommit =
+      typeof this._driver.onCommit === "function"
+        ? this._driver.onCommit.bind(this._driver)
+        : null;
+
+    while (true) {
+      while (this._pendingEffects.length > 0) {
+        const effect = this._pendingEffects.shift();
+        const out = await this._driver.handle(effect);
+        if (out !== undefined && out !== null && !this.isTerminal) {
+          const followUps = Array.isArray(out) ? out : [out];
+          for (let j = 0; j < followUps.length; j++) {
+            if (effectSteps >= this._maxEffectSteps) {
+              throw new Error(
+                `Actor: maxEffectSteps (${this._maxEffectSteps}) exceeded; possible runaway effect cycle`
+              );
+            }
+            effectSteps += 1;
+            queue.push(followUps[j]);
+          }
+        }
+      }
+
+      if (head >= queue.length || this.isTerminal) {
+        break;
+      }
+
+      const ev = queue[head++];
+      const result = this._transition(this._state, ev, this._ctx);
+      if (result === null) {
+        continue;
+      }
+      if (!Array.isArray(result) || result.length !== 2) {
+        throw new TypeError(
+          "Actor: transition must return a [nextState, effects] tuple or null"
+        );
+      }
+      const [nextState, effects] = result;
+      const effectsList = Array.isArray(effects) ? effects.slice() : [];
+      if (onCommit !== null) {
+        await onCommit(nextState, effectsList);
+      }
+      this._state = nextState;
+      if (effectsList.length > 0) {
+        this._pendingEffects.push(...effectsList);
+      }
+    }
+  }
+
   async run() {
+    if (this._pendingEffects.length > 0) {
+      await this._drain(false, undefined);
+    }
+
     while (!this.isTerminal) {
       const event = await this._driver.nextEvent(this._state);
       if (event === null || event === undefined) {
         break;
       }
 
-      const queue = [event];
-      let head = 0;
-      let effectSteps = 0;
-
-      while (head < queue.length) {
-        if (this.isTerminal) {
-          break;
-        }
-        const ev = queue[head++];
-        const result = this._transition(this._state, ev, this._ctx);
-        if (result === null) {
-          continue;
-        }
-        if (!Array.isArray(result) || result.length !== 2) {
-          throw new TypeError(
-            "Actor: transition must return a [nextState, effects] tuple or null"
-          );
-        }
-        const [nextState, effects] = result;
-        this._state = nextState;
-
-        if (Array.isArray(effects) && effects.length > 0) {
-          for (let i = 0; i < effects.length; i++) {
-            const out = await this._driver.handle(effects[i]);
-            if (out !== undefined && out !== null && !this.isTerminal) {
-              const followUps = Array.isArray(out) ? out : [out];
-              for (let j = 0; j < followUps.length; j++) {
-                if (effectSteps >= this._maxEffectSteps) {
-                  throw new Error(
-                    `Actor: maxEffectSteps (${this._maxEffectSteps}) exceeded; possible runaway effect cycle`
-                  );
-                }
-                effectSteps += 1;
-                queue.push(followUps[j]);
-              }
-            }
-          }
-        }
-      }
+      await this._drain(true, event);
     }
 
     return this._state;

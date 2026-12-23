@@ -7,8 +7,12 @@ stateDiagram-v2
     [*] --> Draft
     Draft --> Cancelled: Cancel
     Draft --> Authorizing: Submit
-    Authorizing --> Cancelled: ChargeFailed or Cancel
+    Authorizing --> Cancelled: ChargeFailed
+    Authorizing --> Cancelling: Cancel
     Authorizing --> Captured: ChargeSucceeded
+    Cancelling --> Cancelling: VoidFailed
+    Cancelling --> Captured: ChargeSucceeded
+    Cancelling --> Cancelled: VoidSucceeded
     Captured --> Refunding: RequestRefund
     Refunding --> Captured: partial refund or failure
     Refunding --> Refunded: remaining balance refunded

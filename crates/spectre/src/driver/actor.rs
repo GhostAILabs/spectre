@@ -2,6 +2,7 @@ use core::convert::Infallible;
 use core::fmt;
 use core::future::{Future, IntoFuture};
 use core::pin::Pin;
+use std::collections::VecDeque;
 
 use crate::{HasPhase, Machine, MachinePhase};
 
@@ -22,6 +23,7 @@ pub struct Actor<M: Machine, D = ()> {
     pub(super) state: M::State,
     pub(super) ctx: M::Ctx,
     driver: D,
+    pub(super) pending_effects: VecDeque<M::Effect>,
     pub(super) max_effect_steps: usize,
 }
 
@@ -36,6 +38,7 @@ where
             .field("state", &self.state)
             .field("ctx", &self.ctx)
             .field("driver", &self.driver)
+            .field("pending_effects_len", &self.pending_effects.len())
             .field("max_effect_steps", &self.max_effect_steps)
             .finish()
     }
@@ -95,6 +98,18 @@ impl<M: Machine, D> Actor<M, D> {
     pub fn into_driver(self) -> D {
         self.driver
     }
+
+    /// Returns the queue of emitted effects that have not yet started executing.
+    ///
+    /// Effects are enqueued right after [`Driver::on_commit`] succeeds and the
+    /// actor's state advances. Each effect is popped from the front immediately
+    /// before [`Driver::handle`] is called: the in-flight effect currently being
+    /// awaited is owned by `driver.handle`, while all remaining queued effects
+    /// stay in `pending_effects()` and are automatically drained on the next
+    /// [`Actor::run`] (or [`Actor::run_async`]) call.
+    pub fn pending_effects(&self) -> &VecDeque<M::Effect> {
+        &self.pending_effects
+    }
 }
 
 impl<M: Machine> Actor<M, ()> {
@@ -105,6 +120,7 @@ impl<M: Machine> Actor<M, ()> {
             state,
             ctx,
             driver: (),
+            pending_effects: VecDeque::new(),
             max_effect_steps: DEFAULT_MAX_EFFECT_STEPS,
         }
     }
@@ -188,8 +204,9 @@ impl<M: Machine> Actor<M, ()> {
         drive_bounded_async::<M, _>(
             &mut self.state,
             &mut self.ctx,
+            &mut self.pending_effects,
             self.max_effect_steps,
-            event,
+            Some(event),
             &mut handler,
         )
         .await
@@ -204,6 +221,7 @@ impl<M: Machine, D: Driver<M>> Actor<M, D> {
             state,
             ctx,
             driver,
+            pending_effects: VecDeque::new(),
             max_effect_steps: DEFAULT_MAX_EFFECT_STEPS,
         }
     }
@@ -211,11 +229,34 @@ impl<M: Machine, D: Driver<M>> Actor<M, D> {
     /// Drives the actor loop until the machine reaches a terminal state or
     /// [`Driver::next_event`] returns `None`.
     ///
-    /// Takes `&mut self` so that if [`Driver::handle`] returns an error or
-    /// `max_effect_steps` is exceeded, the actor's state and driver remain intact for
-    /// inspection or recovery. State advances *before* effects execute, and a driver
-    /// error immediately halts any remaining effects from that transition.
+    /// Takes `&mut self` so that if [`Driver::on_commit`] or [`Driver::handle`]
+    /// returns an error, the future is cancelled, or `max_effect_steps` is
+    /// exceeded, the actor's state, driver, and remaining [`Self::pending_effects`]
+    /// stay intact for inspection or recovery:
+    ///
+    /// - Any unstarted effects left in [`Self::pending_effects`] from an earlier
+    ///   cancelled or errored `run()` are drained first before polling
+    ///   [`Driver::next_event`].
+    /// - For each accepted transition, [`Driver::on_commit`] is awaited **before**
+    ///   advancing `self.state` or queuing effects; if `on_commit` returns `Err`,
+    ///   `self.state` is untouched and [`DriverError::Commit`] is returned.
+    /// - Each effect is popped right before [`Driver::handle`] runs, so the
+    ///   in-flight effect is owned by `driver.handle` while all subsequent
+    ///   unstarted effects remain in [`Self::pending_effects`].
     pub async fn run(&mut self) -> Result<&M::State, DriverError<D::Error>> {
+        if !self.pending_effects.is_empty() {
+            let mut handler = DriverEffectHandler(&mut self.driver);
+            drive_bounded_async::<M, _>(
+                &mut self.state,
+                &mut self.ctx,
+                &mut self.pending_effects,
+                self.max_effect_steps,
+                None,
+                &mut handler,
+            )
+            .await?;
+        }
+
         while !self.is_terminal() {
             let Some(event) = self.driver.next_event(&self.state).await else {
                 break;
@@ -225,8 +266,9 @@ impl<M: Machine, D: Driver<M>> Actor<M, D> {
             drive_bounded_async::<M, _>(
                 &mut self.state,
                 &mut self.ctx,
+                &mut self.pending_effects,
                 self.max_effect_steps,
-                event,
+                Some(event),
                 &mut handler,
             )
             .await?;

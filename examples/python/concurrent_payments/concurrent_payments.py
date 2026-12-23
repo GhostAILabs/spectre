@@ -19,7 +19,7 @@ except ImportError:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "bindings/python/python"))
     import spectre
 
-ALL_PHASES = ("Draft", "Authorizing", "Captured", "Refunding", "Refunded", "Cancelled")
+ALL_PHASES = ("Draft", "Authorizing", "Cancelling", "Captured", "Refunding", "Refunded", "Cancelled")
 TERMINAL = frozenset({"Refunded", "Cancelled"})
 
 
@@ -54,7 +54,17 @@ def on_authorizing(s: dict, ev: dict) -> tuple[dict, list[dict]]:
     if ev["type"] == "ChargeFailed":
         return {**s, "status": "Cancelled"}, []
     if ev["type"] == "Cancel":
-        return {**s, "status": "Cancelled"}, [{"type": "Void", "cents": s["amount_cents"]}]
+        return {**s, "status": "Cancelling"}, [{"type": "Void", "cents": s["amount_cents"]}]
+    return s, []
+
+
+def on_cancelling(s: dict, ev: dict) -> tuple[dict, list[dict]]:
+    if ev["type"] == "VoidSucceeded":
+        return {**s, "status": "Cancelled"}, []
+    if ev["type"] == "VoidFailed":
+        return s, [{"type": "Void", "cents": s["amount_cents"]}]
+    if ev["type"] == "ChargeSucceeded":
+        return {**s, "status": "Captured", "captured_cents": s["amount_cents"]}, []
     return s, []
 
 
@@ -79,6 +89,7 @@ def on_refunding(s: dict, ev: dict) -> tuple[dict, list[dict]]:
 TRANSITIONS = {
     "Draft": on_draft,
     "Authorizing": on_authorizing,
+    "Cancelling": on_cancelling,
     "Captured": on_captured,
     "Refunding": on_refunding,
 }
@@ -87,6 +98,8 @@ EVENTS = [
     {"type": "Submit"},
     {"type": "ChargeSucceeded"},
     {"type": "ChargeFailed"},
+    {"type": "VoidSucceeded"},
+    {"type": "VoidFailed"},
     {"type": "RefundSucceeded"},
     {"type": "RefundFailed"},
     {"type": "Cancel"},
@@ -115,7 +128,7 @@ MODEL = (
     )
     .on_transition(
         "Authorizing",
-        "Cancelled",
+        "Cancelling",
         "cancelling in-flight authorization emits compensating Void",
         lambda o, ev, _n, fx: (
             ev["type"] != "Cancel" or fx == [{"type": "Void", "cents": o["amount_cents"]}]
@@ -165,7 +178,7 @@ class PaymentDriver:
 
 async def main() -> None:
     report = MODEL.verify(10_000).assert_ok()
-    assert report.phases_reached == 6
+    assert report.phases_reached == 7
     print(f"PASS [Concurrent Payments]: {report.format_compact()}")
 
     driver = PaymentDriver([

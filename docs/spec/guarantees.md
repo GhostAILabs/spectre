@@ -40,6 +40,13 @@ The first establishes the starting point; the second lets you repeat the argumen
 
 Nonlinear arithmetic and many branches can make solver runtime blow up. Set `SmtConfig::timeout_ms` for the external solver. Treat `SmtOutcome::Unknown` as unresolved. Try `VerifyConfig::fuzz(iterations, max_steps, rng_seed)` on the concrete machine to look for a bug, not to finish the proof.
 
+## Runtime persistence & cancellation (`Actor`)
+
+Verification checks the pure transition function, not I/O delivery. At runtime, `Actor` supports two durability primitives across Rust, Python and TypeScript:
+
+- **`Driver::on_commit` / `onCommit` (transactional outbox):** runs after an accepted transition and **before** `Actor` mutates its in-memory state or queues effects. If `on_commit` fails, the actor remains in its pre-transition state with zero queued effects.
+- **`Actor::pending_effects` / `pendingEffects` (resumable draining):** once `on_commit` succeeds, emitted effects are queued and popped one at a time right before `handle` executes. If `run()` returns an error or is cancelled mid-batch, any unstarted effects remain in the queue and are drained first on the next `run()` call. The single in-flight effect being awaited at cancellation is owned by `handle` and must be idempotent or reconciled via the driver's outbox.
+
 ## Lock order
 
 A circular lock wait would require a chain of held-to-requested edges leading back to the first lock. An acyclic graph rules that out **if exploration finished and every possible blocking acquisition is modeled**. A cycle flags a potential ordering problem, not necessarily a feasible deadlock: its edges may come from mutually exclusive paths. A capped search can miss edges, so check `graph.is_exhaustive()` or the [lock-order report](utilities.md#lock-order).

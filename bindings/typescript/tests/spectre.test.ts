@@ -1321,4 +1321,92 @@ describe("spectre-fsm", () => {
     expect(() => r2.step("inc")).toThrow(TypeError);
     expect(() => r2.step("inc")).toThrow(/mutated input state in place/);
   });
+
+  test("Actor onCommit rollback and pendingEffects resume after error/cancellation", async () => {
+    interface BatchState {
+      step: number;
+      done: boolean;
+    }
+    type BatchEvent = "emit_two" | "finish";
+    type BatchEffect = "eff1" | "eff2";
+
+    const model = new Model<BatchState, BatchEvent, BatchEffect>({
+      init: { step: 0, done: false },
+      transition(s, ev) {
+        if (s.done) return null;
+        if (ev === "emit_two") {
+          return [{ step: s.step + 1, done: false }, ["eff1", "eff2"]];
+        }
+        if (ev === "finish") {
+          return [{ step: s.step + 1, done: true }, []];
+        }
+        return null;
+      },
+      terminal: (s) => s.done,
+    });
+
+    // 1. onCommit failure leaves state untouched and skips handle
+    const handled1: BatchEffect[] = [];
+    const evs1: BatchEvent[] = ["emit_two"];
+    const actor1 = model.actor({
+      nextEvent: () => evs1.shift() ?? null,
+      async onCommit() {
+        throw new Error("tx failed");
+      },
+      handle(fx) {
+        handled1.push(fx);
+      },
+    });
+    await expect(actor1.run()).rejects.toThrow("tx failed");
+    expect(actor1.state).toEqual({ step: 0, done: false });
+    expect(actor1.pendingEffects).toEqual([]);
+    expect(handled1).toEqual([]);
+
+    // 2. onCommit runs before handle with exact (nextState, effects)
+    const log: string[] = [];
+    const evs2: BatchEvent[] = ["emit_two", "finish"];
+    const actor2 = model.actor({
+      nextEvent: () => evs2.shift() ?? null,
+      onCommit(next, fx) {
+        log.push(`commit:${next.step}:${fx.join(",")}`);
+      },
+      handle(fx) {
+        log.push(`handle:${fx}`);
+      },
+    });
+    const final2 = await actor2.run();
+    expect(final2).toEqual({ step: 2, done: true });
+    expect(actor2.pendingEffects).toEqual([]);
+    expect(log).toEqual([
+      "commit:1:eff1,eff2",
+      "handle:eff1",
+      "handle:eff2",
+      "commit:2:",
+    ]);
+
+    // 3. Error / abort on eff1 preserves eff2 in pendingEffects for resume
+    let failFirst = true;
+    const handled3: BatchEffect[] = [];
+    const evs3: BatchEvent[] = ["emit_two"];
+    const actor3 = model.actor({
+      nextEvent: () => evs3.shift() ?? null,
+      async handle(fx) {
+        if (failFirst && fx === "eff1") {
+          failFirst = false;
+          throw new Error("aborted eff1");
+        }
+        handled3.push(fx);
+        return fx === "eff2" ? "finish" : undefined;
+      },
+    });
+    await expect(actor3.run()).rejects.toThrow("aborted eff1");
+    expect(actor3.state).toEqual({ step: 1, done: false });
+    expect(actor3.pendingEffects).toEqual(["eff2"]);
+    expect(handled3).toEqual([]);
+
+    const final3 = await actor3.run();
+    expect(final3).toEqual({ step: 2, done: true });
+    expect(actor3.pendingEffects).toEqual([]);
+    expect(handled3).toEqual(["eff2"]);
+  });
 });

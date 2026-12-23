@@ -6,7 +6,7 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ### Added
 
-- **Rust runtime** (`spectre-fsm`, Rust 1.85+). Define deterministic transitions with `Machine`, identify phases with `HasPhase` or `#[derive(Phase)]`, and dispatch by phase with `phase_transitions!`. Run the machine with `Actor` and `Driver`, using `fn_driver`, `ReconcileDriver` or the optional `TokioDriver` (`tokio`).
+- **Rust runtime** (`spectre-fsm`, Rust 1.85+). Define deterministic transitions with `Machine`, identify phases with `HasPhase` or `#[derive(Phase)]`, and dispatch by phase with `phase_transitions!`. Run the machine with `Actor` and `Driver` (including optional `Driver::on_commit` transactional persistence and resumable `Actor::pending_effects` draining across cancellation/errors), using `fn_driver`, `ReconcileDriver` or the optional `TokioDriver` (`tokio`).
 - **Verification** (`verify`). Check `RuleSet` rules on a `Model` with sequential or parallel breadth-first search, seeded fuzzing or `Mode::Auto`. `KeyedModel` explores one representative per state key and checks for some one-step differences between states that share a key.
 - **Failure diagnosis and replay** (`verify`). Shrink counterexamples, inspect traces in pretty, compact or JSON format, and replay events with `Runner`. Use `preview`, `commit` and `rollback` to control when runner state changes.
 - **Graph checks** (`verify`). Check whether a target or terminal state remains reachable, detect lock-order cycles with `check_lock_order`, and export `PhaseGraph` diagrams as Mermaid, Graphviz DOT or LaTeX/TikZ.

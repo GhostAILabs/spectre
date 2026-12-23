@@ -285,6 +285,9 @@ class Actor:
             raise TypeError("driver must define a callable `next_event(state)` method")
         if not callable(getattr(driver, "handle", None)):
             raise TypeError("driver must define a callable `handle(effect)` method")
+        on_commit = getattr(driver, "on_commit", None)
+        if on_commit is not None and not callable(on_commit):
+            raise TypeError("driver.on_commit must be callable")
         self._max_effect_steps = _validate_max_effect_steps(max_effect_steps)
 
         self._state = init
@@ -292,6 +295,7 @@ class Actor:
         self._transition = resolved_transition
         self._phase = resolved_phase
         self._is_terminal = resolved_is_terminal
+        self._pending_effects: deque[Any] = deque()
 
     @property
     def state(self) -> Any:
@@ -313,7 +317,51 @@ class Actor:
     def driver(self) -> Any:
         return self._driver
 
+    @property
+    def pending_effects(self) -> list[Any]:
+        return list(self._pending_effects)
+
+    async def _drain(self, initial_event: Any = None, *, has_event: bool = False) -> None:
+        pending_events: deque[Any] = deque([initial_event]) if has_event else deque()
+        effect_steps = 0
+        on_commit = getattr(self._driver, "on_commit", None)
+
+        while True:
+            while self._pending_effects:
+                effect = self._pending_effects.popleft()
+                result = self._driver.handle(effect)
+                if inspect.isawaitable(result):
+                    result = await result
+                if result is not None and not self.is_terminal:
+                    for follow_up in result:
+                        if effect_steps >= self._max_effect_steps:
+                            raise RuntimeError(
+                                f"Actor: max_effect_steps ({self._max_effect_steps}) exceeded; "
+                                "possible runaway effect cycle"
+                            )
+                        effect_steps += 1
+                        pending_events.append(follow_up)
+
+            if not pending_events or self.is_terminal:
+                break
+
+            current_ev = pending_events.popleft()
+            res = self._transition(self._state, current_ev)
+            if res is None:
+                continue
+            next_state, effects = res
+            effects_list = list(effects)
+            if on_commit is not None:
+                commit_res = on_commit(next_state, effects_list)
+                if inspect.isawaitable(commit_res):
+                    await commit_res
+            self._state = next_state
+            self._pending_effects.extend(effects_list)
+
     async def run(self) -> Any:
+        if self._pending_effects:
+            await self._drain(has_event=False)
+
         while not self.is_terminal:
             ev = self._driver.next_event(self._state)
             if inspect.isawaitable(ev):
@@ -321,30 +369,7 @@ class Actor:
             if ev is None:
                 break
 
-            pending: deque[Any] = deque([ev])
-            effect_steps = 0
-            while pending:
-                if self.is_terminal:
-                    break
-                current_ev = pending.popleft()
-                res = self._transition(self._state, current_ev)
-                if res is None:
-                    continue
-                next_state, effects = res
-                self._state = next_state
-                for effect in effects:
-                    result = self._driver.handle(effect)
-                    if inspect.isawaitable(result):
-                        result = await result
-                    if result is not None and not self.is_terminal:
-                        for follow_up in result:
-                            if effect_steps >= self._max_effect_steps:
-                                raise RuntimeError(
-                                    f"Actor: max_effect_steps ({self._max_effect_steps}) exceeded; "
-                                    "possible runaway effect cycle"
-                                )
-                            effect_steps += 1
-                            pending.append(follow_up)
+            await self._drain(ev, has_event=True)
 
         return self._state
 

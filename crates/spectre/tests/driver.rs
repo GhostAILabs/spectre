@@ -959,3 +959,384 @@ mod reconcile_tests {
         assert!(err.to_string().contains("max_effect_steps (2)"));
     }
 }
+
+mod commit_and_pending_effects_tests {
+    use core::future::Future;
+    use core::pin::Pin;
+    use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+    use std::collections::VecDeque;
+
+    use spectre::driver::{Actor, Driver, DriverError};
+    use spectre::{HasPhase, Machine};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct BatchState {
+        step: u32,
+        done: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum BatchPhase {
+        Active,
+        Done,
+    }
+
+    impl HasPhase for BatchState {
+        type Phase = BatchPhase;
+
+        fn phase(&self) -> Self::Phase {
+            if self.done {
+                BatchPhase::Done
+            } else {
+                BatchPhase::Active
+            }
+        }
+
+        fn is_terminal(&self) -> bool {
+            self.done
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum BatchEvent {
+        EmitTwo,
+        Finish,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum BatchEffect {
+        First,
+        Second,
+    }
+
+    struct BatchMachine;
+
+    impl Machine for BatchMachine {
+        type State = BatchState;
+        type Event = BatchEvent;
+        type Effect = BatchEffect;
+        type Ctx = ();
+
+        fn transition(
+            state: &Self::State,
+            event: &Self::Event,
+            _ctx: &Self::Ctx,
+        ) -> Option<(Self::State, Vec<Self::Effect>)> {
+            if state.done {
+                return None;
+            }
+            match event {
+                BatchEvent::EmitTwo => Some((
+                    BatchState {
+                        step: state.step + 1,
+                        done: false,
+                    },
+                    vec![BatchEffect::First, BatchEffect::Second],
+                )),
+                BatchEvent::Finish => Some((
+                    BatchState {
+                        step: state.step + 1,
+                        done: true,
+                    },
+                    Vec::new(),
+                )),
+            }
+        }
+    }
+
+    fn noop_waker() -> Waker {
+        fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(core::ptr::null(), &VTABLE)
+        }
+        fn noop(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        // SAFETY: VTABLE functions are valid no-ops that ignore the null data pointer.
+        unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) }
+    }
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = core::pin::pin!(fut);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(val) => return val,
+                Poll::Pending => core::hint::spin_loop(),
+            }
+        }
+    }
+
+    #[test]
+    fn on_commit_error_leaves_state_untouched_and_skips_handle() {
+        struct FailingCommitDriver {
+            events: VecDeque<BatchEvent>,
+            handled: Vec<BatchEffect>,
+        }
+
+        impl Driver<BatchMachine> for FailingCommitDriver {
+            type Error = &'static str;
+
+            async fn next_event(&mut self, _state: &BatchState) -> Option<BatchEvent> {
+                self.events.pop_front()
+            }
+
+            async fn on_commit(
+                &mut self,
+                _next: &BatchState,
+                _effects: &[BatchEffect],
+            ) -> Result<(), Self::Error> {
+                Err("db tx failed")
+            }
+
+            async fn handle(
+                &mut self,
+                effect: BatchEffect,
+            ) -> Result<Vec<BatchEvent>, Self::Error> {
+                self.handled.push(effect);
+                Ok(Vec::new())
+            }
+        }
+
+        let driver = FailingCommitDriver {
+            events: VecDeque::from([BatchEvent::EmitTwo]),
+            handled: Vec::new(),
+        };
+        let init = BatchState {
+            step: 0,
+            done: false,
+        };
+        let mut actor = Actor::<BatchMachine, _>::new(init.clone(), (), driver);
+
+        let err = block_on(actor.run()).unwrap_err();
+        assert_eq!(err, DriverError::Commit("db tx failed"));
+        assert!(
+            err.to_string()
+                .contains("driver commit error: db tx failed")
+        );
+        assert_eq!(actor.state(), &init);
+        assert!(actor.pending_effects().is_empty());
+        assert!(actor.driver().handled.is_empty());
+    }
+
+    #[test]
+    fn on_commit_receives_exact_batch_before_any_handle() {
+        struct OrderingDriver {
+            events: VecDeque<BatchEvent>,
+            log: Vec<String>,
+        }
+
+        impl Driver<BatchMachine> for OrderingDriver {
+            type Error = &'static str;
+
+            async fn next_event(&mut self, _state: &BatchState) -> Option<BatchEvent> {
+                self.events.pop_front()
+            }
+
+            async fn on_commit(
+                &mut self,
+                next: &BatchState,
+                effects: &[BatchEffect],
+            ) -> Result<(), Self::Error> {
+                self.log
+                    .push(format!("commit:step={}:{effects:?}", next.step));
+                Ok(())
+            }
+
+            async fn handle(
+                &mut self,
+                effect: BatchEffect,
+            ) -> Result<Vec<BatchEvent>, Self::Error> {
+                self.log.push(format!("handle:{effect:?}"));
+                Ok(Vec::new())
+            }
+        }
+
+        let driver = OrderingDriver {
+            events: VecDeque::from([BatchEvent::EmitTwo, BatchEvent::Finish]),
+            log: Vec::new(),
+        };
+        let mut actor = Actor::<BatchMachine, _>::new(
+            BatchState {
+                step: 0,
+                done: false,
+            },
+            (),
+            driver,
+        );
+
+        let final_state = block_on(actor.run()).unwrap().clone();
+        assert_eq!(
+            final_state,
+            BatchState {
+                step: 2,
+                done: true
+            }
+        );
+        assert!(actor.pending_effects().is_empty());
+        assert_eq!(
+            actor.driver().log,
+            vec![
+                "commit:step=1:[First, Second]",
+                "handle:First",
+                "handle:Second",
+                "commit:step=2:[]",
+            ]
+        );
+    }
+
+    #[test]
+    fn handle_error_preserves_remaining_pending_effects_for_resume() {
+        struct FlakyDriver {
+            events: VecDeque<BatchEvent>,
+            fail_first: bool,
+            handled: Vec<BatchEffect>,
+        }
+
+        impl Driver<BatchMachine> for FlakyDriver {
+            type Error = &'static str;
+
+            async fn next_event(&mut self, _state: &BatchState) -> Option<BatchEvent> {
+                self.events.pop_front()
+            }
+
+            async fn handle(
+                &mut self,
+                effect: BatchEffect,
+            ) -> Result<Vec<BatchEvent>, Self::Error> {
+                if self.fail_first && effect == BatchEffect::First {
+                    self.fail_first = false;
+                    return Err("network blip");
+                }
+                self.handled.push(effect.clone());
+                if effect == BatchEffect::Second {
+                    return Ok(vec![BatchEvent::Finish]);
+                }
+                Ok(Vec::new())
+            }
+        }
+
+        let driver = FlakyDriver {
+            events: VecDeque::from([BatchEvent::EmitTwo]),
+            fail_first: true,
+            handled: Vec::new(),
+        };
+        let mut actor = Actor::<BatchMachine, _>::new(
+            BatchState {
+                step: 0,
+                done: false,
+            },
+            (),
+            driver,
+        );
+
+        let err = block_on(actor.run()).unwrap_err();
+        assert_eq!(err, DriverError::Driver("network blip"));
+        assert_eq!(
+            actor.state(),
+            &BatchState {
+                step: 1,
+                done: false
+            }
+        );
+        assert_eq!(
+            actor.pending_effects(),
+            &VecDeque::from([BatchEffect::Second])
+        );
+        assert!(actor.driver().handled.is_empty());
+
+        // Resuming drains `Second` first, which emits `Finish` and completes the actor.
+        let final_state = block_on(actor.run()).unwrap().clone();
+        assert_eq!(
+            final_state,
+            BatchState {
+                step: 2,
+                done: true
+            }
+        );
+        assert!(actor.pending_effects().is_empty());
+        assert_eq!(actor.driver().handled, vec![BatchEffect::Second]);
+    }
+
+    #[test]
+    fn cancellation_mid_batch_preserves_remaining_pending_effects_for_resume() {
+        struct PendingForever;
+        impl Future for PendingForever {
+            type Output = Result<Vec<BatchEvent>, &'static str>;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                Poll::Pending
+            }
+        }
+
+        struct CancellableDriver {
+            events: VecDeque<BatchEvent>,
+            hang_first: bool,
+            handled: Vec<BatchEffect>,
+        }
+
+        impl Driver<BatchMachine> for CancellableDriver {
+            type Error = &'static str;
+
+            async fn next_event(&mut self, _state: &BatchState) -> Option<BatchEvent> {
+                self.events.pop_front()
+            }
+
+            async fn handle(
+                &mut self,
+                effect: BatchEffect,
+            ) -> Result<Vec<BatchEvent>, Self::Error> {
+                if self.hang_first && effect == BatchEffect::First {
+                    self.hang_first = false;
+                    return PendingForever.await;
+                }
+                self.handled.push(effect);
+                Ok(Vec::new())
+            }
+        }
+
+        let driver = CancellableDriver {
+            events: VecDeque::from([BatchEvent::EmitTwo]),
+            hang_first: true,
+            handled: Vec::new(),
+        };
+        let mut actor = Actor::<BatchMachine, _>::new(
+            BatchState {
+                step: 0,
+                done: false,
+            },
+            (),
+            driver,
+        );
+
+        // Poll actor.run() once so `First` is in-flight and returns Poll::Pending, then drop the future.
+        {
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let mut fut = core::pin::pin!(actor.run());
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        }
+
+        assert_eq!(
+            actor.state(),
+            &BatchState {
+                step: 1,
+                done: false
+            }
+        );
+        assert_eq!(
+            actor.pending_effects(),
+            &VecDeque::from([BatchEffect::Second])
+        );
+
+        // Re-running drains `Second` without dropping it.
+        let final_state = block_on(actor.run()).unwrap().clone();
+        assert_eq!(
+            final_state,
+            BatchState {
+                step: 1,
+                done: false
+            }
+        );
+        assert!(actor.pending_effects().is_empty());
+        assert_eq!(actor.driver().handled, vec![BatchEffect::Second]);
+    }
+}
