@@ -1,32 +1,29 @@
 # Spectre
 
-Spectre checks state machines in Rust, Python, and TypeScript. Write the decision logic once, verify it against your rules, then run it with real I/O.
+**Exhaustively test the state machine you actually ship, without writing a separate specification.** Spectre checks Rust, Python and TypeScript machines with the same Rust verifier.
 
-**`Machine` + `Driver` = `Actor`.** The `Machine` decides what should happen. The `Driver` supplies events and performs effects. The `Actor` runs the two together. Verification covers the modeled behavior, not the driver's I/O.
+[Browse the documentation](docs/README.md)
 
-## When to use
+## The job that retried three times
 
-Use Spectre when the order of events matters. An exhaustive search checks every reachable state and generated transition in a finite model.
+A worker allows two retries. The first two work, so the happy-path test passes. What happens if the queue delivers one more `Retry`? Spectre prints the sequence that breaks the rule:
 
-**Good for**
+```text
+FAIL [invariant] retry_limit: too many retries
+  init: Running(0) [phase: Running]
+  1. Retry -> Running(1) [phase: Running]
+  2. Retry -> Running(2) [phase: Running]
+  3. Retry -> Running(3) [phase: Running]  <-- violated `retry_limit`
+```
 
-- "An order can never be charged twice." — check what happens when a charge succeeds but the client times out.
-- "A revoked user can never write." — check writes queued before revocation but committed after it.
-- "Two workers never hold the same lock." — check every ordering of acquire and release attempts.
+The counter records retries **already taken**. Fix the guard:
 
-**Not good for**
+```diff
+- (Job::Running(attempts), Event::Retry) if attempts <= 2 =>
++ (Job::Running(attempts), Event::Retry) if attempts < 2 =>
+```
 
-- "Make this layout feel cleaner." — “cleaner” has no pass/fail criterion.
-- "Map these JSON fields to a table." — a stateless mapping needs no transitions.
-- "Smooth out the physics curve." — you can’t enumerate every point on a continuous curve.
-
-## Writing a proof
-
-See the [full walkthrough in Rust, Python, and TypeScript](docs/guide.md).
-
-### 1. Define states and transitions
-
-Enable the `verify` feature on `spectre-fsm` and keep the default `derive` feature. Define a job that can retry or finish:
+Here's the fixed machine and its test. Enable `verify` on `spectre-fsm` and keep the default `derive` feature.
 
 ```rust
 use spectre::{Machine, Phase};
@@ -53,44 +50,34 @@ impl Machine for Job {
         }
     }
 }
+
+#[test]
+fn retries_are_bounded() {
+    let rules = RuleSet::<Job>::new()
+        .invariant("retry_limit", |s| {
+            if matches!(s, Job::Running(3..)) { Err("too many retries") } else { Ok(()) }
+        })
+        .terminal_immutable();
+    let model = Model::new(Job::Running(0), |_| vec![Event::Retry, Event::Finish], rules);
+    let report = model.check(100);
+    assert!(report.exhaustive);
+}
 ```
 
-### 2. State the rules
+**Pass: 4 reachable states, 8 transitions.** Both events were checked in every state, even `Done`. No third retry, no reopening a finished job. `check` fails on a broken rule, an incomplete search or any lint warning.
 
-A job can retry at most twice, and once it finishes, it must stay done.
+In production, a `Driver` supplies events and performs effects. An `Actor` runs it with the same `Machine`. [Write your first proof](docs/guide.md) and test the driver's I/O separately.
 
-```rust
-let rules = RuleSet::<Job>::new()
-    .invariant("retry_limit", |s| {
-        if matches!(s, Job::Running(3..)) { Err("too many retries") } else { Ok(()) }
-    })
-    .terminal_immutable();
-```
+## Examples
 
-### 3. Exhaustively verify (and inspect counterexamples)
+| Example | Rust | Python | TypeScript |
+| --- | --- | --- | --- |
+| Concurrent Payments | [Rust](examples/rust/concurrent_payments/concurrent_payments.rs) | [Python](examples/python/concurrent_payments/concurrent_payments.py) | [TypeScript](examples/typescript/concurrent_payments/concurrent_payments.ts) |
+| Access Controls | [Rust](examples/rust/access_controls/access_controls.rs) | [Python](examples/python/access_controls/access_controls.py) | [TypeScript](examples/typescript/access_controls/access_controls.ts) |
+| HTTP Server | [Rust](examples/rust/http_server/http_server.rs) | [Python](examples/python/http_server/README.md) | [TypeScript](examples/typescript/http_server/README.md) |
+| Inventory Management (`smt`) | [Rust](examples/rust/inventory_management/inventory_management.rs) | — | — |
 
-Check both events from every reachable state and fail the test if the search stops early or emits any lint warning.
-
-```rust
-let model = Model::new(Job::Running(0), |_| vec![Event::Retry, Event::Finish], rules);
-model.check(100);
-```
-
-Changing the guard to `attempts <= 2` lets a third retry through:
-
-```text
-FAIL [invariant] retry_limit: too many retries
-  init: Running(0) [phase: Running]
-  1. Retry -> Running(1) [phase: Running]
-  2. Retry -> Running(2) [phase: Running]
-  3. Retry -> Running(3) [phase: Running]  <-- violated `retry_limit`
-```
-
-See complete runnable examples in [Rust](examples/rust/concurrent_payments/), [Python](examples/python/concurrent_payments/), and [TypeScript](examples/typescript/concurrent_payments/) (or browse [all examples](examples/README.md)).
-
-### Generated phase diagram
-
-Generated from [`concurrent_payments.rs`](examples/rust/concurrent_payments/concurrent_payments.rs) via `PhaseGraph::to_mermaid()`:
+`PhaseGraph::to_mermaid()` turns the Rust payments example into this diagram:
 
 ```mermaid
 stateDiagram-v2
@@ -106,19 +93,9 @@ stateDiagram-v2
     Cancelled --> [*]
 ```
 
-## Features
-
-- **Exhaustive & fuzz verification** — Prove invariants, phase rules, and terminal reachability across every reachable state (`verify`, `can_always_reach_terminal`).
-- **[State abstraction](docs/guide.md#state-abstraction)** — Verify protocol state while ignoring raw payloads or IDs (`.state_key(...)`, `ignore`).
-- **Zero-overhead runtime** — Connect any verified `Machine` to real async or sync I/O (`Driver`, `Actor`).
-- **Counterexamples & lints** — Get minimal failing traces, step-by-step replay, and warnings for dead phases or unused rules (`replay`, `Runner`).
-- **Deadlock detection** — Catch lock-acquisition cycles before shipping (`check_lock_order`).
-- **Symbolic proofs (`smt`)** — Prove integer bounds over huge ranges by induction without enumerating states (`smt` feature).
-- **Diagrams** — Render state graphs straight to Mermaid, Graphviz DOT, or LaTeX (`PhaseGraph`).
-
 ## Performance
 
-Measured in CI ([`bench.yml`](.github/workflows/bench.yml)) on standard GitHub-hosted runners (`rustc 1.100.1`, release build):
+[GitHub-hosted runners](.github/workflows/bench.yml), `rustc 1.100.1`, release build:
 
 | Workload | Mode | `ubuntu-latest` (2-core Xeon) | `macos-latest` (5-core M2 Pro) |
 | --- | --- | ---: | ---: |
@@ -128,35 +105,6 @@ Measured in CI ([`bench.yml`](.github/workflows/bench.yml)) on standard GitHub-h
 | `fuzz_stress_parallel` | Parallel fuzzing | 39.00M trans/s | 39.22M trans/s |
 | `order_cap_1e9` (valid) | SMT proof | 4,169 proofs/s (240 µs) | 4,582 proofs/s (218 µs) |
 
-Reproduce locally with `cargo run --release -p spectre-bench --bin bench --features smt`. Rust builds omit the verifier unless you enable `verify` or a feature that requires it.
-
-## Language Support
-
-All three languages use the same compiled Rust verifier core.
-
-| Language | Package | Integration |
-| --- | --- | --- |
-| Rust | `spectre-fsm` | Native core |
-| [Python](bindings/python/README.md) | `spectre-fsm` | In-process PyO3 binding |
-| [TypeScript / Node / Bun](bindings/typescript/README.md) | `spectre-fsm` | In-process native binding |
-
-## Docs & Examples
-
-**Guides**
-
-- [Writing proofs](docs/guide.md)
-- Verification spec: [Primitives](docs/spec/primitives.md) · [Utilities and diagnostics](docs/spec/utilities.md) · [Guarantees and limits](docs/spec/guarantees.md)
-- [Working with coding agents](docs/agents.md)
-
-**Examples**
-
-| Example | Rust | Python | TypeScript |
-| --- | --- | --- | --- |
-| Concurrent Payments | [Rust](examples/rust/concurrent_payments/concurrent_payments.rs) | [Python](examples/python/concurrent_payments/concurrent_payments.py) | [TypeScript](examples/typescript/concurrent_payments/concurrent_payments.ts) |
-| Access Controls | [Rust](examples/rust/access_controls/access_controls.rs) | [Python](examples/python/access_controls/access_controls.py) | [TypeScript](examples/typescript/access_controls/access_controls.ts) |
-| Inventory Management (`smt` feature) | [Rust](examples/rust/inventory_management/inventory_management.rs) | — | — |
-| HTTP Server | [Rust](examples/rust/http_server/http_server.rs) | — | — |
-
-[Browse all examples](examples/README.md)
+Reproduce with `cargo run --release -p spectre-bench --bin bench --features smt`.
 
 [Apache-2.0 license](LICENSE)

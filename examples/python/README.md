@@ -6,6 +6,7 @@ Runnable examples using the `spectre` Python bindings (`spectre.Model`, `verify`
 | --- | --- | --- |
 | Concurrent Payments | [concurrent_payments.py](concurrent_payments/concurrent_payments.py) | [README](concurrent_payments/README.md) |
 | Access Controls | [access_controls.py](access_controls/access_controls.py) | [README](access_controls/README.md) |
+| HTTP Server | [http_server.py](http_server/http_server.py) | [README](http_server/README.md) |
 
 ## Run
 
@@ -17,4 +18,5 @@ cp bindings/python/target/debug/lib_native.so bindings/python/python/spectre/_na
 
 PYTHONPATH=bindings/python/python python3 examples/python/concurrent_payments/concurrent_payments.py
 PYTHONPATH=bindings/python/python python3 examples/python/access_controls/access_controls.py
+PYTHONPATH=bindings/python/python python3 examples/python/http_server/http_server.py
 ```
