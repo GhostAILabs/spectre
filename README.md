@@ -105,17 +105,17 @@ See complete runnable examples in [Rust](examples/rust/payment_saga/), [Python](
 
 ## Performance
 
-Throughput from one release build of `v0.0.1-alpha.1`:
+Measured in CI ([`bench.yml`](.github/workflows/bench.yml)) on standard GitHub-hosted runners (`rustc 1.100.1`, release build):
 
-| Workload | Mode | Throughput |
-| --- | --- | ---: |
-| `large_100k` | Exhaustive BFS | 10,160,356 transitions/s |
-| `large_100k_parallel` | Parallel BFS | 6,956,372 transitions/s |
-| `fuzz_stress` | Deterministic fuzzing | 28,144,165 transitions/s |
-| `fuzz_stress_parallel` | Parallel fuzzing | 38,107,101 transitions/s |
-| `order_cap_1e9` (valid) | SMT proof | 3,613 proofs/s |
+| Workload | Mode | `ubuntu-latest` (2-core Xeon) | `macos-latest` (5-core M2 Pro) |
+| --- | --- | ---: | ---: |
+| `large_100k` (105k states) | Exhaustive BFS | 9.58M trans/s (44 ms) | 11.36M trans/s (37 ms) |
+| `large_100k_parallel` | Parallel BFS | 11.12M trans/s (38 ms) | 22.76M trans/s (18 ms) |
+| `fuzz_stress` | Deterministic fuzzing | 36.84M trans/s | 47.67M trans/s |
+| `fuzz_stress_parallel` | Parallel fuzzing | 39.00M trans/s | 39.22M trans/s |
+| `order_cap_1e9` (valid) | SMT proof | 4,169 proofs/s (240 µs) | 4,582 proofs/s (218 µs) |
 
-Reproduce with `cargo run --release -p spectre-bench --bin bench --features smt`. Rust builds omit the verifier unless you enable `verify` or a feature that requires it.
+Reproduce locally with `cargo run --release -p spectre-bench --bin bench --features smt`. Rust builds omit the verifier unless you enable `verify` or a feature that requires it.
 
 ## Language Support
 
