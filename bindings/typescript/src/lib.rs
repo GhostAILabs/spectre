@@ -12,7 +12,7 @@ use napi_derive::napi;
 use spectre::concurrency::check_lock_order as spectre_check_lock_order;
 use spectre::graph::{DEFAULT_MAX_STATES as DEFAULT_GRAPH_MAX_STATES, PhaseGraph};
 use spectre::verify::engine::{
-    shrink_trace, verify as spectre_verify_from_seeds,
+    shrink_trace_with_events, verify as spectre_verify_from_seeds,
     verify_with_key as spectre_verify_from_seeds_with_key,
 };
 use spectre::verify::{
@@ -1431,7 +1431,15 @@ fn run_batched_bfs(
                 if evs.len() > max_branching {
                     max_branching = evs.len();
                 }
-                if !evs.is_empty() {
+                if evs.is_empty() {
+                    let is_term = call_is_terminal(&state);
+                    if let Some(err) = take_runtime_error() {
+                        return Err(err);
+                    }
+                    if !is_term {
+                        dead_end_states += 1;
+                    }
+                } else {
                     exhaustive = false;
                 }
             }
@@ -1555,7 +1563,8 @@ fn run_batched_bfs(
             );
             raw_violation.seed_index = seed_idx;
             let mut shrunk =
-                shrink_trace(rules, &seeds[seed_idx], &trace, &()).unwrap_or(raw_violation);
+                shrink_trace_with_events(rules, &seeds[seed_idx], &trace, &(), call_events)
+                    .unwrap_or(raw_violation);
             shrunk.seed_index = seed_idx;
             if shrunk.trace.len() < orig_len {
                 shrunk.shrunk_from = Some(orig_len);

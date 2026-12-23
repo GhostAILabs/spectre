@@ -196,3 +196,10 @@ fn check_lock_order_reports_exhaustiveness() {
     assert!(capped.is_ok(), "bounded lock check must succeed");
     assert!(!capped.is_exhaustive());
 }
+
+#[test]
+#[should_panic(expected = "verification explored 0 states (no initial seeds provided)")]
+fn empty_seeds_assert_ok_has_clear_panic_message() {
+    let model = Model::new(Job::Running(0), job_events, RuleSet::<Job>::new());
+    let _ = model.verify_from_seeds(&[], 100).assert_ok();
+}

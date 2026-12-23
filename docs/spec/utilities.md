@@ -49,9 +49,8 @@ An effect-only loop can therefore be a dead end without its event being dead.
 
 ## Lock order
 
-`spectre::verify::rules::concurrency` re-exports two standalone checks from `spectre::concurrency`. Both take `(init, ctx, events, held, requested, max_states)`. For each reachable `(state, event)` explored by BFS, they add an edge from every lock returned by `held(state, event)` to every lock returned by `requested(state, event)`.
+`spectre::concurrency::check_lock_order(init, ctx, events, held, requested, max_states)` returns a `LockOrderReport<R>` with the graph, optional cycle, `states_explored`, and `exhaustive`. For each reachable `(state, event)` explored by BFS, it adds an edge from every lock returned by `held(state, event)` to every lock returned by `requested(state, event)`.
 
-- `check_lock_order` returns `Result<LockOrderGraph<R>, Cycle<R>>`. On success, inspect `graph.is_exhaustive()` before relying on the result.
-- `check_lock_order_report` returns `LockOrderReport<R>` with the graph, optional cycle, `states_explored` and `exhaustive` on either outcome.
+Check both `report.is_ok()` (equivalent to `report.cycle.is_none()`) and `report.is_exhaustive()` before relying on an acyclic result.
 
 Report locks held by the **requesting task**, not every lock held in the system. See [what acyclicity proves](guarantees.md#lock-order).

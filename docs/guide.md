@@ -216,7 +216,7 @@ Checkout holds `account` while requesting `ledger`. A retry holds `ledger` while
 
 For each event, supply the **acting worker's** `held(state, event)` and `requested(state, event)` locks. Require both an acyclic graph and a complete search:
 
-- **Rust:** `spectre::concurrency::check_lock_order` must return `Ok(graph)` with `graph.is_exhaustive()`.
+- **Rust:** `spectre::concurrency::check_lock_order` returns a `LockOrderReport` that must satisfy `report.is_ok()` (i.e. `report.cycle.is_none()`) and `report.is_exhaustive()`.
 - **Python:** `check_lock_order` must yield `report.ok and report.is_exhaustive`.
 - **TypeScript:** `checkLockOrder` must yield `report.ok && report.isExhaustive`.
 

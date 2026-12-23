@@ -6,8 +6,6 @@
   "repository": "https://github.com/GhostAILabs/spectre",
   "main": "index.js",
   "types": "index.d.ts",
-  "os": ["linux"],
-  "cpu": ["x64"],
   "files": [
     "LICENSE",
     "index.js",

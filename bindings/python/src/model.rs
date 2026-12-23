@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString, PyTuple};
 use spectre::graph::PhaseGraph as SpectrePhaseGraph;
 use spectre::verify::engine::{
-    shrink_trace, verify as spectre_verify_from_seeds,
+    shrink_trace_with_events, verify as spectre_verify_from_seeds,
     verify_with_key as spectre_verify_from_seeds_with_key,
 };
 use spectre::verify::{
@@ -219,7 +219,15 @@ fn run_batched_bfs_py(
                 if ev_count > max_branching {
                     max_branching = ev_count;
                 }
-                if ev_count > 0 {
+                if ev_count == 0 {
+                    let is_term = match ctx.is_terminal {
+                        Some(ref cb) => cb.bind(py).call1((py_state,))?.is_truthy()?,
+                        None => false,
+                    };
+                    if !is_term {
+                        dead_end_states += 1;
+                    }
+                } else {
                     exhaustive = false;
                 }
             }
@@ -845,9 +853,15 @@ fn verify_impl(
                     false,
                 );
                 let guard = ContextGuard::install(ctx)?;
-                let mut shrunk =
-                    shrink_trace(&rules, &seed_states[seed_idx], &raw_violation.trace, &())
-                        .unwrap_or(raw_violation);
+                let events_cb = make_events_callback(events.unbind());
+                let mut shrunk = shrink_trace_with_events(
+                    &rules,
+                    &seed_states[seed_idx],
+                    &raw_violation.trace,
+                    &(),
+                    &events_cb,
+                )
+                .unwrap_or(raw_violation);
                 shrunk.seed_index = seed_idx;
                 if shrunk.trace.len() < orig_len {
                     shrunk.shrunk_from = Some(orig_len);

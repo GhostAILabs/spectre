@@ -763,7 +763,7 @@ impl<M: Machine> VerifyResultExt<M> for super::VerifyResult<M> {
     {
         let report = VerifyReport::from_result(self);
         assert!(
-            report.is_ok(),
+            report.violation.is_none(),
             "verification failed with violation:\n{}",
             report.format_pretty()
         );
@@ -771,6 +771,10 @@ impl<M: Machine> VerifyResultExt<M> for super::VerifyResult<M> {
             report.exhaustive,
             "verification did not exhaust state space:\n{}",
             report.format_pretty()
+        );
+        assert!(
+            report.states_explored > 0,
+            "verification explored 0 states (no initial seeds provided)"
         );
         assert!(
             report.lints.is_empty(),

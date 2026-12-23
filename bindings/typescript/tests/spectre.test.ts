@@ -1095,4 +1095,49 @@ describe("spectre-fsm", () => {
     const rep = builtinModel.verify(100).assertOk();
     expect(rep.statesExplored).toBe(2);
   });
+
+  test("fast-path shrinking respects enabled events (arm -> fire)", () => {
+    const model = new Model<string, string>({
+      init: "safe",
+      transition: (s, ev) => {
+        if (s === "safe" && ev === "arm") return ["armed", []];
+        if (ev === "fire") return ["exploded", []];
+        return null;
+      },
+      events: (s) => {
+        if (s === "safe") return ["arm"];
+        if (s === "armed") return ["fire"];
+        return [];
+      },
+      phase: (s) => s,
+    }).invariant("no_explosion", (s) => s !== "exploded");
+
+    const rep = model.verify(100);
+    expect(rep.ok).toBe(false);
+    expect(rep.violation?.rule).toBe("no_explosion");
+    expect(rep.violation?.trace).toEqual(["arm", "fire"]);
+  });
+
+  test("maxDepth dead-end counting matches Rust BFS", () => {
+    const model = new Model<string, string>({
+      init: "start",
+      transition: (s, ev) => {
+        if (s === "start" && ev === "to_leaf") return ["leaf", []];
+        if (s === "start" && ev === "to_cont") return ["cont", []];
+        if (s === "cont" && ev === "step") return ["next", []];
+        return null;
+      },
+      events: (s) => {
+        if (s === "start") return ["to_leaf", "to_cont"];
+        if (s === "cont") return ["step"];
+        return [];
+      },
+      phase: (s) => s,
+    });
+
+    const rep = model.verify({ maxStates: 100, maxDepth: 1 });
+    expect(rep.ok).toBe(true);
+    expect(rep.exhaustive).toBe(false);
+    expect(rep.deadEndStates).toBe(1);
+  });
 });

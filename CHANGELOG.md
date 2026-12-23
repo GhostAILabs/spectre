@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `phase_transitions!` macro for exhaustive per-phase transition dispatch.
   - `Actor`, `Driver`, `fn_driver`, `ReconcileDriver`, and optional `TokioDriver` (`tokio` feature).
 - **Explicit-state formal verification (`verify` feature):**
-  - `Model`, `KeyedModel` (with behavioral congruence verification for `state_key`), `RuleSet`, and `Runner` (with transactional `preview`/`commit`/`rollback`).
+  - `Model`, `KeyedModel` (with best-effort 1-step behavioral congruence checking on colliding `state_key`s), `RuleSet`, and `Runner` (with transactional `preview`/`commit`/`rollback`).
   - Sequential and multi-threaded parallel BFS (`Mode::Exhaustive`), deterministic SplitMix64 fuzzing (`Mode::Fuzz`), and hybrid `Mode::Auto`.
   - Liveness checking (`can_always_reach`, `can_always_reach_terminal`), automatic counterexample shrinking, and `rustc`-style / compact / JSON diagnostics.
   - `PhaseGraph` extraction with Mermaid, Graphviz DOT, and LaTeX/TikZ export.

@@ -85,6 +85,8 @@ In production, a `Driver` supplies events and performs effects. An `Actor` runs 
 | HTTP Server | [Rust](examples/rust/http_server/http_server.rs) | [Python](examples/python/http_server/README.md) | [TypeScript](examples/typescript/http_server/README.md) |
 | Inventory Management (`smt`) | [Rust](examples/rust/inventory_management/inventory_management.rs) | — | — |
 
+> **Symbolic proofs (`smt` feature):** The built-in SMT prover handles interval/non-relational bounds with zero external dependencies; relational invariants (e.g. `x == y`) use an external SMT-LIB2 solver (`z3` or `cvc5`).
+
 `PhaseGraph::to_mermaid()` turns the Rust payments example into this diagram:
 
 ```mermaid

@@ -1231,6 +1231,65 @@ class TestTransitionNoneRejection(unittest.TestCase):
         self.assertFalse(rep_fail.ok)
         self.assertEqual(rep_fail.violation.rule, "stay_a")
 
+    def test_fast_path_shrinking_respects_enabled_events(self):
+        # 'fire' is NOT enabled in 'safe', even though transition('safe', 'fire')
+        # would directly produce 'exploded'. Shrinking must keep ['arm', 'fire'].
+        def transition(s: str, ev: str):
+            if s == "safe" and ev == "arm":
+                return "armed", []
+            if ev == "fire":
+                return "exploded", []
+            return None
+
+        def events(s: str):
+            if s == "safe":
+                return ["arm"]
+            if s == "armed":
+                return ["fire"]
+            return []
+
+        model = spectre.Model(
+            init="safe",
+            transition=transition,
+            events=events,
+            phase=lambda s: s,
+        ).invariant("no_explosion", lambda s: s != "exploded")
+
+        rep = model.verify(100)
+        self.assertFalse(rep.ok)
+        self.assertEqual(rep.violation.rule, "no_explosion")
+        self.assertEqual(rep.violation.trace, ["arm", "fire"])
+
+    def test_max_depth_dead_end_parity(self):
+        # State "leaf" at depth 1 has no events (non-terminal dead end),
+        # while state "cont" at depth 1 has events (stopped by max_depth, not a dead end).
+        def transition(s: str, ev: str):
+            if s == "start" and ev == "to_leaf":
+                return "leaf", []
+            if s == "start" and ev == "to_cont":
+                return "cont", []
+            if s == "cont" and ev == "step":
+                return "next", []
+            return None
+
+        def events(s: str):
+            if s == "start":
+                return ["to_leaf", "to_cont"]
+            if s == "cont":
+                return ["step"]
+            return []
+
+        model = spectre.Model(
+            init="start",
+            transition=transition,
+            events=events,
+            phase=lambda s: s,
+        )
+        rep = model.verify(100, max_depth=1)
+        self.assertTrue(rep.ok)
+        self.assertFalse(rep.exhaustive)
+        self.assertEqual(rep.dead_end_states, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
