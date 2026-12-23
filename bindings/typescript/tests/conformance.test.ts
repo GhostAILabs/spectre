@@ -8,15 +8,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import {
-  Actor,
-  AsyncDriver,
-  createActor,
-  createDriver,
-  defineMachine,
-  formatReport,
-  verify,
-} from "../index";
+import { Model } from "../index";
 
 interface ConformanceState {
   count: number;
@@ -34,7 +26,7 @@ function phase(state: ConformanceState): string {
   return "running";
 }
 
-function isTerminal(state: ConformanceState): boolean {
+function terminal(state: ConformanceState): boolean {
   return state.done;
 }
 
@@ -57,20 +49,21 @@ function transition(
   return [{ count: state.count, done: true }, []];
 }
 
+function makeConformanceModel() {
+  return new Model<ConformanceState, ConformanceEvent, unknown, undefined, string>({
+    init: INIT,
+    transition,
+    events,
+    phase,
+    terminal,
+  });
+}
+
 describe("cross-language conformance", () => {
   test("case (a): exhaustive pass", () => {
-    const report = verify({
-      init: INIT,
-      transition,
-      events,
-      phase,
-      isTerminal,
-      invariants: {
-        within_limit: (s) => s.count <= LIMIT,
-      },
-      maxStates: 100,
-      fuzz: false,
-    });
+    const report = makeConformanceModel()
+      .invariant("within_limit", (s) => s.count <= LIMIT)
+      .verify({ maxStates: 100, fuzz: false });
 
     expect(report.ok).toBe(true);
     expect(report.exhaustive).toBe(true);
@@ -81,18 +74,9 @@ describe("cross-language conformance", () => {
   });
 
   test("case (b): bounded non-exhaustive cap", () => {
-    const report = verify({
-      init: INIT,
-      transition,
-      events,
-      phase,
-      isTerminal,
-      invariants: {
-        within_limit: (s) => s.count <= LIMIT,
-      },
-      maxStates: 4,
-      fuzz: false,
-    });
+    const report = makeConformanceModel()
+      .invariant("within_limit", (s) => s.count <= LIMIT)
+      .verify({ maxStates: 4, fuzz: false });
 
     expect(report.ok).toBe(true);
     expect(report.exhaustive).toBe(false);
@@ -103,23 +87,14 @@ describe("cross-language conformance", () => {
   });
 
   test("case (c): invariant violation with shrunk counterexample", () => {
-    const report = verify({
-      init: INIT,
-      transition,
-      events,
-      phase,
-      isTerminal,
-      invariants: {
-        max_count: (s) => (s.count <= 2 ? true : "count exceeded 2"),
-      },
-      maxStates: 100,
-      fuzz: false,
-    });
+    const report = makeConformanceModel()
+      .invariant("max_count", (s) => (s.count <= 2 ? true : "count exceeded 2"))
+      .verify({ maxStates: 100, fuzz: false });
 
     expect(report.ok).toBe(false);
     expect(report.exhaustive).toBe(false);
     expect(report.violation).toBeDefined();
-    expect(report.violation?.kind).toBe("Invariant");
+    expect(report.violation?.kind).toBe("invariant");
     expect(report.violation?.rule).toBe("max_count");
     expect(report.violation?.trace.length).toBe(3);
     expect(report.violation?.trace).toEqual(["inc", "inc", "inc"]);
@@ -158,7 +133,7 @@ describe("diagnostics, formatters, and lints parity", () => {
     type JobEvent = "work" | "finish" | "corrupt";
     type JobEffect = { type: "log"; msg: string };
 
-    const report = verify<JobState, JobEvent, JobEffect, string>({
+    const report = new Model<JobState, JobEvent, JobEffect, undefined, string>({
       init: { step: 0, status: "running" },
       transition: (s, ev) => {
         if (s.status === "done" && ev === "corrupt") {
@@ -174,21 +149,20 @@ describe("diagnostics, formatters, and lints parity", () => {
       },
       events: () => ["work", "finish", "corrupt"],
       phase: (s) => s.status,
-      isTerminal: (s) => s.status === "done",
-      post: {
-        terminal_immutable: (prev, _ev, next, fx) =>
-          prev.status !== "done" || (next.status === prev.status && next.step === prev.step && fx.length === 0)
-            ? true
-            : "terminal state mutated or emitted effects",
-      },
-      maxStates: 50,
-      fuzz: false,
-    });
+      terminal: (s) => s.status === "done",
+    })
+      .post("terminal_immutable", (prev, _ev, next, fx) =>
+        prev.status !== "done" ||
+        (next.status === prev.status && next.step === prev.step && fx.length === 0)
+          ? true
+          : "terminal state mutated or emitted effects"
+      )
+      .verify({ maxStates: 50, fuzz: false });
 
     expect(report.ok).toBe(false);
     expect(report.violation).toBeDefined();
     const v = report.violation!;
-    expect(v.kind).toBe("PostCondition");
+    expect(v.kind).toBe("post");
     expect(v.rule).toBe("terminal_immutable");
     expect(v.trace).toEqual(["finish", "corrupt"]);
     expect(v.steps).toEqual([
@@ -208,24 +182,17 @@ describe("diagnostics, formatters, and lints parity", () => {
       },
     ]);
 
-    // Pretty formatter (and formatReport delegation)
     const pretty = report.formatPretty();
-    expect(report.pretty).toBe(pretty);
-    expect(formatReport(report)).toBe(pretty);
     expect(pretty).toContain("FAIL [post_condition] terminal_immutable:");
     expect(pretty).toContain("diff: prev =");
     expect(pretty).toContain("violated `terminal_immutable`");
 
-    // Compact formatter is single-line
     const compact = report.formatCompact();
-    expect(report.compact).toBe(compact);
     expect(compact).not.toContain("\n");
     expect(compact).toContain("FAIL [post_condition] terminal_immutable:");
     expect(compact).toContain("2 steps");
 
-    // JSON formatter produces valid escaped JSON
     const jsonStr = report.formatJson();
-    expect(report.json).toBe(jsonStr);
     const parsed = JSON.parse(jsonStr);
     expect(parsed.ok).toBe(false);
     expect(parsed.violation.kind).toBe("post_condition");
@@ -236,9 +203,12 @@ describe("diagnostics, formatters, and lints parity", () => {
   });
 
   test("fuzzing violation populates fuzzRepro and shrunkFrom when trace shrinks", () => {
-    const report = verify({
+    const report = new Model<
+      { n: number; armed: boolean },
+      "noop" | "arm" | "boom"
+    >({
       init: { n: 0, armed: false },
-      transition: (s, ev: "noop" | "arm" | "boom") => {
+      transition: (s, ev) => {
         if (ev === "noop") return [s, []];
         if (ev === "arm") return [{ n: s.n + 1, armed: true }, []];
         if (ev === "boom" && s.armed) return [{ n: -1, armed: true }, []];
@@ -246,15 +216,16 @@ describe("diagnostics, formatters, and lints parity", () => {
       },
       events: () => ["noop", "arm", "boom"],
       phase: (s) => (s.n < 0 ? "bad" : s.armed ? "armed" : "idle"),
-      invariants: {
-        non_negative: (s) => (s.n >= 0 ? true : "n went negative"),
-      },
-      maxStates: 0,
-      fuzz: { iterations: 200, maxSteps: 20, rngSeed: 42 },
-    });
+    })
+      .invariant("non_negative", (s) => (s.n >= 0 ? true : "n went negative"))
+      .verify({
+        maxStates: 0,
+        fuzz: { iterations: 200, maxSteps: 20, rngSeed: 42 },
+      });
 
     expect(report.ok).toBe(false);
     const v = report.violation!;
+    expect(v.kind).toBe("invariant");
     expect(v.rule).toBe("non_negative");
     expect(v.trace).toEqual(["arm", "boom"]);
     expect(v.steps.length).toBe(2);
@@ -275,7 +246,7 @@ describe("diagnostics, formatters, and lints parity", () => {
     });
   });
 
-  test("requirePhases, warnDeadEnds, missingPhases, hasLints, and custom lints on verify() and defineMachine()", () => {
+  test("requirePhases, warnDeadEnds, missingPhases, hasLints, and custom lint()", () => {
     type Phase = "Running" | "Stalled" | "Done" | "Aborted";
     interface S {
       phase: Phase;
@@ -283,7 +254,9 @@ describe("diagnostics, formatters, and lints parity", () => {
     }
     type E = "retry" | "stall" | "finish";
 
-    const machine = defineMachine<S, E, never, Phase>({
+    const allPhases: Phase[] = ["Running", "Stalled", "Done", "Aborted"];
+    const machine = new Model<S, E, never, undefined, Phase>({
+      init: { phase: "Running", retries: 0 },
       transition: (s, ev) => {
         if (s.phase === "Running" && ev === "retry" && s.retries < 2) {
           return [{ phase: "Running", retries: s.retries + 1 }, []];
@@ -298,29 +271,19 @@ describe("diagnostics, formatters, and lints parity", () => {
       },
       events: (s) => (s.phase === "Stalled" ? ["retry"] : ["retry", "stall", "finish"]),
       phase: (s) => s.phase,
-      isTerminal: (s) => s.phase === "Done" || s.phase === "Aborted",
-      invariants: {
-        retry_limit: (s) => s.retries <= 2,
-      },
-    });
+      terminal: (s) => s.phase === "Done" || s.phase === "Aborted",
+    })
+      .invariant("retry_limit", (s) => s.retries <= 2)
+      .requirePhases(allPhases)
+      .warnDeadEnds()
+      .lint("min_states", (r) =>
+        r.statesExplored >= 20
+          ? true
+          : `only ${r.statesExplored} states explored (expected >= 20)`
+      )
+      .lint("passing_lint", () => true);
 
-    const allPhases: Phase[] = ["Running", "Stalled", "Done", "Aborted"];
-    const report = machine.verify(
-      { phase: "Running", retries: 0 },
-      {
-        maxStates: 100,
-        fuzz: false,
-        requirePhases: allPhases,
-        warnDeadEnds: true,
-        lints: {
-          min_states: (r) =>
-            r.statesExplored >= 20
-              ? true
-              : `only ${r.statesExplored} states explored (expected >= 20)`,
-          passing_lint: () => true,
-        },
-      }
-    );
+    const report = machine.verify({ maxStates: 100, fuzz: false });
 
     expect(report.ok).toBe(true);
     expect(report.exhaustive).toBe(true);
@@ -339,7 +302,6 @@ describe("diagnostics, formatters, and lints parity", () => {
       message: `only ${report.statesExplored} states explored (expected >= 20)`,
     });
 
-    // Pretty, compact, and JSON all include the lints computed in Rust
     const pretty = report.formatPretty();
     expect(pretty).toContain("PASS (exhaustive):");
     expect(pretty).toContain("warning [lint] require_phases:");
@@ -360,53 +322,11 @@ describe("diagnostics, formatters, and lints parity", () => {
   });
 
   test("fuzz validation rejects zero or negative iterations and maxSteps with RangeError", () => {
-    expect(() =>
-      verify({
-        init: INIT,
-        transition,
-        events,
-        phase,
-        isTerminal,
-        maxStates: 0,
-        fuzz: { iterations: 0 },
-      })
-    ).toThrow(RangeError);
-
-    expect(() =>
-      verify({
-        init: INIT,
-        transition,
-        events,
-        phase,
-        isTerminal,
-        maxStates: 0,
-        fuzz: { maxSteps: 0 },
-      })
-    ).toThrow(RangeError);
-
-    expect(() =>
-      verify({
-        init: INIT,
-        transition,
-        events,
-        phase,
-        isTerminal,
-        maxStates: 0,
-        fuzz: { iterations: -5 },
-      })
-    ).toThrow(RangeError);
-
-    expect(() =>
-      verify({
-        init: INIT,
-        transition,
-        events,
-        phase,
-        isTerminal,
-        maxStates: 0,
-        fuzz: { maxSteps: -1 },
-      })
-    ).toThrow(RangeError);
+    const m = makeConformanceModel();
+    expect(() => m.verify({ maxStates: 0, fuzz: { iterations: 0 } })).toThrow(RangeError);
+    expect(() => m.verify({ maxStates: 0, fuzz: { maxSteps: 0 } })).toThrow(RangeError);
+    expect(() => m.verify({ maxStates: 0, fuzz: { iterations: -5 } })).toThrow(RangeError);
+    expect(() => m.verify({ maxStates: 0, fuzz: { maxSteps: -1 } })).toThrow(RangeError);
   });
 
   test("phase-scoped rules: inPhase, onEnter, onExit, onTransition (pass + violation detection)", () => {
@@ -439,121 +359,74 @@ describe("diagnostics, formatters, and lints parity", () => {
     };
     const initState: S = { phase: "idle", token: null, count: 0 };
 
-    // All 4 phase-scoped helpers pass via defineMachine fluent builder.
-    const model = defineMachine<S, E, Fx, P>({
-      transition: pTransition,
-      events: pEvents,
-      phase: pPhase,
-      isTerminal: (s) => s.phase === "done",
-    })
+    const makeBase = () =>
+      new Model<S, E, Fx, undefined, P>({
+        init: initState,
+        transition: pTransition,
+        events: pEvents,
+        phase: pPhase,
+        terminal: (s) => s.phase === "done",
+      });
+
+    const okReport = makeBase()
       .inPhase("active", "has_token", (s) => s.token !== null)
       .onEnter("active", "emits_started", (_p, _ev, _n, fx) => fx.includes("started"))
       .onExit("active", "clears_token", (_p, _ev, n) => n.token === null)
       .onTransition("active", "done", "emits_finished", (_p, _ev, _n, fx) =>
         fx.includes("finished")
-      );
-
-    const okReport = model.verify(initState, { fuzz: false });
+      )
+      .verify({ fuzz: false });
     expect(okReport.ok).toBe(true);
     expect(okReport.exhaustive).toBe(true);
 
-    // Violation detection for inPhase via verify() options.
-    const badInPhase = verify<S, E, Fx, P>({
-      init: initState,
-      transition: pTransition,
-      events: pEvents,
-      phase: pPhase,
-      inPhase: [{ phase: "active", name: "count_must_be_1", check: (s) => s.count === 1 }],
-      fuzz: false,
-    });
+    const badInPhase = makeBase()
+      .inPhase("active", "count_must_be_1", (s) => s.count === 1)
+      .verify({ fuzz: false });
     expect(badInPhase.ok).toBe(false);
-    expect(badInPhase.violation?.kind).toBe("Invariant");
+    expect(badInPhase.violation?.kind).toBe("invariant");
     expect(badInPhase.violation?.rule).toBe("count_must_be_1");
     expect(badInPhase.violation?.trace).toEqual(["start", "tick"]);
 
-    // Violation detection for onEnter.
-    const badOnEnter = verify<S, E, Fx, P>({
-      init: initState,
-      transition: pTransition,
-      events: pEvents,
-      phase: pPhase,
-      onEnter: [
-        {
-          phase: "active",
-          name: "must_emit_wrong",
-          check: (_p, _ev, _n, fx) => (fx as string[]).includes("missing"),
-        },
-      ],
-      fuzz: false,
-    });
+    const badOnEnter = makeBase()
+      .onEnter("active", "must_emit_wrong", (_p, _ev, _n, fx) =>
+        (fx as string[]).includes("missing")
+      )
+      .verify({ fuzz: false });
     expect(badOnEnter.ok).toBe(false);
-    expect(badOnEnter.violation?.kind).toBe("PostCondition");
+    expect(badOnEnter.violation?.kind).toBe("post");
     expect(badOnEnter.violation?.rule).toBe("must_emit_wrong");
     expect(badOnEnter.violation?.trace).toEqual(["start"]);
 
-    // Violation detection for onExit.
-    const badOnExit = verify<S, E, Fx, P>({
-      init: initState,
-      transition: pTransition,
-      events: pEvents,
-      phase: pPhase,
-      onExit: [
-        {
-          phase: "active",
-          name: "keep_token_on_exit",
-          check: (_p, _ev, n) => n.token !== null,
-        },
-      ],
-      fuzz: false,
-    });
+    const badOnExit = makeBase()
+      .onExit("active", "keep_token_on_exit", (_p, _ev, n) => n.token !== null)
+      .verify({ fuzz: false });
     expect(badOnExit.ok).toBe(false);
-    expect(badOnExit.violation?.kind).toBe("PostCondition");
+    expect(badOnExit.violation?.kind).toBe("post");
     expect(badOnExit.violation?.rule).toBe("keep_token_on_exit");
     expect(badOnExit.violation?.trace).toEqual(["start", "finish"]);
 
-    // Violation detection for onTransition.
-    const badOnTrans = verify<S, E, Fx, P>({
-      init: initState,
-      transition: pTransition,
-      events: pEvents,
-      phase: pPhase,
-      onTransition: [
-        {
-          from: "active",
-          to: "done",
-          name: "must_reach_count_2",
-          check: (p) => p.count >= 2,
-        },
-      ],
-      fuzz: false,
-    });
+    const badOnTrans = makeBase()
+      .onTransition("active", "done", "must_reach_count_2", (p) => p.count >= 2)
+      .verify({ fuzz: false });
     expect(badOnTrans.ok).toBe(false);
-    expect(badOnTrans.violation?.kind).toBe("PostCondition");
+    expect(badOnTrans.violation?.kind).toBe("post");
     expect(badOnTrans.violation?.rule).toBe("must_reach_count_2");
     expect(badOnTrans.violation?.trace).toEqual(["start", "finish"]);
   });
 
   test("canAlwaysReachTerminal: passes on DAG, catches A <-> B livelock, and emits lint when bounded", () => {
-    // 1. Passing on a DAG.
-    const dagReport = verify({
-      init: INIT,
-      transition,
-      events,
-      phase,
-      isTerminal,
-      canAlwaysReachTerminal: true,
-      maxStates: 100,
-      fuzz: false,
-    });
+    const dagReport = makeConformanceModel()
+      .canAlwaysReachTerminal()
+      .verify({ maxStates: 100, fuzz: false });
     expect(dagReport.ok).toBe(true);
     expect(dagReport.exhaustive).toBe(true);
     expect(dagReport.hasLints).toBe(false);
 
-    // 2. Catching a 2-state livelock cycle (A <-> B) reachable from init.
     type LiveState = "init" | "done" | "A" | "B";
     type LiveEvent = "finish" | "enter_cycle" | "to_B" | "to_A";
 
-    const livelockModel = defineMachine<LiveState, LiveEvent, never, LiveState>({
+    const livelockModel = new Model<LiveState, LiveEvent, never, undefined, LiveState>({
+      init: "init",
       transition: (s, ev) => {
         if (s === "init" && ev === "finish") return ["done", []];
         if (s === "init" && ev === "enter_cycle") return ["A", []];
@@ -568,13 +441,13 @@ describe("diagnostics, formatters, and lints parity", () => {
         return [];
       },
       phase: (s) => s,
-      isTerminal: (s) => s === "done",
+      terminal: (s) => s === "done",
     }).canAlwaysReachTerminal();
 
-    const liveReport = livelockModel.verify("init", { maxStates: 100, fuzz: false });
+    const liveReport = livelockModel.verify({ maxStates: 100, fuzz: false });
     expect(liveReport.ok).toBe(false);
     expect(liveReport.violation).toBeDefined();
-    expect(liveReport.violation?.kind).toBe("Liveness");
+    expect(liveReport.violation?.kind).toBe("liveness");
     expect(liveReport.violation?.rule).toBe("can_always_reach_terminal");
     expect(liveReport.violation?.trace).toEqual(["enter_cycle"]);
     expect(liveReport.violation?.steps.length).toBeGreaterThan(0);
@@ -583,17 +456,9 @@ describe("diagnostics, formatters, and lints parity", () => {
     expect(parsedLive.ok).toBe(false);
     expect(parsedLive.violation.kind).toBe("liveness");
 
-    // 3. Emitting advisory lint when exploration is bounded (maxStates cap hit).
-    const boundedReport = verify({
-      init: INIT,
-      transition,
-      events,
-      phase,
-      isTerminal,
-      canAlwaysReachTerminal: true,
-      maxStates: 4,
-      fuzz: false,
-    });
+    const boundedReport = makeConformanceModel()
+      .canAlwaysReachTerminal()
+      .verify({ maxStates: 4, fuzz: false });
     expect(boundedReport.ok).toBe(true);
     expect(boundedReport.exhaustive).toBe(false);
     expect(boundedReport.hasLints).toBe(true);
@@ -601,7 +466,7 @@ describe("diagnostics, formatters, and lints parity", () => {
     expect(boundedReport.lints[0].message).toContain("not exhaustive");
   });
 
-  test("per-phase transitions map: verify, defineMachine, runner, replay, and validation", () => {
+  test("per-phase transitions map: verify, runner, replay, and validation", () => {
     type P = "Draft" | "Active" | "Done" | "Cancelled";
     type S = { phase: P; n: number };
     type E = "start" | "finish" | "cancel";
@@ -623,34 +488,22 @@ describe("diagnostics, formatters, and lints parity", () => {
     const pEvents = (): E[] => ["start", "finish", "cancel"];
     const initState: S = { phase: "Draft", n: 0 };
 
-    // 1. verify() with per-phase transitions (terminal phases auto-return [state, []]).
-    const rep = verify<S, E, Fx, P>({
+    const model = new Model<S, E, Fx, undefined, P>({
       init: initState,
       transitions: handlers,
       events: pEvents,
       phase: pPhase,
-      isTerminal: pTerm,
-      invariants: { non_negative: (s) => s.n >= 0 },
-      canAlwaysReachTerminal: true,
-      maxStates: 100,
-      fuzz: false,
-    });
+      terminal: pTerm,
+    })
+      .invariant("non_negative", (s) => s.n >= 0)
+      .canAlwaysReachTerminal();
+
+    const rep = model.verify({ maxStates: 100, fuzz: false });
     expect(rep.ok).toBe(true);
     expect(rep.exhaustive).toBe(true);
     expect(rep.phasesReached).toBe(4);
 
-    // 2. defineMachine({ transitions }) with verify(), runner(), and replay().
-    const model = defineMachine<S, E, Fx, P>({
-      transitions: handlers,
-      events: pEvents,
-      phase: pPhase,
-      isTerminal: pTerm,
-    });
-    const mRep = model.verify(initState, { maxStates: 100, fuzz: false });
-    expect(mRep.ok).toBe(true);
-    expect(mRep.exhaustive).toBe(true);
-
-    const run = model.runner(initState);
+    const run = model.runner();
     expect(run.step("start")).toEqual({
       state: { phase: "Active", n: 1 },
       effects: ["started"],
@@ -659,60 +512,50 @@ describe("diagnostics, formatters, and lints parity", () => {
       state: { phase: "Done", n: 2 },
       effects: ["finished"],
     });
-    // Terminal phase not in `transitions` stays immutable with no effects.
     expect(run.step("cancel")).toEqual({
       state: { phase: "Done", n: 2 },
       effects: [],
     });
 
-    expect(model.replay(initState, ["start", "finish", "cancel"])).toEqual({
+    expect(model.replay(["start", "finish", "cancel"])).toEqual({
       state: { phase: "Done", n: 2 },
       effects: ["started", "finished"],
     });
 
-    // 3. Explicit override on a terminal phase is respected.
-    const overrideModel = defineMachine<S, E, Fx, P>({
+    const overrideModel = new Model<S, E, Fx, undefined, P>({
+      init: initState,
       transitions: { ...handlers, Done: (s) => [s, ["ping_done"]] },
       events: pEvents,
       phase: pPhase,
-      isTerminal: pTerm,
+      terminal: pTerm,
     });
-    expect(overrideModel.replay(initState, ["start", "finish", "start"]).effects).toEqual([
+    expect(overrideModel.replay(["start", "finish", "start"]).effects).toEqual([
       "started",
       "finished",
       "ping_done",
     ]);
 
-    // 4. Missing non-terminal phase throws a clear Error.
-    const incomplete = defineMachine<S, E, Fx, P>({
+    const incomplete = new Model<S, E, Fx, undefined, P>({
+      init: initState,
       transitions: { Draft: onDraft },
       events: pEvents,
       phase: pPhase,
-      isTerminal: pTerm,
+      terminal: pTerm,
     });
-    expect(() => incomplete.replay(initState, ["start", "finish"])).toThrow(
+    expect(() => incomplete.replay(["start", "finish"])).toThrow(
       /no transition handler registered for non-terminal phase/
     );
 
-    // 5. Passing neither or both `transition` and `transitions` throws Error.
     expect(() =>
-      verify<S, E, Fx, P>({ init: initState, events: pEvents, phase: pPhase, fuzz: false })
-    ).toThrow(/pass either `transition` or `transitions`/);
-    expect(() =>
-      verify<S, E, Fx, P>({
+      new Model<S, E, Fx, undefined, P>({
         init: initState,
-        transition: onDraft,
-        transitions: handlers,
         events: pEvents,
         phase: pPhase,
-        fuzz: false,
       })
-    ).toThrow(/not both/);
-    expect(() =>
-      defineMachine<S, E, Fx, P>({ events: pEvents, phase: pPhase })
     ).toThrow(/pass either `transition` or `transitions`/);
     expect(() =>
-      defineMachine<S, E, Fx, P>({
+      new Model<S, E, Fx, undefined, P>({
+        init: initState,
         transition: onDraft,
         transitions: handlers,
         events: pEvents,
@@ -729,16 +572,16 @@ describe("diagnostics, formatters, and lints parity", () => {
     const lEvents = (s: P): E[] => (s === "start" ? ["go", "ping", "noop"] : ["noop"]);
     const lTransition = (s: P, ev: E): [P, string[]] => {
       if (s === "start" && ev === "go") return ["done", ["went"]];
-      if (s === "start" && ev === "ping") return [s, ["pong"]]; // effect-only -> NOT dead
+      if (s === "start" && ev === "ping") return [s, ["pong"]];
       return [s, []];
     };
 
-    // 1. All 3 lints firing via fluent defineMachine builder.
-    const model = defineMachine<P, E, string, P>({
+    const model = new Model<P, E, string, undefined, P>({
+      init: "start",
       transition: lTransition,
       events: lEvents,
       phase: lPhase,
-      isTerminal: (s) => s === "done",
+      terminal: (s) => s === "done",
     })
       .inPhase("start", "start_ok", () => true)
       .inPhase("ghost", "ghost_never_reached", () => true)
@@ -747,7 +590,7 @@ describe("diagnostics, formatters, and lints parity", () => {
       .warnHighBranching(2)
       .warnDeadEvents();
 
-    const rep = model.verify("start", { fuzz: false });
+    const rep = model.verify({ fuzz: false });
     expect(rep.ok).toBe(true);
     expect(rep.exhaustive).toBe(true);
     expect(rep.maxBranching).toBe(3);
@@ -773,179 +616,49 @@ describe("diagnostics, formatters, and lints parity", () => {
     const parsed = JSON.parse(rep.formatJson());
     expect(parsed.max_branching).toBe(3);
 
-    // 2. Clean-passing case via top-level verify().
-    const clean = verify<P, E, string, P>({
+    // Clean-passing case
+    const clean = new Model<P, E, string, undefined, P>({
       init: "start",
       transition: lTransition,
       events: (s) => (s === "start" ? ["go", "ping"] : []),
       phase: lPhase,
-      isTerminal: (s) => s === "done",
-      inPhase: [{ phase: "start", name: "start_ok", check: () => true }],
-      warnVacuousRules: true,
-      warnHighBranching: 2,
-      warnDeadEvents: true,
-      fuzz: false,
-    });
+      terminal: (s) => s === "done",
+    })
+      .inPhase("start", "start_ok", () => true)
+      .warnVacuousRules()
+      .warnHighBranching(2)
+      .warnDeadEvents(["go", "ping"])
+      .verify({ fuzz: false });
     expect(clean.ok).toBe(true);
     expect(clean.maxBranching).toBe(2);
     expect(clean.hasLints).toBe(false);
 
-    // 3. Default fast batched BFS also populates maxBranching accurately.
-    const fastRep = verify<P, E, string, P>({
+    // Explicit expected events list catches ungenerated event
+    const ungenerated = new Model<P, E, string, undefined, P>({
+      init: "start",
+      transition: lTransition,
+      events: (s) => (s === "start" ? ["go", "ping"] : []),
+      phase: lPhase,
+      terminal: (s) => s === "done",
+    })
+      .warnDeadEvents(["go", "ping", "noop"])
+      .verify({ fuzz: false });
+    expect(ungenerated.hasLints).toBe(true);
+    expect(ungenerated.lints.some((w) => w.rule === "dead_events" && w.message.includes("noop"))).toBe(true);
+
+    // Default fast batched BFS also populates maxBranching accurately.
+    const fastRep = new Model<P, E, string, undefined, P>({
       init: "start",
       transition: lTransition,
       events: lEvents,
       phase: lPhase,
-      isTerminal: (s) => s === "done",
-      fuzz: false,
-    });
+      terminal: (s) => s === "done",
+    }).verify({ fuzz: false });
     expect(fastRep.maxBranching).toBe(3);
     expect(fastRep.hasLints).toBe(false);
   });
 
-  test("AsyncDriver supports sync/async handlers, re-entrant effects, maxEffectSteps, reconcileOnce, and transitions map", async () => {
-    interface JobState {
-      phase: "idle" | "running" | "done";
-      count: number;
-    }
-    type JobEvent = "start" | "step" | "finish";
-    type JobEffect = "next_step" | "double_step" | "notify_done";
-
-    const jobTransitions = {
-      idle: (s: JobState, e: JobEvent): [JobState, JobEffect[]] => {
-        if (e === "start") {
-          return [{ phase: "running", count: s.count + 1 }, ["next_step"]];
-        }
-        return [s, []];
-      },
-      running: (
-        s: JobState,
-        e: JobEvent,
-        ctx?: { target: number }
-      ): [JobState, JobEffect[]] => {
-        const target = ctx ? ctx.target : 3;
-        if (e === "step") {
-          const count = s.count + 1;
-          if (count >= target) {
-            return [{ phase: "done", count }, ["notify_done"]];
-          }
-          return [{ phase: "running", count }, ["next_step"]];
-        }
-        if (e === "finish") {
-          return [{ phase: "done", count: s.count }, ["notify_done"]];
-        }
-        return [s, []];
-      },
-    };
-
-    // 1. AsyncDriver with transitions map, ctx, and async re-entrant effect handler.
-    const driver = new AsyncDriver<
-      JobState,
-      JobEvent,
-      JobEffect,
-      JobState["phase"],
-      { target: number }
-    >(
-      { phase: "idle", count: 0 },
-      {
-        transitions: jobTransitions,
-        phase: (s) => s.phase,
-        isTerminal: (s) => s.phase === "done",
-        ctx: { target: 4 },
-      }
-    );
-
-    const seenEffects: JobEffect[] = [];
-    const finalState = await driver.dispatch("start", async (fx) => {
-      seenEffects.push(fx);
-      await Promise.resolve();
-      if (fx === "next_step") return "step";
-      if (fx === "notify_done") return "step"; // ignored once terminal
-      return null;
-    });
-
-    expect(finalState).toEqual({ phase: "done", count: 4 });
-    expect(driver.isTerminal).toBe(true);
-    expect(driver.phase).toBe("done");
-    expect(seenEffects).toEqual([
-      "next_step",
-      "next_step",
-      "next_step",
-      "notify_done",
-    ]);
-
-    // 2. Sync handler returning array of follow-up events via createDriver().
-    const syncDriver = createDriver<JobState, JobEvent, JobEffect>(
-      { phase: "running", count: 0 },
-      {
-        transition: (s, e) => {
-          if (s.phase === "done") return [s, []];
-          if (e === "start") return [s, ["double_step"]];
-          if (e === "step") {
-            const count = s.count + 1;
-            return [
-              { phase: count >= 2 ? "done" : "running", count },
-              count >= 2 ? ["notify_done"] : [],
-            ];
-          }
-          return [s, []];
-        },
-        isTerminal: (s) => s.phase === "done",
-      }
-    );
-    await syncDriver.dispatch("start", (fx) =>
-      fx === "double_step" ? ["step", "step"] : undefined
-    );
-    expect(syncDriver.state).toEqual({ phase: "done", count: 2 });
-
-    // 3. maxEffectSteps guard catches runaway effect cycles.
-    const runaway = new AsyncDriver<number, "loop", "again">(0, {
-      transition: (s, _e) => [s + 1, ["again"]],
-      maxEffectSteps: 3,
-    });
-    await expect(runaway.dispatch("loop", () => "loop")).rejects.toThrow(
-      /maxEffectSteps \(3\) exceeded/
-    );
-
-    // 4. model.driver() + reconcileOnce() (Observe -> Verified Transition -> Act).
-    const model = defineMachine<JobState, JobEvent, JobEffect, JobState["phase"]>({
-      transitions: jobTransitions,
-      events: ["start", "step", "finish"],
-      phase: (s) => s.phase,
-      isTerminal: (s) => s.phase === "done",
-    });
-
-    const rec = model.driver({ phase: "idle", count: 0 }, { ctx: { target: 3 } });
-    const idleOutcome = await rec.reconcileOnce(() => null);
-    expect(idleOutcome).toEqual({
-      reconciled: false,
-      state: { phase: "idle", count: 0 },
-      transitions: 0,
-      effectsHandled: 0,
-    });
-
-    const activeOutcome = await rec.reconcileOnce(
-      (s) => (s.phase === "idle" ? "start" : null),
-      async (fx) => (fx === "next_step" ? "step" : undefined)
-    );
-    expect(activeOutcome).toEqual({
-      reconciled: true,
-      state: { phase: "done", count: 3 },
-      transitions: 3,
-      effectsHandled: 3,
-    });
-
-    // Once terminal, reconcileOnce returns idle without invoking observe.
-    let observeCalled = false;
-    const afterTerminal = await rec.reconcileOnce(() => {
-      observeCalled = true;
-      return "step";
-    });
-    expect(observeCalled).toBe(false);
-    expect(afterTerminal.reconciled).toBe(false);
-  });
-
-  test("Actor supports sync/async drivers, PromiseLike await, model.actor(), createActor(), and maxEffectSteps", async () => {
+  test("model.actor(driver) supports sync/async drivers, ctx, PromiseLike await, and maxEffectSteps", async () => {
     interface JobState {
       phase: "idle" | "running" | "done";
       count: number;
@@ -953,16 +666,24 @@ describe("diagnostics, formatters, and lints parity", () => {
     type JobEvent = "start" | "step";
     type JobEffect = "next_step" | "notify_done";
 
-    const model = defineMachine<JobState, JobEvent, JobEffect, JobState["phase"]>({
+    const model = new Model<
+      JobState,
+      JobEvent,
+      JobEffect,
+      { target: number },
+      JobState["phase"]
+    >({
+      init: { phase: "idle", count: 0 },
+      ctx: { target: 3 },
       transitions: {
         idle: (s, e) =>
           e === "start"
             ? [{ phase: "running", count: s.count + 1 }, ["next_step"]]
             : [s, []],
-        running: (s, e) => {
+        running: (s, e, ctx) => {
           if (e === "step") {
             const count = s.count + 1;
-            return count >= 3
+            return count >= ctx.target
               ? [{ phase: "done", count }, ["notify_done"]]
               : [{ phase: "running", count }, ["next_step"]];
           }
@@ -971,85 +692,64 @@ describe("diagnostics, formatters, and lints parity", () => {
       },
       events: ["start", "step"],
       phase: (s) => s.phase,
-      isTerminal: (s) => s.phase === "done",
+      terminal: (s) => s.phase === "done",
     });
 
-    // 1. model.actor(init, driver) + direct `await actor` (PromiseLike) with sync driver.
+    // 1. model.actor(driver) + direct `await actor` (PromiseLike) with sync driver.
     const seen1: JobEffect[] = [];
     const queue1: JobEvent[] = ["start"];
-    const actor1 = model.actor(
-      { phase: "idle", count: 0 },
-      {
-        nextEvent: () => queue1.shift() ?? null,
-        handle: (fx) => {
-          seen1.push(fx);
-          if (fx === "next_step") return "step";
-          if (fx === "notify_done") return "step"; // ignored once terminal
-          return null;
-        },
-      }
-    );
+    const actor1 = model.actor({
+      nextEvent: () => queue1.shift() ?? null,
+      handle: (fx) => {
+        seen1.push(fx);
+        if (fx === "next_step") return "step";
+        if (fx === "notify_done") return "step"; // ignored once terminal
+        return null;
+      },
+    });
     const final1 = await actor1;
     expect(final1).toEqual({ phase: "done", count: 3 });
     expect(actor1.isTerminal).toBe(true);
     expect(actor1.phase).toBe("done");
     expect(seen1).toEqual(["next_step", "next_step", "notify_done"]);
 
-    // 2. createActor() + `await actor.run()` with async driver and clean exit on null.
+    // 2. async driver + `await actor.run()`
     const seen2: JobEffect[] = [];
     const queue2: JobEvent[] = ["start"];
-    const actor2 = createActor<JobState, JobEvent, JobEffect, JobState["phase"]>(
-      { phase: "idle", count: 0 },
-      {
-        async nextEvent() {
-          await Promise.resolve();
-          return queue2.shift() ?? null;
-        },
-        async handle(fx) {
-          await Promise.resolve();
-          seen2.push(fx);
-          return fx === "next_step" ? ["step"] : [];
-        },
+    const actor2 = model.actor({
+      async nextEvent() {
+        await Promise.resolve();
+        return queue2.shift() ?? null;
       },
-      {
-        transition: (s, e) => {
-          if (s.phase === "idle" && e === "start") {
-            return [{ phase: "running", count: 1 }, ["next_step"]];
-          }
-          if (s.phase === "running" && e === "step") {
-            const count = s.count + 1;
-            return count >= 3
-              ? [{ phase: "done", count }, ["notify_done"]]
-              : [{ phase: "running", count }, ["next_step"]];
-          }
-          return [s, []];
-        },
-        phase: (s) => s.phase,
-        isTerminal: (s) => s.phase === "done",
-      }
-    );
+      async handle(fx) {
+        await Promise.resolve();
+        seen2.push(fx);
+        return fx === "next_step" ? ["step"] : [];
+      },
+    });
     const final2 = await actor2.run();
     expect(final2).toEqual({ phase: "done", count: 3 });
     expect(seen2).toEqual(["next_step", "next_step", "notify_done"]);
 
     // 3. Clean exit when driver.nextEvent returns null.
-    const idleActor = model.actor(
-      { phase: "idle", count: 0 },
-      { nextEvent: () => null, handle: () => {} }
-    );
+    const idleActor = model.actor({ nextEvent: () => null, handle: () => {} });
     expect(await idleActor).toEqual({ phase: "idle", count: 0 });
     expect(idleActor.isTerminal).toBe(false);
 
     // 4. maxEffectSteps guard catches runaway effect cycles.
-    const runaway = new Actor<number, "loop", "again">(
-      0,
+    const runawayModel = new Model<number, "loop", "again">({
+      init: 0,
+      transition: (s) => [s + 1, ["again"]],
+      events: ["loop"],
+    });
+    const runaway = runawayModel.actor(
       { nextEvent: () => "loop", handle: () => "loop" },
-      { transition: (s) => [s + 1, ["again"]], maxEffectSteps: 3 }
+      { maxEffectSteps: 3 }
     );
     await expect(runaway.run()).rejects.toThrow(/maxEffectSteps \(3\) exceeded/);
   });
 
-  test("stateKey and ignore support state abstraction on verify() and defineMachine()", () => {
+  test("stateKey supports state abstraction on Model", () => {
     type UploadPhase = "idle" | "receiving" | "done" | "failed";
     interface UploadState {
       phase: UploadPhase;
@@ -1062,7 +762,7 @@ describe("diagnostics, formatters, and lints parity", () => {
       | { type: "finish" }
       | { type: "tick" };
 
-    const transition = (s: UploadState, ev: UploadEvent): [UploadState, []] => {
+    const uploadTransition = (s: UploadState, ev: UploadEvent): [UploadState, []] => {
       if (s.phase === "done" || s.phase === "failed") return [s, []];
       const next: UploadState = {
         phase: s.phase,
@@ -1083,7 +783,7 @@ describe("diagnostics, formatters, and lints parity", () => {
       return [next, []];
     };
 
-    const events = (s: UploadState): UploadEvent[] => {
+    const uploadEvents = (s: UploadState): UploadEvent[] => {
       if (s.phase === "idle") return [{ type: "start" }, { type: "tick" }];
       if (s.phase === "receiving") {
         return [
@@ -1098,79 +798,37 @@ describe("diagnostics, formatters, and lints parity", () => {
 
     const init: UploadState = { phase: "idle", requestId: 0, body: "" };
 
-    // 1. stateKey projects (phase, body.length) while ignoring requestId and body contents.
-    const report = verify<UploadState, UploadEvent, never, UploadPhase>({
+    const report = new Model<UploadState, UploadEvent, never, undefined, UploadPhase>({
       init,
-      transition,
-      events,
+      transition: uploadTransition,
+      events: uploadEvents,
       phase: (s) => s.phase,
-      isTerminal: (s) => s.phase === "done" || s.phase === "failed",
-      invariants: { bodyBound: (s) => s.body.length <= 3 },
-      canAlwaysReachTerminal: true,
+      terminal: (s) => s.phase === "done" || s.phase === "failed",
       stateKey: (s) => [s.phase, s.body.length],
-      maxStates: 100,
-      fuzz: false,
-    });
+    })
+      .invariant("bodyBound", (s) => s.body.length <= 3)
+      .canAlwaysReachTerminal()
+      .verify({ maxStates: 100, fuzz: false });
     expect(report.ok).toBe(true);
     expect(report.exhaustive).toBe(true);
     expect(report.statesExplored).toBeLessThanOrEqual(13);
 
-    // 2. Invariant violation is still caught and shrunk on full state.
-    const badReport = verify<UploadState, UploadEvent, never, UploadPhase>({
+    const badReport = new Model<UploadState, UploadEvent, never, undefined, UploadPhase>({
       init,
-      transition,
-      events,
+      transition: uploadTransition,
+      events: uploadEvents,
       phase: (s) => s.phase,
-      isTerminal: (s) => s.phase === "done" || s.phase === "failed",
-      invariants: { maxOne: (s) => s.body.length <= 1 },
+      terminal: (s) => s.phase === "done" || s.phase === "failed",
       stateKey: (s) => [s.phase, s.body.length],
-      maxStates: 100,
-      fuzz: false,
-    });
+    })
+      .invariant("maxOne", (s) => s.body.length <= 1)
+      .verify({ maxStates: 100, fuzz: false });
     expect(badReport.ok).toBe(false);
+    expect(badReport.violation?.kind).toBe("invariant");
     expect(badReport.violation?.rule).toBe("maxOne");
     expect(badReport.violation?.trace).toEqual([
       { type: "start" },
       { type: "chunk", data: "bc" },
     ]);
-
-    // 3. ignore: ["requestId"] on defineMachine().
-    interface IdState {
-      phase: "open" | "done";
-      requestId: number;
-    }
-    const idModel = defineMachine<IdState, "tick" | "finish", never, "open" | "done">({
-      transition: (s, ev) => {
-        if (s.phase === "done") return [s, []];
-        return [
-          { phase: ev === "finish" ? "done" : "open", requestId: s.requestId + 1 },
-          [],
-        ];
-      },
-      events: ["tick", "finish"],
-      phase: (s) => s.phase,
-      isTerminal: (s) => s.phase === "done",
-      canAlwaysReachTerminal: true,
-      ignore: ["requestId"],
-    });
-    const idReport = idModel.verify(
-      { phase: "open", requestId: 0 },
-      { maxStates: 50, fuzz: false }
-    );
-    expect(idReport.ok).toBe(true);
-    expect(idReport.exhaustive).toBe(true);
-    expect(idReport.statesExplored).toBe(2);
-
-    // 4. Passing both stateKey and ignore throws.
-    expect(() =>
-      verify({
-        init,
-        transition,
-        events,
-        phase: (s) => s.phase,
-        stateKey: (s) => s.phase,
-        ignore: ["requestId"],
-      })
-    ).toThrow(/either `stateKey` or `ignore`/);
   });
 });

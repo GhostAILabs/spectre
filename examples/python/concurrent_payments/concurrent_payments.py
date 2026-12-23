@@ -95,31 +95,35 @@ EVENTS = [
 
 MODEL = (
     spectre.Model(
+        make_payment(100),
         transitions=TRANSITIONS,
         events=lambda _s: EVENTS,
         phase=lambda s: s["status"],
         phases=ALL_PHASES,
-        is_terminal=is_terminal,
-        in_phase={
-            "Refunded": {
-                "refunded payments match the full captured amount": lambda s: s["refunded_cents"] == s["captured_cents"]
-            }
-        },
-        on_transition={
-            ("Captured", "Refunding"): {
-                "refund effect matches the pending refund amount": lambda _o, _e, n, fx: fx == [{"type": "Refund", "cents": n["pending_cents"]}]
-            },
-            ("Authorizing", "Cancelled"): {
-                "cancelling in-flight authorization emits compensating Void": lambda o, ev, _n, fx: (
-                    ev["type"] != "Cancel" or fx == [{"type": "Void", "cents": o["amount_cents"]}]
-                )
-            },
-        },
-        post={
-            "at most one Charge per transition": lambda _o, _e, _n, fx: (
-                sum(1 for e in fx if e["type"] == "Charge") <= 1
-            )
-        },
+        terminal=is_terminal,
+    )
+    .in_phase(
+        "Refunded",
+        "refunded payments match the full captured amount",
+        lambda s: s["refunded_cents"] == s["captured_cents"],
+    )
+    .on_transition(
+        "Captured",
+        "Refunding",
+        "refund effect matches the pending refund amount",
+        lambda _o, _e, n, fx: fx == [{"type": "Refund", "cents": n["pending_cents"]}],
+    )
+    .on_transition(
+        "Authorizing",
+        "Cancelled",
+        "cancelling in-flight authorization emits compensating Void",
+        lambda o, ev, _n, fx: (
+            ev["type"] != "Cancel" or fx == [{"type": "Void", "cents": o["amount_cents"]}]
+        ),
+    )
+    .post(
+        "at most one Charge per transition",
+        lambda _o, _e, _n, fx: sum(1 for e in fx if e["type"] == "Charge") <= 1,
     )
     .never("more than one charge is ever emitted", lambda s: s["charges_emitted"] > 1)
     .never(
@@ -160,7 +164,7 @@ class PaymentDriver:
 
 
 async def main() -> None:
-    report = MODEL.check(make_payment(100), max_states=10_000)
+    report = MODEL.verify(10_000).assert_ok()
     assert report.phases_reached == 6
     print(f"PASS [Concurrent Payments]: {report.format_compact()}")
 
@@ -171,7 +175,7 @@ async def main() -> None:
         {"type": "RequestRefund", "cents": 80},
         {"type": "RequestRefund", "cents": 60},
     ])
-    final_state = await MODEL.actor(make_payment(100), driver)
+    final_state = await MODEL.actor(driver)
     assert final_state["status"] == "Refunded" and final_state["refunded_cents"] == 100
     assert len(driver.effects) == 3
     print(f"Actor finished: {final_state['status']} ({len(driver.effects)} effects)")

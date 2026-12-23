@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -16,6 +16,7 @@ use pyo3::types::{
     PyString, PyTuple,
 };
 use spectre::concurrency::check_lock_order as spectre_check_lock_order;
+use spectre::graph::PhaseGraph as SpectrePhaseGraph;
 use spectre::verify::engine::{
     shrink_trace, verify as spectre_verify_from_seeds,
     verify_with_key as spectre_verify_from_seeds_with_key,
@@ -128,44 +129,15 @@ struct PyBatchHelpers {
     expand_rules: Py<PyAny>,
     eval_phases: Py<PyAny>,
     json_dumps: Py<PyAny>,
-    make_ignore_key_fn: Py<PyAny>,
 }
 
 static BATCH_HELPERS: PyOnceLock<PyBatchHelpers> = PyOnceLock::new();
 
 const BATCH_HELPERS_CODE: &CStr = cr#"
-import dataclasses
 import functools
 import json
 
 json_dumps = functools.partial(json.dumps, sort_keys=True, separators=(",", ":"))
-
-def make_ignore_key_fn(ignore_fields):
-    ignored = frozenset(ignore_fields)
-    def _key(state):
-        if type(state) is dict:
-            return {k: v for k, v in state.items() if k not in ignored}
-        if dataclasses.is_dataclass(state) and not isinstance(state, type):
-            return (
-                type(state).__qualname__,
-                {
-                    f.name: getattr(state, f.name)
-                    for f in dataclasses.fields(state)
-                    if f.name not in ignored
-                },
-            )
-        if isinstance(state, tuple) and hasattr(state, "_fields"):
-            return (
-                type(state).__qualname__,
-                {k: getattr(state, k) for k in state._fields if k not in ignored},
-            )
-        if hasattr(state, "__dict__"):
-            return (
-                type(state).__qualname__,
-                {k: v for k, v in vars(state).items() if k not in ignored},
-            )
-        return state
-    return _key
 
 def _check_rule(rule_name, res):
     if res is True:
@@ -216,7 +188,7 @@ def expand_rules(batch_states, events_fn, transition_fn, pre_rules, post_rules, 
             for name, cb in pre_rules:
                 msg = _check_rule(name, cb(state, ev))
                 if msg is not None:
-                    return (False, idx, ev, "pre_condition", name, msg, len(nxts))
+                    return (False, idx, ev, "pre", name, msg, len(nxts))
             res = transition_fn(state, ev)
             if (type(res) is not tuple and not isinstance(res, tuple)) or len(res) != 2:
                 raise TypeError(
@@ -227,7 +199,7 @@ def expand_rules(batch_states, events_fn, transition_fn, pre_rules, post_rules, 
             for name, cb in post_rules:
                 msg = _check_rule(name, cb(state, ev, nxt, fx_list))
                 if msg is not None:
-                    return (False, idx, ev, "post_condition", name, msg, len(nxts))
+                    return (False, idx, ev, "post", name, msg, len(nxts))
             for name, cb in inv_rules:
                 msg = _check_rule(name, cb(nxt))
                 if msg is not None:
@@ -255,7 +227,6 @@ fn get_batch_helpers(py: Python<'_>) -> PyResult<&'static PyBatchHelpers> {
             expand_rules: module.getattr("expand_rules")?.unbind(),
             eval_phases: module.getattr("eval_phases")?.unbind(),
             json_dumps: module.getattr("json_dumps")?.unbind(),
-            make_ignore_key_fn: module.getattr("make_ignore_key_fn")?.unbind(),
         })
     })
 }
@@ -638,6 +609,7 @@ struct PyVerifyContext {
     id_to_py: Vec<Py<PyAny>>,
     observed_phases: DenseSet,
     observed_phase_order: Vec<InternedVal>,
+    observed_events: DenseSet,
     scratch: String,
     py_err: Option<PyErr>,
 }
@@ -652,7 +624,7 @@ impl PyVerifyContext {
         ensure_callable(&transition, "transition")?;
         ensure_callable(&phase, "phase")?;
         if let Some(ref f) = is_terminal {
-            ensure_callable(f, "is_terminal")?;
+            ensure_callable(f, "terminal")?;
         }
 
         let helpers = get_batch_helpers(py)?;
@@ -667,6 +639,7 @@ impl PyVerifyContext {
             id_to_py: Vec::with_capacity(1024),
             observed_phases: DenseSet::with_capacity(64),
             observed_phase_order: Vec::with_capacity(64),
+            observed_events: DenseSet::with_capacity(64),
             scratch: String::with_capacity(128),
             py_err: None,
         })
@@ -938,78 +911,6 @@ fn ensure_callable(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
     Ok(())
 }
 
-fn default_rule_name(cb: &Bound<'_, PyAny>, prefix: &str, idx: usize) -> String {
-    if let Ok(name_attr) = cb.getattr("__name__")
-        && let Ok(s) = name_attr.extract::<String>()
-        && !s.is_empty()
-        && s != "<lambda>"
-    {
-        return s;
-    }
-    format!("{prefix}_{idx}")
-}
-
-fn parse_rules(obj: Option<Bound<'_, PyAny>>, prefix: &str) -> PyResult<Vec<NamedRule>> {
-    let Some(obj) = obj else {
-        return Ok(Vec::new());
-    };
-    if obj.is_none() {
-        return Ok(Vec::new());
-    }
-
-    if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut rules = Vec::with_capacity(dict.len());
-        for (k, v) in dict.iter() {
-            let name: String = k.extract().map_err(|_| {
-                PyTypeError::new_err(format!("{prefix} dictionary keys must be strings"))
-            })?;
-            ensure_callable(&v, &format!("{prefix}[{name:?}]"))?;
-            rules.push(NamedRule {
-                name,
-                callback: v.unbind(),
-            });
-        }
-        return Ok(rules);
-    }
-
-    if obj.is_callable() {
-        let name = default_rule_name(&obj, prefix, 0);
-        return Ok(vec![NamedRule {
-            name,
-            callback: obj.unbind(),
-        }]);
-    }
-
-    let mut rules = Vec::new();
-    for (idx, item) in obj.try_iter()?.enumerate() {
-        let item = item?;
-        if let Ok(tuple) = item.cast::<PyTuple>()
-            && tuple.len() == 2
-        {
-            let name: String = tuple.get_item(0)?.extract().map_err(|_| {
-                PyTypeError::new_err(format!("{prefix} tuple entries must be (str, callable)"))
-            })?;
-            let cb = tuple.get_item(1)?;
-            ensure_callable(&cb, &format!("{prefix}[{idx}]"))?;
-            rules.push(NamedRule {
-                name,
-                callback: cb.unbind(),
-            });
-        } else if item.is_callable() {
-            let name = default_rule_name(&item, prefix, idx);
-            rules.push(NamedRule {
-                name,
-                callback: item.unbind(),
-            });
-        } else {
-            return Err(PyTypeError::new_err(format!(
-                "{prefix} entries must be callables or (name, callable) pairs"
-            )));
-        }
-    }
-    Ok(rules)
-}
-
 fn interpret_rule_result(
     rule_name: &str,
     result: &Bound<'_, PyAny>,
@@ -1069,126 +970,6 @@ fn validate_phase(
     }
     let label = phase.str()?.to_string_lossy().into_owned();
     Err(PyValueError::new_err(format!("unknown phase '{label}'")))
-}
-
-fn parse_phase_rules(obj: Option<Bound<'_, PyAny>>, prefix: &str) -> PyResult<Vec<PhaseRule>> {
-    let Some(obj) = obj else {
-        return Ok(Vec::new());
-    };
-    if obj.is_none() {
-        return Ok(Vec::new());
-    }
-
-    if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut out = Vec::new();
-        for (phase_key, rules_val) in dict.iter() {
-            let parsed = parse_rules(Some(rules_val), prefix)?;
-            for r in parsed {
-                out.push(PhaseRule {
-                    phase: phase_key.clone().unbind(),
-                    name: r.name,
-                    callback: r.callback,
-                });
-            }
-        }
-        return Ok(out);
-    }
-
-    let mut out = Vec::new();
-    for (idx, item) in obj.try_iter()?.enumerate() {
-        let item = item?;
-        let tuple = item.cast::<PyTuple>().map_err(|_| {
-            PyTypeError::new_err(format!(
-                "{prefix} entries must be (phase, name, callable) 3-tuples"
-            ))
-        })?;
-        if tuple.len() != 3 {
-            return Err(PyTypeError::new_err(format!(
-                "{prefix} entries must be (phase, name, callable) 3-tuples"
-            )));
-        }
-        let phase_obj = tuple.get_item(0)?;
-        let name: String = tuple.get_item(1)?.extract().map_err(|_| {
-            PyTypeError::new_err(format!("{prefix}[{idx}] rule name must be a string"))
-        })?;
-        let cb = tuple.get_item(2)?;
-        ensure_callable(&cb, &format!("{prefix}[{idx}]"))?;
-        out.push(PhaseRule {
-            phase: phase_obj.unbind(),
-            name,
-            callback: cb.unbind(),
-        });
-    }
-    Ok(out)
-}
-
-fn parse_transition_rules(
-    obj: Option<Bound<'_, PyAny>>,
-    prefix: &str,
-) -> PyResult<Vec<TransitionRule>> {
-    let Some(obj) = obj else {
-        return Ok(Vec::new());
-    };
-    if obj.is_none() {
-        return Ok(Vec::new());
-    }
-
-    if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut out = Vec::new();
-        for (pair_key, rules_val) in dict.iter() {
-            let tuple = pair_key.cast::<PyTuple>().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "{prefix} dictionary keys must be (from_phase, to_phase) 2-tuples"
-                ))
-            })?;
-            if tuple.len() != 2 {
-                return Err(PyTypeError::new_err(format!(
-                    "{prefix} dictionary keys must be (from_phase, to_phase) 2-tuples"
-                )));
-            }
-            let from_phase = tuple.get_item(0)?;
-            let to_phase = tuple.get_item(1)?;
-            let parsed = parse_rules(Some(rules_val), prefix)?;
-            for r in parsed {
-                out.push(TransitionRule {
-                    from_phase: from_phase.clone().unbind(),
-                    to_phase: to_phase.clone().unbind(),
-                    name: r.name,
-                    callback: r.callback,
-                });
-            }
-        }
-        return Ok(out);
-    }
-
-    let mut out = Vec::new();
-    for (idx, item) in obj.try_iter()?.enumerate() {
-        let item = item?;
-        let tuple = item.cast::<PyTuple>().map_err(|_| {
-            PyTypeError::new_err(format!(
-                "{prefix} entries must be (from_phase, to_phase, name, callable) 4-tuples"
-            ))
-        })?;
-        if tuple.len() != 4 {
-            return Err(PyTypeError::new_err(format!(
-                "{prefix} entries must be (from_phase, to_phase, name, callable) 4-tuples"
-            )));
-        }
-        let from_phase = tuple.get_item(0)?;
-        let to_phase = tuple.get_item(1)?;
-        let name: String = tuple.get_item(2)?.extract().map_err(|_| {
-            PyTypeError::new_err(format!("{prefix}[{idx}] rule name must be a string"))
-        })?;
-        let cb = tuple.get_item(3)?;
-        ensure_callable(&cb, &format!("{prefix}[{idx}]"))?;
-        out.push(TransitionRule {
-            from_phase: from_phase.unbind(),
-            to_phase: to_phase.unbind(),
-            name,
-            callback: cb.unbind(),
-        });
-    }
-    Ok(out)
 }
 
 fn make_py_inv_closure(
@@ -1607,7 +1388,9 @@ fn make_events_callback(events_fn: Py<PyAny>) -> impl Fn(&InternedVal) -> Vec<In
                     })?;
                     let mut out = Vec::new();
                     for item in iterable.try_iter()? {
-                        out.push(ctx.intern_py(py, &item?)?);
+                        let ev_id = ctx.intern_py(py, &item?)?;
+                        ctx.observed_events.insert(ev_id.0);
+                        out.push(ev_id);
                     }
                     Ok(out)
                 })
@@ -1650,57 +1433,11 @@ fn make_state_key_callback(state_key_fn: Py<PyAny>) -> impl Fn(&InternedVal) -> 
     }
 }
 
-fn resolve_state_key_arg(
-    py: Python<'_>,
-    state_key: Option<Bound<'_, PyAny>>,
-    ignore: Option<Bound<'_, PyAny>>,
-) -> PyResult<Option<Py<PyAny>>> {
-    let state_key = state_key.filter(|v| !v.is_none());
-    let ignore = ignore.filter(|v| !v.is_none());
-    match (state_key, ignore) {
-        (Some(_), Some(_)) => Err(PyValueError::new_err(
-            "pass either `state_key` or `ignore`, not both",
-        )),
-        (Some(sk), None) => {
-            ensure_callable(&sk, "state_key")?;
-            Ok(Some(sk.unbind()))
-        }
-        (None, Some(ig)) => {
-            if ig.is_instance_of::<PyString>() || ig.is_instance_of::<PyBytes>() {
-                return Err(PyTypeError::new_err(
-                    "`ignore` must be a sequence of field name strings, not a str/bytes",
-                ));
-            }
-            let mut fields = Vec::new();
-            for item in ig.try_iter()? {
-                let item = item?;
-                if !item.is_instance_of::<PyString>() {
-                    return Err(PyTypeError::new_err(
-                        "`ignore` entries must be field name strings",
-                    ));
-                }
-                fields.push(item.extract::<String>()?);
-            }
-            if fields.is_empty() {
-                return Ok(None);
-            }
-            let helper = get_batch_helpers(py)?;
-            let key_fn = helper
-                .make_ignore_key_fn
-                .bind(py)
-                .call1((fields,))?
-                .unbind();
-            Ok(Some(key_fn))
-        }
-        (None, None) => Ok(None),
-    }
-}
-
 fn violation_kind_str(kind: ViolationKind) -> &'static str {
     match kind {
         ViolationKind::Invariant => "invariant",
-        ViolationKind::PreCondition => "pre_condition",
-        ViolationKind::PostCondition => "post_condition",
+        ViolationKind::PreCondition => "pre",
+        ViolationKind::PostCondition => "post",
         ViolationKind::Liveness => "liveness",
     }
 }
@@ -1993,27 +1730,8 @@ fn parse_fuzz_option(fuzz: Option<Bound<'_, PyAny>>) -> PyResult<Option<FuzzPara
             rng_seed: opts.rng_seed,
         }));
     }
-    if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut opts = FuzzParams::default();
-        for (k, v) in dict.iter() {
-            let key: String = k
-                .extract()
-                .map_err(|_| PyTypeError::new_err("fuzz dict keys must be strings"))?;
-            match key.as_str() {
-                "iterations" => opts.iterations = v.extract()?,
-                "max_steps" => opts.max_steps = v.extract()?,
-                "rng_seed" => opts.rng_seed = v.extract()?,
-                other => {
-                    return Err(PyValueError::new_err(format!(
-                        "Unknown fuzz option key: {other:?} (expected 'iterations', 'max_steps', or 'rng_seed')"
-                    )));
-                }
-            }
-        }
-        return Ok(Some(opts));
-    }
     Err(PyTypeError::new_err(
-        "fuzz must be bool, None, FuzzOptions, or a dict with keys 'iterations', 'max_steps', 'rng_seed'",
+        "fuzz must be False, True, None, or FuzzOptions",
     ))
 }
 
@@ -2110,17 +1828,30 @@ impl PyVerifyReport {
         self.inner.format_json()
     }
 
-    #[pyo3(signature = (*, exhaustive = false))]
-    fn assert_ok<'py>(slf: Bound<'py, Self>, exhaustive: bool) -> PyResult<Bound<'py, Self>> {
+    #[pyo3(signature = (*, exhaustive = true, allow_lints = false))]
+    fn assert_ok<'py>(
+        slf: Bound<'py, Self>,
+        exhaustive: bool,
+        allow_lints: bool,
+    ) -> PyResult<Bound<'py, Self>> {
         {
+            let py = slf.py();
             let report = slf.borrow();
             if !report.ok {
                 return Err(PyAssertionError::new_err(report.format_pretty()));
             }
             if exhaustive && !report.exhaustive {
-                return Err(PyAssertionError::new_err(
-                    "Spectre: exhaustive verification required (no violation found, but exploration did not saturate)",
-                ));
+                return Err(PyAssertionError::new_err(format!(
+                    "Spectre: exhaustive verification required (no violation found, but exploration did not saturate):\n{}",
+                    report.format_pretty()
+                )));
+            }
+            let lint_count = report.lints.bind(py).len();
+            if !allow_lints && lint_count > 0 {
+                return Err(PyAssertionError::new_err(format!(
+                    "Spectre: verification produced {lint_count} lint warning(s):\n{}",
+                    report.format_pretty()
+                )));
             }
         }
         Ok(slf)
@@ -2158,6 +1889,7 @@ fn finalize_verify_result(
     partial_stats: Option<(usize, usize, usize)>,
     require_phases: Option<Py<PyList>>,
     warn_dead_ends: bool,
+    expected_dead_events: Option<Vec<Py<PyAny>>>,
     lint_rules: Vec<NamedRule>,
 ) -> PyResult<Py<PyVerifyReport>> {
     if let Some(err) = ctx.py_err.take() {
@@ -2240,6 +1972,27 @@ fn finalize_verify_result(
                         report.dead_end_states
                     ),
                 });
+            }
+            if let Some(expected_events) = expected_dead_events {
+                let mut never_generated = Vec::new();
+                for ev in expected_events {
+                    let ev_bound = ev.bind(py);
+                    let id = ctx.intern_py(py, ev_bound)?;
+                    if !ctx.observed_events.contains(id.0) {
+                        let ev_repr: String = ev_bound.repr()?.extract()?;
+                        never_generated.push(ev_repr);
+                    }
+                }
+                if !never_generated.is_empty() {
+                    warnings.push(SpectreLintWarning {
+                        rule: "dead_events".to_owned(),
+                        message: format!(
+                            "{} expected event(s) were never generated: {}",
+                            never_generated.len(),
+                            never_generated.join(", ")
+                        ),
+                    });
+                }
             }
             for rule in &lint_rules {
                 let out = rule.callback.bind(py).call1((py_report.bind(py),))?;
@@ -2401,8 +2154,8 @@ fn reconstruct_trace(
 
 fn parse_violation_kind_py(kind: &str) -> ViolationKind {
     match kind {
-        "pre_condition" => ViolationKind::PreCondition,
-        "post_condition" => ViolationKind::PostCondition,
+        "pre" | "pre_condition" => ViolationKind::PreCondition,
+        "post" | "post_condition" => ViolationKind::PostCondition,
         "liveness" => ViolationKind::Liveness,
         _ => ViolationKind::Invariant,
     }
@@ -2820,27 +2573,6 @@ fn intern_transition_rules(
         .collect()
 }
 
-fn default_fuzz_arg() -> Py<PyAny> {
-    Python::attach(|py| PyBool::new(py, true).to_owned().into_any().unbind())
-}
-
-fn parse_require_phases(
-    py: Python<'_>,
-    obj: Option<Bound<'_, PyAny>>,
-) -> PyResult<Option<Py<PyList>>> {
-    let Some(obj) = obj else {
-        return Ok(None);
-    };
-    if obj.is_none() {
-        return Ok(None);
-    }
-    let list = PyList::empty(py);
-    for item in obj.try_iter()? {
-        list.append(item?)?;
-    }
-    Ok(Some(list.unbind()))
-}
-
 /// Verify a state machine from `init` and/or `seeds` using bounded BFS followed
 /// automatically by deterministic random-walk fuzzing (when `fuzz` is enabled
 /// and BFS hits its state/depth bound) and counterexample shrinking.
@@ -2871,17 +2603,18 @@ fn verify_impl(
     track_max_rules: Vec<NamedRule>,
     max_states: usize,
     max_depth: Option<usize>,
-    fuzz: Py<PyAny>,
+    fuzz: Option<Bound<'_, PyAny>>,
     require_phases: Option<Py<PyList>>,
     warn_dead_ends: bool,
     warn_vacuous_rules: bool,
     warn_high_branching: Option<usize>,
     warn_dead_events: bool,
+    expected_dead_events: Option<Vec<Py<PyAny>>>,
     lint_rules: Vec<NamedRule>,
     state_key: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyVerifyReport>> {
     ensure_callable(&events, "events")?;
-    let fuzz_opts = parse_fuzz_option(Some(fuzz.into_bound(py)))?;
+    let fuzz_opts = parse_fuzz_option(fuzz)?;
     if let Some(f) = fuzz_opts {
         if f.iterations == 0 {
             return Err(PyValueError::new_err("fuzz iterations must be >= 1"));
@@ -2992,6 +2725,7 @@ fn verify_impl(
             None,
             require_phases,
             warn_dead_ends,
+            expected_dead_events,
             lint_rules,
         );
     }
@@ -3019,6 +2753,7 @@ fn verify_impl(
                 None,
                 require_phases,
                 warn_dead_ends,
+                expected_dead_events,
                 lint_rules,
             );
         }
@@ -3135,6 +2870,7 @@ fn verify_impl(
             None,
             require_phases,
             warn_dead_ends,
+            expected_dead_events,
             lint_rules,
         );
     }
@@ -3161,6 +2897,7 @@ fn verify_impl(
             None,
             require_phases,
             warn_dead_ends,
+            expected_dead_events,
             lint_rules,
         ),
         Ok(bfs_report) => {
@@ -3217,6 +2954,7 @@ fn verify_impl(
                 None,
                 require_phases,
                 warn_dead_ends,
+                expected_dead_events,
                 lint_rules,
             )
         }
@@ -3275,119 +3013,64 @@ fn verify_impl(
                 partial_stats,
                 require_phases,
                 warn_dead_ends,
+                expected_dead_events,
                 lint_rules,
             )
         }
     }
 }
 
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (
-    init=None,
-    *,
-    seeds=None,
-    transition=None,
-    transitions=None,
-    events,
-    phase,
-    invariants=None,
-    pre=None,
-    post=None,
-    in_phase=None,
-    on_enter=None,
-    on_exit=None,
-    on_transition=None,
-    can_always_reach_terminal=false,
-    is_terminal=None,
-    max_states=10_000,
-    max_depth=None,
-    fuzz=default_fuzz_arg(),
-    require_phases=None,
-    warn_dead_ends=false,
-    warn_vacuous_rules=false,
-    warn_high_branching=None,
-    warn_dead_events=false,
-    lints=None,
-    state_key=None,
-    ignore=None,
-))]
-fn verify(
-    py: Python<'_>,
-    init: Option<Bound<'_, PyAny>>,
-    seeds: Option<Bound<'_, PyAny>>,
-    transition: Option<Bound<'_, PyAny>>,
-    transitions: Option<Bound<'_, PyAny>>,
-    events: Bound<'_, PyAny>,
-    phase: Bound<'_, PyAny>,
-    invariants: Option<Bound<'_, PyAny>>,
-    pre: Option<Bound<'_, PyAny>>,
-    post: Option<Bound<'_, PyAny>>,
-    in_phase: Option<Bound<'_, PyAny>>,
-    on_enter: Option<Bound<'_, PyAny>>,
-    on_exit: Option<Bound<'_, PyAny>>,
-    on_transition: Option<Bound<'_, PyAny>>,
-    can_always_reach_terminal: bool,
-    is_terminal: Option<Bound<'_, PyAny>>,
-    max_states: usize,
-    max_depth: Option<usize>,
-    fuzz: Py<PyAny>,
-    require_phases: Option<Bound<'_, PyAny>>,
-    warn_dead_ends: bool,
-    warn_vacuous_rules: bool,
-    warn_high_branching: Option<usize>,
-    warn_dead_events: bool,
-    lints: Option<Bound<'_, PyAny>>,
-    state_key: Option<Bound<'_, PyAny>>,
-    ignore: Option<Bound<'_, PyAny>>,
-) -> PyResult<Py<PyVerifyReport>> {
-    let transition =
-        resolve_transition_arg(py, transition, transitions, &phase, is_terminal.as_ref())?;
-    let inv_rules = parse_rules(invariants, "invariants")?;
-    let pre_rules = parse_rules(pre, "pre")?;
-    let post_rules = parse_rules(post, "post")?;
-    let in_phase_rules = parse_phase_rules(in_phase, "in_phase")?;
-    let on_enter_rules = parse_phase_rules(on_enter, "on_enter")?;
-    let on_exit_rules = parse_phase_rules(on_exit, "on_exit")?;
-    let on_transition_rules = parse_transition_rules(on_transition, "on_transition")?;
-    let req_phases = parse_require_phases(py, require_phases)?;
-    let lint_rules = parse_rules(lints, "lints")?;
-    let resolved_state_key = resolve_state_key_arg(py, state_key, ignore)?;
-    verify_impl(
-        py,
-        init,
-        seeds,
-        transition,
-        events,
-        phase,
-        is_terminal,
-        inv_rules,
-        pre_rules,
-        post_rules,
-        in_phase_rules,
-        on_enter_rules,
-        on_exit_rules,
-        on_transition_rules,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        false,
-        can_always_reach_terminal,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        max_states,
-        max_depth,
-        fuzz,
-        req_phases,
-        warn_dead_ends,
-        warn_vacuous_rules,
-        warn_high_branching,
-        warn_dead_events,
-        lint_rules,
-        resolved_state_key,
-    )
+#[pyclass]
+struct PyDefaultPhase;
+
+#[pymethods]
+impl PyDefaultPhase {
+    #[pyo3(signature = (_state))]
+    fn __call__(&self, _state: &Bound<'_, PyAny>) -> &'static str {
+        "default"
+    }
+}
+
+#[pyclass]
+struct PyTerminalSet {
+    phase_fn: Py<PyAny>,
+    terminals: Vec<Py<PyAny>>,
+}
+
+#[pymethods]
+impl PyTerminalSet {
+    #[pyo3(signature = (state))]
+    fn __call__(&self, py: Python<'_>, state: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let p = self.phase_fn.bind(py).call1((state,))?;
+        for term in &self.terminals {
+            if p.eq(term.bind(py))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[pyclass]
+struct PyCtxTransition {
+    transition: Py<PyAny>,
+    ctx: Py<PyAny>,
+}
+
+#[pymethods]
+impl PyCtxTransition {
+    #[pyo3(signature = (state, event))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        state: &Bound<'_, PyAny>,
+        event: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        self.transition
+            .bind(py)
+            .call1((state, event, self.ctx.bind(py)))
+            .map(Bound::unbind)
+    }
 }
 
 #[pyclass]
@@ -3395,6 +3078,7 @@ struct PyPhaseDispatcher {
     handlers: Py<PyDict>,
     phase: Py<PyAny>,
     is_terminal: Option<Py<PyAny>>,
+    ctx: Option<Py<PyAny>>,
 }
 
 #[pymethods]
@@ -3408,7 +3092,12 @@ impl PyPhaseDispatcher {
     ) -> PyResult<Py<PyAny>> {
         let p = self.phase.bind(py).call1((state,))?;
         if let Some(handler) = self.handlers.bind(py).get_item(&p)? {
-            return handler.call1((state, event)).map(Bound::unbind);
+            return match self.ctx {
+                Some(ref ctx) => handler
+                    .call1((state, event, ctx.bind(py)))
+                    .map(Bound::unbind),
+                None => handler.call1((state, event)).map(Bound::unbind),
+            };
         }
         if let Some(ref is_term) = self.is_terminal
             && is_term.bind(py).call1((state,))?.is_truthy()?
@@ -3430,9 +3119,11 @@ fn resolve_transition_arg<'py>(
     transitions: Option<Bound<'py, PyAny>>,
     phase: &Bound<'py, PyAny>,
     is_terminal: Option<&Bound<'py, PyAny>>,
+    ctx: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let transition = transition.filter(|t| !t.is_none());
     let transitions = transitions.filter(|t| !t.is_none());
+    let ctx_py = ctx.filter(|c| !c.is_none()).map(|c| c.clone().unbind());
     match (transition, transitions) {
         (Some(_), Some(_)) => Err(PyValueError::new_err(
             "pass either `transition` or `transitions`, not both",
@@ -3442,13 +3133,24 @@ fn resolve_transition_arg<'py>(
         )),
         (Some(t), None) => {
             ensure_callable(&t, "transition")?;
-            Ok(t)
+            if let Some(ctx_obj) = ctx_py {
+                let wrapped = Py::new(
+                    py,
+                    PyCtxTransition {
+                        transition: t.unbind(),
+                        ctx: ctx_obj,
+                    },
+                )?;
+                Ok(wrapped.into_bound(py).into_any())
+            } else {
+                Ok(t)
+            }
         }
         (None, Some(map)) => {
             ensure_callable(phase, "phase")?;
             let is_term_py = match is_terminal {
                 Some(cb) if !cb.is_none() => {
-                    ensure_callable(cb, "is_terminal")?;
+                    ensure_callable(cb, "terminal")?;
                     Some(cb.clone().unbind())
                 }
                 _ => None,
@@ -3490,6 +3192,7 @@ fn resolve_transition_arg<'py>(
                     handlers: handlers.unbind(),
                     phase: phase.clone().unbind(),
                     is_terminal: is_term_py,
+                    ctx: ctx_py,
                 },
             )?;
             Ok(dispatcher.into_bound(py).into_any())
@@ -3637,14 +3340,8 @@ impl PyRunner {
         for rule in &self.pre {
             let res = rule.callback.bind(py).call1((cur_state, event))?;
             if let Err(msg) = interpret_rule_result(&rule.name, &res)? {
-                let formatted = format_runner_violation(
-                    py,
-                    "pre_condition",
-                    &rule.name,
-                    &msg,
-                    &self.trace,
-                    Some(event),
-                )?;
+                let formatted =
+                    format_runner_violation(py, "pre", &rule.name, &msg, &self.trace, Some(event))?;
                 return Err(PyAssertionError::new_err(formatted));
             }
         }
@@ -3676,7 +3373,7 @@ impl PyRunner {
             if let Err(msg) = interpret_rule_result(&rule.name, &res)? {
                 let formatted = format_runner_violation(
                     py,
-                    "post_condition",
+                    "post",
                     &rule.name,
                     &msg,
                     &self.trace,
@@ -3707,7 +3404,7 @@ impl PyRunner {
                     if let Err(msg) = interpret_rule_result(&rule.name, &res)? {
                         let formatted = format_runner_violation(
                             py,
-                            "post_condition",
+                            "post",
                             &rule.name,
                             &msg,
                             &self.trace,
@@ -3729,7 +3426,7 @@ impl PyRunner {
                     if let Err(msg) = interpret_rule_result(&rule.name, &res)? {
                         let formatted = format_runner_violation(
                             py,
-                            "post_condition",
+                            "post",
                             &rule.name,
                             &msg,
                             &self.trace,
@@ -3752,7 +3449,7 @@ impl PyRunner {
                     if let Err(msg) = interpret_rule_result(&rule.name, &res)? {
                         let formatted = format_runner_violation(
                             py,
-                            "post_condition",
+                            "post",
                             &rule.name,
                             &msg,
                             &self.trace,
@@ -3768,14 +3465,8 @@ impl PyRunner {
                     let to_repr = to_p.bind(py).repr()?.to_string_lossy().into_owned();
                     let name = format!("forbid_transition({from_repr} -> {to_repr})");
                     let msg = format!("forbidden transition {from_repr} -> {to_repr}");
-                    let formatted = format_runner_violation(
-                        py,
-                        "post_condition",
-                        &name,
-                        &msg,
-                        &self.trace,
-                        Some(event),
-                    )?;
+                    let formatted =
+                        format_runner_violation(py, "post", &name, &msg, &self.trace, Some(event))?;
                     return Err(PyAssertionError::new_err(formatted));
                 }
             }
@@ -3784,14 +3475,8 @@ impl PyRunner {
                     let repr = target_p.bind(py).repr()?.to_string_lossy().into_owned();
                     let name = format!("no_effects_in({repr})");
                     let msg = format!("emitted effect(s) while in phase {repr}");
-                    let formatted = format_runner_violation(
-                        py,
-                        "post_condition",
-                        &name,
-                        &msg,
-                        &self.trace,
-                        Some(event),
-                    )?;
+                    let formatted =
+                        format_runner_violation(py, "post", &name, &msg, &self.trace, Some(event))?;
                     return Err(PyAssertionError::new_err(formatted));
                 }
             }
@@ -3802,7 +3487,7 @@ impl PyRunner {
                         if pred.call1((fx.bind(py),))?.is_truthy()? {
                             let formatted = format_runner_violation(
                                 py,
-                                "post_condition",
+                                "post",
                                 &rule.name,
                                 &format!("Rule `{}` returned False", rule.name),
                                 &self.trace,
@@ -3832,7 +3517,7 @@ impl PyRunner {
                 if let Err(msg) = interpret_rule_result(&rule.name, &res)? {
                     let formatted = format_runner_violation(
                         py,
-                        "post_condition",
+                        "post",
                         &rule.name,
                         &msg,
                         &self.trace,
@@ -3850,7 +3535,7 @@ impl PyRunner {
         {
             let formatted = format_runner_violation(
                 py,
-                "post_condition",
+                "post",
                 "terminal_immutable",
                 "terminal state mutated or emitted effects",
                 &self.trace,
@@ -3937,17 +3622,106 @@ impl PyForbidPhaseRule {
     }
 }
 
-/// Reusable state machine model bundling transition, events, phase, and rules.
+#[pyclass]
+struct PyAllowPhaseTransitionsRule {
+    phase_fn: Py<PyAny>,
+    allowed_cb: Option<Py<PyAny>>,
+    allowed_pairs: Vec<(Py<PyAny>, Py<PyAny>)>,
+}
+
+#[pymethods]
+impl PyAllowPhaseTransitionsRule {
+    #[pyo3(signature = (prev, _event, next, _effects))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        prev: &Bound<'_, PyAny>,
+        _event: &Bound<'_, PyAny>,
+        next: &Bound<'_, PyAny>,
+        _effects: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let p_old = self.phase_fn.bind(py).call1((prev,))?;
+        let p_new = self.phase_fn.bind(py).call1((next,))?;
+        let ok = if let Some(ref cb) = self.allowed_cb {
+            cb.bind(py).call1((&p_old, &p_new))?.is_truthy()?
+        } else {
+            let mut found = false;
+            for (from_p, to_p) in &self.allowed_pairs {
+                if p_old.eq(from_p.bind(py))? && p_new.eq(to_p.bind(py))? {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if ok {
+            Ok(PyBool::new(py, true).to_owned().into_any().unbind())
+        } else {
+            let old_repr: String = p_old.repr()?.extract()?;
+            let new_repr: String = p_new.repr()?.extract()?;
+            let msg = format!("disallowed phase transition {old_repr} -> {new_repr}");
+            Ok(PyString::new(py, &msg).into_any().unbind())
+        }
+    }
+}
+
+/// Directed graph of coarse machine phases extracted via bounded BFS.
+#[pyclass(name = "PhaseGraph")]
+pub struct PyPhaseGraph {
+    #[pyo3(get)]
+    pub initial: Py<PyAny>,
+    #[pyo3(get)]
+    pub phases: Py<PyList>,
+    #[pyo3(get)]
+    pub terminals: Py<PyList>,
+    #[pyo3(get)]
+    pub edges: Py<PyDict>,
+    inner: SpectrePhaseGraph<String>,
+}
+
+#[pymethods]
+impl PyPhaseGraph {
+    fn to_mermaid(&self) -> String {
+        self.inner.to_mermaid()
+    }
+
+    fn to_dot(&self) -> String {
+        self.inner.to_dot()
+    }
+
+    fn to_latex(&self) -> String {
+        self.inner.to_latex()
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.to_mermaid()
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let init_repr: String = self.initial.bind(py).repr()?.extract()?;
+        Ok(format!(
+            "PhaseGraph(initial={init_repr}, phases={}, terminals={}, edges={})",
+            self.phases.bind(py).len(),
+            self.terminals.bind(py).len(),
+            self.edges.bind(py).len(),
+        ))
+    }
+}
+
+/// Reusable state machine model bundling initial state, transition, events, phase, and rules.
 #[pyclass(name = "Model")]
 pub struct PyModel {
+    init: Py<PyAny>,
+    ctx: Option<Py<PyAny>>,
     transition: Py<PyAny>,
     events: Py<PyAny>,
     phase: Py<PyAny>,
     allowed_phases: Option<Vec<Py<PyAny>>>,
-    is_terminal: Option<Py<PyAny>>,
+    terminal: Option<Py<PyAny>>,
     invariants: Vec<NamedRule>,
     pre: Vec<NamedRule>,
     post: Vec<NamedRule>,
+    lints: Vec<NamedRule>,
     in_phase: Vec<PhaseRule>,
     on_enter: Vec<PhaseRule>,
     on_exit: Vec<PhaseRule>,
@@ -3965,6 +3739,8 @@ pub struct PyModel {
     warn_vacuous_rules: bool,
     warn_high_branching: Option<usize>,
     warn_dead_events: bool,
+    expected_dead_events: Option<Vec<Py<PyAny>>>,
+    warn_dead_ends: bool,
     state_key: Option<Py<PyAny>>,
 }
 
@@ -3973,60 +3749,52 @@ impl PyModel {
     #[new]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
+        init,
         transition=None,
         events=None,
-        phase=None,
         *,
-        transitions=None,
+        phase=None,
         phases=None,
-        is_terminal=None,
-        invariants=None,
-        pre=None,
-        post=None,
-        in_phase=None,
-        on_enter=None,
-        on_exit=None,
-        on_transition=None,
-        terminal_immutable=false,
-        can_always_reach_terminal=false,
-        require_phases=None,
-        warn_vacuous_rules=false,
-        warn_high_branching=None,
-        warn_dead_events=false,
+        terminal=None,
+        ctx=None,
         state_key=None,
-        ignore=None,
+        transitions=None,
     ))]
     fn new(
         py: Python<'_>,
+        init: Bound<'_, PyAny>,
         transition: Option<Bound<'_, PyAny>>,
         events: Option<Bound<'_, PyAny>>,
         phase: Option<Bound<'_, PyAny>>,
-        transitions: Option<Bound<'_, PyAny>>,
         phases: Option<Bound<'_, PyAny>>,
-        is_terminal: Option<Bound<'_, PyAny>>,
-        invariants: Option<Bound<'_, PyAny>>,
-        pre: Option<Bound<'_, PyAny>>,
-        post: Option<Bound<'_, PyAny>>,
-        in_phase: Option<Bound<'_, PyAny>>,
-        on_enter: Option<Bound<'_, PyAny>>,
-        on_exit: Option<Bound<'_, PyAny>>,
-        on_transition: Option<Bound<'_, PyAny>>,
-        terminal_immutable: bool,
-        can_always_reach_terminal: bool,
-        require_phases: Option<Bound<'_, PyAny>>,
-        warn_vacuous_rules: bool,
-        warn_high_branching: Option<usize>,
-        warn_dead_events: bool,
+        terminal: Option<Bound<'_, PyAny>>,
+        ctx: Option<Bound<'_, PyAny>>,
         state_key: Option<Bound<'_, PyAny>>,
-        ignore: Option<Bound<'_, PyAny>>,
+        transitions: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let events = events
             .filter(|e| !e.is_none())
             .ok_or_else(|| PyTypeError::new_err("Model() missing required argument: 'events'"))?;
-        let phase = phase
-            .filter(|p| !p.is_none())
-            .ok_or_else(|| PyTypeError::new_err("Model() missing required argument: 'phase'"))?;
-        ensure_callable(&phase, "phase")?;
+        let has_explicit_phase = phase.as_ref().is_some_and(|p| !p.is_none());
+        let phase_bound = match phase.filter(|p| !p.is_none()) {
+            Some(p) => {
+                ensure_callable(&p, "phase")?;
+                p
+            }
+            None => {
+                if transitions.as_ref().is_some_and(|t| !t.is_none()) {
+                    return Err(PyValueError::new_err(
+                        "`phase` callable is required when using `transitions`",
+                    ));
+                }
+                if phases.as_ref().is_some_and(|p| !p.is_none()) {
+                    return Err(PyValueError::new_err(
+                        "`phase` callable is required when using `phases`",
+                    ));
+                }
+                Py::new(py, PyDefaultPhase)?.into_bound(py).into_any()
+            }
+        };
         let allowed_phases = parse_allowed_phases(phases)?;
         if let Some(ref tr_obj) = transitions
             && !tr_obj.is_none()
@@ -4036,150 +3804,202 @@ impl PyModel {
                 validate_phase(py, allowed_phases.as_deref(), &k)?;
             }
         }
-        let transition =
-            resolve_transition_arg(py, transition, transitions, &phase, is_terminal.as_ref())?;
-        let is_terminal = match is_terminal {
-            Some(cb) if !cb.is_none() => {
-                ensure_callable(&cb, "is_terminal")?;
-                Some(cb.unbind())
-            }
-            _ => None,
-        };
-        let events_cb = normalize_events_arg(py, events)?;
-        let inv_rules = parse_rules(invariants, "invariants")?;
-        let pre_rules = parse_rules(pre, "pre")?;
-        let post_rules = parse_rules(post, "post")?;
-        let in_phase_rules = parse_phase_rules(in_phase, "in_phase")?;
-        let on_enter_rules = parse_phase_rules(on_enter, "on_enter")?;
-        let on_exit_rules = parse_phase_rules(on_exit, "on_exit")?;
-        let on_transition_rules = parse_transition_rules(on_transition, "on_transition")?;
-        for r in &in_phase_rules {
-            validate_phase(py, allowed_phases.as_deref(), r.phase.bind(py))?;
-        }
-        for r in &on_enter_rules {
-            validate_phase(py, allowed_phases.as_deref(), r.phase.bind(py))?;
-        }
-        for r in &on_exit_rules {
-            validate_phase(py, allowed_phases.as_deref(), r.phase.bind(py))?;
-        }
-        for r in &on_transition_rules {
-            validate_phase(py, allowed_phases.as_deref(), r.from_phase.bind(py))?;
-            validate_phase(py, allowed_phases.as_deref(), r.to_phase.bind(py))?;
-        }
-        let req_phases = match require_phases {
-            Some(obj) if !obj.is_none() => {
-                let mut out = Vec::new();
-                for item in obj.try_iter()? {
-                    let p = item?;
-                    validate_phase(py, allowed_phases.as_deref(), &p)?;
-                    out.push(p.unbind());
+        let terminal_bound = match terminal.filter(|t| !t.is_none()) {
+            Some(t) => {
+                if t.is_callable() {
+                    Some(t)
+                } else if t.is_instance_of::<PyString>()
+                    || t.is_instance_of::<PyBytes>()
+                    || t.is_instance_of::<PyByteArray>()
+                {
+                    return Err(PyTypeError::new_err(
+                        "terminal must be a callable (state) -> bool or an iterable of terminal phases",
+                    ));
+                } else if let Ok(iter) = t.try_iter() {
+                    if !has_explicit_phase {
+                        return Err(PyValueError::new_err(
+                            "`phase` callable is required when passing a collection of terminal phases",
+                        ));
+                    }
+                    let mut term_phases = Vec::new();
+                    for item in iter {
+                        let p = item?;
+                        validate_phase(py, allowed_phases.as_deref(), &p)?;
+                        term_phases.push(p.unbind());
+                    }
+                    let checker = Py::new(
+                        py,
+                        PyTerminalSet {
+                            phase_fn: phase_bound.clone().unbind(),
+                            terminals: term_phases,
+                        },
+                    )?;
+                    Some(checker.into_bound(py).into_any())
+                } else {
+                    return Err(PyTypeError::new_err(
+                        "terminal must be a callable (state) -> bool or an iterable of terminal phases",
+                    ));
                 }
-                Some(out)
             }
-            _ => None,
+            None => None,
         };
-        let resolved_state_key = resolve_state_key_arg(py, state_key, ignore)?;
+        let transition_bound = resolve_transition_arg(
+            py,
+            transition,
+            transitions,
+            &phase_bound,
+            terminal_bound.as_ref(),
+            ctx.as_ref(),
+        )?;
+        let events_cb = normalize_events_arg(py, events)?;
+        let resolved_state_key = match state_key.filter(|sk| !sk.is_none()) {
+            Some(sk) => {
+                ensure_callable(&sk, "state_key")?;
+                Some(sk.unbind())
+            }
+            None => None,
+        };
+        let ctx_py = ctx.filter(|c| !c.is_none()).map(Bound::unbind);
 
         Ok(Self {
-            transition: transition.unbind(),
+            init: init.unbind(),
+            ctx: ctx_py,
+            transition: transition_bound.unbind(),
             events: events_cb,
-            phase: phase.unbind(),
+            phase: phase_bound.unbind(),
             allowed_phases,
-            is_terminal,
-            invariants: inv_rules,
-            pre: pre_rules,
-            post: post_rules,
-            in_phase: in_phase_rules,
-            on_enter: on_enter_rules,
-            on_exit: on_exit_rules,
-            on_transition: on_transition_rules,
+            terminal: terminal_bound.map(Bound::unbind),
+            invariants: Vec::new(),
+            pre: Vec::new(),
+            post: Vec::new(),
+            lints: Vec::new(),
+            in_phase: Vec::new(),
+            on_enter: Vec::new(),
+            on_exit: Vec::new(),
+            on_transition: Vec::new(),
             forbid_transition: Vec::new(),
             no_effects_in: Vec::new(),
             forbid_effect_in: Vec::new(),
             effect_requires: Vec::new(),
-            terminal_immutable,
-            can_always_reach_terminal,
+            terminal_immutable: false,
+            can_always_reach_terminal: false,
             can_always_reach: Vec::new(),
             count_transitions: Vec::new(),
             track_max: Vec::new(),
-            require_phases: req_phases,
-            warn_vacuous_rules,
-            warn_high_branching,
-            warn_dead_events,
+            require_phases: None,
+            warn_vacuous_rules: false,
+            warn_high_branching: None,
+            warn_dead_events: false,
+            expected_dead_events: None,
+            warn_dead_ends: false,
             state_key: resolved_state_key,
         })
     }
 
-    fn in_phase<'py>(
+    // ---- Layer 0 Primitives (7) ----
+
+    fn invariant<'py>(
         mut slf: PyRefMut<'py, Self>,
-        phase: Bound<'py, PyAny>,
         name: String,
         check: Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        ensure_callable(&check, "in_phase")?;
-        let py = slf.py();
-        validate_phase(py, slf.allowed_phases.as_deref(), &phase)?;
-        slf.in_phase.push(PhaseRule {
-            phase: phase.unbind(),
+        ensure_callable(&check, "invariant")?;
+        slf.invariants.push(NamedRule {
             name,
             callback: check.unbind(),
         });
         Ok(slf)
     }
 
-    fn on_enter<'py>(
+    fn pre<'py>(
         mut slf: PyRefMut<'py, Self>,
-        phase: Bound<'py, PyAny>,
         name: String,
         check: Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        ensure_callable(&check, "on_enter")?;
-        let py = slf.py();
-        validate_phase(py, slf.allowed_phases.as_deref(), &phase)?;
-        slf.on_enter.push(PhaseRule {
-            phase: phase.unbind(),
+        ensure_callable(&check, "pre")?;
+        slf.pre.push(NamedRule {
             name,
             callback: check.unbind(),
         });
         Ok(slf)
     }
 
-    fn on_exit<'py>(
+    fn post<'py>(
         mut slf: PyRefMut<'py, Self>,
-        phase: Bound<'py, PyAny>,
         name: String,
         check: Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        ensure_callable(&check, "on_exit")?;
-        let py = slf.py();
-        validate_phase(py, slf.allowed_phases.as_deref(), &phase)?;
-        slf.on_exit.push(PhaseRule {
-            phase: phase.unbind(),
+        ensure_callable(&check, "post")?;
+        slf.post.push(NamedRule {
             name,
             callback: check.unbind(),
         });
         Ok(slf)
     }
 
-    fn on_transition<'py>(
+    fn can_always_reach<'py>(
         mut slf: PyRefMut<'py, Self>,
-        from_phase: Bound<'py, PyAny>,
-        to_phase: Bound<'py, PyAny>,
+        name: String,
+        pred: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        ensure_callable(&pred, "can_always_reach")?;
+        slf.can_always_reach.push(NamedRule {
+            name,
+            callback: pred.unbind(),
+        });
+        Ok(slf)
+    }
+
+    fn count_transitions<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        name: String,
+        pred: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        ensure_callable(&pred, "count_transitions")?;
+        if slf.count_transitions.iter().any(|r| r.name == name) {
+            return Err(PyValueError::new_err(format!(
+                "duplicate transition counter name: `{name}`"
+            )));
+        }
+        slf.count_transitions.push(NamedRule {
+            name,
+            callback: pred.unbind(),
+        });
+        Ok(slf)
+    }
+
+    fn track_max<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        name: String,
+        value: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        ensure_callable(&value, "track_max")?;
+        if slf.track_max.iter().any(|r| r.name == name) {
+            return Err(PyValueError::new_err(format!(
+                "duplicate state maximum tracker name: `{name}`"
+            )));
+        }
+        slf.track_max.push(NamedRule {
+            name,
+            callback: value.unbind(),
+        });
+        Ok(slf)
+    }
+
+    fn lint<'py>(
+        mut slf: PyRefMut<'py, Self>,
         name: String,
         check: Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        ensure_callable(&check, "on_transition")?;
-        let py = slf.py();
-        validate_phase(py, slf.allowed_phases.as_deref(), &from_phase)?;
-        validate_phase(py, slf.allowed_phases.as_deref(), &to_phase)?;
-        slf.on_transition.push(TransitionRule {
-            from_phase: from_phase.unbind(),
-            to_phase: to_phase.unbind(),
+        ensure_callable(&check, "lint")?;
+        slf.lints.push(NamedRule {
             name,
             callback: check.unbind(),
         });
         Ok(slf)
     }
+
+    // ---- Layer 1 Helpers (18) ----
 
     fn never<'py>(
         mut slf: PyRefMut<'py, Self>,
@@ -4196,6 +4016,77 @@ impl PyModel {
         )?
         .into_any();
         slf.invariants.push(NamedRule { name, callback: cb });
+        Ok(slf)
+    }
+
+    fn in_phase<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        phase: Bound<'py, PyAny>,
+        name: String,
+        pred: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        ensure_callable(&pred, "in_phase")?;
+        let py = slf.py();
+        validate_phase(py, slf.allowed_phases.as_deref(), &phase)?;
+        slf.in_phase.push(PhaseRule {
+            phase: phase.unbind(),
+            name,
+            callback: pred.unbind(),
+        });
+        Ok(slf)
+    }
+
+    fn on_enter<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        phase: Bound<'py, PyAny>,
+        name: String,
+        pred: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        ensure_callable(&pred, "on_enter")?;
+        let py = slf.py();
+        validate_phase(py, slf.allowed_phases.as_deref(), &phase)?;
+        slf.on_enter.push(PhaseRule {
+            phase: phase.unbind(),
+            name,
+            callback: pred.unbind(),
+        });
+        Ok(slf)
+    }
+
+    fn on_exit<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        phase: Bound<'py, PyAny>,
+        name: String,
+        pred: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        ensure_callable(&pred, "on_exit")?;
+        let py = slf.py();
+        validate_phase(py, slf.allowed_phases.as_deref(), &phase)?;
+        slf.on_exit.push(PhaseRule {
+            phase: phase.unbind(),
+            name,
+            callback: pred.unbind(),
+        });
+        Ok(slf)
+    }
+
+    fn on_transition<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        from_phase: Bound<'py, PyAny>,
+        to_phase: Bound<'py, PyAny>,
+        name: String,
+        pred: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        ensure_callable(&pred, "on_transition")?;
+        let py = slf.py();
+        validate_phase(py, slf.allowed_phases.as_deref(), &from_phase)?;
+        validate_phase(py, slf.allowed_phases.as_deref(), &to_phase)?;
+        slf.on_transition.push(TransitionRule {
+            from_phase: from_phase.unbind(),
+            to_phase: to_phase.unbind(),
+            name,
+            callback: pred.unbind(),
+        });
         Ok(slf)
     }
 
@@ -4249,15 +4140,15 @@ impl PyModel {
         mut slf: PyRefMut<'py, Self>,
         phase: Bound<'py, PyAny>,
         name: String,
-        pred: Bound<'py, PyAny>,
+        is_effect: Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        ensure_callable(&pred, "forbid_effect_in")?;
+        ensure_callable(&is_effect, "forbid_effect_in")?;
         let py = slf.py();
         validate_phase(py, slf.allowed_phases.as_deref(), &phase)?;
         slf.forbid_effect_in.push(PhaseRule {
             phase: phase.unbind(),
             name,
-            callback: pred.unbind(),
+            callback: is_effect.unbind(),
         });
         Ok(slf)
     }
@@ -4276,6 +4167,98 @@ impl PyModel {
             allowed_when: allowed_when.unbind(),
         });
         Ok(slf)
+    }
+
+    fn allow_phase_transitions<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        allowed: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let py = slf.py();
+        let phase_fn = slf.phase.clone_ref(py);
+        let rule_obj = if allowed.is_callable() {
+            Py::new(
+                py,
+                PyAllowPhaseTransitionsRule {
+                    phase_fn,
+                    allowed_cb: Some(allowed.unbind()),
+                    allowed_pairs: Vec::new(),
+                },
+            )?
+            .into_any()
+        } else if let Ok(dict) = allowed.cast::<PyDict>() {
+            let mut pairs = Vec::new();
+            for (from_p, to_iter) in dict.iter() {
+                validate_phase(py, slf.allowed_phases.as_deref(), &from_p)?;
+                for to_item in to_iter.try_iter()? {
+                    let to_p = to_item?;
+                    validate_phase(py, slf.allowed_phases.as_deref(), &to_p)?;
+                    pairs.push((from_p.clone().unbind(), to_p.unbind()));
+                }
+            }
+            Py::new(
+                py,
+                PyAllowPhaseTransitionsRule {
+                    phase_fn,
+                    allowed_cb: None,
+                    allowed_pairs: pairs,
+                },
+            )?
+            .into_any()
+        } else {
+            let map_abc = py.import("collections.abc")?.getattr("Mapping")?;
+            let mut pairs = Vec::new();
+            if allowed.is_instance(&map_abc)? {
+                for item in allowed.call_method0("items")?.try_iter()? {
+                    let pair = item?;
+                    let from_p = pair.get_item(0)?;
+                    let to_iter = pair.get_item(1)?;
+                    validate_phase(py, slf.allowed_phases.as_deref(), &from_p)?;
+                    for to_item in to_iter.try_iter()? {
+                        let to_p = to_item?;
+                        validate_phase(py, slf.allowed_phases.as_deref(), &to_p)?;
+                        pairs.push((from_p.clone().unbind(), to_p.unbind()));
+                    }
+                }
+            } else {
+                for item in allowed.try_iter()? {
+                    let pair = item?;
+                    let tuple = pair.cast::<PyTuple>().map_err(|_| {
+                        PyTypeError::new_err(
+                            "allow_phase_transitions expects a callable, mapping of phase -> iterable[phase], or iterable of (from_phase, to_phase) 2-tuples",
+                        )
+                    })?;
+                    if tuple.len() != 2 {
+                        return Err(PyTypeError::new_err(
+                            "allow_phase_transitions entries must be (from_phase, to_phase) 2-tuples",
+                        ));
+                    }
+                    let from_p = tuple.get_item(0)?;
+                    let to_p = tuple.get_item(1)?;
+                    validate_phase(py, slf.allowed_phases.as_deref(), &from_p)?;
+                    validate_phase(py, slf.allowed_phases.as_deref(), &to_p)?;
+                    pairs.push((from_p.unbind(), to_p.unbind()));
+                }
+            }
+            Py::new(
+                py,
+                PyAllowPhaseTransitionsRule {
+                    phase_fn,
+                    allowed_cb: None,
+                    allowed_pairs: pairs,
+                },
+            )?
+            .into_any()
+        };
+        slf.post.push(NamedRule {
+            name: "allow_phase_transitions".to_owned(),
+            callback: rule_obj,
+        });
+        Ok(slf)
+    }
+
+    fn can_always_reach_terminal<'py>(mut slf: PyRefMut<'py, Self>) -> PyRefMut<'py, Self> {
+        slf.can_always_reach_terminal = true;
+        slf
     }
 
     fn terminal_immutable<'py>(mut slf: PyRefMut<'py, Self>) -> PyRefMut<'py, Self> {
@@ -4298,72 +4281,45 @@ impl PyModel {
         Ok(slf)
     }
 
-    fn can_always_reach_terminal<'py>(mut slf: PyRefMut<'py, Self>) -> PyRefMut<'py, Self> {
-        slf.can_always_reach_terminal = true;
-        slf
-    }
-
-    fn can_always_reach<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        name: String,
-        pred: Bound<'py, PyAny>,
-    ) -> PyResult<PyRefMut<'py, Self>> {
-        ensure_callable(&pred, "can_always_reach")?;
-        slf.can_always_reach.push(NamedRule {
-            name,
-            callback: pred.unbind(),
-        });
-        Ok(slf)
-    }
-
-    fn count_transitions<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        name: String,
-        pred: Bound<'py, PyAny>,
-    ) -> PyResult<PyRefMut<'py, Self>> {
-        ensure_callable(&pred, "count_transitions")?;
-        if slf.count_transitions.iter().any(|r| r.name == name) {
-            return Err(PyValueError::new_err(format!(
-                "duplicate transition counter name: `{name}`"
-            )));
-        }
-        slf.count_transitions.push(NamedRule {
-            name,
-            callback: pred.unbind(),
-        });
-        Ok(slf)
-    }
-
-    fn track_max<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        name: String,
-        metric: Bound<'py, PyAny>,
-    ) -> PyResult<PyRefMut<'py, Self>> {
-        ensure_callable(&metric, "track_max")?;
-        if slf.track_max.iter().any(|r| r.name == name) {
-            return Err(PyValueError::new_err(format!(
-                "duplicate state maximum tracker name: `{name}`"
-            )));
-        }
-        slf.track_max.push(NamedRule {
-            name,
-            callback: metric.unbind(),
-        });
-        Ok(slf)
-    }
-
     fn warn_vacuous_rules<'py>(mut slf: PyRefMut<'py, Self>) -> PyRefMut<'py, Self> {
         slf.warn_vacuous_rules = true;
         slf
     }
 
-    fn warn_high_branching<'py>(mut slf: PyRefMut<'py, Self>, limit: usize) -> PyRefMut<'py, Self> {
-        slf.warn_high_branching = Some(limit);
+    fn warn_high_branching<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        max_branching: usize,
+    ) -> PyRefMut<'py, Self> {
+        slf.warn_high_branching = Some(max_branching);
         slf
     }
 
-    fn warn_dead_events<'py>(mut slf: PyRefMut<'py, Self>) -> PyRefMut<'py, Self> {
+    #[pyo3(signature = (events=None))]
+    fn warn_dead_events<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        events: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
         slf.warn_dead_events = true;
+        if let Some(ev_obj) = events.filter(|e| !e.is_none()) {
+            if ev_obj.is_instance_of::<PyString>()
+                || ev_obj.is_instance_of::<PyBytes>()
+                || ev_obj.is_instance_of::<PyByteArray>()
+            {
+                return Err(PyTypeError::new_err(
+                    "warn_dead_events `events` must be an iterable of events, not str/bytes",
+                ));
+            }
+            let mut expected = Vec::new();
+            for item in ev_obj.try_iter()? {
+                expected.push(item?.unbind());
+            }
+            slf.expected_dead_events = Some(expected);
+        }
+        Ok(slf)
+    }
+
+    fn warn_dead_ends<'py>(mut slf: PyRefMut<'py, Self>) -> PyRefMut<'py, Self> {
+        slf.warn_dead_ends = true;
         slf
     }
 
@@ -4376,70 +4332,36 @@ impl PyModel {
         Ok(slf)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (
-        init=None,
-        *,
-        seeds=None,
-        max_states=10_000,
-        max_depth=None,
-        fuzz=default_fuzz_arg(),
-        require_phases=None,
-        warn_dead_ends=false,
-        warn_vacuous_rules=None,
-        warn_high_branching=None,
-        warn_dead_events=None,
-        lints=None,
-        can_always_reach_terminal=None,
-        state_key=None,
-        ignore=None,
-    ))]
+    // ---- Verification & Runtime Methods ----
+
+    #[pyo3(signature = (max_states=10_000, *, max_depth=None, fuzz=None, seeds=None))]
     fn verify(
         &self,
         py: Python<'_>,
-        init: Option<Bound<'_, PyAny>>,
-        seeds: Option<Bound<'_, PyAny>>,
         max_states: usize,
         max_depth: Option<usize>,
-        fuzz: Py<PyAny>,
-        require_phases: Option<Bound<'_, PyAny>>,
-        warn_dead_ends: bool,
-        warn_vacuous_rules: Option<bool>,
-        warn_high_branching: Option<usize>,
-        warn_dead_events: Option<bool>,
-        lints: Option<Bound<'_, PyAny>>,
-        can_always_reach_terminal: Option<bool>,
-        state_key: Option<Bound<'_, PyAny>>,
-        ignore: Option<Bound<'_, PyAny>>,
+        fuzz: Option<Bound<'_, PyAny>>,
+        seeds: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyVerifyReport>> {
-        let req_phases = match parse_require_phases(py, require_phases)? {
-            Some(list) => {
-                for item in list.bind(py).iter() {
-                    validate_phase(py, self.allowed_phases.as_deref(), &item)?;
-                }
+        let req_phases = match self.require_phases {
+            Some(ref saved) => {
+                let list = PyList::new(py, saved.iter().map(|p| p.clone_ref(py)))?.unbind();
                 Some(list)
             }
-            None => match self.require_phases {
-                Some(ref saved) => {
-                    let list = PyList::new(py, saved.iter().map(|p| p.clone_ref(py)))?.unbind();
-                    Some(list)
-                }
-                None => None,
-            },
+            None => None,
         };
-        let lint_rules = parse_rules(lints, "lints")?;
-        let resolved_state_key = match resolve_state_key_arg(py, state_key, ignore)? {
-            Some(sk) => Some(sk),
-            None => self.state_key.as_ref().map(|f| f.clone_ref(py)),
+        let (init_arg, seeds_arg) = match seeds.filter(|s| !s.is_none()) {
+            Some(s) => (None, Some(s)),
+            None => (Some(self.init.bind(py).clone()), None),
         };
         verify_impl(
             py,
-            init,
-            seeds,
+            init_arg,
+            seeds_arg,
             self.transition.bind(py).clone(),
             self.events.bind(py).clone(),
             self.phase.bind(py).clone(),
-            self.is_terminal.as_ref().map(|cb| cb.bind(py).clone()),
+            self.terminal.as_ref().map(|cb| cb.bind(py).clone()),
             clone_named_rules(py, &self.invariants),
             clone_named_rules(py, &self.pre),
             clone_named_rules(py, &self.post),
@@ -4455,7 +4377,7 @@ impl PyModel {
             clone_phase_rules(py, &self.forbid_effect_in),
             clone_effect_requires_rules(py, &self.effect_requires),
             self.terminal_immutable,
-            can_always_reach_terminal.unwrap_or(self.can_always_reach_terminal),
+            self.can_always_reach_terminal,
             clone_named_rules(py, &self.can_always_reach),
             clone_named_rules(py, &self.count_transitions),
             clone_named_rules(py, &self.track_max),
@@ -4463,81 +4385,129 @@ impl PyModel {
             max_depth,
             fuzz,
             req_phases,
-            warn_dead_ends,
-            warn_vacuous_rules.unwrap_or(self.warn_vacuous_rules),
-            warn_high_branching.or(self.warn_high_branching),
-            warn_dead_events.unwrap_or(self.warn_dead_events),
-            lint_rules,
-            resolved_state_key,
+            self.warn_dead_ends,
+            self.warn_vacuous_rules,
+            self.warn_high_branching,
+            self.warn_dead_events,
+            self.expected_dead_events
+                .as_ref()
+                .map(|evs| evs.iter().map(|e| e.clone_ref(py)).collect()),
+            clone_named_rules(py, &self.lints),
+            self.state_key.as_ref().map(|f| f.clone_ref(py)),
         )
     }
 
-    #[pyo3(signature = (init, max_states=10_000, *, require_phases=None))]
-    fn check(
-        &self,
-        py: Python<'_>,
-        init: Bound<'_, PyAny>,
-        max_states: usize,
-        require_phases: Option<Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyVerifyReport>> {
-        let fuzz_false = PyBool::new(py, false).to_owned().into_any().unbind();
-        let report_py = self.verify(
+    #[pyo3(signature = (max_states=10_000))]
+    fn graph(&self, py: Python<'_>, max_states: usize) -> PyResult<PyPhaseGraph> {
+        let mut ctx = PyVerifyContext::new(
             py,
-            Some(init),
-            None,
-            max_states,
-            None,
-            fuzz_false,
-            require_phases,
-            false,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            self.transition.bind(py).clone(),
+            self.phase.bind(py).clone(),
+            self.terminal.as_ref().map(|cb| cb.bind(py).clone()),
         )?;
-        let report_ref = report_py.borrow(py);
-        if !report_ref.ok {
-            return Err(PyAssertionError::new_err(format!(
-                "Model.check failed with violation:\n{}",
-                report_ref.format_pretty()
-            )));
+        let init_state = ctx.intern_py(py, self.init.bind(py))?;
+        let guard = ContextGuard::install(ctx)?;
+        let events_cb = make_events_callback(self.events.clone_ref(py));
+        let raw_graph = if let Some(ref sk) = self.state_key {
+            let key_cb = make_state_key_callback(sk.clone_ref(py));
+            SpectrePhaseGraph::from_machine_bounded_with_key::<PyMachine, _, InternedVal, _>(
+                &init_state,
+                &(),
+                &events_cb,
+                max_states,
+                key_cb,
+            )
+        } else {
+            SpectrePhaseGraph::from_machine_bounded::<PyMachine, _>(
+                &init_state,
+                &(),
+                &events_cb,
+                max_states,
+            )
+        };
+        let mut ctx = guard
+            .take_ctx()
+            .ok_or_else(|| PyRuntimeError::new_err("Internal spectre context missing"))?;
+        if let Some(err) = ctx.py_err.take() {
+            return Err(err);
         }
-        if !report_ref.exhaustive {
-            return Err(PyAssertionError::new_err(format!(
-                "Model.check did not exhaust state space within max_states={max_states}:\n{}",
-                report_ref.format_pretty()
-            )));
+
+        let phase_label = |id: InternedVal| -> PyResult<String> {
+            Ok(ctx
+                .get_py(py, id)
+                .bind(py)
+                .str()?
+                .to_string_lossy()
+                .into_owned())
+        };
+
+        let init_py = ctx.get_py(py, raw_graph.initial);
+        let init_str = phase_label(raw_graph.initial)?;
+
+        let py_phases = PyList::empty(py);
+        let mut str_phases = BTreeSet::new();
+        for &p in &raw_graph.phases {
+            py_phases.append(ctx.get_py(py, p))?;
+            str_phases.insert(phase_label(p)?);
         }
-        let lint_count = report_ref.lints.bind(py).len();
-        if lint_count > 0 {
-            return Err(PyAssertionError::new_err(format!(
-                "Model.check failed with {lint_count} lint warning(s):\n{}",
-                report_ref.format_pretty()
-            )));
+
+        let py_terminals = PyList::empty(py);
+        let mut str_terminals = BTreeSet::new();
+        for &t in &raw_graph.terminals {
+            py_terminals.append(ctx.get_py(py, t))?;
+            str_terminals.insert(phase_label(t)?);
         }
-        drop(report_ref);
-        Ok(report_py)
+
+        let py_edges = PyDict::new(py);
+        let mut str_edges: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        for ((from_id, to_id), labels) in &raw_graph.edges {
+            let from_py = ctx.get_py(py, *from_id);
+            let to_py = ctx.get_py(py, *to_id);
+            let key_tuple = PyTuple::new(py, [from_py, to_py])?;
+            let labels_list = PyList::new(py, labels.iter().cloned())?;
+            py_edges.set_item(key_tuple, labels_list)?;
+            str_edges
+                .entry((phase_label(*from_id)?, phase_label(*to_id)?))
+                .or_default()
+                .extend(labels.iter().cloned());
+        }
+
+        let inner = SpectrePhaseGraph {
+            initial: init_str,
+            phases: str_phases,
+            terminals: str_terminals,
+            edges: str_edges,
+        };
+
+        Ok(PyPhaseGraph {
+            initial: init_py,
+            phases: py_phases.unbind(),
+            terminals: py_terminals.unbind(),
+            edges: py_edges.unbind(),
+            inner,
+        })
     }
 
-    fn runner(&self, py: Python<'_>, init: Bound<'_, PyAny>) -> PyResult<PyRunner> {
+    #[pyo3(signature = (init=None))]
+    fn runner(&self, py: Python<'_>, init: Option<Bound<'_, PyAny>>) -> PyResult<PyRunner> {
+        let init_state = init
+            .filter(|i| !i.is_none())
+            .unwrap_or_else(|| self.init.bind(py).clone());
         check_py_invariants(
             py,
             &self.invariants,
             &self.in_phase,
             &self.phase,
-            &init,
+            &init_state,
             &[],
             None,
         )?;
         Ok(PyRunner {
-            state: init.unbind(),
+            state: init_state.unbind(),
             trace: Vec::new(),
             transition: self.transition.clone_ref(py),
             phase: self.phase.clone_ref(py),
-            is_terminal: self.is_terminal.as_ref().map(|cb| cb.clone_ref(py)),
+            is_terminal: self.terminal.as_ref().map(|cb| cb.clone_ref(py)),
             invariants: clone_named_rules(py, &self.invariants),
             pre: clone_named_rules(py, &self.pre),
             post: clone_named_rules(py, &self.post),
@@ -4558,6 +4528,16 @@ impl PyModel {
     }
 
     #[getter]
+    fn init(&self, py: Python<'_>) -> Py<PyAny> {
+        self.init.clone_ref(py)
+    }
+
+    #[getter]
+    fn ctx(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.ctx.as_ref().map(|c| c.clone_ref(py))
+    }
+
+    #[getter]
     fn transition(&self, py: Python<'_>) -> Py<PyAny> {
         self.transition.clone_ref(py)
     }
@@ -4568,16 +4548,15 @@ impl PyModel {
     }
 
     #[getter]
-    fn is_terminal(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.is_terminal.as_ref().map(|f| f.clone_ref(py))
+    fn terminal(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.terminal.as_ref().map(|f| f.clone_ref(py))
     }
 
-    #[pyo3(signature = (init, driver, *, max_effect_steps = 1000))]
+    #[pyo3(signature = (driver=None, *, max_effect_steps = 1000))]
     fn actor(
         &self,
         py: Python<'_>,
-        init: Bound<'_, PyAny>,
-        driver: Bound<'_, PyAny>,
+        driver: Option<Bound<'_, PyAny>>,
         max_effect_steps: usize,
     ) -> PyResult<Py<PyAny>> {
         let spectre_mod = py.import("spectre")?;
@@ -4585,18 +4564,26 @@ impl PyModel {
         let kwargs = PyDict::new(py);
         kwargs.set_item("transition", self.transition.bind(py))?;
         kwargs.set_item("phase", self.phase.bind(py))?;
-        if let Some(ref is_term) = self.is_terminal {
-            kwargs.set_item("is_terminal", is_term.bind(py))?;
+        if let Some(ref is_term) = self.terminal {
+            kwargs.set_item("terminal", is_term.bind(py))?;
         }
         kwargs.set_item("max_effect_steps", max_effect_steps)?;
-        Ok(actor_cls.call((init, driver), Some(&kwargs))?.unbind())
+        let init_obj = self.init.bind(py);
+        let driver_arg: Py<PyAny> = match driver {
+            Some(d) => d.unbind(),
+            None => py.None(),
+        };
+        Ok(actor_cls
+            .call((init_obj, driver_arg), Some(&kwargs))?
+            .unbind())
     }
 
+    #[pyo3(signature = (trace, *, init=None))]
     fn replay(
         &self,
         py: Python<'_>,
-        init: Bound<'_, PyAny>,
         trace: Bound<'_, PyAny>,
+        init: Option<Bound<'_, PyAny>>,
     ) -> PyResult<(Py<PyAny>, Py<PyList>)> {
         let mut runner = self.runner(py, init)?;
         let mut all_effects = Vec::new();
@@ -4703,8 +4690,14 @@ fn check_lock_order(
     let requested = requested.filter(|r| !r.is_none()).ok_or_else(|| {
         PyTypeError::new_err("check_lock_order() missing required argument: 'requested'")
     })?;
-    let transition =
-        resolve_transition_arg(py, transition, transitions, &phase, is_terminal.as_ref())?;
+    let transition = resolve_transition_arg(
+        py,
+        transition,
+        transitions,
+        &phase,
+        is_terminal.as_ref(),
+        None,
+    )?;
     ensure_callable(&events, "events")?;
     ensure_callable(&held, "held")?;
     ensure_callable(&requested, "requested")?;
@@ -4792,11 +4785,11 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLintWarning>()?;
     m.add_class::<PyLockOrderReport>()?;
     m.add_class::<PyModel>()?;
+    m.add_class::<PyPhaseGraph>()?;
     m.add_class::<PyRunner>()?;
     m.add_class::<PyTraceStep>()?;
     m.add_class::<PyVerifyReport>()?;
     m.add_class::<PyViolation>()?;
-    m.add_function(wrap_pyfunction!(verify, m)?)?;
     m.add_function(wrap_pyfunction!(check_lock_order, m)?)?;
     Ok(())
 }

@@ -2,59 +2,17 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
-from typing import Any, Literal, Protocol, TypedDict, overload
+from typing import Any, Literal, Protocol, overload
 
 RuleResult = bool | str
-TransitionFn = Callable[[Any, Any], tuple[Any, Iterable[Any]]]
+TransitionFn = Callable[..., tuple[Any, Iterable[Any]]]
 PhaseTransitions = Mapping[Any, TransitionFn]
 InvariantFn = Callable[[Any], RuleResult]
 PreConditionFn = Callable[[Any, Any], RuleResult]
 PostConditionFn = Callable[[Any, Any, Any, list[Any]], RuleResult]
 LintFn = Callable[[VerifyReport], RuleResult]
 
-RuleCollection = (
-    Mapping[str, Callable[..., RuleResult]]
-    | Sequence[tuple[str, Callable[..., RuleResult]] | Callable[..., RuleResult]]
-    | Callable[..., RuleResult]
-)
-
-ViolationKind = Literal["invariant", "pre_condition", "post_condition", "liveness"]
-
-PhaseInvariantCollection = (
-    Mapping[
-        Any,
-        Mapping[str, InvariantFn]
-        | Sequence[tuple[str, InvariantFn] | InvariantFn]
-        | InvariantFn,
-    ]
-    | Sequence[tuple[Any, str, InvariantFn]]
-)
-
-PhasePostCollection = (
-    Mapping[
-        Any,
-        Mapping[str, PostConditionFn]
-        | Sequence[tuple[str, PostConditionFn] | PostConditionFn]
-        | PostConditionFn,
-    ]
-    | Sequence[tuple[Any, str, PostConditionFn]]
-)
-
-TransitionPostCollection = (
-    Mapping[
-        tuple[Any, Any],
-        Mapping[str, PostConditionFn]
-        | Sequence[tuple[str, PostConditionFn] | PostConditionFn]
-        | PostConditionFn,
-    ]
-    | Sequence[tuple[Any, Any, str, PostConditionFn]]
-)
-
-
-class FuzzConfigDict(TypedDict, total=False):
-    iterations: int
-    max_steps: int
-    rng_seed: int
+ViolationKind = Literal["invariant", "pre", "post", "liveness", "lint"]
 
 
 class FuzzOptions:
@@ -141,7 +99,7 @@ class Violation:
 
 
 class VerifyReport:
-    """Summary returned by verify."""
+    """Summary returned by `Model.verify`."""
 
     @property
     def ok(self) -> bool: ...
@@ -192,13 +150,39 @@ class VerifyReport:
 
     def format_json(self) -> str: ...
 
-    def assert_ok(self, *, exhaustive: bool = False) -> VerifyReport: ...
+    def assert_ok(
+        self, *, exhaustive: bool = True, allow_lints: bool = False
+    ) -> VerifyReport: ...
+
+    def __str__(self) -> str: ...
+
+
+class PhaseGraph:
+    """Directed graph of coarse machine phases extracted via `Model.graph`."""
+
+    @property
+    def initial(self) -> Any: ...
+
+    @property
+    def phases(self) -> list[Any]: ...
+
+    @property
+    def terminals(self) -> list[Any]: ...
+
+    @property
+    def edges(self) -> dict[tuple[Any, Any], list[str]]: ...
+
+    def to_mermaid(self) -> str: ...
+
+    def to_dot(self) -> str: ...
+
+    def to_latex(self) -> str: ...
 
     def __str__(self) -> str: ...
 
 
 class Runner:
-    """Stateful, rule-checked runner created via `Model.runner(init)`."""
+    """Stateful, rule-checked runner created via `Model.runner()`."""
 
     @property
     def state(self) -> Any: ...
@@ -229,8 +213,17 @@ class Actor:
     def __init__(
         self,
         model: Model,
+        driver: Driver | None = None,
+        *,
+        max_effect_steps: int = 1000,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        model: Model,
         init: Any,
-        driver: Driver,
+        driver: Driver | None,
         *,
         max_effect_steps: int = 1000,
     ) -> None: ...
@@ -239,11 +232,12 @@ class Actor:
     def __init__(
         self,
         init: Any,
-        driver: Driver,
+        driver: Driver | None,
         *,
         transition: TransitionFn | None = None,
         transitions: PhaseTransitions | None = None,
         phase: Callable[[Any], Any] | None = None,
+        terminal: Callable[[Any], bool] | None = None,
         is_terminal: Callable[[Any], bool] | None = None,
         max_effect_steps: int = 1000,
     ) -> None: ...
@@ -275,7 +269,9 @@ class AsyncioDriver:
         *,
         transitions: PhaseTransitions | None = None,
         phase: Callable[[Any], Any] | None = None,
+        terminal: Callable[[Any], bool] | None = None,
         is_terminal: Callable[[Any], bool] | None = None,
+        max_effect_steps: int = 1000,
     ) -> None: ...
 
     @property
@@ -306,58 +302,59 @@ class AsyncioDriver:
 
 
 class Model:
-    """Reusable state machine model bundling transition, events, phase, and rules."""
+    """Reusable state machine model bundling initial state, transition, events, phase, and rules."""
 
     def __init__(
         self,
+        init: Any,
         transition: TransitionFn | None = None,
         events: Callable[[Any], Iterable[Any]] | Sequence[Any] | None = None,
-        phase: Callable[[Any], Any] | None = None,
         *,
-        transitions: PhaseTransitions | None = None,
+        phase: Callable[[Any], Any] | None = None,
         phases: Iterable[Any] | None = None,
-        is_terminal: Callable[[Any], bool] | None = None,
-        invariants: Mapping[str, InvariantFn]
-        | Sequence[tuple[str, InvariantFn] | InvariantFn]
-        | InvariantFn
-        | None = None,
-        pre: Mapping[str, PreConditionFn]
-        | Sequence[tuple[str, PreConditionFn] | PreConditionFn]
-        | PreConditionFn
-        | None = None,
-        post: Mapping[str, PostConditionFn]
-        | Sequence[tuple[str, PostConditionFn] | PostConditionFn]
-        | PostConditionFn
-        | None = None,
-        in_phase: PhaseInvariantCollection | None = None,
-        on_enter: PhasePostCollection | None = None,
-        on_exit: PhasePostCollection | None = None,
-        on_transition: TransitionPostCollection | None = None,
-        terminal_immutable: bool = False,
-        can_always_reach_terminal: bool = False,
-        require_phases: Iterable[Any] | None = None,
-        warn_vacuous_rules: bool = False,
-        warn_high_branching: int | None = None,
-        warn_dead_events: bool = False,
+        terminal: Callable[[Any], bool] | Iterable[Any] | None = None,
+        ctx: Any = None,
         state_key: Callable[[Any], Any] | None = None,
-        ignore: Sequence[str] | None = None,
+        transitions: PhaseTransitions | None = None,
     ) -> None: ...
 
-    def in_phase(self, phase: Any, name: str, check: InvariantFn) -> Model: ...
+    # Layer 0 primitives
 
-    def on_enter(self, phase: Any, name: str, check: PostConditionFn) -> Model: ...
+    def invariant(self, name: str, fn: InvariantFn) -> Model: ...
 
-    def on_exit(self, phase: Any, name: str, check: PostConditionFn) -> Model: ...
+    def pre(self, name: str, fn: PreConditionFn) -> Model: ...
+
+    def post(self, name: str, fn: PostConditionFn) -> Model: ...
+
+    def can_always_reach(self, name: str, pred: Callable[[Any], bool]) -> Model: ...
+
+    def count_transitions(
+        self,
+        name: str,
+        pred: Callable[[Any, Any, Any, list[Any]], bool],
+    ) -> Model: ...
+
+    def track_max(self, name: str, value: Callable[[Any], int]) -> Model: ...
+
+    def lint(self, name: str, fn: LintFn) -> Model: ...
+
+    # Layer 1 helpers
+
+    def never(self, name: str, pred: Callable[[Any], bool]) -> Model: ...
+
+    def in_phase(self, phase: Any, name: str, pred: InvariantFn) -> Model: ...
+
+    def on_enter(self, phase: Any, name: str, pred: PostConditionFn) -> Model: ...
+
+    def on_exit(self, phase: Any, name: str, pred: PostConditionFn) -> Model: ...
 
     def on_transition(
         self,
         from_phase: Any,
         to_phase: Any,
         name: str,
-        check: PostConditionFn,
+        pred: PostConditionFn,
     ) -> Model: ...
-
-    def never(self, name: str, pred: Callable[[Any], bool]) -> Model: ...
 
     def forbid_phase(self, phase: Any) -> Model: ...
 
@@ -369,7 +366,7 @@ class Model:
         self,
         phase: Any,
         name: str,
-        pred: Callable[[Any], bool],
+        is_effect: Callable[[Any], bool],
     ) -> Model: ...
 
     def effect_requires(
@@ -379,59 +376,63 @@ class Model:
         allowed_when: Callable[[Any, Any, Any], RuleResult],
     ) -> Model: ...
 
+    def allow_phase_transitions(
+        self,
+        allowed: Callable[[Any, Any], bool]
+        | Mapping[Any, Iterable[Any]]
+        | Iterable[tuple[Any, Any]],
+    ) -> Model: ...
+
+    def can_always_reach_terminal(self) -> Model: ...
+
     def terminal_immutable(self) -> Model: ...
 
     def require_phases(self, phases: Iterable[Any]) -> Model: ...
 
-    def can_always_reach_terminal(self) -> Model: ...
-
-    def can_always_reach(self, name: str, pred: Callable[[Any], bool]) -> Model: ...
-
-    def count_transitions(
-        self,
-        name: str,
-        pred: Callable[[Any, Any, Any, list[Any]], bool],
-    ) -> Model: ...
-
-    def track_max(self, name: str, metric: Callable[[Any], int]) -> Model: ...
-
     def warn_vacuous_rules(self) -> Model: ...
 
-    def warn_high_branching(self, limit: int) -> Model: ...
+    def warn_high_branching(self, max_branching: int) -> Model: ...
 
-    def warn_dead_events(self) -> Model: ...
+    def warn_dead_events(self, events: Iterable[Any] | None = None) -> Model: ...
+
+    def warn_dead_ends(self) -> Model: ...
 
     def state_key(self, fn: Callable[[Any], Any]) -> Model: ...
 
-    def check(
-        self,
-        init: Any,
-        max_states: int = 10_000,
-        *,
-        require_phases: Iterable[Any] | None = None,
-    ) -> VerifyReport: ...
+    # Verification & runtime methods
 
     def verify(
         self,
-        init: Any = None,
-        *,
-        seeds: Iterable[Any] | None = None,
         max_states: int = 10_000,
+        *,
         max_depth: int | None = None,
-        fuzz: bool | FuzzOptions | FuzzConfigDict | None = True,
-        require_phases: Iterable[Any] | None = None,
-        warn_dead_ends: bool = False,
-        warn_vacuous_rules: bool | None = None,
-        warn_high_branching: int | None = None,
-        warn_dead_events: bool | None = None,
-        lints: Mapping[str, LintFn]
-        | Sequence[tuple[str, LintFn] | LintFn]
-        | LintFn
-        | None = None,
-        can_always_reach_terminal: bool | None = None,
-        state_key: Callable[[Any], Any] | None = None,
-        ignore: Sequence[str] | None = None,
+        fuzz: bool | FuzzOptions | None = False,
+        seeds: Iterable[Any] | None = None,
     ) -> VerifyReport: ...
+
+    def graph(self, max_states: int = 10_000) -> PhaseGraph: ...
+
+    def replay(
+        self,
+        trace: Iterable[Any],
+        *,
+        init: Any = None,
+    ) -> tuple[Any, list[Any]]: ...
+
+    def runner(self, init: Any = None) -> Runner: ...
+
+    def actor(
+        self,
+        driver: Driver | None = None,
+        *,
+        max_effect_steps: int = 1000,
+    ) -> Actor: ...
+
+    @property
+    def init(self) -> Any: ...
+
+    @property
+    def ctx(self) -> Any: ...
 
     @property
     def transition(self) -> TransitionFn: ...
@@ -440,69 +441,7 @@ class Model:
     def phase(self) -> Callable[[Any], Any]: ...
 
     @property
-    def is_terminal(self) -> Callable[[Any], bool] | None: ...
-
-    def actor(
-        self,
-        init: Any,
-        driver: Driver,
-        *,
-        max_effect_steps: int = 1000,
-    ) -> Actor: ...
-
-    def runner(self, init: Any) -> Runner: ...
-
-    def replay(self, init: Any, trace: Iterable[Any]) -> tuple[Any, list[Any]]: ...
-
-
-def verify(
-    init: Any = None,
-    *,
-    seeds: Iterable[Any] | None = None,
-    transition: TransitionFn | None = None,
-    transitions: PhaseTransitions | None = None,
-    events: Callable[[Any], Iterable[Any]],
-    phase: Callable[[Any], Any],
-    invariants: Mapping[str, InvariantFn]
-    | Sequence[tuple[str, InvariantFn] | InvariantFn]
-    | InvariantFn
-    | None = None,
-    pre: Mapping[str, PreConditionFn]
-    | Sequence[tuple[str, PreConditionFn] | PreConditionFn]
-    | PreConditionFn
-    | None = None,
-    post: Mapping[str, PostConditionFn]
-    | Sequence[tuple[str, PostConditionFn] | PostConditionFn]
-    | PostConditionFn
-    | None = None,
-    in_phase: PhaseInvariantCollection | None = None,
-    on_enter: PhasePostCollection | None = None,
-    on_exit: PhasePostCollection | None = None,
-    on_transition: TransitionPostCollection | None = None,
-    can_always_reach_terminal: bool = False,
-    is_terminal: Callable[[Any], bool] | None = None,
-    max_states: int = 10_000,
-    max_depth: int | None = None,
-    fuzz: bool | FuzzOptions | FuzzConfigDict | None = True,
-    require_phases: Iterable[Any] | None = None,
-    warn_dead_ends: bool = False,
-    warn_vacuous_rules: bool = False,
-    warn_high_branching: int | None = None,
-    warn_dead_events: bool = False,
-    lints: Mapping[str, LintFn]
-    | Sequence[tuple[str, LintFn] | LintFn]
-    | LintFn
-    | None = None,
-    state_key: Callable[[Any], Any] | None = None,
-    ignore: Sequence[str] | None = None,
-) -> VerifyReport:
-    """Verify a state machine from `init` and/or `seeds`.
-
-    Runs bounded BFS first; if BFS hits its state/depth bound and `fuzz` is enabled,
-    continues with deterministic random-walk fuzzing and automatic trace shrinking.
-    Pass `fuzz=False` or `fuzz=None` for exhaustive-only BFS.
-    """
-    ...
+    def terminal(self) -> Callable[[Any], bool] | None: ...
 
 
 class LockOrderReport:

@@ -113,7 +113,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{PaymentMachine as M, *};
-    use spectre::verify::{Model, RuleSet, VerifyConfig};
+    use spectre::verify::{Model, RuleSet, VerifyResultExt};
     const INIT: S = S::Draft(100);
 
     fn events(_: &S) -> Vec<Ev> {
@@ -175,7 +175,9 @@ mod tests {
 
     #[test]
     fn verify_concurrent_payments() {
-        let report = Model::new(INIT, events, payment_rules::<M>()).check(10_000);
+        let report = Model::new(INIT, events, payment_rules::<M>())
+            .verify(10_000)
+            .assert_ok();
         assert_eq!(report.phases_covered, PaymentPhase::ALL.len());
     }
 
@@ -204,7 +206,7 @@ mod tests {
         }
 
         let violation = Model::new(INIT, events, payment_rules::<DoubleChargeMachine>())
-            .verify(VerifyConfig::exhaustive(10_000))
+            .verify(10_000)
             .expect_err("must catch duplicate Charge effect on Submit");
         assert_eq!(violation.rule, "at most one Charge per transition");
         assert_eq!(violation.trace, vec![Ev::Submit]);
@@ -227,7 +229,7 @@ mod tests {
         }
 
         let cancel_violation = Model::new(INIT, events, payment_rules::<UnvoidedCancelMachine>())
-            .verify(VerifyConfig::exhaustive(10_000))
+            .verify(10_000)
             .expect_err("must catch cancel-during-authorization without compensating Void");
         assert_eq!(
             cancel_violation.rule,

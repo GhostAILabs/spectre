@@ -715,6 +715,56 @@ where
     }
 }
 
+/// Extension methods on [`super::VerifyResult`] for ergonomic test assertions.
+///
+/// Re-exported from both [`crate::verify`] and the crate root (`spectre::VerifyResultExt`),
+/// so `model.verify(10_000).assert_ok()` works automatically with `use spectre::*` or
+/// `use spectre::verify::*`.
+pub trait VerifyResultExt<M: Machine> {
+    /// Unwrap a verification result, panicking with [`VerifyReport::format_pretty`] on any
+    /// violation, non-exhaustive truncation (`!report.exhaustive`), or lint warning.
+    ///
+    /// # Panics
+    ///
+    /// Panics if verification found a counterexample, stopped before exhausting the reachable
+    /// state space, or emitted any advisory lint warning.
+    fn assert_ok(self) -> VerifyReport<M>
+    where
+        M::State: fmt::Debug,
+        M::Event: fmt::Debug,
+        M::Effect: fmt::Debug,
+        MachinePhase<M>: fmt::Debug;
+}
+
+impl<M: Machine> VerifyResultExt<M> for super::VerifyResult<M> {
+    fn assert_ok(self) -> VerifyReport<M>
+    where
+        M::State: fmt::Debug,
+        M::Event: fmt::Debug,
+        M::Effect: fmt::Debug,
+        MachinePhase<M>: fmt::Debug,
+    {
+        let report = VerifyReport::from_result(self);
+        assert!(
+            report.is_ok(),
+            "verification failed with violation:\n{}",
+            report.format_pretty()
+        );
+        assert!(
+            report.exhaustive,
+            "verification did not exhaust state space:\n{}",
+            report.format_pretty()
+        );
+        assert!(
+            report.lints.is_empty(),
+            "verification failed with {} lint warning(s):\n{}",
+            report.lints.len(),
+            report.format_pretty()
+        );
+        report
+    }
+}
+
 fn format_violation_pretty<M: Machine>(
     violation: &Violation<M>,
     stats: Option<(usize, bool)>,

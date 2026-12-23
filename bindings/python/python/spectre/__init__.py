@@ -11,13 +11,34 @@ from ._native import (
     LintWarning,
     LockOrderReport,
     Model,
+    PhaseGraph,
     Runner,
     TraceStep,
     VerifyReport,
     Violation,
     check_lock_order,
-    verify,
 )
+
+DEFAULT_MAX_EFFECT_STEPS = 1000
+
+
+def _validate_max_effect_steps(max_effect_steps: int) -> int:
+    if (
+        isinstance(max_effect_steps, bool)
+        or not isinstance(max_effect_steps, int)
+        or max_effect_steps < 0
+    ):
+        raise ValueError("max_effect_steps must be a non-negative integer")
+    return max_effect_steps
+
+
+def _resolve_terminal(
+    terminal: Callable[[Any], bool] | None,
+    is_terminal: Callable[[Any], bool] | None,
+) -> Callable[[Any], bool] | None:
+    if terminal is not None and is_terminal is not None:
+        raise ValueError("pass either `terminal` or `is_terminal`, not both")
+    return terminal if terminal is not None else is_terminal
 
 
 def _resolve_transition(
@@ -58,6 +79,14 @@ def _resolve_transition(
     return _dispatch
 
 
+class _NoOpDriver:
+    def next_event(self, _state: Any) -> None:
+        return None
+
+    def handle(self, _effect: Any) -> None:
+        return None
+
+
 class AsyncioDriver:
     """Asyncio state-machine driver with optional periodic tick events."""
 
@@ -69,13 +98,17 @@ class AsyncioDriver:
         transitions: Mapping[Any, Callable[[Any, Any], tuple[Any, Iterable[Any]]]]
         | None = None,
         phase: Callable[[Any], Any] | None = None,
+        terminal: Callable[[Any], bool] | None = None,
         is_terminal: Callable[[Any], bool] | None = None,
+        max_effect_steps: int = DEFAULT_MAX_EFFECT_STEPS,
     ) -> None:
+        resolved_terminal = _resolve_terminal(terminal, is_terminal)
         self._state = init
         self._transition = _resolve_transition(
-            transition, transitions, phase, is_terminal
+            transition, transitions, phase, resolved_terminal
         )
-        self._is_terminal = is_terminal
+        self._is_terminal = resolved_terminal
+        self._max_effect_steps = _validate_max_effect_steps(max_effect_steps)
         self._tick_interval: float | None = None
         self._tick_factory: Callable[[], Any] | None = None
 
@@ -109,6 +142,7 @@ class AsyncioDriver:
         handle_effect: Callable[[Any], Any],
     ) -> None:
         pending: deque[Any] = deque([event])
+        effect_steps = 0
         while pending:
             if self.is_terminal:
                 break
@@ -118,8 +152,15 @@ class AsyncioDriver:
                 result = handle_effect(effect)
                 if inspect.isawaitable(result):
                     result = await result
-                if result is not None:
-                    pending.extend(result)
+                if result is not None and not self.is_terminal:
+                    for follow_up in result:
+                        if effect_steps >= self._max_effect_steps:
+                            raise RuntimeError(
+                                f"AsyncioDriver: max_effect_steps ({self._max_effect_steps}) exceeded; "
+                                "possible runaway effect cycle"
+                            )
+                        effect_steps += 1
+                        pending.append(follow_up)
 
     async def run(
         self,
@@ -161,9 +202,6 @@ class AsyncioDriver:
         return self._state
 
 
-DEFAULT_MAX_EFFECT_STEPS = 1000
-
-
 class Actor:
     """Pairs a verified state machine (or `Model`) with a `Driver` object.
 
@@ -179,30 +217,63 @@ class Actor:
         transitions: Mapping[Any, Callable[[Any, Any], tuple[Any, Iterable[Any]]]]
         | None = None,
         phase: Callable[[Any], Any] | None = None,
+        terminal: Callable[[Any], bool] | None = None,
         is_terminal: Callable[[Any], bool] | None = None,
         max_effect_steps: int = DEFAULT_MAX_EFFECT_STEPS,
     ) -> None:
-        if len(args) == 3 and isinstance(args[0], Model):
+        explicit_terminal = _resolve_terminal(terminal, is_terminal)
+        if len(args) == 1 and isinstance(args[0], Model):
+            model = args[0]
+            if transition is not None or transitions is not None:
+                raise ValueError(
+                    "pass either a Model or explicit transition/transitions, not both"
+                )
+            init = model.init
+            driver: Any = _NoOpDriver()
+            resolved_transition = model.transition
+            resolved_phase = model.phase if phase is None else phase
+            resolved_is_terminal = (
+                model.terminal if explicit_terminal is None else explicit_terminal
+            )
+        elif len(args) == 2 and isinstance(args[0], Model):
+            model, driver = args
+            if transition is not None or transitions is not None:
+                raise ValueError(
+                    "pass either a Model or explicit transition/transitions, not both"
+                )
+            init = model.init
+            if driver is None:
+                driver = _NoOpDriver()
+            resolved_transition = model.transition
+            resolved_phase = model.phase if phase is None else phase
+            resolved_is_terminal = (
+                model.terminal if explicit_terminal is None else explicit_terminal
+            )
+        elif len(args) == 3 and isinstance(args[0], Model):
             model, init, driver = args
             if transition is not None or transitions is not None:
                 raise ValueError(
                     "pass either a Model or explicit transition/transitions, not both"
                 )
+            if driver is None:
+                driver = _NoOpDriver()
             resolved_transition = model.transition
             resolved_phase = model.phase if phase is None else phase
             resolved_is_terminal = (
-                model.is_terminal if is_terminal is None else is_terminal
+                model.terminal if explicit_terminal is None else explicit_terminal
             )
         elif len(args) == 2:
             init, driver = args
+            if driver is None:
+                driver = _NoOpDriver()
             resolved_transition = _resolve_transition(
-                transition, transitions, phase, is_terminal
+                transition, transitions, phase, explicit_terminal
             )
             resolved_phase = phase
-            resolved_is_terminal = is_terminal
+            resolved_is_terminal = explicit_terminal
         else:
             raise TypeError(
-                "Actor expects (model, init, driver) or "
+                "Actor expects (model, driver=None), (model, init, driver), or "
                 "(init, driver, *, transition=... | transitions=...)"
             )
 
@@ -210,19 +281,13 @@ class Actor:
             raise TypeError("driver must define a callable `next_event(state)` method")
         if not callable(getattr(driver, "handle", None)):
             raise TypeError("driver must define a callable `handle(effect)` method")
-        if (
-            isinstance(max_effect_steps, bool)
-            or not isinstance(max_effect_steps, int)
-            or max_effect_steps < 0
-        ):
-            raise ValueError("max_effect_steps must be a non-negative integer")
+        self._max_effect_steps = _validate_max_effect_steps(max_effect_steps)
 
         self._state = init
         self._driver = driver
         self._transition = resolved_transition
         self._phase = resolved_phase
         self._is_terminal = resolved_is_terminal
-        self._max_effect_steps = max_effect_steps
 
     @property
     def state(self) -> Any:
@@ -287,10 +352,10 @@ __all__ = [
     "LintWarning",
     "LockOrderReport",
     "Model",
+    "PhaseGraph",
     "Runner",
     "TraceStep",
     "VerifyReport",
     "Violation",
     "check_lock_order",
-    "verify",
 ]

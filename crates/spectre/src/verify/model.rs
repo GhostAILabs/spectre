@@ -4,7 +4,7 @@ use core::hash::Hash;
 use crate::graph::PhaseGraph;
 use crate::{HasPhase, Machine, MachinePhase};
 
-use super::{RuleSet, VerifyConfig, VerifyReport, VerifyResult, Violation, engine};
+use super::{RuleSet, VerifyConfig, VerifyResult, Violation, engine};
 
 /// Output of a checked transition step or trace replay.
 pub struct StepOutcome<M: Machine> {
@@ -119,36 +119,9 @@ impl<'a, M: Machine> Runner<'a, M> {
     }
 }
 
-fn assert_check_report<M: Machine>(result: VerifyResult<M>, max_states: usize) -> VerifyReport<M>
-where
-    M::State: fmt::Debug,
-    M::Event: fmt::Debug,
-    M::Effect: fmt::Debug,
-    MachinePhase<M>: fmt::Debug,
-{
-    let report = VerifyReport::from_result(result);
-    assert!(
-        report.is_ok(),
-        "Model::check failed with violation:\n{}",
-        report.format_pretty()
-    );
-    assert!(
-        report.exhaustive,
-        "Model::check did not exhaust state space within max_states={max_states}:\n{}",
-        report.format_pretty()
-    );
-    assert!(
-        report.lints.is_empty(),
-        "Model::check failed with {} lint warning(s):\n{}",
-        report.lints.len(),
-        report.format_pretty()
-    );
-    report
-}
-
 /// Reusable bundle pairing a [`Machine`]'s initial state, context, event generator, and [`RuleSet`].
 ///
-/// Allows running exhaustive checks ([`Model::check`]), raw verification, multi-seed verification,
+/// Allows running verification ([`Model::verify`]), multi-seed verification,
 /// phase-graph extraction, trace replay, and interactive [`Runner`] sessions from a single definition.
 pub struct Model<M: Machine, F> {
     init: M::State,
@@ -192,29 +165,12 @@ where
         }
     }
 
-    /// Run exhaustive BFS verification up to `max_states`, panicking with
-    /// [`VerifyReport::format_pretty`] on any violation, non-exhaustive truncation,
-    /// or lint warning.
-    ///
-    /// # Panics
-    ///
-    /// Panics if verification finds a counterexample, hits `max_states` before exhausting
-    /// the state space, or produces any lint warning.
-    pub fn check(&self, max_states: usize) -> VerifyReport<M>
-    where
-        M::State: Hash + fmt::Debug,
-        M::Event: fmt::Debug,
-        M::Effect: fmt::Debug,
-        MachinePhase<M>: fmt::Debug,
-    {
-        assert_check_report(
-            self.verify(VerifyConfig::exhaustive(max_states)),
-            max_states,
-        )
-    }
-
     /// Verify this model starting from its configured initial state.
-    pub fn verify(&self, config: VerifyConfig) -> VerifyResult<M>
+    ///
+    /// Accepts a plain `usize` (exhaustive BFS up to `max_states`), a [`Mode`](super::Mode),
+    /// or a full [`VerifyConfig`]. Chain `.assert_ok()` (via [`VerifyResultExt`](super::VerifyResultExt))
+    /// in tests to panic on any violation, non-exhaustive truncation, or lint warning.
+    pub fn verify(&self, config: impl Into<VerifyConfig>) -> VerifyResult<M>
     where
         M::State: Hash,
     {
@@ -223,35 +179,20 @@ where
             &self.ctx,
             &self.rules,
             &self.events,
-            config,
-        )
-    }
-
-    /// Verify this model starting from its configured initial state using multi-threaded
-    /// exploration.
-    pub fn verify_parallel(&self, config: VerifyConfig) -> VerifyResult<M>
-    where
-        M::State: Hash + Send + Sync,
-        M::Event: Send + Sync,
-        M::Ctx: Sync,
-        MachinePhase<M>: Send + Sync,
-        F: Sync,
-    {
-        engine::verify_parallel(
-            core::slice::from_ref(&self.init),
-            &self.ctx,
-            &self.rules,
-            &self.events,
-            config,
+            config.into(),
         )
     }
 
     /// Verify this model starting from one or more initial `seeds`.
-    pub fn verify_from_seeds(&self, seeds: &[M::State], config: VerifyConfig) -> VerifyResult<M>
+    pub fn verify_from_seeds(
+        &self,
+        seeds: &[M::State],
+        config: impl Into<VerifyConfig>,
+    ) -> VerifyResult<M>
     where
         M::State: Hash,
     {
-        engine::verify(seeds, &self.ctx, &self.rules, &self.events, config)
+        engine::verify(seeds, &self.ctx, &self.rules, &self.events, config.into())
     }
 
     /// Extract a [`PhaseGraph`] starting from this model's initial state using the default state cap.
@@ -356,31 +297,12 @@ where
     M: Machine,
     F: Fn(&M::State) -> Vec<M::Event>,
 {
-    /// Run exhaustive BFS verification up to `max_states` abstract states, panicking with
-    /// [`VerifyReport::format_pretty`] on any violation, non-exhaustive truncation,
-    /// or lint warning.
-    ///
-    /// # Panics
-    ///
-    /// Panics if verification finds a counterexample, hits `max_states` before exhausting
-    /// the abstract state space, or produces any lint warning.
-    pub fn check<K>(&self, max_states: usize) -> VerifyReport<M>
-    where
-        K: Eq + Hash,
-        KF: Fn(&M::State) -> K,
-        M::State: fmt::Debug,
-        M::Event: fmt::Debug,
-        M::Effect: fmt::Debug,
-        MachinePhase<M>: fmt::Debug,
-    {
-        assert_check_report(
-            self.verify(VerifyConfig::exhaustive(max_states)),
-            max_states,
-        )
-    }
-
     /// Verify this keyed model starting from its configured initial state.
-    pub fn verify<K>(&self, config: VerifyConfig) -> VerifyResult<M>
+    ///
+    /// Accepts a plain `usize` (exhaustive BFS up to `max_states`), a [`Mode`](super::Mode),
+    /// or a full [`VerifyConfig`]. Chain `.assert_ok()` (via [`VerifyResultExt`](super::VerifyResultExt))
+    /// in tests to panic on any violation, non-exhaustive truncation, or lint warning.
+    pub fn verify<K>(&self, config: impl Into<VerifyConfig>) -> VerifyResult<M>
     where
         K: Eq + Hash,
         KF: Fn(&M::State) -> K,
@@ -390,13 +312,17 @@ where
             &self.ctx,
             &self.rules,
             &self.events,
-            config,
+            config.into(),
             &self.state_key,
         )
     }
 
     /// Verify this keyed model starting from one or more initial `seeds`.
-    pub fn verify_from_seeds<K>(&self, seeds: &[M::State], config: VerifyConfig) -> VerifyResult<M>
+    pub fn verify_from_seeds<K>(
+        &self,
+        seeds: &[M::State],
+        config: impl Into<VerifyConfig>,
+    ) -> VerifyResult<M>
     where
         K: Eq + Hash,
         KF: Fn(&M::State) -> K,
@@ -406,7 +332,7 @@ where
             &self.ctx,
             &self.rules,
             &self.events,
-            config,
+            config.into(),
             &self.state_key,
         )
     }

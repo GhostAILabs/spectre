@@ -77,6 +77,8 @@ pub mod graph;
 pub mod smt;
 #[cfg(feature = "verify")]
 pub mod verify;
+#[cfg(feature = "verify")]
+pub use verify::VerifyResultExt;
 
 /// Dispatches [`Machine::transition`] to small per-phase handler functions with
 /// compile-time exhaustiveness and zero runtime overhead.

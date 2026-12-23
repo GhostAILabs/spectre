@@ -43,24 +43,29 @@ def on_editor(s: str, ev: str) -> tuple[str, list[str]]:
     return ("Revoked", []) if ev == "Revoke" else (s, [])
 
 
-MODEL = (
-    spectre.Model(
-        transitions={"SignedOut": on_signed_out, "Viewer": on_viewer, "Editor": on_editor},
-        events=lambda _s: EVENTS,
-        phase=lambda s: s,
-        phases=ALL_PHASES,
-        is_terminal=lambda s: s == "Revoked",
+def make_model(init: str = "SignedOut") -> spectre.Model:
+    return (
+        spectre.Model(
+            init,
+            transitions={"SignedOut": on_signed_out, "Viewer": on_viewer, "Editor": on_editor},
+            events=lambda _s: EVENTS,
+            phase=lambda s: s,
+            phases=ALL_PHASES,
+            terminal=lambda s: s == "Revoked",
+        )
+        .forbid_transition("Viewer", "Editor")
+        .forbid_effect_in("Viewer", "viewers never emit WriteOk", lambda fx: fx == "WriteOk")
+        .effect_requires(
+            "WriteOk only in Editor on Write",
+            lambda fx: fx == "WriteOk",
+            lambda prev, ev, _nxt: prev == "Editor" and ev == "Write",
+        )
+        .terminal_immutable()
+        .can_always_reach_terminal()
     )
-    .forbid_transition("Viewer", "Editor")
-    .forbid_effect_in("Viewer", "viewers never emit WriteOk", lambda fx: fx == "WriteOk")
-    .effect_requires(
-        "WriteOk only in Editor on Write",
-        lambda fx: fx == "WriteOk",
-        lambda prev, ev, _nxt: prev == "Editor" and ev == "Write",
-    )
-    .terminal_immutable()
-    .can_always_reach_terminal()
-)
+
+
+MODEL = make_model("SignedOut").require_phases(ALL_PHASES)
 
 
 class SessionDriver:
@@ -76,16 +81,16 @@ class SessionDriver:
 
 
 async def main() -> None:
-    report = MODEL.check("SignedOut", max_states=100, require_phases=ALL_PHASES)
+    report = MODEL.verify(100).assert_ok()
     assert report.phases_reached == len(ALL_PHASES)
     print(f"PASS [Access Controls]: {report.format_compact()}")
 
-    viewer_report = MODEL.check("Viewer", max_states=100)
+    viewer_report = make_model("Viewer").verify(100).assert_ok()
     print(f"PASS [Viewer Isolation]: {viewer_report.format_compact()}")
 
     script = ["LoginEditor", "Read", "Write", "DropToViewer", "Write", "Read", "Revoke", "Read"]
     driver = SessionDriver(script)
-    final_state = await MODEL.actor("SignedOut", driver)
+    final_state = await MODEL.actor(driver)
     assert final_state == "Revoked" and driver.effects == ["ReadOk", "WriteOk", "ReadOk"]
     print(f"Actor finished: {final_state} (effects={driver.effects})")
 

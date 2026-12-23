@@ -48,14 +48,16 @@ A path to settlement means settlement is **possible**. It doesn't stop a schedul
 
 Each example starts at 100 cents and checks duplicate submissions. The Rust example applies refunds in one step. Python and TypeScript wait in `Refunding` for a provider reply.
 
-`check` runs breadth-first search (BFS). It fails on **any violation, incomplete search or lint warning**. The 10,000-state budget is a ceiling, not a target.
+`verify(10_000)` runs breadth-first search (BFS) up to 10,000 states, and `.assert_ok()` / `.assertOk()` fails on **any violation, incomplete search or lint warning**. The 10,000-state budget is a ceiling, not a target.
 
 ### [Rust payment test](../examples/rust/concurrent_payments/concurrent_payments.rs)
 
 Enable `verify` on `spectre-fsm`. In the example's test module, `M` is `PaymentMachine`, `INIT` is `Draft(100)` and `events` offers `Submit` in every phase.
 
 ```rust
-let report = Model::new(INIT, events, payment_rules::<M>()).check(10_000);
+let report = Model::new(INIT, events, payment_rules::<M>())
+    .verify(10_000)
+    .assert_ok();
 assert_eq!(report.phases_covered, PaymentPhase::ALL.len());
 ```
 
@@ -66,7 +68,7 @@ let rules = payment_rules::<M>().post("duplicate submit cannot charge", |prev, e
     !matches!((prev, ev), (S::Authorizing(..), Ev::Submit))
         || !fx.iter().any(|effect| matches!(effect, Fx::Charge(_)))
 });
-Model::new(INIT, events, rules).check(10_000);
+Model::new(INIT, events, rules).verify(10_000).assert_ok();
 ```
 
 For non-unit context, use `Model::with_ctx(init, ctx, events, rules)`. For large machines, use `phase_transitions!` to dispatch to one handler per phase. Its `terminal:` arm returns the original state and no effects.
@@ -78,39 +80,39 @@ Use the example's `TRANSITIONS` and `EVENTS`. This smaller rule set checks the l
 ```python
 model = (
     spectre.Model(
+        init=make_payment(100),
         transitions=TRANSITIONS,
         events=lambda _s: EVENTS,
         phase=lambda s: s["status"],
         phases=ALL_PHASES,
-        is_terminal=is_terminal,
+        terminal=is_terminal,
     )
     .never("charged twice", lambda s: s["charges_emitted"] > 1)
     .terminal_immutable()
     .can_always_reach_terminal()
     .require_phases(ALL_PHASES)
 )
-init = make_payment(100)
-report = model.check(init, max_states=10_000)
+report = model.verify(10_000).assert_ok()
 ```
 
 ### [TypeScript payment test](../examples/typescript/concurrent_payments/concurrent_payments.ts)
 
 ```ts
-import { defineMachine } from "spectre-fsm";
+import { Model } from "spectre-fsm";
 
-const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPhase>({
+const model = new Model<PaymentState, PaymentEvent, PaymentEffect, undefined, PaymentPhase>({
+  init: makePayment(100),
   transitions: TRANSITIONS,
   events: () => EVENTS,
   phase: (s) => s.status,
   phases: ALL_PHASES,
-  isTerminal,
-  canAlwaysReachTerminal: true,
-  requirePhases: ALL_PHASES,
+  terminal,
 })
   .never("charged twice", (s) => s.chargesEmitted > 1)
-  .terminalImmutable();
-const init = makePayment(100);
-const report = model.check(init, 10_000);
+  .terminalImmutable()
+  .canAlwaysReachTerminal()
+  .requirePhases(ALL_PHASES);
+const report = model.verify(10_000).assertOk();
 ```
 
 In both bindings, `phase` selects a handler from `transitions`. Mark terminal states so you can omit their handlers. Keep generating events there to test that late replies change nothing.
@@ -119,7 +121,7 @@ The counter only tells you what the machine recorded. The full examples also use
 
 ## Replay a failure and keep it as a test
 
-Use `verify` instead of `check` to inspect a failure programmatically. Read Rust's `Err` or `report.violation` in the bindings. Start with the failing rule, then look at `violation.steps` to find the event that emitted the unexpected effect.
+Call `verify` without `.assert_ok()` / `.assertOk()` to inspect a failure programmatically. Read Rust's `Err` or `report.violation` in the bindings. Start with the failing rule, then look at `violation.steps` to find the event that emitted the unexpected effect.
 
 Replay from the failing seed. `seed_index` (`seedIndex` in TypeScript) counts from zero, with `init` first when supplied alongside `seeds`.
 
@@ -151,7 +153,7 @@ A search that never reaches `Captured` can pass every refund rule. Before trusti
 - **Did we reach the expected phases?** `require_phases` / `requirePhases` flags missing ones.
 - **Did the guard ever match?** `warn_vacuous_rules` / `warnVacuousRules` flags untested phase rules.
 
-`verify` returns warnings in `report.lints`; `check` treats them as failures. See [all diagnostics](spec/utilities.md#graph-diagnostics).
+`verify` returns warnings in `report.lints`; `.assert_ok()` / `.assertOk()` treats them as failures. See [all diagnostics](spec/utilities.md#graph-diagnostics).
 
 | Report output | Rust and Python | TypeScript |
 | --- | --- | --- |

@@ -4,7 +4,7 @@
  */
 
 import assert from "node:assert/strict";
-import { defineMachine, type Driver, type PhaseTransitions } from "../../../bindings/typescript";
+import { Model, type Driver, type PhaseTransitions } from "../../../bindings/typescript";
 
 type SessionPhase = "SignedOut" | "Viewer" | "Editor" | "Revoked";
 type SessionEvent = "LoginViewer" | "LoginEditor" | "Read" | "Write" | "DropToViewer" | "Revoke";
@@ -20,7 +20,7 @@ const EVENTS: readonly SessionEvent[] = [
   "Revoke",
 ];
 
-const TRANSITIONS: PhaseTransitions<SessionPhase, SessionEvent, SessionEffect, SessionPhase> = {
+const TRANSITIONS: PhaseTransitions<SessionPhase, SessionEvent, SessionEffect, undefined, SessionPhase> = {
   SignedOut(s, ev) {
     if (ev === "LoginViewer") return ["Viewer", []];
     if (ev === "LoginEditor") return ["Editor", []];
@@ -43,13 +43,12 @@ const baseConfig = {
   events: () => [...EVENTS],
   phase: (s: SessionPhase) => s,
   phases: ALL_PHASES,
-  isTerminal: (s: SessionPhase) => s === "Revoked",
-  canAlwaysReachTerminal: true,
+  terminal: (s: SessionPhase) => s === "Revoked",
 };
 
-const model = defineMachine<SessionPhase, SessionEvent, SessionEffect, SessionPhase>({
+const model = new Model<SessionPhase, SessionEvent, SessionEffect, undefined, SessionPhase>({
+  init: "SignedOut",
   ...baseConfig,
-  requirePhases: ALL_PHASES,
 })
   .forbidTransition("Viewer", "Editor")
   .forbidEffectIn("Viewer", "viewers never emit WriteOk", (fx) => fx === "WriteOk")
@@ -58,17 +57,24 @@ const model = defineMachine<SessionPhase, SessionEvent, SessionEffect, SessionPh
     (fx) => fx === "WriteOk",
     (prev, ev) => prev === "Editor" && ev === "Write",
   )
-  .terminalImmutable();
-const viewerModel = defineMachine<SessionPhase, SessionEvent, SessionEffect, SessionPhase>(baseConfig)
+  .terminalImmutable()
+  .canAlwaysReachTerminal()
+  .requirePhases(ALL_PHASES);
+
+const viewerModel = new Model<SessionPhase, SessionEvent, SessionEffect, undefined, SessionPhase>({
+  init: "Viewer",
+  ...baseConfig,
+})
   .forbidPhase("Editor")
   .forbidEffectIn("Viewer", "viewers never emit WriteOk", (fx) => fx === "WriteOk")
-  .terminalImmutable();
+  .terminalImmutable()
+  .canAlwaysReachTerminal();
 
-const report = model.check("SignedOut", 100);
+const report = model.verify(100).assertOk();
 assert.equal(report.phasesReached, ALL_PHASES.length);
 console.log(`PASS [Access Controls]: ${report.formatCompact()}`);
 
-const viewerReport = viewerModel.check("Viewer", 100);
+const viewerReport = viewerModel.verify(100).assertOk();
 console.log(`PASS [Viewer Isolation]: ${viewerReport.formatCompact()}`);
 
 const script: SessionEvent[] = ["LoginEditor", "Read", "Write", "DropToViewer", "Write", "Read", "Revoke", "Read"];
@@ -80,7 +86,7 @@ const driver: Driver<SessionPhase, SessionEvent, SessionEffect> = {
   },
 };
 
-const finalState = await model.actor("SignedOut", driver);
+const finalState = await model.actor(driver);
 assert.equal(finalState, "Revoked");
 assert.deepEqual(effects, ["ReadOk", "WriteOk", "ReadOk"]);
 console.log(`Actor finished: ${finalState} (effects=${JSON.stringify(effects)})`);

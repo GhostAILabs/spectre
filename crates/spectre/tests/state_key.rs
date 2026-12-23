@@ -1,7 +1,7 @@
 #![cfg(feature = "verify")]
 
 use spectre::verify::engine::verify_with_key;
-use spectre::verify::{Model, RuleSet, VerifyConfig, ViolationKind};
+use spectre::verify::{Model, RuleSet, VerifyConfig, VerifyResultExt, ViolationKind};
 use spectre::{HasPhase, Machine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -128,7 +128,7 @@ fn state_key_terminates_exhaustively_with_unbounded_payload_and_id() {
     let model = Model::with_ctx(upload_init(), max_body, upload_events, rules)
         .state_key(|s: &UploadState| (s.phase, s.body.len()));
 
-    let report = model.check(100);
+    let report = model.verify(100).assert_ok();
     assert!(report.exhaustive);
     assert!(report.used_state_key);
     assert!(
@@ -204,7 +204,7 @@ fn state_key_catches_invariant_and_phase_scoped_violations() {
         .state_key(|s: &UploadState| (s.phase, s.body.len()));
 
     let err = model
-        .verify(VerifyConfig::exhaustive(100))
+        .verify(100)
         .expect_err("must catch phase-scoped invariant violation");
     assert_eq!(err.kind, ViolationKind::Invariant);
     assert_eq!(err.rule, "max_one_byte");
@@ -272,7 +272,7 @@ fn state_key_catches_liveness_violation() {
         rules,
     )
     .state_key(|s: &StuckState| s.phase)
-    .verify(VerifyConfig::exhaustive(100))
+    .verify(100)
     .expect_err("must detect livelock even with unbounded seq");
 
     assert_eq!(err.kind, ViolationKind::Liveness);
@@ -292,7 +292,7 @@ fn state_key_warns_when_collision_merges_phases_or_terminal_status() {
         RuleSet::<UploadMachine>::new(),
     )
     .state_key(|s: &UploadState| matches!(s.phase, UploadPhase::Idle))
-    .verify(VerifyConfig::exhaustive(100))
+    .verify(100)
     .expect("no invariant failure expected");
 
     assert!(report.used_state_key);

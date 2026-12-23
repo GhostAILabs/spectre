@@ -301,7 +301,7 @@ async fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spectre::verify::{Model, RuleSet, VerifyConfig, VerifyReport};
+    use spectre::verify::{Model, RuleSet, VerifyReport, VerifyResultExt};
 
     #[derive(PartialEq, Eq, Hash)]
     enum PartialLine {
@@ -550,7 +550,8 @@ mod tests {
 
         let report = Model::with_ctx(HttpState::default(), max_body, events, rules)
             .state_key(state_key)
-            .check(10_000);
+            .verify(10_000)
+            .assert_ok();
         assert_eq!(report.phases_covered, HttpPhase::ALL.len());
     }
 
@@ -566,7 +567,7 @@ mod tests {
         let report = VerifyReport::from_result(
             Model::with_ctx(HttpState::default(), 4, events, rules)
                 .state_key(state_key)
-                .verify(VerifyConfig::exhaustive(10_000)),
+                .verify(10_000),
         );
         assert!(!report.is_ok());
         // FAIL [invariant] completed requests must have a non-empty body: completed request with empty body
@@ -633,7 +634,8 @@ mod tests {
             .terminal_immutable();
         Model::with_ctx(HttpState::default(), 4, split_events, ok_rules)
             .state_key(state_key)
-            .check(10_000);
+            .verify(10_000)
+            .assert_ok();
 
         // The buggy handler completes without Host across split reads and MUST be caught
         // by keyed verification (would have been missed if state_key discarded `buf`).
@@ -644,7 +646,7 @@ mod tests {
         );
         let violation = Model::with_ctx(HttpState::default(), 4, split_events, buggy_rules)
             .state_key(state_key)
-            .verify(VerifyConfig::exhaustive(10_000))
+            .verify(10_000)
             .expect_err("keyed verification must catch split-line missing-Host completion bug");
         assert_eq!(violation.rule, rule);
         assert_eq!(

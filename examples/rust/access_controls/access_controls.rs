@@ -65,7 +65,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{AccessControlMachine as M, *};
-    use spectre::verify::{Model, RuleSet};
+    use spectre::verify::{Model, RuleSet, VerifyResultExt};
 
     fn events(_: &S) -> Vec<Ev> {
         use Ev::*;
@@ -82,7 +82,9 @@ mod tests {
             .can_always_reach_terminal()
             .terminal_immutable()
             .require_phases(SessionPhase::ALL);
-        let report = Model::new(S::SignedOut, events, rules).check(10_000);
+        let report = Model::new(S::SignedOut, events, rules)
+            .verify(10_000)
+            .assert_ok();
         assert_eq!(report.phases_covered, SessionPhase::ALL.len());
     }
 

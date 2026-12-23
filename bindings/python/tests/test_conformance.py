@@ -46,15 +46,17 @@ def transition(state: dict, event: str) -> tuple[dict, list]:
 
 class TestCrossLanguageConformance(unittest.TestCase):
     def test_case_a_exhaustive_pass(self):
-        report = spectre.verify(
-            init=INIT,
-            transition=transition,
-            events=events,
-            phase=phase,
-            is_terminal=is_terminal,
-            invariants={"within_limit": lambda s: s["count"] <= LIMIT},
-            max_states=100,
-            fuzz=False,
+        report = (
+            spectre.Model(
+                INIT,
+                transition=transition,
+                events=events,
+                phase=phase,
+                terminal=is_terminal,
+            )
+            .invariant("within_limit", lambda s: s["count"] <= LIMIT)
+            .verify(100)
+            .assert_ok()
         )
         self.assertTrue(report.ok)
         self.assertTrue(report.exhaustive)
@@ -64,15 +66,16 @@ class TestCrossLanguageConformance(unittest.TestCase):
         self.assertIsNone(report.violation)
 
     def test_case_b_bounded_non_exhaustive_cap(self):
-        report = spectre.verify(
-            init=INIT,
-            transition=transition,
-            events=events,
-            phase=phase,
-            is_terminal=is_terminal,
-            invariants={"within_limit": lambda s: s["count"] <= LIMIT},
-            max_states=4,
-            fuzz=False,
+        report = (
+            spectre.Model(
+                INIT,
+                transition=transition,
+                events=events,
+                phase=phase,
+                terminal=is_terminal,
+            )
+            .invariant("within_limit", lambda s: s["count"] <= LIMIT)
+            .verify(4)
         )
         self.assertTrue(report.ok)
         self.assertFalse(report.exhaustive)
@@ -82,17 +85,19 @@ class TestCrossLanguageConformance(unittest.TestCase):
         self.assertIsNone(report.violation)
 
     def test_case_c_invariant_violation_shrunk_counterexample(self):
-        report = spectre.verify(
-            init=INIT,
-            transition=transition,
-            events=events,
-            phase=phase,
-            is_terminal=is_terminal,
-            invariants={
-                "max_count": lambda s: True if s["count"] <= 2 else "count exceeded 2"
-            },
-            max_states=100,
-            fuzz=False,
+        report = (
+            spectre.Model(
+                INIT,
+                transition=transition,
+                events=events,
+                phase=phase,
+                terminal=is_terminal,
+            )
+            .invariant(
+                "max_count",
+                lambda s: True if s["count"] <= 2 else "count exceeded 2",
+            )
+            .verify(100)
         )
         self.assertFalse(report.ok)
         self.assertFalse(report.exhaustive)
@@ -106,9 +111,6 @@ class TestCrossLanguageConformance(unittest.TestCase):
         self.assertGreater(report.transitions_explored, 0)
 
     def test_auto_mode_phase_union_across_bfs_and_fuzz(self):
-        # BFS with max_states=2 explores state 0 ("init") and state 1 ("bfs_only"),
-        # hitting the cap before expanding state 2 ("deep"). Fuzzing reaches state 2
-        # and state 3 ("fuzz_only"). The union of phases is 4 (> max(bfs, fuzz)).
         def auto_phase(s: int) -> str:
             if s == 0:
                 return "init"
@@ -136,20 +138,17 @@ class TestCrossLanguageConformance(unittest.TestCase):
                 return 3, []
             return s, []
 
-        report = spectre.verify(
-            init=0,
+        report = spectre.Model(
+            0,
             transition=auto_transition,
             events=auto_events,
             phase=auto_phase,
-            max_states=2,
-            fuzz={"iterations": 40, "max_steps": 8, "rng_seed": 7},
-        )
+        ).verify(2, fuzz=spectre.FuzzOptions(iterations=40, max_steps=8, rng_seed=7))
         self.assertTrue(report.ok)
         self.assertFalse(report.exhaustive)
         self.assertEqual(report.phases_reached, 4)
 
     def test_violation_steps_shrunk_from_fuzz_repro_and_formatters(self):
-        # BFS invariant failure populates TraceStep records with effects and formatters.
         def step_transition(state: dict, event: str) -> tuple[dict, list[str]]:
             if state["done"]:
                 return state, []
@@ -161,15 +160,19 @@ class TestCrossLanguageConformance(unittest.TestCase):
                 return {"count": state["count"], "done": True}, ["done"]
             return state, []
 
-        bfs_report = spectre.verify(
-            init=INIT,
-            transition=step_transition,
-            events=lambda s: [] if s["done"] else ["inc", "finish"],
-            phase=phase,
-            is_terminal=is_terminal,
-            invariants={"max_count": lambda s: True if s["count"] <= 2 else "count exceeded 2"},
-            max_states=100,
-            fuzz=False,
+        bfs_report = (
+            spectre.Model(
+                INIT,
+                transition=step_transition,
+                events=lambda s: [] if s["done"] else ["inc", "finish"],
+                phase=phase,
+                terminal=is_terminal,
+            )
+            .invariant(
+                "max_count",
+                lambda s: True if s["count"] <= 2 else "count exceeded 2",
+            )
+            .verify(100)
         )
         self.assertFalse(bfs_report.ok)
         v = bfs_report.violation
@@ -185,7 +188,6 @@ class TestCrossLanguageConformance(unittest.TestCase):
             self.assertEqual(step.next_state, {"count": idx, "done": False})
             self.assertEqual(step.effects, [f"inc:{idx}"])
 
-        # __str__ delegates to format_pretty()
         pretty = bfs_report.format_pretty()
         self.assertEqual(str(bfs_report), pretty)
         self.assertIn("FAIL [invariant] max_count: count exceeded 2", pretty)
@@ -207,15 +209,19 @@ class TestCrossLanguageConformance(unittest.TestCase):
         self.assertEqual(parsed["violation"]["steps"][0]["effects"], ["'inc:1'"])
 
         # Pure fuzz failure populates fuzz_repro and shrinks noisy traces (setting shrunk_from).
-        fuzz_report = spectre.verify(
-            init=INIT,
-            transition=step_transition,
-            events=lambda s: [] if s["done"] else ["noop", "noop", "noop", "inc"],
-            phase=phase,
-            is_terminal=is_terminal,
-            invariants={"max_count": lambda s: True if s["count"] <= 2 else "count exceeded 2"},
-            max_states=0,
-            fuzz={"iterations": 200, "max_steps": 32, "rng_seed": 0x1234},
+        fuzz_report = (
+            spectre.Model(
+                INIT,
+                transition=step_transition,
+                events=lambda s: [] if s["done"] else ["noop", "noop", "noop", "inc"],
+                phase=phase,
+                terminal=is_terminal,
+            )
+            .invariant(
+                "max_count",
+                lambda s: True if s["count"] <= 2 else "count exceeded 2",
+            )
+            .verify(0, fuzz=spectre.FuzzOptions(iterations=200, max_steps=32, rng_seed=0x1234))
         )
         self.assertFalse(fuzz_report.ok)
         fv = fuzz_report.violation
@@ -236,7 +242,6 @@ class TestCrossLanguageConformance(unittest.TestCase):
         self.assertEqual(fuzz_json["violation"]["shrunk_from"], fv.shrunk_from)
 
     def test_require_phases_warn_dead_ends_missing_phases_and_custom_lints(self):
-        # Machine with a non-terminal dead-end state ("stalled") and an unreachable phase ("aborted").
         def job_phase(s: str) -> str:
             return s
 
@@ -257,23 +262,25 @@ class TestCrossLanguageConformance(unittest.TestCase):
                 return "done", []
             return s, []
 
-        report = spectre.verify(
-            init="running",
-            transition=job_transition,
-            events=job_events,
-            phase=job_phase,
-            is_terminal=job_is_terminal,
-            max_states=100,
-            fuzz=False,
-            require_phases=["running", "stalled", "done", "aborted"],
-            warn_dead_ends=True,
-            lints={
-                "min_states": lambda r: (
+        report = (
+            spectre.Model(
+                "running",
+                transition=job_transition,
+                events=job_events,
+                phase=job_phase,
+                terminal=job_is_terminal,
+            )
+            .require_phases(["running", "stalled", "done", "aborted"])
+            .warn_dead_ends()
+            .lint(
+                "min_states",
+                lambda r: (
                     f"only {r.states_explored} states explored"
                     if r.states_explored < 10
-                    else None
-                )
-            },
+                    else True
+                ),
+            )
+            .verify(100)
         )
         self.assertTrue(report.ok)
         self.assertTrue(report.exhaustive)
@@ -287,7 +294,10 @@ class TestCrossLanguageConformance(unittest.TestCase):
         self.assertEqual(len(report.lints), 3)
         for lint in report.lints:
             self.assertIsInstance(lint, spectre.LintWarning)
-        self.assertEqual([w.rule for w in report.lints], ["require_phases", "warn_dead_ends", "min_states"])
+        self.assertEqual(
+            [w.rule for w in report.lints],
+            ["require_phases", "warn_dead_ends", "min_states"],
+        )
         self.assertIn("aborted", report.lints[0].message)
         self.assertIn("1 non-terminal dead-end state(s)", report.lints[1].message)
         self.assertIn("only 3 states explored", report.lints[2].message)
@@ -310,21 +320,20 @@ class TestCrossLanguageConformance(unittest.TestCase):
         self.assertEqual(len(parsed["lints"]), 3)
         self.assertEqual(parsed["lints"][0]["rule"], "require_phases")
 
-        # Also verify Model.verify() supports require_phases, warn_dead_ends, and lints.
-        model = spectre.Model(
-            job_transition,
-            job_events,
-            job_phase,
-            is_terminal=job_is_terminal,
+        # Clean-passing model with require_phases + passing lint
+        m_report = (
+            spectre.Model(
+                "running",
+                job_transition,
+                job_events,
+                phase=job_phase,
+                terminal=job_is_terminal,
+            )
+            .require_phases(["running", "done"])
+            .lint("always_ok", lambda _r: True)
+            .verify(100)
+            .assert_ok()
         )
-        m_report = model.verify(
-            "running",
-            fuzz=False,
-            require_phases=["running", "done"],
-            warn_dead_ends=False,
-            lints={"always_ok": lambda _r: True},
-        )
-        self.assertTrue(m_report.ok)
         self.assertFalse(m_report.has_lints())
         self.assertEqual(m_report.lints, [])
 
@@ -337,43 +346,18 @@ class TestCrossLanguageConformance(unittest.TestCase):
         with self.assertRaises(ValueError):
             spectre.FuzzOptions(max_steps=0)
 
-        with self.assertRaises(ValueError):
-            spectre.verify(
-                init=INIT,
-                transition=transition,
-                events=events,
-                phase=phase,
-                is_terminal=is_terminal,
-                max_states=0,
-                fuzz={"iterations": 0},
-            )
-
-        with self.assertRaises(ValueError):
-            spectre.verify(
-                init=INIT,
-                transition=transition,
-                events=events,
-                phase=phase,
-                is_terminal=is_terminal,
-                max_states=0,
-                fuzz={"max_steps": 0},
-            )
-
         mutated = spectre.FuzzOptions()
         mutated.iterations = 0
         with self.assertRaises(ValueError):
-            spectre.verify(
-                init=INIT,
+            spectre.Model(
+                INIT,
                 transition=transition,
                 events=events,
                 phase=phase,
-                is_terminal=is_terminal,
-                max_states=0,
-                fuzz=mutated,
-            )
+                terminal=is_terminal,
+            ).verify(0, fuzz=mutated)
 
     def test_phase_scoped_rules_in_phase_on_enter_on_exit_on_transition(self):
-        # State: {"phase": "idle" | "active" | "done", "token": str | None, "count": int}
         def p_phase(s: dict) -> str:
             return s["phase"]
 
@@ -395,14 +379,18 @@ class TestCrossLanguageConformance(unittest.TestCase):
 
         init_state = {"phase": "idle", "token": None, "count": 0}
 
-        # All 4 phase-scoped helpers pass via Model fluent builder.
-        model = (
-            spectre.Model(
+        def base_model() -> spectre.Model:
+            return spectre.Model(
+                init_state,
                 p_transition,
                 p_events,
-                p_phase,
-                is_terminal=lambda s: s["phase"] == "done",
+                phase=p_phase,
+                terminal=lambda s: s["phase"] == "done",
             )
+
+        # All 4 phase-scoped helpers pass via Model fluent builder.
+        model = (
+            base_model()
             .in_phase("active", "has_token", lambda s: s["token"] is not None)
             .on_enter("active", "emits_started", lambda _p, _ev, _n, fx: "started" in fx)
             .on_exit("active", "clears_token", lambda _p, _ev, n, _fx: n["token"] is None)
@@ -413,82 +401,64 @@ class TestCrossLanguageConformance(unittest.TestCase):
                 lambda _p, _ev, _n, fx: "finished" in fx,
             )
         )
-        ok_report = model.verify(init_state, fuzz=False)
-        self.assertTrue(ok_report.ok)
-        self.assertTrue(ok_report.exhaustive)
+        model.verify().assert_ok()
 
-        # Violation detection for in_phase (via verify() kwargs).
-        bad_in_phase = spectre.verify(
-            init=init_state,
-            transition=p_transition,
-            events=p_events,
-            phase=p_phase,
-            in_phase=[("active", "count_must_be_1", lambda s: s["count"] == 1)],
-            fuzz=False,
-        )
+        # Violation detection for in_phase.
+        bad_in_phase = base_model().in_phase("active", "count_must_be_1", lambda s: s["count"] == 1).verify()
         self.assertFalse(bad_in_phase.ok)
         self.assertEqual(bad_in_phase.violation.kind, "invariant")
         self.assertEqual(bad_in_phase.violation.rule, "count_must_be_1")
         self.assertEqual(bad_in_phase.violation.trace, ["start", "tick"])
 
         # Violation detection for on_enter (fires on idle -> active, not active -> active).
-        bad_on_enter = spectre.verify(
-            init=init_state,
-            transition=p_transition,
-            events=p_events,
-            phase=p_phase,
-            on_enter=[("active", "must_emit_wrong", lambda _p, _ev, _n, fx: "missing" in fx)],
-            fuzz=False,
+        bad_on_enter = (
+            base_model()
+            .on_enter("active", "must_emit_wrong", lambda _p, _ev, _n, fx: "missing" in fx)
+            .verify()
         )
         self.assertFalse(bad_on_enter.ok)
-        self.assertEqual(bad_on_enter.violation.kind, "post_condition")
+        self.assertEqual(bad_on_enter.violation.kind, "post")
         self.assertEqual(bad_on_enter.violation.rule, "must_emit_wrong")
         self.assertEqual(bad_on_enter.violation.trace, ["start"])
 
         # Violation detection for on_exit (fires on active -> done).
-        bad_on_exit = spectre.verify(
-            init=init_state,
-            transition=p_transition,
-            events=p_events,
-            phase=p_phase,
-            on_exit=[("active", "keep_token_on_exit", lambda _p, _ev, n, _fx: n["token"] is not None)],
-            fuzz=False,
+        bad_on_exit = (
+            base_model()
+            .on_exit("active", "keep_token_on_exit", lambda _p, _ev, n, _fx: n["token"] is not None)
+            .verify()
         )
         self.assertFalse(bad_on_exit.ok)
-        self.assertEqual(bad_on_exit.violation.kind, "post_condition")
+        self.assertEqual(bad_on_exit.violation.kind, "post")
         self.assertEqual(bad_on_exit.violation.rule, "keep_token_on_exit")
         self.assertEqual(bad_on_exit.violation.trace, ["start", "finish"])
 
         # Violation detection for on_transition (fires on active -> done).
-        bad_on_trans = spectre.verify(
-            init=init_state,
-            transition=p_transition,
-            events=p_events,
-            phase=p_phase,
-            on_transition=[
-                ("active", "done", "must_reach_count_2", lambda p, _ev, _n, _fx: p["count"] >= 2)
-            ],
-            fuzz=False,
+        bad_on_trans = (
+            base_model()
+            .on_transition(
+                "active", "done", "must_reach_count_2", lambda p, _ev, _n, _fx: p["count"] >= 2
+            )
+            .verify()
         )
         self.assertFalse(bad_on_trans.ok)
-        self.assertEqual(bad_on_trans.violation.kind, "post_condition")
+        self.assertEqual(bad_on_trans.violation.kind, "post")
         self.assertEqual(bad_on_trans.violation.rule, "must_reach_count_2")
         self.assertEqual(bad_on_trans.violation.trace, ["start", "finish"])
 
     def test_can_always_reach_terminal_dag_livelock_and_bounded_lint(self):
         # 1. Passing on a DAG (conformance machine always reaches done=True).
-        dag_report = spectre.verify(
-            init=INIT,
-            transition=transition,
-            events=events,
-            phase=phase,
-            is_terminal=is_terminal,
-            can_always_reach_terminal=True,
-            max_states=100,
-            fuzz=False,
+        dag_report = (
+            spectre.Model(
+                INIT,
+                transition=transition,
+                events=events,
+                phase=phase,
+                terminal=is_terminal,
+            )
+            .can_always_reach_terminal()
+            .verify(100)
+            .assert_ok()
         )
-        self.assertTrue(dag_report.ok)
-        self.assertTrue(dag_report.exhaustive)
         self.assertFalse(dag_report.has_lints())
 
         # 2. Catching a 2-state livelock cycle (A <-> B) reachable from init.
@@ -519,12 +489,13 @@ class TestCrossLanguageConformance(unittest.TestCase):
             return s, []
 
         livelock_model = spectre.Model(
+            "init",
             live_transition,
             live_events,
-            live_phase,
-            is_terminal=live_is_terminal,
+            phase=live_phase,
+            terminal=live_is_terminal,
         ).can_always_reach_terminal()
-        live_report = livelock_model.verify("init", max_states=100, fuzz=False)
+        live_report = livelock_model.verify(100)
         self.assertFalse(live_report.ok)
         self.assertIsNotNone(live_report.violation)
         self.assertEqual(live_report.violation.kind, "liveness")
@@ -535,26 +506,17 @@ class TestCrossLanguageConformance(unittest.TestCase):
         self.assertFalse(parsed_live["ok"])
         self.assertEqual(parsed_live["violation"]["kind"], "liveness")
 
-        # Explicit False in Model.verify(...) overrides model-level can_always_reach_terminal=True.
-        overridden_report = livelock_model.verify(
-            "init",
-            max_states=100,
-            fuzz=False,
-            can_always_reach_terminal=False,
-        )
-        self.assertTrue(overridden_report.ok)
-        self.assertIsNone(overridden_report.violation)
-
         # 3. Emitting advisory lint when exploration is bounded (max_states cap hit).
-        bounded_report = spectre.verify(
-            init=INIT,
-            transition=transition,
-            events=events,
-            phase=phase,
-            is_terminal=is_terminal,
-            can_always_reach_terminal=True,
-            max_states=4,
-            fuzz=False,
+        bounded_report = (
+            spectre.Model(
+                INIT,
+                transition=transition,
+                events=events,
+                phase=phase,
+                terminal=is_terminal,
+            )
+            .can_always_reach_terminal()
+            .verify(4)
         )
         self.assertTrue(bounded_report.ok)
         self.assertFalse(bounded_report.exhaustive)
@@ -581,34 +543,22 @@ class TestCrossLanguageConformance(unittest.TestCase):
         p_events = lambda _s: ["start", "finish", "cancel"]
         init_state = {"phase": "Draft", "n": 0}
 
-        # 1. verify() with per-phase transitions (terminal phases auto-return (s, [])).
-        rep = spectre.verify(
-            init=init_state,
-            transitions=handlers,
-            events=p_events,
-            phase=p_phase,
-            is_terminal=p_term,
-            invariants={"non_negative": lambda s: s["n"] >= 0},
-            can_always_reach_terminal=True,
-            max_states=100,
-            fuzz=False,
+        # 1. Model(transitions=...) with verify(), runner(), and replay().
+        model = (
+            spectre.Model(
+                init_state,
+                transitions=handlers,
+                events=p_events,
+                phase=p_phase,
+                terminal=p_term,
+            )
+            .invariant("non_negative", lambda s: s["n"] >= 0)
+            .can_always_reach_terminal()
         )
-        self.assertTrue(rep.ok)
-        self.assertTrue(rep.exhaustive)
-        self.assertEqual(rep.phases_reached, 4)
+        m_rep = model.verify(100).assert_ok()
+        self.assertEqual(m_rep.phases_reached, 4)
 
-        # 2. Model(transitions=...) with verify(), runner(), and replay().
-        model = spectre.Model(
-            transitions=handlers,
-            events=p_events,
-            phase=p_phase,
-            is_terminal=p_term,
-        )
-        m_rep = model.verify(init_state, max_states=100, fuzz=False)
-        self.assertTrue(m_rep.ok)
-        self.assertTrue(m_rep.exhaustive)
-
-        runner = model.runner(init_state)
+        runner = model.runner()
         st, fx = runner.step("start")
         self.assertEqual(st, {"phase": "Active", "n": 1})
         self.assertEqual(fx, ["started"])
@@ -620,58 +570,49 @@ class TestCrossLanguageConformance(unittest.TestCase):
         self.assertEqual(st, {"phase": "Done", "n": 2})
         self.assertEqual(fx, [])
 
-        final_state, all_fx = model.replay(init_state, ["start", "finish", "cancel"])
+        final_state, all_fx = model.replay(["start", "finish", "cancel"])
         self.assertEqual(final_state, {"phase": "Done", "n": 2})
         self.assertEqual(all_fx, ["started", "finished"])
 
-        # 3. AsyncioDriver with per-phase transitions.
+        # 2. AsyncioDriver with per-phase transitions.
         drv = spectre.AsyncioDriver(
             init_state,
             transitions=handlers,
             phase=p_phase,
-            is_terminal=p_term,
+            terminal=p_term,
         )
         self.assertEqual(drv.dispatch("start"), ["started"])
         self.assertEqual(drv.dispatch("finish"), ["finished"])
         self.assertTrue(drv.is_terminal)
         self.assertEqual(drv.dispatch("start"), [])
 
-        # 4. Explicit override on a terminal phase is respected.
+        # 3. Explicit override on a terminal phase is respected.
         override_model = spectre.Model(
+            init_state,
             transitions={**handlers, "Done": lambda s, _ev: (s, ["ping_done"])},
             events=p_events,
             phase=p_phase,
-            is_terminal=p_term,
+            terminal=p_term,
         )
-        _, ov_fx = override_model.replay(init_state, ["start", "finish", "start"])
+        _, ov_fx = override_model.replay(["start", "finish", "start"])
         self.assertEqual(ov_fx, ["started", "finished", "ping_done"])
 
-        # 5. Missing non-terminal phase raises KeyError.
+        # 4. Missing non-terminal phase raises KeyError.
         incomplete = spectre.Model(
+            init_state,
             transitions={"Draft": on_draft},
             events=p_events,
             phase=p_phase,
-            is_terminal=p_term,
+            terminal=p_term,
         )
         with self.assertRaises(KeyError):
-            incomplete.replay(init_state, ["start", "finish"])
+            incomplete.replay(["start", "finish"])
 
-        # 6. Neither or both `transition` and `transitions` raises ValueError.
+        # 5. Neither or both `transition` and `transitions` raises ValueError.
         with self.assertRaises(ValueError):
-            spectre.verify(init=init_state, events=p_events, phase=p_phase, fuzz=False)
+            spectre.Model(init_state, events=p_events, phase=p_phase)
         with self.assertRaises(ValueError):
-            spectre.verify(
-                init=init_state,
-                transition=on_draft,
-                transitions=handlers,
-                events=p_events,
-                phase=p_phase,
-                fuzz=False,
-            )
-        with self.assertRaises(ValueError):
-            spectre.Model(events=p_events, phase=p_phase)
-        with self.assertRaises(ValueError):
-            spectre.Model(on_draft, p_events, p_phase, transitions=handlers)
+            spectre.Model(init_state, on_draft, p_events, phase=p_phase, transitions=handlers)
         with self.assertRaises(ValueError):
             spectre.AsyncioDriver(init_state)
         with self.assertRaises(ValueError):
@@ -693,22 +634,23 @@ class TestCrossLanguageConformance(unittest.TestCase):
                 return s, ["pong"]  # effect-only -> NOT dead
             return s, []
 
-        # 1. All 3 lints firing via fluent Model builder.
+        # 1. All 3 lints firing via fluent Model builder (including warn_dead_events(events)).
         model = (
             spectre.Model(
+                "start",
                 l_transition,
                 l_events,
-                l_phase,
-                is_terminal=lambda s: s == "done",
+                phase=l_phase,
+                terminal=lambda s: s == "done",
             )
             .in_phase("start", "start_ok", lambda _s: True)
             .in_phase("ghost", "ghost_never_reached", lambda _s: True)
             .on_enter("ghost", "enter_ghost", lambda _p, _e, _n, _fx: True)
             .warn_vacuous_rules()
             .warn_high_branching(2)
-            .warn_dead_events()
+            .warn_dead_events(["go", "ping", "noop", "never_emitted"])
         )
-        rep = model.verify("start", fuzz=False)
+        rep = model.verify()
         self.assertTrue(rep.ok)
         self.assertTrue(rep.exhaustive)
         self.assertEqual(rep.max_branching, 3)
@@ -724,51 +666,55 @@ class TestCrossLanguageConformance(unittest.TestCase):
         self.assertTrue(any("ghost_never_reached" in m for m in vacuous_msgs))
         self.assertTrue(any("enter_ghost" in m for m in vacuous_msgs))
 
-        dead_msg = next(w.message for w in rep.lints if w.rule == "dead_events")
-        self.assertIn("noop", dead_msg)
-        self.assertNotIn("ping", dead_msg)
-        self.assertNotIn("go", dead_msg)
+        dead_msgs = [w.message for w in rep.lints if w.rule == "dead_events"]
+        self.assertTrue(any("noop" in m for m in dead_msgs))
+        self.assertTrue(any("never_emitted" in m for m in dead_msgs))
+        self.assertFalse(any("ping" in m for m in dead_msgs))
 
         parsed = json.loads(rep.format_json())
         self.assertEqual(parsed["max_branching"], 3)
 
-        # 2. Clean-passing case via top-level verify() + constructor kwargs.
-        clean = spectre.verify(
-            init="start",
-            transition=l_transition,
-            events=lambda s: ["go", "ping"] if s == "start" else [],
-            phase=l_phase,
-            is_terminal=lambda s: s == "done",
-            in_phase=[("start", "start_ok", lambda _s: True)],
-            warn_vacuous_rules=True,
-            warn_high_branching=2,
-            warn_dead_events=True,
-            fuzz=False,
+        # 2. Clean-passing case via fluent builder.
+        clean = (
+            spectre.Model(
+                "start",
+                transition=l_transition,
+                events=lambda s: ["go", "ping"] if s == "start" else [],
+                phase=l_phase,
+                terminal=lambda s: s == "done",
+            )
+            .in_phase("start", "start_ok", lambda _s: True)
+            .warn_vacuous_rules()
+            .warn_high_branching(2)
+            .warn_dead_events(["go", "ping"])
+            .verify()
+            .assert_ok()
         )
-        self.assertTrue(clean.ok)
         self.assertEqual(clean.max_branching, 2)
         self.assertFalse(clean.has_lints())
 
         # 3. Default fast batched BFS also populates max_branching accurately.
-        fast_rep = spectre.verify(
-            init="start",
-            transition=l_transition,
-            events=l_events,
-            phase=l_phase,
-            is_terminal=lambda s: s == "done",
-            fuzz=False,
+        fast_rep = (
+            spectre.Model(
+                "start",
+                transition=l_transition,
+                events=l_events,
+                phase=l_phase,
+                terminal=lambda s: s == "done",
+            )
+            .verify()
+            .assert_ok()
         )
         self.assertEqual(fast_rep.max_branching, 3)
-        self.assertFalse(fast_rep.has_lints())
 
     def test_actor_sync_async_drivers_await_model_and_max_effect_steps(self):
         import asyncio
         from collections import deque
 
-        def phase(s: dict) -> str:
+        def p_phase(s: dict) -> str:
             return s["phase"]
 
-        def is_terminal(s: dict) -> bool:
+        def p_is_terminal(s: dict) -> bool:
             return s["phase"] == "done"
 
         def on_idle(s: dict, ev: str) -> tuple[dict, list[str]]:
@@ -785,15 +731,16 @@ class TestCrossLanguageConformance(unittest.TestCase):
             return s, []
 
         model = spectre.Model(
+            {"phase": "idle", "count": 0},
             transitions={"idle": on_idle, "running": on_running},
             events=["start", "step"],
-            phase=phase,
-            is_terminal=is_terminal,
+            phase=p_phase,
+            terminal=p_is_terminal,
         )
 
         class SyncDriver:
-            def __init__(self, events: list[str]) -> None:
-                self.events = deque(events)
+            def __init__(self, evs: list[str]) -> None:
+                self.events = deque(evs)
                 self.seen: list[str] = []
 
             def next_event(self, _state: dict):
@@ -808,8 +755,8 @@ class TestCrossLanguageConformance(unittest.TestCase):
                 return None
 
         class AsyncDriverObj:
-            def __init__(self, events: list[str]) -> None:
-                self.events = deque(events)
+            def __init__(self, evs: list[str]) -> None:
+                self.events = deque(evs)
                 self.seen: list[str] = []
 
             async def next_event(self, _state: dict):
@@ -824,36 +771,42 @@ class TestCrossLanguageConformance(unittest.TestCase):
                 return []
 
         async def run_all():
-            # 1. model.actor(init, driver) with `await actor` (__await__) and sync driver.
+            # 1. model.actor(driver) uses model.init with `await actor` (__await__) and sync driver.
             d1 = SyncDriver(["start"])
-            actor1 = model.actor({"phase": "idle", "count": 0}, d1)
+            actor1 = model.actor(d1)
             final1 = await actor1
             self.assertEqual(final1, {"phase": "done", "count": 3})
             self.assertTrue(actor1.is_terminal)
             self.assertEqual(actor1.phase, "done")
             self.assertEqual(d1.seen, ["next_step", "next_step", "notify_done"])
 
-            # 2. spectre.Actor(model, init, driver) with `await actor.run()` and async driver.
+            # 2. spectre.Actor(model, driver) with `await actor.run()` and async driver.
             d2 = AsyncDriverObj(["start"])
-            actor2 = spectre.Actor(model, {"phase": "idle", "count": 0}, d2)
+            actor2 = spectre.Actor(model, d2)
             final2 = await actor2.run()
             self.assertEqual(final2, {"phase": "done", "count": 3})
             self.assertEqual(d2.seen, ["next_step", "next_step", "notify_done"])
 
-            # 3. Direct spectre.Actor(init, driver, transitions=...) exits cleanly on None.
+            # 3. model.actor() with driver=None exits cleanly with initial state.
+            actor_noop = model.actor()
+            final_noop = await actor_noop
+            self.assertEqual(final_noop, {"phase": "idle", "count": 0})
+            self.assertFalse(actor_noop.is_terminal)
+
+            # 4. Direct spectre.Actor(init, driver, transitions=...) exits cleanly on None.
             d3 = SyncDriver([])
             actor3 = spectre.Actor(
                 {"phase": "idle", "count": 0},
                 d3,
                 transitions={"idle": on_idle, "running": on_running},
-                phase=phase,
-                is_terminal=is_terminal,
+                phase=p_phase,
+                terminal=p_is_terminal,
             )
             final3 = await actor3
             self.assertEqual(final3, {"phase": "idle", "count": 0})
             self.assertFalse(actor3.is_terminal)
 
-            # 4. max_effect_steps guard catches runaway effect cycles.
+            # 5. max_effect_steps guard catches runaway effect cycles.
             class RunawayDriver:
                 def next_event(self, _s):
                     return "loop"
@@ -872,11 +825,9 @@ class TestCrossLanguageConformance(unittest.TestCase):
 
         asyncio.run(run_all())
 
-    def test_state_key_and_ignore(self):
-        from dataclasses import dataclass
-
-        # 1. state_key: verify body length while ignoring body bytes & monotonic request_id.
-        def transition(s: dict, ev: tuple) -> tuple[dict, list]:
+    def test_state_key_abstraction(self):
+        # Verify body length while ignoring body bytes & monotonic request_id.
+        def s_transition(s: dict, ev: tuple) -> tuple[dict, list]:
             kind = ev[0]
             nxt = {
                 "phase": s["phase"],
@@ -897,7 +848,7 @@ class TestCrossLanguageConformance(unittest.TestCase):
                 return s, []
             return nxt, []
 
-        def events(s: dict):
+        def s_events(s: dict):
             if s["phase"] == "idle":
                 return [("start",), ("tick",)]
             if s["phase"] == "receiving":
@@ -905,95 +856,39 @@ class TestCrossLanguageConformance(unittest.TestCase):
             return [("tick",)]
 
         init = {"phase": "idle", "request_id": 0, "body": ""}
-        rep = spectre.verify(
-            init=init,
-            transition=transition,
-            events=events,
-            phase=lambda s: s["phase"],
-            is_terminal=lambda s: s["phase"] in ("done", "failed"),
-            invariants={"body_bound": lambda s: len(s["body"]) <= 3},
-            can_always_reach_terminal=True,
-            state_key=lambda s: (s["phase"], len(s["body"])),
-            max_states=100,
-            fuzz=False,
+        rep = (
+            spectre.Model(
+                init,
+                transition=s_transition,
+                events=s_events,
+                phase=lambda s: s["phase"],
+                terminal=lambda s: s["phase"] in ("done", "failed"),
+                state_key=lambda s: (s["phase"], len(s["body"])),
+            )
+            .invariant("body_bound", lambda s: len(s["body"]) <= 3)
+            .can_always_reach_terminal()
+            .verify(100)
+            .assert_ok()
         )
-        self.assertTrue(rep.ok)
-        self.assertTrue(rep.exhaustive)
         self.assertLessEqual(rep.states_explored, 13)
 
         # Invariant violation is still caught and shrunk on full state with state_key.
-        bad_rep = spectre.verify(
-            init=init,
-            transition=transition,
-            events=events,
-            phase=lambda s: s["phase"],
-            is_terminal=lambda s: s["phase"] in ("done", "failed"),
-            invariants={"max_one": lambda s: len(s["body"]) <= 1},
-            state_key=lambda s: (s["phase"], len(s["body"])),
-            max_states=100,
-            fuzz=False,
+        bad_rep = (
+            spectre.Model(
+                init,
+                transition=s_transition,
+                events=s_events,
+                phase=lambda s: s["phase"],
+                terminal=lambda s: s["phase"] in ("done", "failed"),
+            )
+            .state_key(lambda s: (s["phase"], len(s["body"])))
+            .invariant("max_one", lambda s: len(s["body"]) <= 1)
+            .verify(100)
         )
         self.assertFalse(bad_rep.ok)
         assert bad_rep.violation is not None
         self.assertEqual(bad_rep.violation.rule, "max_one")
         self.assertEqual(bad_rep.violation.trace, [("start",), ("chunk", "bc")])
-
-        # 2. ignore=["request_id"] on dict state via Model and verify().
-        def id_transition(s: dict, ev: str) -> tuple[dict, list]:
-            if s["phase"] == "done":
-                return s, []
-            if ev == "finish":
-                return {"phase": "done", "request_id": s["request_id"] + 1}, []
-            return {"phase": s["phase"], "request_id": s["request_id"] + 1}, []
-
-        model = spectre.Model(
-            id_transition,
-            ["tick", "finish"],
-            lambda s: s["phase"],
-            is_terminal=lambda s: s["phase"] == "done",
-            can_always_reach_terminal=True,
-            ignore=["request_id"],
-        )
-        m_rep = model.verify({"phase": "open", "request_id": 0}, max_states=50, fuzz=False)
-        self.assertTrue(m_rep.ok)
-        self.assertTrue(m_rep.exhaustive)
-        self.assertEqual(m_rep.states_explored, 2)
-
-        # 3. ignore=["request_id"] on dataclass state.
-        @dataclass(frozen=True)
-        class ReqState:
-            phase: str
-            request_id: int
-
-        dc_rep = spectre.verify(
-            init=ReqState("open", 0),
-            transition=lambda s, e: (
-                s
-                if s.phase == "done"
-                else ReqState("done" if e == "finish" else "open", s.request_id + 1),
-                [],
-            ),
-            events=lambda _s: ["tick", "finish"],
-            phase=lambda s: s.phase,
-            is_terminal=lambda s: s.phase == "done",
-            ignore=["request_id"],
-            max_states=50,
-            fuzz=False,
-        )
-        self.assertTrue(dc_rep.ok)
-        self.assertTrue(dc_rep.exhaustive)
-        self.assertEqual(dc_rep.states_explored, 2)
-
-        # 4. Passing both state_key and ignore raises ValueError.
-        with self.assertRaises(ValueError):
-            spectre.verify(
-                init=init,
-                transition=transition,
-                events=events,
-                phase=lambda s: s["phase"],
-                state_key=lambda s: s["phase"],
-                ignore=["request_id"],
-            )
 
 
 if __name__ == "__main__":

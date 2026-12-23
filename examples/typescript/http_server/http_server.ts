@@ -1,5 +1,5 @@
 /**
- * HTTP/1.1 echo server with keep-alive built with `defineMachine` (`MachineModel`) + `Actor` (TypeScript).
+ * HTTP/1.1 echo server with keep-alive built with `Model` + `Actor` (TypeScript).
  *
  * Proves:
  * - `Content-Length` and `Transfer-Encoding` never co-occur (prevents CL+TE request smuggling).
@@ -23,9 +23,8 @@
 import assert from "node:assert/strict";
 import net from "node:net";
 import {
-  defineMachine,
+  Model,
   type Driver,
-  type MachineModel,
   type PhaseTransitions,
 } from "../../../bindings/typescript";
 
@@ -156,7 +155,7 @@ function closedState(): [HttpState, HttpEffect[]] {
 
 function makeTransitions(
   maxBody: number
-): PhaseTransitions<HttpState, HttpEvent, HttpEffect, HttpPhase> {
+): PhaseTransitions<HttpState, HttpEvent, HttpEffect, undefined, HttpPhase> {
   const onBody = (s: HttpState, ev: HttpEvent): [HttpState, HttpEffect[]] => {
     if (ev.type === "Eof") return closedState();
     if (ev.type !== "Bytes") return [s, []];
@@ -421,27 +420,26 @@ function mandatoryHostAndNoTe(
 
 function makeModel(
   maxBody = MODEL_MAX_BODY,
-  events: readonly HttpEvent[] = EVENTS
-): MachineModel<HttpState, HttpEvent, HttpEffect, HttpPhase> {
-  return defineMachine<HttpState, HttpEvent, HttpEffect, HttpPhase>({
+  events: readonly HttpEvent[] = EVENTS,
+  requiredPhases: readonly HttpPhase[] = ALL_PHASES
+): Model<HttpState, HttpEvent, HttpEffect, undefined, HttpPhase> {
+  const m = new Model<HttpState, HttpEvent, HttpEffect, undefined, HttpPhase>({
+    init: makeConn(),
     transitions: makeTransitions(maxBody),
     events: () => [...events],
     phase: (s) => s.phase,
     phases: ALL_PHASES,
-    isTerminal,
+    terminal: isTerminal,
     stateKey: makeStateKey(maxBody),
-    invariants: {
-      "request body never exceeds declared or maximum length": (s) =>
-        boundedBody(s, maxBody),
-    },
-    onExit: [
-      {
-        phase: "ReadingHeaders",
-        name: "leaving ReadingHeaders requires Host and forbids Transfer-Encoding",
-        check: mandatoryHostAndNoTe,
-      },
-    ],
   })
+    .invariant("request body never exceeds declared or maximum length", (s) =>
+      boundedBody(s, maxBody)
+    )
+    .onExit(
+      "ReadingHeaders",
+      "leaving ReadingHeaders requires Host and forbids Transfer-Encoding",
+      mandatoryHostAndNoTe
+    )
     .never(
       "Content-Length and Transfer-Encoding never co-occur",
       (s) => s.contentLength !== null && s.transferEncoding !== null
@@ -469,8 +467,11 @@ function makeModel(
         next.host !== null && next.transferEncoding === null
     )
     .terminalImmutable()
-    .canAlwaysReachTerminal()
-    .requirePhases(ALL_PHASES);
+    .canAlwaysReachTerminal();
+  if (requiredPhases.length > 0) {
+    m.requirePhases(requiredPhases);
+  }
+  return m;
 }
 
 function verifySplitLineDetection(): void {
@@ -485,11 +486,9 @@ function verifySplitLineDetection(): void {
   ];
 
   // Real machine passes under split-line reads.
-  const okReport = makeModel(MODEL_MAX_BODY, splitEvents).verify(makeConn(), {
-    maxStates: 10_000,
-    fuzz: false,
-    requirePhases: [],
-  });
+  const okReport = makeModel(MODEL_MAX_BODY, splitEvents, [])
+    .verify(10_000)
+    .assertOk();
   assert.equal(okReport.ok, true, okReport.formatPretty());
   assert.equal(okReport.exhaustive, true);
 
@@ -497,7 +496,8 @@ function verifySplitLineDetection(): void {
   const realTransitions = makeTransitions(MODEL_MAX_BODY);
   const realOnHeaders = realTransitions.ReadingHeaders!;
 
-  const buggyModel = defineMachine<HttpState, HttpEvent, HttpEffect, HttpPhase>({
+  const buggyModel = new Model<HttpState, HttpEvent, HttpEffect, undefined, HttpPhase>({
+    init: makeConn(),
     transitions: {
       ...realTransitions,
       ReadingHeaders(s, ev) {
@@ -532,21 +532,15 @@ function verifySplitLineDetection(): void {
     events: () => splitEvents,
     phase: (s) => s.phase,
     phases: ALL_PHASES,
-    isTerminal,
+    terminal: isTerminal,
     stateKey: makeStateKey(MODEL_MAX_BODY),
-    onExit: [
-      {
-        phase: "ReadingHeaders",
-        name: "leaving ReadingHeaders requires Host and forbids Transfer-Encoding",
-        check: mandatoryHostAndNoTe,
-      },
-    ],
-  });
+  }).onExit(
+    "ReadingHeaders",
+    "leaving ReadingHeaders requires Host and forbids Transfer-Encoding",
+    mandatoryHostAndNoTe
+  );
 
-  const buggyReport = buggyModel.verify(makeConn(), {
-    maxStates: 10_000,
-    fuzz: false,
-  });
+  const buggyReport = buggyModel.verify(10_000);
   assert.equal(
     buggyReport.ok,
     false,
@@ -637,7 +631,7 @@ function startHttpServer(
 ): Promise<net.Server> {
   const serverModel = makeModel(maxBody);
   const server = net.createServer((socket) => {
-    void serverModel.actor(makeConn(), new HttpConnDriver(socket)).run();
+    void serverModel.actor(new HttpConnDriver(socket)).run();
   });
   return new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -810,7 +804,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const report = makeModel(MODEL_MAX_BODY).check(makeConn(), 10_000);
+  const report = makeModel(MODEL_MAX_BODY).verify(10_000).assertOk();
   assert.equal(report.exhaustive, true);
   assert.equal(report.phasesReached, ALL_PHASES.length);
   console.log(`PASS [HTTP Server]: ${report.formatCompact()}`);

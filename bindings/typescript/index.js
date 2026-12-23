@@ -192,7 +192,7 @@ function createInterner() {
   };
 }
 
-function intern(cache, value) {
+function internStringMap(cache, value) {
   const key = canonicalize(value);
   if (!cache.has(key)) {
     cache.set(key, value);
@@ -201,25 +201,11 @@ function intern(cache, value) {
 }
 
 function normalizeRules(rules, wrap) {
-  if (!rules) return undefined;
-  if (Array.isArray(rules)) {
-    return rules.map((entry) => ({
-      name: entry.name,
-      check: wrap(entry.check),
-    }));
-  }
-  return Object.entries(rules).map(([name, check]) => ({
-    name,
-    check: wrap(check),
+  if (!rules || rules.length === 0) return undefined;
+  return rules.map((entry) => ({
+    name: entry.name,
+    check: wrap(entry.check),
   }));
-}
-
-function normalizeRawRules(rules) {
-  if (!rules) return null;
-  const arr = Array.isArray(rules)
-    ? rules.map((entry) => ({ name: entry.name, check: entry.check }))
-    : Object.entries(rules).map(([name, check]) => ({ name, check }));
-  return arr.length === 0 ? null : arr;
 }
 
 function normalizePhaseRules(rules, phases, wrap) {
@@ -294,7 +280,7 @@ function resolveTransition(opts, callerName) {
     handlers[key] = fn;
   }
   const phaseFn = opts.phase;
-  const isTerminalFn = opts.isTerminal;
+  const terminalFn = opts.terminal;
   return (state, event, ctx) => {
     const p = phaseFn(state);
     const key = String(p);
@@ -302,7 +288,7 @@ function resolveTransition(opts, callerName) {
     if (handler !== undefined) {
       return handler(state, event, ctx);
     }
-    if (isTerminalFn && isTerminalFn(state)) {
+    if (terminalFn && terminalFn(state)) {
       return [state, EMPTY_ARRAY];
     }
     throw new Error(
@@ -311,51 +297,9 @@ function resolveTransition(opts, callerName) {
   };
 }
 
-function resolveStateKeyFn(opts) {
-  const hasStateKey = opts.stateKey !== undefined;
-  const hasIgnore = opts.ignore !== undefined;
-  if (hasStateKey && hasIgnore) {
-    throw new Error("pass either `stateKey` or `ignore`, not both");
-  }
-  if (hasStateKey) {
-    if (typeof opts.stateKey !== "function") {
-      throw new TypeError("stateKey must be a function");
-    }
-    return opts.stateKey;
-  }
-  if (hasIgnore) {
-    if (!Array.isArray(opts.ignore)) {
-      throw new TypeError("ignore must be an array of field name strings");
-    }
-    for (let i = 0; i < opts.ignore.length; i++) {
-      if (typeof opts.ignore[i] !== "string") {
-        throw new TypeError("ignore entries must be strings");
-      }
-    }
-    if (opts.ignore.length === 0) {
-      return undefined;
-    }
-    const ignored = new Set(opts.ignore);
-    return (state) => {
-      if (state === null || typeof state !== "object" || Array.isArray(state)) {
-        return state;
-      }
-      const out = {};
-      const keys = Object.keys(state);
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys[i];
-        if (!ignored.has(k)) {
-          out[k] = state[k];
-        }
-      }
-      return out;
-    };
-  }
-  return undefined;
-}
-
-function buildMachineBridge(opts, callerName = "verify") {
+function buildMachineBridge(opts, callerName = "Model") {
   const userTransition = resolveTransition(opts, callerName);
+  const ctx = opts.ctx;
   const states = createInterner();
   const events = createInterner();
   const effects = createInterner();
@@ -363,19 +307,18 @@ function buildMachineBridge(opts, callerName = "verify") {
   const statePhases = [];
 
   const seedKeys = [];
-  if ("init" in opts && opts.init !== undefined) {
-    seedKeys.push(states.intern(opts.init));
-  }
   if (opts.seeds !== undefined) {
-    if (!Array.isArray(opts.seeds)) {
-      throw new TypeError("seeds must be an array of initial states");
+    if (!Array.isArray(opts.seeds) || opts.seeds.length === 0) {
+      throw new TypeError(`${callerName}: seeds must be a non-empty array of initial states`);
     }
     for (const s of opts.seeds) {
       seedKeys.push(states.intern(s));
     }
+  } else if ("init" in opts && opts.init !== undefined) {
+    seedKeys.push(states.intern(opts.init));
   }
   if (seedKeys.length === 0) {
-    throw new TypeError("verify() requires `init`, non-empty `seeds`, or both");
+    throw new TypeError(`${callerName}: requires an initial state`);
   }
   const initKey = seedKeys[0];
 
@@ -399,7 +342,7 @@ function buildMachineBridge(opts, callerName = "verify") {
   const transition = (stateId, eventId) => {
     const state = states.get(stateId);
     const event = events.get(eventId);
-    const res = userTransition(state, event);
+    const res = userTransition(state, event, ctx);
     if (!Array.isArray(res) || res.length < 1) {
       throw new TypeError(
         "transition(state, event) must return a tuple [nextState, effects]"
@@ -420,6 +363,8 @@ function buildMachineBridge(opts, callerName = "verify") {
     return [nextId, fxIds];
   };
 
+  const observedEventKeys = opts.trackObservedEvents ? new Set() : null;
+
   const eventsFn = (stateId) => {
     const list = opts.events(states.get(stateId));
     if (!Array.isArray(list)) {
@@ -429,26 +374,30 @@ function buildMachineBridge(opts, callerName = "verify") {
     if (len === 0) return EMPTY_ARRAY;
     const out = new Array(len);
     for (let i = 0; i < len; i++) {
-      out[i] = events.intern(list[i]);
+      const evId = events.intern(list[i]);
+      out[i] = evId;
+      if (observedEventKeys !== null) {
+        observedEventKeys.add(events.keyOf(evId));
+      }
     }
     return out;
   };
 
   const phaseFn = getPhaseId;
 
-  const isTerminalFn = opts.isTerminal
-    ? (stateId) => Boolean(opts.isTerminal(states.get(stateId)))
+  const isTerminalFn = opts.terminal
+    ? (stateId) => Boolean(opts.terminal(states.get(stateId)))
     : undefined;
 
-  const resolvedStateKey = resolveStateKeyFn(opts);
-  const stateKeys = resolvedStateKey ? createInterner() : null;
-  const stateKeyFn = resolvedStateKey
-    ? (stateId) => stateKeys.intern(resolvedStateKey(states.get(stateId)))
+  const stateKeys = opts.stateKey ? createInterner() : null;
+  const stateKeyFn = opts.stateKey
+    ? (stateId) => stateKeys.intern(opts.stateKey(states.get(stateId)))
     : undefined;
 
-  const rawInvariants = normalizeRawRules(opts.invariants);
-  const rawPre = normalizeRawRules(opts.pre);
-  const rawPost = normalizeRawRules(opts.post);
+  const rawInvariants =
+    opts.invariants && opts.invariants.length > 0 ? opts.invariants : null;
+  const rawPre = opts.pre && opts.pre.length > 0 ? opts.pre : null;
+  const rawPost = opts.post && opts.post.length > 0 ? opts.post : null;
 
   const wrapInv = (fn) => (stateId) => fn(states.get(stateId));
   const wrapPost = (fn) => (prevId, eventId, nextId, effectIds) =>
@@ -460,12 +409,10 @@ function buildMachineBridge(opts, callerName = "verify") {
     );
 
   const invariants = normalizeRules(opts.invariants, wrapInv);
-
   const pre = normalizeRules(
     opts.pre,
     (fn) => (stateId, eventId) => fn(states.get(stateId), events.get(eventId))
   );
-
   const post = normalizeRules(opts.post, wrapPost);
 
   const inPhase = normalizePhaseRules(opts.inPhase, phases, wrapInv);
@@ -529,6 +476,9 @@ function buildMachineBridge(opts, callerName = "verify") {
       for (let j = 0; j < evLen; j++) {
         const ev = evList[j];
         const evId = events.intern(ev);
+        if (observedEventKeys !== null) {
+          observedEventKeys.add(events.keyOf(evId));
+        }
         if (rawPre !== null) {
           for (let r = 0; r < rawPre.length; r++) {
             const rule = rawPre[r];
@@ -537,14 +487,14 @@ function buildMachineBridge(opts, callerName = "verify") {
               return {
                 batchIdx: i,
                 eventId: evId,
-                kind: "PreCondition",
+                kind: "pre",
                 rule: rule.name,
                 message: msg,
               };
             }
           }
         }
-        const res = userTransition(state, ev);
+        const res = userTransition(state, ev, ctx);
         if (!Array.isArray(res) || res.length < 1) {
           throw new TypeError(
             "transition(state, event) must return a tuple [nextState, effects]"
@@ -569,7 +519,7 @@ function buildMachineBridge(opts, callerName = "verify") {
               return {
                 batchIdx: i,
                 eventId: evId,
-                kind: "PostCondition",
+                kind: "post",
                 rule: rule.name,
                 message: msg,
               };
@@ -584,7 +534,7 @@ function buildMachineBridge(opts, callerName = "verify") {
               return {
                 batchIdx: i,
                 eventId: evId,
-                kind: "Invariant",
+                kind: "invariant",
                 rule: rule.name,
                 message: msg,
               };
@@ -621,6 +571,7 @@ function buildMachineBridge(opts, callerName = "verify") {
     phases,
     initKey,
     seedKeys,
+    observedEventKeys,
     transition,
     eventsFn,
     phaseFn,
@@ -683,7 +634,7 @@ function buildLintReportView(rawSnap, phases) {
   };
 }
 
-function hydrateReport(raw, bridge) {
+function hydrateReport(raw, bridge, isFuzzing = false) {
   const reachedPhases = raw.reachedPhases.map((id) => bridge.phases.get(id));
   const pretty = raw.pretty;
   const compact = raw.compact;
@@ -701,9 +652,27 @@ function hydrateReport(raw, bridge) {
     counters: raw.counters || {},
     maxima: raw.maxima || {},
     hasLints: raw.hasLints,
-    pretty,
-    compact,
-    json,
+    assertOk(options) {
+      if (!report.ok) {
+        throw new Error(pretty);
+      }
+      const requireExhaustive =
+        options && options.exhaustive !== undefined
+          ? options.exhaustive
+          : !isFuzzing;
+      if (requireExhaustive && !report.exhaustive) {
+        throw new Error(
+          `Spectre: exhaustive verification required (no violation found, but exploration did not saturate)\n${pretty}`
+        );
+      }
+      const allowLints = Boolean(options && options.allowLints);
+      if (!allowLints && report.hasLints) {
+        throw new Error(
+          `Spectre: verification failed with ${report.lints.length} lint warning(s):\n${pretty}`
+        );
+      }
+      return report;
+    },
     formatPretty() {
       return pretty;
     },
@@ -743,11 +712,11 @@ function hydrateReport(raw, bridge) {
 }
 
 function normalizeFuzzOption(fuzz) {
-  if (fuzz === undefined || fuzz === true) {
-    return {};
-  }
-  if (fuzz === false || fuzz === null) {
+  if (fuzz === undefined || fuzz === false || fuzz === null) {
     return undefined;
+  }
+  if (fuzz === true) {
+    return {};
   }
   if (typeof fuzz === "object" && !Array.isArray(fuzz)) {
     if (
@@ -777,123 +746,6 @@ function normalizeFuzzOption(fuzz) {
   );
 }
 
-function verify(opts) {
-  const bridge = buildMachineBridge(opts);
-  const requirePhases =
-    opts.requirePhases !== undefined
-      ? Array.from(opts.requirePhases, (p) => bridge.phases.intern(p))
-      : undefined;
-  const warnDeadEnds = opts.warnDeadEnds ? true : undefined;
-  const warnVacuousRules = opts.warnVacuousRules ? true : undefined;
-  const warnHighBranching = opts.warnHighBranching;
-  const warnDeadEvents = opts.warnDeadEvents ? true : undefined;
-  const lints = normalizeRules(
-    opts.lints,
-    (fn) => (rawSnap) => fn(buildLintReportView(rawSnap, bridge.phases))
-  );
-  const raw = native.verifyRaw({
-    seeds: bridge.seedKeys,
-    transition: bridge.transition,
-    events: bridge.eventsFn,
-    phase: bridge.phaseFn,
-    expandBatch: bridge.expandBatch,
-    describe: bridge.describe,
-    invariants: bridge.invariants,
-    pre: bridge.pre,
-    post: bridge.post,
-    inPhase: bridge.inPhase,
-    onEnter: bridge.onEnter,
-    onExit: bridge.onExit,
-    onTransition: bridge.onTransition,
-    forbidTransition: bridge.forbidTransition,
-    noEffectsIn: bridge.noEffectsIn,
-    forbidEffectIn: bridge.forbidEffectIn,
-    effectRequires: bridge.effectRequires,
-    terminalImmutable: opts.terminalImmutable ? true : undefined,
-    canAlwaysReachTerminal: opts.canAlwaysReachTerminal ? true : undefined,
-    canAlwaysReach: bridge.canAlwaysReach,
-    countTransitions: bridge.countTransitions,
-    trackMax: bridge.trackMax,
-    isTerminal: bridge.isTerminalFn,
-    maxStates: opts.maxStates,
-    maxDepth: opts.maxDepth,
-    fuzz: normalizeFuzzOption(opts.fuzz),
-    requirePhases,
-    warnDeadEnds,
-    warnVacuousRules,
-    warnHighBranching,
-    warnDeadEvents,
-    lints,
-    stateKey: bridge.stateKeyFn,
-  });
-  return hydrateReport(raw, bridge);
-}
-
-function checkLockOrder(opts) {
-  const bridge = buildMachineBridge(opts, "checkLockOrder");
-  const resources = new Map();
-
-  const heldFn = (stateKey, eventKey) => {
-    const list = opts.held(bridge.states.get(stateKey), bridge.events.get(eventKey));
-    if (!Array.isArray(list)) {
-      throw new TypeError("held(state, event) must return an array");
-    }
-    return list.map((r) => intern(resources, r));
-  };
-
-  const requestedFn = (stateKey, eventKey) => {
-    const list = opts.requested(
-      bridge.states.get(stateKey),
-      bridge.events.get(eventKey)
-    );
-    if (!Array.isArray(list)) {
-      throw new TypeError("requested(state, event) must return an array");
-    }
-    return list.map((r) => intern(resources, r));
-  };
-
-  const raw = native.checkLockOrderRaw({
-    init: bridge.initKey,
-    transition: bridge.transition,
-    events: bridge.eventsFn,
-    phase: bridge.phaseFn,
-    held: heldFn,
-    requested: requestedFn,
-    maxStates: opts.maxStates,
-  });
-
-  if (raw.ok) {
-    return {
-      ok: true,
-      edges: (raw.edges || []).map(([h, r]) => [resources.get(h), resources.get(r)]),
-      statesExplored: raw.statesExplored,
-      isExhaustive: raw.isExhaustive,
-    };
-  }
-  return {
-    ok: false,
-    cycle: (raw.cycle || []).map((r) => resources.get(r)),
-    statesExplored: raw.statesExplored,
-    isExhaustive: raw.isExhaustive,
-  };
-}
-
-function formatReport(report) {
-  return report.formatPretty();
-}
-
-function assertVerified(report, options) {
-  if (!report.ok) {
-    throw new Error(formatReport(report));
-  }
-  if (options && options.exhaustive && !report.exhaustive) {
-    throw new Error(
-      "Spectre: exhaustive verification required (no violation found, but exploration did not saturate)"
-    );
-  }
-  return report;
-}
-
 function formatRunnerViolation(kind, rule, message, trace) {
   const lines = [`FAIL [${kind}] ${rule}: ${message}`];
   if (trace.length === 0) {
@@ -908,685 +760,7 @@ function formatRunnerViolation(kind, rule, message, trace) {
   return lines.join("\n");
 }
 
-function defineMachine(spec) {
-  if (!spec || typeof spec !== "object") {
-    throw new TypeError("defineMachine(spec) requires a machine specification object");
-  }
-  if (typeof spec.phase !== "function") {
-    throw new TypeError("defineMachine: phase must be a function");
-  }
-  const transitionFn = resolveTransition(spec, "defineMachine");
-  let eventsFn;
-  if (typeof spec.events === "function") {
-    eventsFn = spec.events;
-  } else if (Array.isArray(spec.events)) {
-    const staticEvents = spec.events.slice();
-    eventsFn = () => staticEvents;
-  } else {
-    throw new TypeError(
-      "defineMachine: events must be a function (state) => Event[] or an array of events"
-    );
-  }
-
-  const allowedPhaseKeys =
-    spec.phases !== undefined
-      ? (() => {
-          if (typeof spec.phases === "string" || !Array.isArray(spec.phases)) {
-            throw new TypeError("defineMachine: phases must be an array of phases");
-          }
-          return new Set(spec.phases.map(canonicalize));
-        })()
-      : null;
-
-  const validatePhase = (p) => {
-    if (allowedPhaseKeys !== null && !allowedPhaseKeys.has(canonicalize(p))) {
-      throw new Error(`unknown phase '${String(p)}'`);
-    }
-  };
-
-  if (
-    allowedPhaseKeys !== null &&
-    spec.transitions !== undefined &&
-    spec.transitions !== null &&
-    typeof spec.transitions === "object" &&
-    !Array.isArray(spec.transitions)
-  ) {
-    for (const k of Object.keys(spec.transitions)) {
-      validatePhase(k);
-    }
-  }
-
-  const rawInvariants = normalizeRawRules(spec.invariants);
-  const rawPre = normalizeRawRules(spec.pre);
-  const rawPost = normalizeRawRules(spec.post);
-  const invariantRules = rawInvariants ? rawInvariants.slice() : [];
-  const postRules = rawPost ? rawPost.slice() : [];
-  const inPhaseRules = Array.isArray(spec.inPhase) ? spec.inPhase.slice() : [];
-  const onEnterRules = Array.isArray(spec.onEnter) ? spec.onEnter.slice() : [];
-  const onExitRules = Array.isArray(spec.onExit) ? spec.onExit.slice() : [];
-  const onTransitionRules = Array.isArray(spec.onTransition)
-    ? spec.onTransition.slice()
-    : [];
-  const forbidTransitionRules = [];
-  const noEffectsInRules = [];
-  const forbidEffectInRules = [];
-  const effectRequiresRules = [];
-  for (const r of inPhaseRules) validatePhase(r.phase);
-  for (const r of onEnterRules) validatePhase(r.phase);
-  for (const r of onExitRules) validatePhase(r.phase);
-  for (const r of onTransitionRules) {
-    validatePhase(r.from);
-    validatePhase(r.to);
-  }
-  let modelRequirePhases = spec.requirePhases ? Array.from(spec.requirePhases) : undefined;
-  if (modelRequirePhases) {
-    for (const p of modelRequirePhases) validatePhase(p);
-  }
-  let terminalImmutableFlag = Boolean(spec.terminalImmutable);
-  const rawCanAlwaysReach = normalizeRawRules(spec.canAlwaysReach);
-  const rawCountTransitions = normalizeRawRules(spec.countTransitions);
-  const rawTrackMax = normalizeRawRules(spec.trackMax);
-  const canAlwaysReachRules = rawCanAlwaysReach ? rawCanAlwaysReach.slice() : [];
-  const countTransitionsRules = rawCountTransitions ? rawCountTransitions.slice() : [];
-  const trackMaxRules = rawTrackMax ? rawTrackMax.slice() : [];
-  let canAlwaysReachTerminalFlag = Boolean(spec.canAlwaysReachTerminal);
-  let warnVacuousRulesFlag = Boolean(spec.warnVacuousRules);
-  let warnHighBranchingLimit = spec.warnHighBranching;
-  let warnDeadEventsFlag = Boolean(spec.warnDeadEvents);
-
-  const checkInvariants = (state, trace) => {
-    if (invariantRules.length > 0) {
-      for (let i = 0; i < invariantRules.length; i++) {
-        const rule = invariantRules[i];
-        const msg = evalRuleJs(rule.check(state), rule.name);
-        if (msg !== null) {
-          throw new Error(formatRunnerViolation("invariant", rule.name, msg, trace));
-        }
-      }
-    }
-    if (inPhaseRules.length > 0) {
-      const statePhaseKey = canonicalize(spec.phase(state));
-      for (let i = 0; i < inPhaseRules.length; i++) {
-        const rule = inPhaseRules[i];
-        if (statePhaseKey === canonicalize(rule.phase)) {
-          const msg = evalRuleJs(rule.check(state), rule.name);
-          if (msg !== null) {
-            throw new Error(
-              formatRunnerViolation("invariant", rule.name, msg, trace)
-            );
-          }
-        }
-      }
-    }
-  };
-
-  const runner = (init) => {
-    let currentState = init;
-    const history = [];
-    checkInvariants(currentState, history);
-
-    return {
-      get state() {
-        return currentState;
-      },
-      get phase() {
-        return spec.phase(currentState);
-      },
-      get trace() {
-        return history.slice();
-      },
-      step(event) {
-        const failTrace = () => history.concat([event]);
-        if (rawPre !== null) {
-          for (let i = 0; i < rawPre.length; i++) {
-            const rule = rawPre[i];
-            const msg = evalRuleJs(rule.check(currentState, event), rule.name);
-            if (msg !== null) {
-              throw new Error(
-                formatRunnerViolation("pre_condition", rule.name, msg, failTrace())
-              );
-            }
-          }
-        }
-
-        const res = transitionFn(currentState, event);
-        if (!Array.isArray(res) || res.length < 1) {
-          throw new TypeError(
-            "transition(state, event) must return a tuple [nextState, effects]"
-          );
-        }
-        const nextState = res[0];
-        const fxList = res[1] === undefined ? [] : res[1];
-        if (!Array.isArray(fxList)) {
-          throw new TypeError(
-            "transition(state, event) second tuple element (effects) must be an array"
-          );
-        }
-
-        if (postRules.length > 0) {
-          for (let i = 0; i < postRules.length; i++) {
-            const rule = postRules[i];
-            const msg = evalRuleJs(
-              rule.check(currentState, event, nextState, fxList),
-              rule.name
-            );
-            if (msg !== null) {
-              throw new Error(
-                formatRunnerViolation("post_condition", rule.name, msg, failTrace())
-              );
-            }
-          }
-        }
-
-        if (
-          onEnterRules.length > 0 ||
-          onExitRules.length > 0 ||
-          onTransitionRules.length > 0 ||
-          forbidTransitionRules.length > 0 ||
-          noEffectsInRules.length > 0 ||
-          forbidEffectInRules.length > 0
-        ) {
-          const prevPhaseKey = canonicalize(spec.phase(currentState));
-          const nextPhaseKey = canonicalize(spec.phase(nextState));
-          for (let i = 0; i < onEnterRules.length; i++) {
-            const rule = onEnterRules[i];
-            const targetKey = canonicalize(rule.phase);
-            if (prevPhaseKey !== targetKey && nextPhaseKey === targetKey) {
-              const msg = evalRuleJs(
-                rule.check(currentState, event, nextState, fxList),
-                rule.name
-              );
-              if (msg !== null) {
-                throw new Error(
-                  formatRunnerViolation("post_condition", rule.name, msg, failTrace())
-                );
-              }
-            }
-          }
-          for (let i = 0; i < onExitRules.length; i++) {
-            const rule = onExitRules[i];
-            const targetKey = canonicalize(rule.phase);
-            if (prevPhaseKey === targetKey && nextPhaseKey !== targetKey) {
-              const msg = evalRuleJs(
-                rule.check(currentState, event, nextState, fxList),
-                rule.name
-              );
-              if (msg !== null) {
-                throw new Error(
-                  formatRunnerViolation("post_condition", rule.name, msg, failTrace())
-                );
-              }
-            }
-          }
-          for (let i = 0; i < onTransitionRules.length; i++) {
-            const rule = onTransitionRules[i];
-            if (
-              prevPhaseKey === canonicalize(rule.from) &&
-              nextPhaseKey === canonicalize(rule.to)
-            ) {
-              const msg = evalRuleJs(
-                rule.check(currentState, event, nextState, fxList),
-                rule.name
-              );
-              if (msg !== null) {
-                throw new Error(
-                  formatRunnerViolation("post_condition", rule.name, msg, failTrace())
-                );
-              }
-            }
-          }
-          for (let i = 0; i < forbidTransitionRules.length; i++) {
-            const rule = forbidTransitionRules[i];
-            if (
-              prevPhaseKey === canonicalize(rule.from) &&
-              nextPhaseKey === canonicalize(rule.to)
-            ) {
-              const fromLabel = canonicalize(rule.from);
-              const toLabel = canonicalize(rule.to);
-              throw new Error(
-                formatRunnerViolation(
-                  "post_condition",
-                  `forbid_transition(${fromLabel} -> ${toLabel})`,
-                  `forbidden transition ${fromLabel} -> ${toLabel}`,
-                  failTrace()
-                )
-              );
-            }
-          }
-          for (let i = 0; i < noEffectsInRules.length; i++) {
-            const p = noEffectsInRules[i];
-            if (prevPhaseKey === canonicalize(p) && fxList.length > 0) {
-              const label = canonicalize(p);
-              throw new Error(
-                formatRunnerViolation(
-                  "post_condition",
-                  `no_effects_in(${label})`,
-                  `emitted effect(s) while in phase ${label}`,
-                  failTrace()
-                )
-              );
-            }
-          }
-          for (let i = 0; i < forbidEffectInRules.length; i++) {
-            const rule = forbidEffectInRules[i];
-            if (prevPhaseKey === canonicalize(rule.phase) && fxList.some(rule.pred)) {
-              throw new Error(
-                formatRunnerViolation(
-                  "post_condition",
-                  rule.name,
-                  `${rule.name} violated`,
-                  failTrace()
-                )
-              );
-            }
-          }
-        }
-
-        for (let i = 0; i < effectRequiresRules.length; i++) {
-          const rule = effectRequiresRules[i];
-          if (fxList.some(rule.isEffect)) {
-            const msg = evalRuleJs(
-              rule.allowedWhen(currentState, event, nextState),
-              rule.name
-            );
-            if (msg !== null) {
-              throw new Error(
-                formatRunnerViolation("post_condition", rule.name, msg, failTrace())
-              );
-            }
-          }
-        }
-
-        if (
-          terminalImmutableFlag &&
-          typeof spec.isTerminal === "function" &&
-          spec.isTerminal(currentState) &&
-          (canonicalize(nextState) !== canonicalize(currentState) || fxList.length > 0)
-        ) {
-          throw new Error(
-            formatRunnerViolation(
-              "post_condition",
-              "terminal_immutable",
-              "terminal state mutated or emitted effects",
-              failTrace()
-            )
-          );
-        }
-
-        checkInvariants(nextState, failTrace());
-
-        currentState = nextState;
-        history.push(event);
-        return { state: nextState, effects: fxList };
-      },
-    };
-  };
-
-  const model = {
-    inPhase(phase, name, check) {
-      validatePhase(phase);
-      inPhaseRules.push({ phase, name, check });
-      return model;
-    },
-    onEnter(phase, name, check) {
-      validatePhase(phase);
-      onEnterRules.push({ phase, name, check });
-      return model;
-    },
-    onExit(phase, name, check) {
-      validatePhase(phase);
-      onExitRules.push({ phase, name, check });
-      return model;
-    },
-    onTransition(from, to, name, check) {
-      validatePhase(from);
-      validatePhase(to);
-      onTransitionRules.push({ from, to, name, check });
-      return model;
-    },
-    never(name, pred) {
-      if (typeof pred !== "function") {
-        throw new TypeError("never: predicate must be a function");
-      }
-      invariantRules.push({
-        name,
-        check: (state) => !pred(state),
-      });
-      return model;
-    },
-    forbidPhase(phase) {
-      validatePhase(phase);
-      const phaseKey = canonicalize(phase);
-      const label = String(phase);
-      invariantRules.push({
-        name: `forbidPhase(${label})`,
-        check: (state) =>
-          canonicalize(spec.phase(state)) !== phaseKey ||
-          `reached forbidden phase ${label}`,
-      });
-      return model;
-    },
-    forbidTransition(fromPhase, toPhase) {
-      validatePhase(fromPhase);
-      validatePhase(toPhase);
-      forbidTransitionRules.push({ from: fromPhase, to: toPhase });
-      return model;
-    },
-    noEffectsIn(phase) {
-      validatePhase(phase);
-      noEffectsInRules.push(phase);
-      return model;
-    },
-    forbidEffectIn(phase, name, pred) {
-      validatePhase(phase);
-      if (typeof pred !== "function") {
-        throw new TypeError("forbidEffectIn: predicate must be a function");
-      }
-      forbidEffectInRules.push({ phase, name, pred });
-      return model;
-    },
-    effectRequires(name, isEffect, allowedWhen) {
-      if (typeof isEffect !== "function") {
-        throw new TypeError("effectRequires: isEffect must be a function");
-      }
-      if (typeof allowedWhen !== "function") {
-        throw new TypeError("effectRequires: allowedWhen must be a function");
-      }
-      effectRequiresRules.push({ name, isEffect, allowedWhen });
-      return model;
-    },
-    terminalImmutable() {
-      terminalImmutableFlag = true;
-      return model;
-    },
-    requirePhases(phases) {
-      const arr = Array.from(phases);
-      for (const p of arr) validatePhase(p);
-      modelRequirePhases = arr;
-      return model;
-    },
-    canAlwaysReachTerminal() {
-      canAlwaysReachTerminalFlag = true;
-      return model;
-    },
-    canAlwaysReach(name, pred) {
-      if (typeof pred !== "function") {
-        throw new TypeError("canAlwaysReach: predicate must be a function");
-      }
-      canAlwaysReachRules.push({ name, check: pred });
-      return model;
-    },
-    countTransitions(name, pred) {
-      if (typeof pred !== "function") {
-        throw new TypeError("countTransitions: predicate must be a function");
-      }
-      if (countTransitionsRules.some((r) => r.name === name)) {
-        throw new Error(`duplicate transition counter name: \`${name}\``);
-      }
-      countTransitionsRules.push({ name, check: pred });
-      return model;
-    },
-    trackMax(name, metric) {
-      if (typeof metric !== "function") {
-        throw new TypeError("trackMax: metric must be a function");
-      }
-      if (trackMaxRules.some((r) => r.name === name)) {
-        throw new Error(`duplicate state maximum tracker name: \`${name}\``);
-      }
-      trackMaxRules.push({ name, check: metric });
-      return model;
-    },
-    warnVacuousRules() {
-      warnVacuousRulesFlag = true;
-      return model;
-    },
-    warnHighBranching(limit) {
-      warnHighBranchingLimit = limit;
-      return model;
-    },
-    warnDeadEvents() {
-      warnDeadEventsFlag = true;
-      return model;
-    },
-    verify(init, options) {
-      if (options && options.requirePhases !== undefined) {
-        for (const p of options.requirePhases) validatePhase(p);
-      }
-      const merged = {
-        ...spec,
-        transition: transitionFn,
-        transitions: undefined,
-        events: eventsFn,
-        invariants: invariantRules.length > 0 ? invariantRules : undefined,
-        post: postRules.length > 0 ? postRules : undefined,
-        inPhase: inPhaseRules,
-        onEnter: onEnterRules,
-        onExit: onExitRules,
-        onTransition: onTransitionRules,
-        forbidTransition:
-          forbidTransitionRules.length > 0 ? forbidTransitionRules : undefined,
-        noEffectsIn: noEffectsInRules.length > 0 ? noEffectsInRules : undefined,
-        forbidEffectIn:
-          forbidEffectInRules.length > 0 ? forbidEffectInRules : undefined,
-        effectRequires:
-          effectRequiresRules.length > 0 ? effectRequiresRules : undefined,
-        terminalImmutable: terminalImmutableFlag,
-        requirePhases:
-          options && options.requirePhases !== undefined
-            ? options.requirePhases
-            : modelRequirePhases,
-        canAlwaysReach: canAlwaysReachRules.length > 0 ? canAlwaysReachRules : undefined,
-        countTransitions: countTransitionsRules.length > 0 ? countTransitionsRules : undefined,
-        trackMax: trackMaxRules.length > 0 ? trackMaxRules : undefined,
-        canAlwaysReachTerminal:
-          options && options.canAlwaysReachTerminal !== undefined
-            ? options.canAlwaysReachTerminal
-            : canAlwaysReachTerminalFlag,
-        warnVacuousRules:
-          options && options.warnVacuousRules !== undefined
-            ? options.warnVacuousRules
-            : warnVacuousRulesFlag,
-        warnHighBranching:
-          options && options.warnHighBranching !== undefined
-            ? options.warnHighBranching
-            : warnHighBranchingLimit,
-        warnDeadEvents:
-          options && options.warnDeadEvents !== undefined
-            ? options.warnDeadEvents
-            : warnDeadEventsFlag,
-        init,
-        ...(options || {}),
-      };
-      if (options && options.stateKey !== undefined && options.ignore === undefined) {
-        delete merged.ignore;
-      } else if (options && options.ignore !== undefined && options.stateKey === undefined) {
-        delete merged.stateKey;
-      }
-      return verify(merged);
-    },
-    check(init, maxStates = 10_000, options) {
-      const report = model.verify(init, {
-        ...(options || {}),
-        maxStates,
-        fuzz: false,
-      });
-      if (!report.ok) {
-        throw new Error(
-          `MachineModel.check failed with violation:\n${report.formatPretty()}`
-        );
-      }
-      if (!report.exhaustive) {
-        throw new Error(
-          `MachineModel.check did not exhaust state space within maxStates=${maxStates}:\n${report.formatPretty()}`
-        );
-      }
-      if (report.hasLints) {
-        throw new Error(
-          `MachineModel.check failed with ${report.lints.length} lint warning(s):\n${report.formatPretty()}`
-        );
-      }
-      return report;
-    },
-    runner,
-    driver(init, options) {
-      return new AsyncDriver(init, {
-        transition: transitionFn,
-        phase: spec.phase,
-        isTerminal: spec.isTerminal,
-        ...(options || {}),
-      });
-    },
-    actor(init, driver, options) {
-      return new Actor(init, driver, {
-        transition: transitionFn,
-        phase: spec.phase,
-        isTerminal: spec.isTerminal,
-        ...(options || {}),
-      });
-    },
-    replay(init, trace) {
-      const r = runner(init);
-      const effects = [];
-      for (const event of trace) {
-        const outcome = r.step(event);
-        for (let i = 0; i < outcome.effects.length; i++) {
-          effects.push(outcome.effects[i]);
-        }
-      }
-      return { state: r.state, effects };
-    },
-  };
-  return model;
-}
-
 const DEFAULT_MAX_EFFECT_STEPS = 1000;
-
-class AsyncDriver {
-  constructor(initialState, options) {
-    if (!options || typeof options !== "object") {
-      throw new TypeError("AsyncDriver(initialState, options) requires an options object");
-    }
-    this._state = initialState;
-    this._transition = resolveTransition(options, "AsyncDriver");
-    this._phase = typeof options.phase === "function" ? options.phase : undefined;
-    this._isTerminal =
-      typeof options.isTerminal === "function" ? options.isTerminal : undefined;
-    this._ctx = options.ctx;
-    const maxSteps =
-      options.maxEffectSteps !== undefined
-        ? options.maxEffectSteps
-        : DEFAULT_MAX_EFFECT_STEPS;
-    if (
-      typeof maxSteps !== "number" ||
-      !Number.isInteger(maxSteps) ||
-      maxSteps < 0
-    ) {
-      throw new RangeError(
-        "AsyncDriver: maxEffectSteps must be a non-negative integer"
-      );
-    }
-    this._maxEffectSteps = maxSteps;
-  }
-
-  get state() {
-    return this._state;
-  }
-
-  get phase() {
-    return this._phase ? this._phase(this._state) : undefined;
-  }
-
-  get isTerminal() {
-    return this._isTerminal ? Boolean(this._isTerminal(this._state)) : false;
-  }
-
-  get ctx() {
-    return this._ctx;
-  }
-
-  async _runEvent(event, handleEffect) {
-    if (this.isTerminal) {
-      return { state: this._state, transitions: 0, effectsHandled: 0 };
-    }
-    const queue = [event];
-    let head = 0;
-    let transitions = 0;
-    let effectsHandled = 0;
-    let effectSteps = 0;
-
-    while (head < queue.length) {
-      if (this.isTerminal) {
-        break;
-      }
-      const ev = queue[head++];
-      const result = this._transition(this._state, ev, this._ctx);
-      if (!Array.isArray(result) || result.length !== 2) {
-        throw new TypeError(
-          "AsyncDriver: transition must return a [nextState, effects] tuple"
-        );
-      }
-      const [nextState, effects] = result;
-      this._state = nextState;
-      transitions += 1;
-
-      if (handleEffect && Array.isArray(effects) && effects.length > 0) {
-        for (let i = 0; i < effects.length; i++) {
-          effectsHandled += 1;
-          const out = await handleEffect(effects[i]);
-          if (out !== undefined && out !== null && !this.isTerminal) {
-            const followUps = Array.isArray(out) ? out : [out];
-            for (let j = 0; j < followUps.length; j++) {
-              if (effectSteps >= this._maxEffectSteps) {
-                throw new Error(
-                  `AsyncDriver: maxEffectSteps (${this._maxEffectSteps}) exceeded; possible runaway effect cycle`
-                );
-              }
-              effectSteps += 1;
-              queue.push(followUps[j]);
-            }
-          }
-        }
-      }
-    }
-
-    return { state: this._state, transitions, effectsHandled };
-  }
-
-  async dispatch(event, handleEffect) {
-    const outcome = await this._runEvent(event, handleEffect);
-    return outcome.state;
-  }
-
-  async reconcileOnce(observe, handleEffect) {
-    if (typeof observe !== "function") {
-      throw new TypeError("AsyncDriver.reconcileOnce: observe must be a function");
-    }
-    if (this.isTerminal) {
-      return {
-        reconciled: false,
-        state: this._state,
-        transitions: 0,
-        effectsHandled: 0,
-      };
-    }
-    const event = await observe(this._state);
-    if (event === null || event === undefined) {
-      return {
-        reconciled: false,
-        state: this._state,
-        transitions: 0,
-        effectsHandled: 0,
-      };
-    }
-    const outcome = await this._runEvent(event, handleEffect);
-    return {
-      reconciled: outcome.transitions > 0,
-      state: outcome.state,
-      transitions: outcome.transitions,
-      effectsHandled: outcome.effectsHandled,
-    };
-  }
-}
 
 class Actor {
   constructor(initialState, driver, options) {
@@ -1610,8 +784,8 @@ class Actor {
     this._driver = driver;
     this._transition = resolveTransition(options, "Actor");
     this._phase = typeof options.phase === "function" ? options.phase : undefined;
-    this._isTerminal =
-      typeof options.isTerminal === "function" ? options.isTerminal : undefined;
+    this._terminal =
+      typeof options.terminal === "function" ? options.terminal : undefined;
     this._ctx = options.ctx;
     const maxSteps =
       options.maxEffectSteps !== undefined
@@ -1638,7 +812,7 @@ class Actor {
   }
 
   get isTerminal() {
-    return this._isTerminal ? Boolean(this._isTerminal(this._state)) : false;
+    return this._terminal ? Boolean(this._terminal(this._state)) : false;
   }
 
   get ctx() {
@@ -1702,23 +876,806 @@ class Actor {
   }
 }
 
-function createActor(initialState, driver, options) {
-  return new Actor(initialState, driver, options);
+class Model {
+  constructor(spec) {
+    if (!spec || typeof spec !== "object") {
+      throw new TypeError("new Model(spec) requires a specification object");
+    }
+    if (!("init" in spec) || spec.init === undefined) {
+      throw new TypeError("Model: `init` is required");
+    }
+    if (spec.phase !== undefined && typeof spec.phase !== "function") {
+      throw new TypeError("Model: phase must be a function");
+    }
+    if (spec.terminal !== undefined && typeof spec.terminal !== "function") {
+      throw new TypeError("Model: terminal must be a function");
+    }
+    if (spec.stateKey !== undefined && typeof spec.stateKey !== "function") {
+      throw new TypeError("Model: stateKey must be a function");
+    }
+
+    this._init = spec.init;
+    this._ctx = spec.ctx;
+    this._phase = spec.phase || (() => "default");
+    this._terminal = spec.terminal;
+    this._stateKey = spec.stateKey;
+    this._transition = resolveTransition(spec, "Model");
+
+    if (typeof spec.events === "function") {
+      this._events = spec.events;
+    } else if (Array.isArray(spec.events)) {
+      const staticEvents = spec.events.slice();
+      this._events = () => staticEvents;
+    } else {
+      throw new TypeError(
+        "Model: events must be a function (state) => Event[] or an array of events"
+      );
+    }
+
+    this._allowedPhaseKeys =
+      spec.phases !== undefined
+        ? (() => {
+            if (typeof spec.phases === "string" || !Array.isArray(spec.phases)) {
+              throw new TypeError("Model: phases must be an array of phases");
+            }
+            return new Set(spec.phases.map(canonicalize));
+          })()
+        : null;
+
+    if (
+      this._allowedPhaseKeys !== null &&
+      spec.transitions !== undefined &&
+      spec.transitions !== null &&
+      typeof spec.transitions === "object" &&
+      !Array.isArray(spec.transitions)
+    ) {
+      for (const k of Object.keys(spec.transitions)) {
+        this._validatePhase(k);
+      }
+    }
+
+    this._invariants = [];
+    this._pre = [];
+    this._post = [];
+    this._inPhase = [];
+    this._onEnter = [];
+    this._onExit = [];
+    this._onTransition = [];
+    this._forbidTransition = [];
+    this._noEffectsIn = [];
+    this._forbidEffectIn = [];
+    this._effectRequires = [];
+    this._canAlwaysReach = [];
+    this._countTransitions = [];
+    this._trackMax = [];
+    this._lints = [];
+    this._terminalImmutable = false;
+    this._canAlwaysReachTerminal = false;
+    this._requirePhases = undefined;
+    this._warnVacuousRules = false;
+    this._warnHighBranching = undefined;
+    this._warnDeadEvents = false;
+    this._warnDeadEventsExpected = undefined;
+    this._warnDeadEnds = false;
+  }
+
+  _validatePhase(p) {
+    if (
+      this._allowedPhaseKeys !== null &&
+      !this._allowedPhaseKeys.has(canonicalize(p))
+    ) {
+      throw new Error(`unknown phase '${String(p)}'`);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Layer 0 Primitives
+  // -------------------------------------------------------------------------
+
+  invariant(name, fn) {
+    if (typeof fn !== "function") {
+      throw new TypeError("invariant: check must be a function");
+    }
+    this._invariants.push({ name, check: fn });
+    return this;
+  }
+
+  pre(name, fn) {
+    if (typeof fn !== "function") {
+      throw new TypeError("pre: check must be a function");
+    }
+    this._pre.push({ name, check: fn });
+    return this;
+  }
+
+  post(name, fn) {
+    if (typeof fn !== "function") {
+      throw new TypeError("post: check must be a function");
+    }
+    this._post.push({ name, check: fn });
+    return this;
+  }
+
+  canAlwaysReach(name, pred) {
+    if (typeof pred !== "function") {
+      throw new TypeError("canAlwaysReach: predicate must be a function");
+    }
+    this._canAlwaysReach.push({ name, check: pred });
+    return this;
+  }
+
+  countTransitions(name, pred) {
+    if (typeof pred !== "function") {
+      throw new TypeError("countTransitions: predicate must be a function");
+    }
+    if (this._countTransitions.some((r) => r.name === name)) {
+      throw new Error(`duplicate transition counter name: \`${name}\``);
+    }
+    this._countTransitions.push({ name, check: pred });
+    return this;
+  }
+
+  trackMax(name, value) {
+    if (typeof value !== "function") {
+      throw new TypeError("trackMax: value must be a function");
+    }
+    if (this._trackMax.some((r) => r.name === name)) {
+      throw new Error(`duplicate state maximum tracker name: \`${name}\``);
+    }
+    this._trackMax.push({ name, check: value });
+    return this;
+  }
+
+  lint(name, fn) {
+    if (typeof fn !== "function") {
+      throw new TypeError("lint: check must be a function");
+    }
+    this._lints.push({ name, check: fn });
+    return this;
+  }
+
+  // -------------------------------------------------------------------------
+  // Layer 1 Derived Helpers
+  // -------------------------------------------------------------------------
+
+  never(name, pred) {
+    if (typeof pred !== "function") {
+      throw new TypeError("never: predicate must be a function");
+    }
+    return this.invariant(name, (state) => !pred(state));
+  }
+
+  inPhase(phase, name, pred) {
+    this._validatePhase(phase);
+    if (typeof pred !== "function") {
+      throw new TypeError("inPhase: predicate must be a function");
+    }
+    this._inPhase.push({ phase, name, check: pred });
+    return this;
+  }
+
+  onEnter(phase, name, pred) {
+    this._validatePhase(phase);
+    if (typeof pred !== "function") {
+      throw new TypeError("onEnter: predicate must be a function");
+    }
+    this._onEnter.push({ phase, name, check: pred });
+    return this;
+  }
+
+  onExit(phase, name, pred) {
+    this._validatePhase(phase);
+    if (typeof pred !== "function") {
+      throw new TypeError("onExit: predicate must be a function");
+    }
+    this._onExit.push({ phase, name, check: pred });
+    return this;
+  }
+
+  onTransition(fromPhase, toPhase, name, pred) {
+    this._validatePhase(fromPhase);
+    this._validatePhase(toPhase);
+    if (typeof pred !== "function") {
+      throw new TypeError("onTransition: predicate must be a function");
+    }
+    this._onTransition.push({ from: fromPhase, to: toPhase, name, check: pred });
+    return this;
+  }
+
+  forbidPhase(phase) {
+    this._validatePhase(phase);
+    const phaseKey = canonicalize(phase);
+    const label = String(phase);
+    return this.invariant(
+      `forbidPhase(${label})`,
+      (state) =>
+        canonicalize(this._phase(state)) !== phaseKey ||
+        `reached forbidden phase ${label}`
+    );
+  }
+
+  forbidTransition(fromPhase, toPhase) {
+    this._validatePhase(fromPhase);
+    this._validatePhase(toPhase);
+    this._forbidTransition.push({ from: fromPhase, to: toPhase });
+    return this;
+  }
+
+  noEffectsIn(phase) {
+    this._validatePhase(phase);
+    this._noEffectsIn.push(phase);
+    return this;
+  }
+
+  forbidEffectIn(phase, name, isEffect) {
+    this._validatePhase(phase);
+    if (typeof isEffect !== "function") {
+      throw new TypeError("forbidEffectIn: isEffect must be a function");
+    }
+    this._forbidEffectIn.push({ phase, name, pred: isEffect });
+    return this;
+  }
+
+  effectRequires(name, isEffect, allowedWhen) {
+    if (typeof isEffect !== "function") {
+      throw new TypeError("effectRequires: isEffect must be a function");
+    }
+    if (typeof allowedWhen !== "function") {
+      throw new TypeError("effectRequires: allowedWhen must be a function");
+    }
+    this._effectRequires.push({ name, isEffect, allowedWhen });
+    return this;
+  }
+
+  allowPhaseTransitions(allowed, maybeFn) {
+    if (typeof allowed === "string" && typeof maybeFn === "function") {
+      const fn = maybeFn;
+      return this.post(allowed, (old, _ev, next, _fx) =>
+        fn(this._phase(old), this._phase(next)) || "disallowed phase transition"
+      );
+    }
+    if (typeof allowed === "function") {
+      const fn = allowed;
+      return this.post("allow_phase_transitions", (old, _ev, next, _fx) =>
+        fn(this._phase(old), this._phase(next)) || "disallowed phase transition"
+      );
+    }
+    if (allowed && typeof allowed[Symbol.iterator] === "function" && typeof allowed !== "string") {
+      const pairSet = new Set();
+      for (const pair of allowed) {
+        if (!Array.isArray(pair) || pair.length !== 2) {
+          throw new TypeError(
+            "allowPhaseTransitions: each entry must be a [fromPhase, toPhase] tuple"
+          );
+        }
+        const [from, to] = pair;
+        this._validatePhase(from);
+        this._validatePhase(to);
+        pairSet.add(`${canonicalize(from)}\0${canonicalize(to)}`);
+      }
+      return this.post("allow_phase_transitions", (old, _ev, next, _fx) => {
+        const oldP = this._phase(old);
+        const nextP = this._phase(next);
+        const oldKey = canonicalize(oldP);
+        const nextKey = canonicalize(nextP);
+        if (oldKey === nextKey || pairSet.has(`${oldKey}\0${nextKey}`)) {
+          return true;
+        }
+        return `disallowed phase transition ${String(oldP)} -> ${String(nextP)}`;
+      });
+    }
+    throw new TypeError(
+      "allowPhaseTransitions: expected an array of [fromPhase, toPhase] tuples or a predicate function"
+    );
+  }
+
+  canAlwaysReachTerminal() {
+    this._canAlwaysReachTerminal = true;
+    return this;
+  }
+
+  terminalImmutable() {
+    this._terminalImmutable = true;
+    return this;
+  }
+
+  requirePhases(phases) {
+    const arr = Array.from(phases);
+    for (const p of arr) this._validatePhase(p);
+    this._requirePhases = arr;
+    return this;
+  }
+
+  warnVacuousRules() {
+    this._warnVacuousRules = true;
+    return this;
+  }
+
+  warnHighBranching(maxBranching) {
+    this._warnHighBranching = maxBranching;
+    return this;
+  }
+
+  warnDeadEvents(events) {
+    this._warnDeadEvents = true;
+    if (events !== undefined) {
+      if (typeof events === "string" || typeof events[Symbol.iterator] !== "function") {
+        throw new TypeError("warnDeadEvents: events must be an iterable of events");
+      }
+      this._warnDeadEventsExpected = Array.from(events);
+    }
+    return this;
+  }
+
+  warnDeadEnds() {
+    this._warnDeadEnds = true;
+    return this;
+  }
+
+  // -------------------------------------------------------------------------
+  // Verification & Runtime
+  // -------------------------------------------------------------------------
+
+  verify(opts) {
+    let options;
+    if (typeof opts === "number") {
+      options = { maxStates: opts, fuzz: false };
+    } else if (opts === undefined || opts === null) {
+      options = {};
+    } else if (typeof opts === "object" && !Array.isArray(opts)) {
+      options = opts;
+    } else {
+      throw new TypeError(
+        "Model.verify: expected a maxStates number or options object"
+      );
+    }
+    const expectedDeadEvents = this._warnDeadEventsExpected;
+    const bridge = buildMachineBridge(
+      {
+        init: this._init,
+        seeds: options.seeds,
+        transition: this._transition,
+        events: this._events,
+        phase: this._phase,
+        terminal: this._terminal,
+        ctx: this._ctx,
+        stateKey: this._stateKey,
+        invariants: this._invariants,
+        pre: this._pre,
+        post: this._post,
+        inPhase: this._inPhase,
+        onEnter: this._onEnter,
+        onExit: this._onExit,
+        onTransition: this._onTransition,
+        forbidTransition: this._forbidTransition,
+        noEffectsIn: this._noEffectsIn,
+        forbidEffectIn: this._forbidEffectIn,
+        effectRequires: this._effectRequires,
+        canAlwaysReach: this._canAlwaysReach,
+        countTransitions: this._countTransitions,
+        trackMax: this._trackMax,
+        trackObservedEvents: Boolean(expectedDeadEvents && expectedDeadEvents.length > 0),
+      },
+      "Model.verify"
+    );
+
+    const requirePhases =
+      this._requirePhases !== undefined
+        ? Array.from(this._requirePhases, (p) => bridge.phases.intern(p))
+        : undefined;
+
+    const allLints = this._lints.slice();
+    if (expectedDeadEvents && expectedDeadEvents.length > 0) {
+      allLints.push({
+        name: "dead_events",
+        check: () => {
+          const unseen = [];
+          const seenKeys = new Set();
+          for (const ev of expectedDeadEvents) {
+            const k = canonicalize(ev);
+            if (!bridge.observedEventKeys.has(k) && !seenKeys.has(k)) {
+              seenKeys.add(k);
+              unseen.push(k);
+            }
+          }
+          if (unseen.length > 0) {
+            return `event(s) never generated during verification: ${unseen.join(", ")}`;
+          }
+          return true;
+        },
+      });
+    }
+
+    const lints = normalizeRules(
+      allLints,
+      (fn) => (rawSnap) => fn(buildLintReportView(rawSnap, bridge.phases))
+    );
+
+    const fuzz = normalizeFuzzOption(options.fuzz);
+    const raw = native.verifyRaw({
+      seeds: bridge.seedKeys,
+      transition: bridge.transition,
+      events: bridge.eventsFn,
+      phase: bridge.phaseFn,
+      expandBatch: bridge.expandBatch,
+      describe: bridge.describe,
+      invariants: bridge.invariants,
+      pre: bridge.pre,
+      post: bridge.post,
+      inPhase: bridge.inPhase,
+      onEnter: bridge.onEnter,
+      onExit: bridge.onExit,
+      onTransition: bridge.onTransition,
+      forbidTransition: bridge.forbidTransition,
+      noEffectsIn: bridge.noEffectsIn,
+      forbidEffectIn: bridge.forbidEffectIn,
+      effectRequires: bridge.effectRequires,
+      terminalImmutable: this._terminalImmutable ? true : undefined,
+      canAlwaysReachTerminal: this._canAlwaysReachTerminal ? true : undefined,
+      canAlwaysReach: bridge.canAlwaysReach,
+      countTransitions: bridge.countTransitions,
+      trackMax: bridge.trackMax,
+      isTerminal: bridge.isTerminalFn,
+      maxStates: options.maxStates,
+      maxDepth: options.maxDepth,
+      fuzz,
+      requirePhases,
+      warnDeadEnds: this._warnDeadEnds ? true : undefined,
+      warnVacuousRules: this._warnVacuousRules ? true : undefined,
+      warnHighBranching: this._warnHighBranching,
+      warnDeadEvents: this._warnDeadEvents ? true : undefined,
+      lints,
+      stateKey: bridge.stateKeyFn,
+    });
+    return hydrateReport(raw, bridge, fuzz !== undefined);
+  }
+
+  graph(maxStates) {
+    const bridge = buildMachineBridge(
+      {
+        init: this._init,
+        transition: this._transition,
+        events: this._events,
+        phase: this._phase,
+        terminal: this._terminal,
+        ctx: this._ctx,
+        stateKey: this._stateKey,
+      },
+      "Model.graph"
+    );
+
+    const raw = native.graphRaw({
+      init: bridge.initKey,
+      transition: bridge.transition,
+      events: bridge.eventsFn,
+      phase: bridge.phaseFn,
+      describe: bridge.describe,
+      isTerminal: bridge.isTerminalFn,
+      stateKey: bridge.stateKeyFn,
+      maxStates,
+    });
+
+    const mermaid = raw.mermaid;
+    const dot = raw.dot;
+    const latex = raw.latex;
+    return {
+      initial: bridge.phases.get(raw.initial),
+      phases: raw.phases.map((id) => bridge.phases.get(id)),
+      terminals: raw.terminals.map((id) => bridge.phases.get(id)),
+      edges: raw.edges.map((e) => ({
+        from: bridge.phases.get(e.from),
+        to: bridge.phases.get(e.to),
+        events: e.events,
+      })),
+      toMermaid() {
+        return mermaid;
+      },
+      toDot() {
+        return dot;
+      },
+      toLatex() {
+        return latex;
+      },
+    };
+  }
+
+  _checkInvariants(state, trace) {
+    for (let i = 0; i < this._invariants.length; i++) {
+      const rule = this._invariants[i];
+      const msg = evalRuleJs(rule.check(state), rule.name);
+      if (msg !== null) {
+        throw new Error(formatRunnerViolation("invariant", rule.name, msg, trace));
+      }
+    }
+    if (this._inPhase.length > 0) {
+      const statePhaseKey = canonicalize(this._phase(state));
+      for (let i = 0; i < this._inPhase.length; i++) {
+        const rule = this._inPhase[i];
+        if (statePhaseKey === canonicalize(rule.phase)) {
+          const msg = evalRuleJs(rule.check(state), rule.name);
+          if (msg !== null) {
+            throw new Error(
+              formatRunnerViolation("invariant", rule.name, msg, trace)
+            );
+          }
+        }
+      }
+    }
+  }
+
+  runner() {
+    let currentState = this._init;
+    const history = [];
+    this._checkInvariants(currentState, history);
+
+    const self = this;
+    return {
+      get state() {
+        return currentState;
+      },
+      get phase() {
+        return self._phase(currentState);
+      },
+      get trace() {
+        return history.slice();
+      },
+      step(event) {
+        const failTrace = () => history.concat([event]);
+        for (let i = 0; i < self._pre.length; i++) {
+          const rule = self._pre[i];
+          const msg = evalRuleJs(rule.check(currentState, event), rule.name);
+          if (msg !== null) {
+            throw new Error(
+              formatRunnerViolation("pre", rule.name, msg, failTrace())
+            );
+          }
+        }
+
+        const res = self._transition(currentState, event, self._ctx);
+        if (!Array.isArray(res) || res.length < 1) {
+          throw new TypeError(
+            "transition(state, event) must return a tuple [nextState, effects]"
+          );
+        }
+        const nextState = res[0];
+        const fxList = res[1] === undefined ? [] : res[1];
+        if (!Array.isArray(fxList)) {
+          throw new TypeError(
+            "transition(state, event) second tuple element (effects) must be an array"
+          );
+        }
+
+        for (let i = 0; i < self._post.length; i++) {
+          const rule = self._post[i];
+          const msg = evalRuleJs(
+            rule.check(currentState, event, nextState, fxList),
+            rule.name
+          );
+          if (msg !== null) {
+            throw new Error(
+              formatRunnerViolation("post", rule.name, msg, failTrace())
+            );
+          }
+        }
+
+        if (
+          self._onEnter.length > 0 ||
+          self._onExit.length > 0 ||
+          self._onTransition.length > 0 ||
+          self._forbidTransition.length > 0 ||
+          self._noEffectsIn.length > 0 ||
+          self._forbidEffectIn.length > 0
+        ) {
+          const prevPhaseKey = canonicalize(self._phase(currentState));
+          const nextPhaseKey = canonicalize(self._phase(nextState));
+          for (let i = 0; i < self._onEnter.length; i++) {
+            const rule = self._onEnter[i];
+            const targetKey = canonicalize(rule.phase);
+            if (prevPhaseKey !== targetKey && nextPhaseKey === targetKey) {
+              const msg = evalRuleJs(
+                rule.check(currentState, event, nextState, fxList),
+                rule.name
+              );
+              if (msg !== null) {
+                throw new Error(
+                  formatRunnerViolation("post", rule.name, msg, failTrace())
+                );
+              }
+            }
+          }
+          for (let i = 0; i < self._onExit.length; i++) {
+            const rule = self._onExit[i];
+            const targetKey = canonicalize(rule.phase);
+            if (prevPhaseKey === targetKey && nextPhaseKey !== targetKey) {
+              const msg = evalRuleJs(
+                rule.check(currentState, event, nextState, fxList),
+                rule.name
+              );
+              if (msg !== null) {
+                throw new Error(
+                  formatRunnerViolation("post", rule.name, msg, failTrace())
+                );
+              }
+            }
+          }
+          for (let i = 0; i < self._onTransition.length; i++) {
+            const rule = self._onTransition[i];
+            if (
+              prevPhaseKey === canonicalize(rule.from) &&
+              nextPhaseKey === canonicalize(rule.to)
+            ) {
+              const msg = evalRuleJs(
+                rule.check(currentState, event, nextState, fxList),
+                rule.name
+              );
+              if (msg !== null) {
+                throw new Error(
+                  formatRunnerViolation("post", rule.name, msg, failTrace())
+                );
+              }
+            }
+          }
+          for (let i = 0; i < self._forbidTransition.length; i++) {
+            const rule = self._forbidTransition[i];
+            if (
+              prevPhaseKey === canonicalize(rule.from) &&
+              nextPhaseKey === canonicalize(rule.to)
+            ) {
+              const fromLabel = canonicalize(rule.from);
+              const toLabel = canonicalize(rule.to);
+              throw new Error(
+                formatRunnerViolation(
+                  "post",
+                  `forbid_transition(${fromLabel} -> ${toLabel})`,
+                  `forbidden transition ${fromLabel} -> ${toLabel}`,
+                  failTrace()
+                )
+              );
+            }
+          }
+          for (let i = 0; i < self._noEffectsIn.length; i++) {
+            const p = self._noEffectsIn[i];
+            if (prevPhaseKey === canonicalize(p) && fxList.length > 0) {
+              const label = canonicalize(p);
+              throw new Error(
+                formatRunnerViolation(
+                  "post",
+                  `no_effects_in(${label})`,
+                  `emitted effect(s) while in phase ${label}`,
+                  failTrace()
+                )
+              );
+            }
+          }
+          for (let i = 0; i < self._forbidEffectIn.length; i++) {
+            const rule = self._forbidEffectIn[i];
+            if (prevPhaseKey === canonicalize(rule.phase) && fxList.some(rule.pred)) {
+              throw new Error(
+                formatRunnerViolation(
+                  "post",
+                  rule.name,
+                  `${rule.name} violated`,
+                  failTrace()
+                )
+              );
+            }
+          }
+        }
+
+        for (let i = 0; i < self._effectRequires.length; i++) {
+          const rule = self._effectRequires[i];
+          if (fxList.some(rule.isEffect)) {
+            const msg = evalRuleJs(
+              rule.allowedWhen(currentState, event, nextState),
+              rule.name
+            );
+            if (msg !== null) {
+              throw new Error(
+                formatRunnerViolation("post", rule.name, msg, failTrace())
+              );
+            }
+          }
+        }
+
+        if (
+          self._terminalImmutable &&
+          typeof self._terminal === "function" &&
+          self._terminal(currentState) &&
+          (canonicalize(nextState) !== canonicalize(currentState) || fxList.length > 0)
+        ) {
+          throw new Error(
+            formatRunnerViolation(
+              "post",
+              "terminal_immutable",
+              "terminal state mutated or emitted effects",
+              failTrace()
+            )
+          );
+        }
+
+        self._checkInvariants(nextState, failTrace());
+
+        currentState = nextState;
+        history.push(event);
+        return { state: nextState, effects: fxList };
+      },
+    };
+  }
+
+  replay(trace) {
+    const r = this.runner();
+    const effects = [];
+    for (const event of trace) {
+      const outcome = r.step(event);
+      for (let i = 0; i < outcome.effects.length; i++) {
+        effects.push(outcome.effects[i]);
+      }
+    }
+    return { state: r.state, effects };
+  }
+
+  actor(driver, options) {
+    return new Actor(this._init, driver, {
+      transition: this._transition,
+      phase: this._phase,
+      terminal: this._terminal,
+      ctx: this._ctx,
+      ...(options || {}),
+    });
+  }
 }
 
-function createDriver(initialState, options) {
-  return new AsyncDriver(initialState, options);
+function checkLockOrder(opts) {
+  const bridge = buildMachineBridge(opts, "checkLockOrder");
+  const resources = new Map();
+
+  const heldFn = (stateKey, eventKey) => {
+    const list = opts.held(bridge.states.get(stateKey), bridge.events.get(eventKey));
+    if (!Array.isArray(list)) {
+      throw new TypeError("held(state, event) must return an array");
+    }
+    return list.map((r) => internStringMap(resources, r));
+  };
+
+  const requestedFn = (stateKey, eventKey) => {
+    const list = opts.requested(
+      bridge.states.get(stateKey),
+      bridge.events.get(eventKey)
+    );
+    if (!Array.isArray(list)) {
+      throw new TypeError("requested(state, event) must return an array");
+    }
+    return list.map((r) => internStringMap(resources, r));
+  };
+
+  const raw = native.checkLockOrderRaw({
+    init: bridge.initKey,
+    transition: bridge.transition,
+    events: bridge.eventsFn,
+    phase: bridge.phaseFn,
+    held: heldFn,
+    requested: requestedFn,
+    maxStates: opts.maxStates,
+  });
+
+  if (raw.ok) {
+    return {
+      ok: true,
+      edges: (raw.edges || []).map(([h, r]) => [resources.get(h), resources.get(r)]),
+      statesExplored: raw.statesExplored,
+      isExhaustive: raw.isExhaustive,
+    };
+  }
+  return {
+    ok: false,
+    cycle: (raw.cycle || []).map((r) => resources.get(r)),
+    statesExplored: raw.statesExplored,
+    isExhaustive: raw.isExhaustive,
+  };
 }
 
 module.exports = {
-  verify,
-  checkLockOrder,
-  canonicalize,
-  formatReport,
-  assertVerified,
-  defineMachine,
+  Model,
   Actor,
-  createActor,
-  AsyncDriver,
-  createDriver,
+  checkLockOrder,
 };

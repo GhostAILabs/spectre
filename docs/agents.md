@@ -28,15 +28,15 @@ Use one model for [verification, replay and regression tests](guide.md#run-the-s
 
 ### Require a complete search
 
-For a finite model, fail the test on a broken rule **or** an incomplete search:
+For a finite model, fail the test on a broken rule, an incomplete search, or any lint warning:
 
-| Language | Run | Assert |
-| --- | --- | --- |
-| Rust | `let report = model.check(10_000);` (or `model.verify(VerifyConfig::exhaustive(10_000))`) | `assert_verified!(result, exhaustive);` |
-| Python | `report = model.verify(init, fuzz=False)` | `report.assert_ok(exhaustive=True)` |
-| TypeScript | `const report = model.verify(init, { fuzz: false });` | `assertVerified(report, { exhaustive: true });` |
+| Language | Run & Assert |
+| --- | --- |
+| Rust | `let report = model.verify(10_000).assert_ok();` |
+| Python | `report = model.verify(10_000).assert_ok()` |
+| TypeScript | `const report = model.verify(10_000).assertOk();` |
 
-Check phase coverage and [advisory lints](guide.md#inspect-traces-formatters-and-advisory-lints). A generator that returns no events can finish immediately. Warnings do not fail the proof. Assert that `report.lints` is empty if warnings should fail the test.
+Check phase coverage and [advisory lints](guide.md#inspect-traces-formatters-and-advisory-lints). A generator that returns no events can finish immediately. `.assert_ok()` / `.assertOk()` fails on any lint warning by default.
 
 For lock-order checks, require both an acyclic result and an [exhaustive search](guide.md#check-lock-acquisition-order). For terminal reachability, remember that a path to a terminal state does not guarantee that every execution will take it.
 
@@ -44,9 +44,9 @@ For lock-order checks, require both an acyclic result and an [exhaustive search]
 
 These settings sample 500 traces of up to 24 steps with seed 7:
 
-- Rust: `VerifyConfig::fuzz(500, 24, 7)`
-- Python: `model.verify(init, max_states=0, fuzz={"iterations": 500, "max_steps": 24, "rng_seed": 7})`
-- TypeScript: `model.verify(init, { maxStates: 0, fuzz: { iterations: 500, maxSteps: 24, rngSeed: 7 } })`
+- Rust: `model.verify(VerifyConfig::fuzz(500, 24, 7))`
+- Python: `model.verify(max_states=0, fuzz={"iterations": 500, "max_steps": 24, "rng_seed": 7})`
+- TypeScript: `model.verify({ maxStates: 0, fuzz: { iterations: 500, maxSteps: 24, rngSeed: 7 } })`
 
 Record the seed, starting states and search limits. A passing fuzz test means no violation was found within that budget. Do not report it as an exhaustive proof.
 

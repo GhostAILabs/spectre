@@ -9,7 +9,8 @@ use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
 use spectre::concurrency::check_lock_order;
-use spectre::verify::{Model, RuleSet, VerifyConfig};
+use spectre::verify::engine::verify_parallel;
+use spectre::verify::{Model, RuleSet, VerifyConfig, VerifyResultExt};
 use spectre::{Actor, Machine, Phase};
 
 // Exact README `Job` machine
@@ -61,7 +62,7 @@ fn job_events(_: &Job) -> Vec<Event> {
 fn readme_job_machine_and_phase_graph_mermaid() {
     let model = Model::new(Job::Running(0), job_events, job_rules());
 
-    let report = model.check(100);
+    let report = model.verify(100).assert_ok();
     assert!(report.exhaustive);
 
     let mermaid = model.graph().to_mermaid();
@@ -74,12 +75,15 @@ fn readme_job_machine_and_phase_graph_mermaid() {
 fn ruleset_works_with_verify_and_verify_parallel() {
     let model = Model::new(Job::Running(0), job_events, job_rules());
 
-    let seq = model
-        .verify(VerifyConfig::exhaustive(100))
-        .expect("sequential verify must pass");
-    let par = model
-        .verify_parallel(VerifyConfig::exhaustive(100))
-        .expect("parallel verify must pass");
+    let seq = model.verify(100).expect("sequential verify must pass");
+    let par = verify_parallel(
+        &[Job::Running(0)],
+        &(),
+        &job_rules(),
+        job_events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect("parallel verify must pass");
 
     assert!(seq.exhaustive);
     assert_eq!(seq, par);

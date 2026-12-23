@@ -414,26 +414,31 @@ def _mandatory_host_and_no_te(
     return prev["host"] is not None and prev["transfer_encoding"] is None
 
 
-def make_model(max_body: int = MODEL_MAX_BODY, events=None) -> spectre.Model:
+def make_model(
+    max_body: int = MODEL_MAX_BODY,
+    events=None,
+    *,
+    require_all_phases: bool = True,
+) -> spectre.Model:
     ev_list = EVENTS if events is None else events
-    return (
+    model = (
         spectre.Model(
+            make_conn(),
             transitions=make_transitions(max_body),
             events=lambda _s: ev_list,
             phase=lambda s: s["phase"],
             phases=ALL_PHASES,
-            is_terminal=is_terminal,
+            terminal=is_terminal,
             state_key=make_state_key(max_body),
-            invariants={
-                "request body never exceeds declared or maximum length": lambda s: _bounded_body(
-                    s, max_body
-                )
-            },
-            on_exit={
-                "ReadingHeaders": {
-                    "leaving ReadingHeaders requires Host and forbids Transfer-Encoding": _mandatory_host_and_no_te
-                }
-            },
+        )
+        .invariant(
+            "request body never exceeds declared or maximum length",
+            lambda s: _bounded_body(s, max_body),
+        )
+        .on_exit(
+            "ReadingHeaders",
+            "leaving ReadingHeaders requires Host and forbids Transfer-Encoding",
+            _mandatory_host_and_no_te,
         )
         .never(
             "Content-Length and Transfer-Encoding never co-occur",
@@ -462,8 +467,10 @@ def make_model(max_body: int = MODEL_MAX_BODY, events=None) -> spectre.Model:
         )
         .terminal_immutable()
         .can_always_reach_terminal()
-        .require_phases(ALL_PHASES)
     )
+    if require_all_phases:
+        model = model.require_phases(ALL_PHASES)
+    return model
 
 
 def verify_split_line_detection() -> None:
@@ -479,8 +486,10 @@ def verify_split_line_detection() -> None:
     ]
 
     # Real machine passes under split-line reads.
-    ok_model = make_model(max_body=MODEL_MAX_BODY, events=split_events)
-    ok_report = ok_model.verify(make_conn(), max_states=10_000, fuzz=False, require_phases=[])
+    ok_model = make_model(
+        max_body=MODEL_MAX_BODY, events=split_events, require_all_phases=False
+    )
+    ok_report = ok_model.verify(max_states=10_000, fuzz=False)
     assert ok_report.ok and ok_report.exhaustive, ok_report.format_pretty()
 
     # Deliberately buggy machine that forgets the Host check when `\r\n` is split across two reads.
@@ -508,19 +517,19 @@ def verify_split_line_detection() -> None:
         return real_on_headers(s, ev)
 
     buggy_model = spectre.Model(
+        make_conn(),
         transitions={**real_transitions, "ReadingHeaders": buggy_on_headers},
         events=lambda _s: split_events,
         phase=lambda s: s["phase"],
         phases=ALL_PHASES,
-        is_terminal=is_terminal,
+        terminal=is_terminal,
         state_key=make_state_key(MODEL_MAX_BODY),
-        on_exit={
-            "ReadingHeaders": {
-                "leaving ReadingHeaders requires Host and forbids Transfer-Encoding": _mandatory_host_and_no_te
-            }
-        },
+    ).on_exit(
+        "ReadingHeaders",
+        "leaving ReadingHeaders requires Host and forbids Transfer-Encoding",
+        _mandatory_host_and_no_te,
     )
-    buggy_report = buggy_model.verify(make_conn(), max_states=10_000, fuzz=False)
+    buggy_report = buggy_model.verify(max_states=10_000, fuzz=False)
     assert not buggy_report.ok, "buggy split-line machine must be caught by state_key"
     assert buggy_report.violation is not None
     assert (
@@ -586,7 +595,7 @@ async def start_http_server(
     async def handle_client(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        await server_model.actor(make_conn(), HttpConnDriver(reader, writer))
+        await server_model.actor(HttpConnDriver(reader, writer))
 
     return await asyncio.start_server(handle_client, host, port)
 
@@ -684,7 +693,7 @@ async def main() -> None:
             await server.serve_forever()
         return
 
-    report = make_model(MODEL_MAX_BODY).check(make_conn(), max_states=10_000)
+    report = make_model(MODEL_MAX_BODY).verify(10_000).assert_ok()
     assert report.exhaustive, "expected exhaustive verification modulo state_key"
     assert report.phases_reached == len(ALL_PHASES)
     print(f"PASS [HTTP Server]: {report.format_compact()}")

@@ -2,9 +2,9 @@
 //!
 //! Define invariants, pre-conditions, and post-conditions in a [`RuleSet`],
 //! pair them with an initial state and event generator in a [`Model`], and prove
-//! properties with [`Model::check`], [`Model::verify`], [`Model::verify_parallel`],
-//! or interactive [`Runner`] sessions. Lower-level multi-seed engine primitives
-//! and trace shrinkers live in [`engine`].
+//! properties with [`Model::verify`] (plus [`VerifyResultExt::assert_ok`]),
+//! or interactive [`Runner`] sessions. Lower-level multi-seed and parallel engine
+//! primitives and trace shrinkers live in [`engine`].
 //!
 //! Verification strategies are configured via [`VerifyConfig`] and [`Mode`]:
 //! - [`Mode::Auto`] runs bounded BFS up to [`DEFAULT_AUTO_MAX_STATES`] and
@@ -37,7 +37,7 @@ pub(crate) type SeededRunResult<M> =
 
 pub use crate::assert_verified;
 pub use model::{KeyedModel, Model, Runner, StepOutcome};
-pub use report::{LintWarning, TraceStep, VerifyReport, Violation, ViolationKind};
+pub use report::{LintWarning, TraceStep, VerifyReport, VerifyResultExt, Violation, ViolationKind};
 pub use rules::RuleSet;
 
 /// Default BFS state cap used by [`Mode::Auto`].
@@ -82,6 +82,12 @@ impl From<Mode> for VerifyConfig {
             mode,
             max_depth: None,
         }
+    }
+}
+
+impl From<usize> for VerifyConfig {
+    fn from(max_states: usize) -> Self {
+        Self::exhaustive(max_states)
     }
 }
 

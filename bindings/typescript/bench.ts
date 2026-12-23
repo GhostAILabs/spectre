@@ -1,9 +1,9 @@
 // Median seconds for one medium_grid search, consumed by scripts/bench.sh.
-import { verify } from "./index";
+import { Model } from "./index";
 
 function sample(): number {
   const start = performance.now();
-  const report = verify<number[], number>({
+  const report = new Model<number[], number>({
     init: [0, 0],
     transition(state, axis) {
       const next = [...state];
@@ -12,12 +12,17 @@ function sample(): number {
     },
     events: () => [0, 1],
     phase: (state) => state,
+  }).verify({
     maxStates: 4096,
     fuzz: false,
   });
   const elapsed = (performance.now() - start) / 1000;
-  if (!report.ok || !report.exhaustive || report.statesExplored !== 4096 ||
-      report.transitionsExplored !== 8192) {
+  if (
+    !report.ok ||
+    !report.exhaustive ||
+    report.statesExplored !== 4096 ||
+    report.transitionsExplored !== 8192
+  ) {
     throw new Error(`unexpected medium_grid result: ${JSON.stringify(report)}`);
   }
   return elapsed;

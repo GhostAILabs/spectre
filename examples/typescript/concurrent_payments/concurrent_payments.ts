@@ -9,7 +9,7 @@
  */
 
 import assert from "node:assert/strict";
-import { defineMachine, type Driver, type PhaseTransitions } from "../../../bindings/typescript";
+import { Model, type Driver, type PhaseTransitions } from "../../../bindings/typescript";
 
 type PaymentPhase = "Draft" | "Authorizing" | "Captured" | "Refunding" | "Refunded" | "Cancelled";
 
@@ -44,9 +44,9 @@ const makePayment = (amountCents = 100): PaymentState => ({
   status: "Draft", pendingCents: 0, amountCents, capturedCents: 0, refundedCents: 0, chargesEmitted: 0,
 });
 
-const isTerminal = (s: PaymentState): boolean => s.status === "Refunded" || s.status === "Cancelled";
+const terminal = (s: PaymentState): boolean => s.status === "Refunded" || s.status === "Cancelled";
 
-const TRANSITIONS: PhaseTransitions<PaymentState, PaymentEvent, PaymentEffect, PaymentPhase> = {
+const TRANSITIONS: PhaseTransitions<PaymentState, PaymentEvent, PaymentEffect, undefined, PaymentPhase> = {
   Draft(s, ev) {
     if (ev.type === "Submit" && s.amountCents > 0) {
       return [
@@ -90,39 +90,38 @@ const EVENTS: PaymentEvent[] = [
   ...[0, 20, 40, 60, 100, 150].map((cents): PaymentEvent => ({ type: "RequestRefund", cents })),
 ];
 
-const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPhase>({
+const model = new Model<PaymentState, PaymentEvent, PaymentEffect, undefined, PaymentPhase>({
+  init: makePayment(100),
   transitions: TRANSITIONS,
   events: () => EVENTS,
   phase: (s) => s.status,
   phases: ALL_PHASES,
-  isTerminal,
-  inPhase: [{ phase: "Refunded", name: "refunded payments match the full captured amount", check: (s) => s.refundedCents === s.capturedCents }],
-  onTransition: [
-    {
-      from: "Captured",
-      to: "Refunding",
-      name: "refund effect matches the pending refund amount",
-      check: (_o, _e, next, fx) =>
-        fx.length === 1 && fx[0]?.type === "Refund" && fx[0].cents === next.pendingCents,
-    },
-    {
-      from: "Authorizing",
-      to: "Cancelled",
-      name: "cancelling in-flight authorization emits compensating Void",
-      check: (old, ev, _next, fx) =>
-        ev.type !== "Cancel" ||
-        (fx.length === 1 && fx[0]?.type === "Void" && fx[0].cents === old.amountCents),
-    },
-  ],
-  post: [
-    {
-      name: "at most one Charge per transition",
-      check: (_o, _e, _n, fx) => fx.filter((e) => e.type === "Charge").length <= 1,
-    },
-  ],
-  canAlwaysReachTerminal: true,
-  requirePhases: ALL_PHASES,
+  terminal,
 })
+  .inPhase(
+    "Refunded",
+    "refunded payments match the full captured amount",
+    (s) => s.refundedCents === s.capturedCents,
+  )
+  .onTransition(
+    "Captured",
+    "Refunding",
+    "refund effect matches the pending refund amount",
+    (_o, _e, next, fx) =>
+      fx.length === 1 && fx[0]?.type === "Refund" && fx[0].cents === next.pendingCents,
+  )
+  .onTransition(
+    "Authorizing",
+    "Cancelled",
+    "cancelling in-flight authorization emits compensating Void",
+    (old, ev, _next, fx) =>
+      ev.type !== "Cancel" ||
+      (fx.length === 1 && fx[0]?.type === "Void" && fx[0].cents === old.amountCents),
+  )
+  .post(
+    "at most one Charge per transition",
+    (_o, _e, _n, fx) => fx.filter((e) => e.type === "Charge").length <= 1,
+  )
   .never("more than one charge is ever emitted", (s) => s.chargesEmitted > 1)
   .never(
     "refunded amount exceeds captured amount",
@@ -135,9 +134,11 @@ const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPh
       (next.chargesEmitted <= 1 && old.status === "Draft" && old.chargesEmitted === 0) ||
       "duplicate Charge effect",
   )
-  .terminalImmutable();
+  .terminalImmutable()
+  .canAlwaysReachTerminal()
+  .requirePhases(ALL_PHASES);
 
-const report = model.check(makePayment(100), 10_000);
+const report = model.verify(10_000).assertOk();
 assert.equal(report.phasesReached, 6);
 console.log(`PASS [Concurrent Payments]: ${report.formatCompact()}`);
 
@@ -158,7 +159,7 @@ const driver: Driver<PaymentState, PaymentEvent, PaymentEffect> = {
   },
 };
 
-const finalState = await model.actor(makePayment(100), driver);
+const finalState = await model.actor(driver);
 assert.equal(finalState.status, "Refunded");
 assert.equal(finalState.refundedCents, 100);
 assert.equal(effects.length, 3);

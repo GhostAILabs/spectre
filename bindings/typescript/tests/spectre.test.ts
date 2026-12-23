@@ -1,12 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import {
-  assertVerified,
-  canonicalize,
-  checkLockOrder,
-  defineMachine,
-  formatReport,
-  verify,
-} from "../index";
+import * as spectre from "../index";
+import { checkLockOrder, Model } from "../index";
 
 // ---------------------------------------------------------------------------
 // Realistic Payment State Machine
@@ -108,46 +102,52 @@ const PAYMENT_EVENTS: PaymentEvent[] = [
 ];
 
 describe("spectre-fsm", () => {
-  test("canonicalize produces identical keys regardless of property insertion order", () => {
-    const a = { z: 1, a: { y: true, x: [1, 0, null] } };
-    const b = { a: { x: [1, 0, null], y: true }, z: 1 };
-    expect(canonicalize(a)).toBe(canonicalize(b));
+  test("public exports are strictly minimal (Model, Actor, checkLockOrder)", () => {
+    const exportedKeys = Object.keys(spectre)
+      .filter((k) => k !== "default")
+      .sort();
+    expect(exportedKeys).toEqual(["Actor", "Model", "checkLockOrder"]);
   });
 
-  test("verify exhaustively verifies a valid Payment state machine (fuzz: false)", () => {
-    const report = verify<PaymentState, PaymentEvent, PaymentEffect>({
+  test("Model.verify exhaustively verifies a valid Payment state machine", () => {
+    const model = new Model<PaymentState, PaymentEvent, PaymentEffect, undefined, PaymentStatus>({
       init: PAYMENT_INIT,
       transition: (s, e) => paymentTransition(s, e, false),
       events: () => PAYMENT_EVENTS,
       phase: (s) => s.status,
-      isTerminal: (s) => s.status === "Refunded" || s.status === "Voided",
-      invariants: {
-        nonNegativeAmounts: (s) =>
+      terminal: (s) => s.status === "Refunded" || s.status === "Voided",
+    })
+      .invariant(
+        "nonNegativeAmounts",
+        (s) =>
           (s.authorized >= 0 && s.captured >= 0 && s.refunded >= 0) ||
-          "amounts must never be negative",
-        capturedWithinAuthorized: (s) =>
+          "amounts must never be negative"
+      )
+      .invariant(
+        "capturedWithinAuthorized",
+        (s) =>
           s.captured <= s.authorized ||
-          `captured (${s.captured}) exceeded authorized (${s.authorized})`,
-        refundedWithinCaptured: (s) =>
+          `captured (${s.captured}) exceeded authorized (${s.authorized})`
+      )
+      .invariant(
+        "refundedWithinCaptured",
+        (s) =>
           s.refunded <= s.captured ||
-          `refunded (${s.refunded}) exceeded captured (${s.captured})`,
-      },
-      post: {
-        ledgerMatchesBalanceDelta: (prev, _ev, next, effects) => {
-          const prevNet = prev.captured - prev.refunded;
-          const nextNet = next.captured - next.refunded;
-          const ledgerSum = effects
-            .filter((fx): fx is { type: "EmitLedger"; delta: number } => fx.type === "EmitLedger")
-            .reduce((acc, fx) => acc + fx.delta, 0);
-          return (
-            nextNet - prevNet === ledgerSum ||
-            `ledger delta ${ledgerSum} did not match balance delta ${nextNet - prevNet}`
-          );
-        },
-      },
-      maxStates: 1000,
-      fuzz: false,
-    });
+          `refunded (${s.refunded}) exceeded captured (${s.captured})`
+      )
+      .post("ledgerMatchesBalanceDelta", (prev, _ev, next, effects) => {
+        const prevNet = prev.captured - prev.refunded;
+        const nextNet = next.captured - next.refunded;
+        const ledgerSum = effects
+          .filter((fx): fx is { type: "EmitLedger"; delta: number } => fx.type === "EmitLedger")
+          .reduce((acc, fx) => acc + fx.delta, 0);
+        return (
+          nextNet - prevNet === ledgerSum ||
+          `ledger delta ${ledgerSum} did not match balance delta ${nextNet - prevNet}`
+        );
+      });
+
+    const report = model.verify({ maxStates: 1000, fuzz: false });
 
     expect(report.ok).toBe(true);
     expect(report.exhaustive).toBe(true);
@@ -155,39 +155,31 @@ describe("spectre-fsm", () => {
     expect(report.statesExplored).toBeGreaterThan(5);
     expect(report.transitionsExplored).toBeGreaterThan(10);
     expect(report.violation).toBeUndefined();
+    expect("pretty" in report).toBe(false);
+    expect("compact" in report).toBe(false);
+    expect("json" in report).toBe(false);
   });
 
-  test("verify seamlessly fuzzes when BFS cap is reached and is deterministic with rngSeed", () => {
-    const cappedBfs = verify<PaymentState, PaymentEvent, PaymentEffect>({
+  test("Model.verify seamlessly fuzzes when BFS cap is reached and is deterministic with rngSeed", () => {
+    const model = new Model<PaymentState, PaymentEvent, PaymentEffect>({
       init: PAYMENT_INIT,
       transition: (s, e) => paymentTransition(s, e, false),
       events: () => PAYMENT_EVENTS,
       phase: (s) => s.status,
-      isTerminal: (s) => s.status === "Refunded" || s.status === "Voided",
-      invariants: {
-        refundedWithinCaptured: (s) => s.refunded <= s.captured,
-      },
-      maxStates: 3,
-      fuzz: false,
-    });
+      terminal: (s) => s.status === "Refunded" || s.status === "Voided",
+    }).invariant("refundedWithinCaptured", (s) => s.refunded <= s.captured);
+
+    const cappedBfs = model.verify({ maxStates: 3, fuzz: false });
     expect(cappedBfs.ok).toBe(true);
     expect(cappedBfs.exhaustive).toBe(false);
     expect(cappedBfs.statesExplored).toBe(3);
 
-    const opts = {
-      init: PAYMENT_INIT,
-      transition: (s: PaymentState, e: PaymentEvent) => paymentTransition(s, e, false),
-      events: () => PAYMENT_EVENTS,
-      phase: (s: PaymentState) => s.status,
-      isTerminal: (s: PaymentState) => s.status === "Refunded" || s.status === "Voided",
-      invariants: {
-        refundedWithinCaptured: (s: PaymentState) => s.refunded <= s.captured,
-      },
+    const fuzzOpts = {
       maxStates: 3,
       fuzz: { iterations: 200, maxSteps: 16, rngSeed: 0x12345678 },
     };
-    const r1 = verify<PaymentState, PaymentEvent, PaymentEffect>(opts);
-    const r2 = verify<PaymentState, PaymentEvent, PaymentEffect>(opts);
+    const r1 = model.verify(fuzzOpts);
+    const r2 = model.verify(fuzzOpts);
 
     expect(r1.ok).toBe(true);
     expect(r1.exhaustive).toBe(false);
@@ -198,73 +190,73 @@ describe("spectre-fsm", () => {
     expect(r1.violation).toBeUndefined();
   });
 
-  test("verify supports multiple seeds and validates missing init/seeds", () => {
+  test("Model.verify supports multiple seeds and validates missing init/empty seeds", () => {
     const midSeed: PaymentState = {
       status: "Captured",
       authorized: 20,
       captured: 10,
       refunded: 0,
     };
-    const ok = verify<PaymentState, PaymentEvent, PaymentEffect>({
-      seeds: [PAYMENT_INIT, midSeed],
+    const okModel = new Model<PaymentState, PaymentEvent, PaymentEffect>({
+      init: PAYMENT_INIT,
       transition: (s, e) => paymentTransition(s, e, false),
       events: () => PAYMENT_EVENTS,
       phase: (s) => s.status,
-      invariants: {
-        refundedWithinCaptured: (s) => s.refunded <= s.captured,
-      },
-      fuzz: false,
-    });
+    }).invariant("refundedWithinCaptured", (s) => s.refunded <= s.captured);
+
+    const ok = okModel.verify({ seeds: [PAYMENT_INIT, midSeed], fuzz: false });
     expect(ok.ok).toBe(true);
     expect(ok.exhaustive).toBe(true);
 
     // Bug reachable in 1 step from midSeed
-    const buggy = verify<PaymentState, PaymentEvent, PaymentEffect>({
+    const buggyModel = new Model<PaymentState, PaymentEvent, PaymentEffect>({
       init: PAYMENT_INIT,
-      seeds: [midSeed],
       transition: (s, e) => paymentTransition(s, e, true),
       events: () => PAYMENT_EVENTS,
       phase: (s) => s.status,
-      invariants: {
-        refundedWithinCaptured: (s) =>
-          s.refunded <= s.captured || `over-refunded: ${s.refunded} > ${s.captured}`,
-      },
-    });
+    }).invariant(
+      "refundedWithinCaptured",
+      (s) =>
+        s.refunded <= s.captured || `over-refunded: ${s.refunded} > ${s.captured}`
+    );
+    const buggy = buggyModel.verify({ seeds: [PAYMENT_INIT, midSeed] });
     expect(buggy.ok).toBe(false);
     expect(buggy.violation!.rule).toBe("refundedWithinCaptured");
+    expect(buggy.violation!.seedIndex).toBe(1);
     expect(buggy.violation!.trace).toEqual([{ type: "Refund", amount: 20 }]);
 
+    expect(() => okModel.verify({ seeds: [] })).toThrow(TypeError);
     expect(() =>
-      verify({
+      // @ts-expect-error testing missing init
+      new Model({
         transition: (s: PaymentState) => [s, []],
         events: () => [],
         phase: (s: PaymentState) => s.status,
       })
-    ).toThrow();
+    ).toThrow(TypeError);
   });
 
   test("buggy Payment machine fails with minimal native TS counterexample trace", () => {
-    const report = verify<PaymentState, PaymentEvent, PaymentEffect>({
+    const report = new Model<PaymentState, PaymentEvent, PaymentEffect>({
       init: PAYMENT_INIT,
       transition: (s, e) => paymentTransition(s, e, true),
       events: () => PAYMENT_EVENTS,
       phase: (s) => s.status,
-      invariants: {
-        refundedWithinCaptured: (s) =>
+    })
+      .invariant(
+        "refundedWithinCaptured",
+        (s) =>
           s.refunded <= s.captured ||
-          `over-refunded: ${s.refunded} > ${s.captured}`,
-      },
-      maxStates: 1000,
-      fuzz: false,
-    });
+          `over-refunded: ${s.refunded} > ${s.captured}`
+      )
+      .verify({ maxStates: 1000, fuzz: false });
 
     expect(report.ok).toBe(false);
     expect(report.violation).toBeDefined();
-    expect(report.violation!.kind).toBe("Invariant");
+    expect(report.violation!.kind).toBe("invariant");
     expect(report.violation!.rule).toBe("refundedWithinCaptured");
     expect(report.violation!.message).toContain("over-refunded");
 
-    // Shortest counterexample is exactly 3 events: Authorize(10) -> Capture(10) -> Refund(20)
     const trace = report.violation!.trace;
     expect(trace.length).toBe(3);
     expect(trace[0].type).toBe("Authorize");
@@ -273,15 +265,13 @@ describe("spectre-fsm", () => {
   });
 
   test("verify catches bug during fuzzing and shrinks counterexample trace", () => {
-    // Machine with a bug only reachable after 3 steps; cap BFS at depth 1 so fuzzing finds it
-    // and shrinks the fuzz trace down to the minimal 3-step sequence.
     interface CounterState {
       count: number;
       noise: number;
     }
     type CounterEvent = { kind: "Inc" } | { kind: "Noise" };
 
-    const report = verify<CounterState, CounterEvent, never>({
+    const report = new Model<CounterState, CounterEvent, never>({
       init: { count: 0, noise: 0 },
       transition: (s, e) => {
         if (e.kind === "Inc") {
@@ -291,19 +281,21 @@ describe("spectre-fsm", () => {
       },
       events: () => [{ kind: "Noise" }, { kind: "Inc" }],
       phase: (s) => `c=${s.count}`,
-      invariants: {
-        belowThree: (s) => s.count < 3 || `count reached ${s.count}`,
-      },
-      maxDepth: 1,
-      fuzz: { iterations: 200, maxSteps: 12, rngSeed: 42 },
-    });
+    })
+      .invariant(
+        "belowThree",
+        (s) => s.count < 3 || `count reached ${s.count}`
+      )
+      .verify({
+        maxDepth: 1,
+        fuzz: { iterations: 200, maxSteps: 12, rngSeed: 42 },
+      });
 
     expect(report.ok).toBe(false);
     expect(report.violation).toBeDefined();
-    expect(report.violation!.kind).toBe("Invariant");
+    expect(report.violation!.kind).toBe("invariant");
     expect(report.violation!.rule).toBe("belowThree");
     expect(report.violation!.message).toBe("count reached 3");
-    // Shrunk trace removes all Noise events and keeps exact 3 Inc events!
     expect(report.violation!.trace).toEqual([
       { kind: "Inc" },
       { kind: "Inc" },
@@ -311,42 +303,36 @@ describe("spectre-fsm", () => {
     ]);
   });
 
-  test("pre-condition and post-condition failures report exact kind, rule, and trace", () => {
-    const preReport = verify<{ x: number }, { step: number }, string>({
+  test("pre-condition and post-condition failures report exact lowercase kind, rule, and trace", () => {
+    const preReport = new Model<{ x: number }, { step: number }, string>({
       init: { x: 0 },
       transition: (s, e) => [{ x: s.x + e.step }, ["stepped"]],
       events: () => [{ step: 1 }, { step: -1 }],
       phase: (s) => s.x,
-      pre: {
-        positiveStepOnly: (_s, e) => e.step > 0 || "negative step rejected",
-      },
-      maxStates: 10,
-      fuzz: false,
-    });
+    })
+      .pre(
+        "positiveStepOnly",
+        (_s, e) => e.step > 0 || "negative step rejected"
+      )
+      .verify({ maxStates: 10, fuzz: false });
 
     expect(preReport.ok).toBe(false);
-    expect(preReport.violation!.kind).toBe("PreCondition");
+    expect(preReport.violation!.kind).toBe("pre");
     expect(preReport.violation!.rule).toBe("positiveStepOnly");
     expect(preReport.violation!.message).toBe("negative step rejected");
     expect(preReport.violation!.trace).toEqual([{ step: -1 }]);
 
-    const postReport = verify<{ x: number }, { step: number }, string>({
+    const postReport = new Model<{ x: number }, { step: number }, string>({
       init: { x: 0 },
       transition: (s, e) => [{ x: s.x + e.step }, []],
       events: () => [{ step: 1 }],
       phase: (s) => s.x,
-      post: [
-        {
-          name: "mustEmitEffect",
-          check: (_prev, _ev, _next, fx) => fx.length > 0,
-        },
-      ],
-      maxStates: 10,
-      fuzz: false,
-    });
+    })
+      .post("mustEmitEffect", (_prev, _ev, _next, fx) => fx.length > 0)
+      .verify({ maxStates: 10, fuzz: false });
 
     expect(postReport.ok).toBe(false);
-    expect(postReport.violation!.kind).toBe("PostCondition");
+    expect(postReport.violation!.kind).toBe("post");
     expect(postReport.violation!.rule).toBe("mustEmitEffect");
     expect(postReport.violation!.trace).toEqual([{ step: 1 }]);
   });
@@ -387,7 +373,6 @@ describe("spectre-fsm", () => {
     const requested = (_s: WorkerState, e: LockEvent): Lock[] =>
       e.op === "Acquire" ? [e.lock] : [];
 
-    // 1) Acyclic lock order: both workers strictly acquire A -> B -> C
     const acyclic = checkLockOrder<WorkerState, LockEvent, never, Lock>({
       init: { w1: [], w2: [] },
       transition,
@@ -421,7 +406,6 @@ describe("spectre-fsm", () => {
       ]);
     }
 
-    // Truncated BFS reports isExhaustive = false
     const truncated = checkLockOrder<WorkerState, LockEvent, never, Lock>({
       init: { w1: [], w2: [] },
       transition,
@@ -447,7 +431,6 @@ describe("spectre-fsm", () => {
     expect(truncated.statesExplored).toBe(2);
     expect(truncated.isExhaustive).toBe(false);
 
-    // 2) Cyclic lock order: worker 1 acquires A -> B, worker 2 acquires B -> A
     const cyclic = checkLockOrder<WorkerState, LockEvent, never, Lock>({
       init: { w1: [], w2: [] },
       transition,
@@ -481,132 +464,136 @@ describe("spectre-fsm", () => {
 
   test("JS exceptions inside callbacks propagate cleanly without poisoning runtime", () => {
     expect(() =>
-      verify({
+      new Model({
         init: { n: 0 },
         transition: () => {
           throw new Error("boom in transition");
         },
         events: () => ["go"],
         phase: () => "p",
-      })
+      }).verify()
     ).toThrow("boom in transition");
 
-    // Subsequent verification call must work cleanly
-    const ok = verify({
+    const ok = new Model({
       init: { n: 0 },
       transition: (s) => [s, []],
       events: () => ["noop"],
       phase: () => "p",
-    });
+    }).verify();
     expect(ok.ok).toBe(true);
   });
 
-  test("formatReport renders human-scannable PASS and FAIL output", () => {
-    const passReport = verify({
+  test("report.formatPretty() renders human-scannable PASS and FAIL output", () => {
+    const passReport = new Model({
       init: { n: 0 },
       transition: (s) => [s, []],
       events: () => ["noop"],
       phase: () => "p",
-      fuzz: false,
-    });
-    const passText = formatReport(passReport);
+    }).verify({ fuzz: false });
+    const passText = passReport.formatPretty();
     expect(passText).toMatch(
       /^PASS \(exhaustive\): \d+ states, \d+ transitions, \d+ phases$/
     );
 
-    const failReport = verify({
+    const failReport = new Model<{ n: number }, string>({
       init: { n: 0 },
-      transition: (s, ev: string) => [
-        ev === "inc" ? { n: s.n + 1 } : s,
-        [],
-      ],
+      transition: (s, ev) => [ev === "inc" ? { n: s.n + 1 } : s, []],
       events: () => ["inc"],
       phase: (s) => (s.n === 0 ? "Zero" : "Pos"),
-      invariants: {
-        max_one: (s) => (s.n <= 1 ? true : "n exceeded 1"),
-      },
-      fuzz: false,
-    });
+    })
+      .invariant("max_one", (s) => (s.n <= 1 ? true : "n exceeded 1"))
+      .verify({ fuzz: false });
     expect(failReport.ok).toBe(false);
-    const failText = formatReport(failReport);
-    expect(failText).toBe(failReport.formatPretty());
+    const failText = failReport.formatPretty();
     expect(failText).toContain("FAIL [invariant] max_one: n exceeded 1");
     expect(failText).toContain('init: {"n":0} [phase: "Zero"]');
     expect(failText).toContain('1. "inc" -> {"n":1} [phase: "Pos"]');
-    expect(failText).toContain('2. "inc" -> {"n":2} [phase: "Pos"]  <-- violated `max_one`');
+    expect(failText).toContain(
+      '2. "inc" -> {"n":2} [phase: "Pos"]  <-- violated `max_one`'
+    );
   });
 
-  test("assertVerified handles passing, truncated, and failing reports with seedIndex", () => {
-    const okReport = verify({
+  test("report.assertOk() handles passing, truncated, lints, fuzzing, and failing reports with seedIndex", () => {
+    const okReport = new Model({
       init: { n: 0 },
       transition: (s) => [{ n: Math.min(s.n + 1, 2) }, []],
       events: () => ["inc"],
       phase: (s) => s.n,
-      maxStates: 100,
-      fuzz: false,
-    });
-    expect(assertVerified(okReport)).toBe(okReport);
-    expect(assertVerified(okReport, { exhaustive: true })).toBe(okReport);
+    }).verify(100);
+    expect(okReport.assertOk()).toBe(okReport);
+    expect(okReport.assertOk({ exhaustive: true })).toBe(okReport);
 
-    const boundedReport = verify({
+    const boundedReport = new Model({
       init: { n: 0 },
       transition: (s) => [{ n: s.n + 1 }, []],
       events: () => ["inc"],
       phase: (s) => s.n,
-      maxStates: 3,
-      fuzz: false,
-    });
-    expect(assertVerified(boundedReport)).toBe(boundedReport);
-    expect(() => assertVerified(boundedReport, { exhaustive: true })).toThrow(
+    }).verify(3);
+    expect(() => boundedReport.assertOk()).toThrow(
       "Spectre: exhaustive verification required"
     );
+    expect(boundedReport.assertOk({ exhaustive: false })).toBe(boundedReport);
 
-    const failReport = verify({
-      seeds: [
-        { n: 0, bad: false },
-        { n: 0, bad: true },
-      ],
-      transition: (s) => [
-        { n: s.bad ? s.n + 1 : 0, bad: s.bad },
-        [],
-      ],
+    const fuzzReport = new Model({
+      init: { n: 0 },
+      transition: (s) => [{ n: s.n + 1 }, []],
+      events: () => ["inc"],
+      phase: (s) => s.n,
+    }).verify({ maxStates: 0, fuzz: { iterations: 10, maxSteps: 5, rngSeed: 1 } });
+    expect(fuzzReport.assertOk()).toBe(fuzzReport);
+
+    const lintReport = new Model({
+      init: { n: 0 },
+      transition: (s) => [{ n: Math.min(s.n + 1, 2) }, []],
+      events: () => ["inc"],
+      phase: (s) => s.n,
+    })
+      .lint("always_warn", () => "synthetic lint")
+      .verify(100);
+    expect(() => lintReport.assertOk()).toThrow("lint warning");
+    expect(lintReport.assertOk({ allowLints: true })).toBe(lintReport);
+
+    const failReport = new Model<{ n: number; bad: boolean }, string>({
+      init: { n: 0, bad: false },
+      transition: (s) => [{ n: s.bad ? s.n + 1 : 0, bad: s.bad }, []],
       events: () => ["step"],
       phase: (s) => `${s.bad}:${s.n}`,
-      invariants: {
-        max_one: (s) => (s.n <= 1 ? true : "n exceeded 1"),
-      },
-      maxStates: 100,
-      fuzz: false,
-    });
+    })
+      .invariant("max_one", (s) => (s.n <= 1 ? true : "n exceeded 1"))
+      .verify({
+        seeds: [
+          { n: 0, bad: false },
+          { n: 0, bad: true },
+        ],
+        maxStates: 100,
+        fuzz: false,
+      });
     expect(failReport.ok).toBe(false);
     expect(failReport.violation?.seedIndex).toBe(1);
-    expect(() => assertVerified(failReport)).toThrow(
+    expect(() => failReport.assertOk()).toThrow(
       /FAIL \[invariant\] max_one: n exceeded 1[\s\S]*seed #1[\s\S]*1\. "step"[\s\S]*2\. "step"/
     );
   });
 
-  test("defineMachine supports static & dynamic events, verify, replay, and checked runner", () => {
-    // 1. Static events array (with snapshot safety against caller mutation)
+  test("Model supports static & dynamic events, ctx, verify, replay, and checked runner", () => {
     const staticEvents: PaymentEvent[] = [...PAYMENT_EVENTS];
-    const paymentModel = defineMachine<PaymentState, PaymentEvent, PaymentEffect>({
+    const paymentModel = new Model<PaymentState, PaymentEvent, PaymentEffect>({
+      init: PAYMENT_INIT,
       transition: (s, ev) => paymentTransition(s, ev, false),
       events: staticEvents,
       phase: (s) => s.status,
-      isTerminal: (s) => s.status === "Refunded" || s.status === "Voided",
-      invariants: {
-        refunded_le_captured: (s) =>
-          s.refunded <= s.captured ? true : "refunded exceeded captured",
-      },
-    });
+      terminal: (s) => s.status === "Refunded" || s.status === "Voided",
+    }).invariant("refunded_le_captured", (s) =>
+      s.refunded <= s.captured ? true : "refunded exceeded captured"
+    );
     staticEvents.length = 0;
 
-    const report = assertVerified(paymentModel.verify(PAYMENT_INIT, { fuzz: false }), {
-      exhaustive: true,
-    });
+    const report = paymentModel
+      .verify({ fuzz: false })
+      .assertOk({ exhaustive: true });
     expect(report.phasesReached).toBe(5);
 
-    // replay accumulates all effects across steps
-    const replayed = paymentModel.replay(PAYMENT_INIT, [
+    const replayed = paymentModel.replay([
       { type: "Authorize", amount: 10 },
       { type: "Capture", amount: 10 },
       { type: "Refund", amount: 10 },
@@ -614,43 +601,44 @@ describe("spectre-fsm", () => {
     expect(replayed.state.status).toBe("Refunded");
     expect(replayed.effects.length).toBe(5);
 
-    // empty replay checks initial invariants and returns empty effects
-    const emptyReplay = paymentModel.replay(PAYMENT_INIT, []);
+    const emptyReplay = paymentModel.replay([]);
     expect(emptyReplay.state).toEqual(PAYMENT_INIT);
     expect(emptyReplay.effects).toEqual([]);
 
-    // 2. Dynamic events function + checked runner leaving state unchanged on failure
-    const buggyModel = defineMachine<PaymentState, PaymentEvent, PaymentEffect>({
-      transition: (s, ev) => paymentTransition(s, ev, true),
-      events: () => PAYMENT_EVENTS,
-      phase: (s) => s.status,
-      invariants: {
-        refunded_le_captured: (s) =>
-          s.refunded <= s.captured ? true : "refunded exceeded captured",
-      },
-      pre: {
-        non_negative_amount: (_s, ev) =>
-          !("amount" in ev) || ev.amount >= 0 ? true : "amount must be non-negative",
-      },
-      post: {
-        capture_emits_ledger: (_prev, ev, _next, fx) =>
+    // Dynamic events function + ctx + checked runner
+    const makeBuggyModel = (init: PaymentState) =>
+      new Model<PaymentState, PaymentEvent, PaymentEffect, { buggy: boolean }>({
+        init,
+        ctx: { buggy: true },
+        transition: (s, ev, ctx) => paymentTransition(s, ev, ctx.buggy),
+        events: () => PAYMENT_EVENTS,
+        phase: (s) => s.status,
+      })
+        .invariant("refunded_le_captured", (s) =>
+          s.refunded <= s.captured ? true : "refunded exceeded captured"
+        )
+        .pre("non_negative_amount", (_s, ev) =>
+          !("amount" in ev) || ev.amount >= 0
+            ? true
+            : "amount must be non-negative"
+        )
+        .post("capture_emits_ledger", (_prev, ev, _next, fx) =>
           ev.type !== "Capture" || fx.some((f) => f.type === "EmitLedger")
             ? true
-            : "capture must emit ledger",
-      },
-    });
+            : "capture must emit ledger"
+        );
 
-    // Invalid initial state throws immediately
     expect(() =>
-      buggyModel.runner({
+      makeBuggyModel({
         status: "Captured",
         authorized: 10,
         captured: 10,
         refunded: 20,
-      })
+      }).runner()
     ).toThrow(/FAIL \[invariant\] refunded_le_captured/);
 
-    const runner = buggyModel.runner(PAYMENT_INIT);
+    const buggyModel = makeBuggyModel(PAYMENT_INIT);
+    const runner = buggyModel.runner();
     expect(runner.phase).toBe("Draft");
     expect(runner.trace).toEqual([]);
 
@@ -661,33 +649,28 @@ describe("spectre-fsm", () => {
     const step2 = runner.step({ type: "Capture", amount: 10 });
     expect(step2.state.captured).toBe(10);
 
-    // trace getter returns a defensive copy
     const traceCopy = runner.trace;
     traceCopy.push({ type: "Void" });
     expect(runner.trace.length).toBe(2);
 
-    // Pre-condition failure leaves state & trace unchanged
     expect(() => runner.step({ type: "Refund", amount: -5 })).toThrow(
-      /FAIL \[pre_condition\] non_negative_amount: amount must be non-negative/
+      /FAIL \[pre\] non_negative_amount: amount must be non-negative/
     );
     expect(runner.state.refunded).toBe(0);
     expect(runner.trace.length).toBe(2);
 
-    // Invariant failure leaves state & trace unchanged and includes failing event in trace
     expect(() => runner.step({ type: "Refund", amount: 15 })).toThrow(
       /FAIL \[invariant\] refunded_le_captured: refunded exceeded captured[\s\S]*trace \(3 steps\):/
     );
     expect(runner.state.refunded).toBe(0);
     expect(runner.trace.length).toBe(2);
 
-    // Subsequent valid step still succeeds from preserved state
     const step3 = runner.step({ type: "Refund", amount: 10 });
     expect(step3.state.status).toBe("Refunded");
     expect(runner.trace.length).toBe(3);
 
-    // replay throws on failing trace
     expect(() =>
-      buggyModel.replay(PAYMENT_INIT, [
+      buggyModel.replay([
         { type: "Authorize", amount: 10 },
         { type: "Capture", amount: 10 },
         { type: "Refund", amount: 15 },
@@ -695,11 +678,10 @@ describe("spectre-fsm", () => {
     ).toThrow(/FAIL \[invariant\] refunded_le_captured/);
   });
 
-  test("canonicalize preserves undefined properties (audit reproduction: {} -> { x: undefined } -> { bad: true })", () => {
-    expect(canonicalize({})).not.toBe(canonicalize({ x: undefined }));
-
+  test("state hashing preserves undefined properties and prevents special-type collisions", () => {
     type S = Record<string, unknown>;
-    const m = defineMachine<S, string>({
+    const m = new Model<S, string>({
+      init: {},
       transition: (s) => {
         if ("bad" in s) return [s, []];
         if ("x" in s) return [{ bad: true }, []];
@@ -707,63 +689,36 @@ describe("spectre-fsm", () => {
       },
       events: () => ["step"],
       phase: (s) => ("bad" in s ? "bad" : "x" in s ? "has_x" : "empty"),
-      invariants: {
-        safe: (s) => !("bad" in s),
-      },
-    });
+    }).invariant("safe", (s) => !("bad" in s));
 
-    const report = m.verify({}, { fuzz: false });
+    const report = m.verify({ fuzz: false });
     expect(report.ok).toBe(false);
     expect(report.violation).toBeDefined();
-    expect(report.violation!.kind).toBe("Invariant");
+    expect(report.violation!.kind).toBe("invariant");
     expect(report.violation!.rule).toBe("safe");
     expect(report.violation!.trace).toEqual(["step", "step"]);
-  });
-
-  test("canonicalize prevents plain-object vs special-type collisions", () => {
-    const d = new Date("2025-01-01T00:00:00.000Z");
-    const pairs: Array<[unknown, unknown]> = [
-      [NaN, { __spectre_num: "NaN" }],
-      [Infinity, { __spectre_num: "Infinity" }],
-      [-Infinity, { __spectre_num: "-Infinity" }],
-      [-0, 0],
-      [123n, { __spectre_bigint: "123" }],
-      [d, { __spectre_date: d.toISOString() }],
-      [new Set([1]), { __spectre_set: [1] }],
-      [new Map([["a", 1]]), { __spectre_map: [["a", 1]] }],
-      [undefined, "undefined"],
-      [{}, { x: undefined }],
-    ];
-
-    for (const [special, plain] of pairs) {
-      expect(canonicalize(special)).not.toBe(canonicalize(plain));
-    }
 
     // Verify through the BFS engine that NaN and { __spectre_num: "NaN" } do not collide
-    const m = defineMachine<unknown, string>({
+    const mSpecial = new Model<unknown, string>({
+      init: NaN,
       transition: (s) => {
         if (typeof s === "number" && Number.isNaN(s)) {
           return [{ __spectre_num: "NaN" }, []];
         }
-        if (
-          typeof s === "object" &&
-          s !== null &&
-          "__spectre_num" in s
-        ) {
+        if (typeof s === "object" && s !== null && "__spectre_num" in s) {
           return [{ bad: true }, []];
         }
         return [s, []];
       },
       events: () => ["step"],
       phase: (s) => typeof s,
-      invariants: {
-        safe: (s) =>
-          !(typeof s === "object" && s !== null && "bad" in s),
-      },
-    });
-    const report = m.verify(NaN, { fuzz: false });
-    expect(report.ok).toBe(false);
-    expect(report.violation!.rule).toBe("safe");
-    expect(report.violation!.trace).toEqual(["step", "step"]);
+    }).invariant(
+      "safe",
+      (s) => !(typeof s === "object" && s !== null && "bad" in s)
+    );
+    const specialReport = mSpecial.verify({ fuzz: false });
+    expect(specialReport.ok).toBe(false);
+    expect(specialReport.violation!.rule).toBe("safe");
+    expect(specialReport.violation!.trace).toEqual(["step", "step"]);
   });
 });

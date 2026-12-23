@@ -10,6 +10,7 @@ use napi::{
 };
 use napi_derive::napi;
 use spectre::concurrency::check_lock_order as spectre_check_lock_order;
+use spectre::graph::{DEFAULT_MAX_STATES as DEFAULT_GRAPH_MAX_STATES, PhaseGraph};
 use spectre::verify::engine::{
     shrink_trace, verify as spectre_verify_from_seeds,
     verify_with_key as spectre_verify_from_seeds_with_key,
@@ -191,9 +192,9 @@ fn build_trace_steps_js(
 
 fn parse_violation_kind(kind: &str) -> ViolationKind {
     match kind {
-        "PreCondition" => ViolationKind::PreCondition,
-        "PostCondition" => ViolationKind::PostCondition,
-        "Liveness" => ViolationKind::Liveness,
+        "pre" | "PreCondition" => ViolationKind::PreCondition,
+        "post" | "PostCondition" => ViolationKind::PostCondition,
+        "liveness" | "Liveness" => ViolationKind::Liveness,
         _ => ViolationKind::Invariant,
     }
 }
@@ -1043,10 +1044,10 @@ fn build_ruleset(
 
 fn kind_to_string(kind: ViolationKind) -> String {
     match kind {
-        ViolationKind::Invariant => "Invariant".to_owned(),
-        ViolationKind::PreCondition => "PreCondition".to_owned(),
-        ViolationKind::PostCondition => "PostCondition".to_owned(),
-        ViolationKind::Liveness => "Liveness".to_owned(),
+        ViolationKind::Invariant => "invariant".to_owned(),
+        ViolationKind::PreCondition => "pre".to_owned(),
+        ViolationKind::PostCondition => "post".to_owned(),
+        ViolationKind::Liveness => "liveness".to_owned(),
     }
 }
 
@@ -1927,4 +1928,106 @@ pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLock
             is_exhaustive: false,
         }),
     }
+}
+
+#[napi(object)]
+pub struct JsGraphOptions {
+    pub init: u32,
+    pub transition: JsFunction,
+    pub events: JsFunction,
+    pub phase: JsFunction,
+    pub describe: Option<JsFunction>,
+    pub is_terminal: Option<JsFunction>,
+    pub state_key: Option<JsFunction>,
+    pub max_states: Option<u32>,
+}
+
+#[napi(object)]
+pub struct JsPhaseGraphEdge {
+    pub from: u32,
+    pub to: u32,
+    pub events: Vec<String>,
+}
+
+#[napi(object)]
+pub struct JsPhaseGraph {
+    pub initial: u32,
+    pub phases: Vec<u32>,
+    pub terminals: Vec<u32>,
+    pub edges: Vec<JsPhaseGraphEdge>,
+    pub mermaid: String,
+    pub dot: String,
+    pub latex: String,
+}
+
+#[napi]
+pub fn graph_raw(env: Env, opts: JsGraphOptions) -> Result<JsPhaseGraph> {
+    let max_states = opts
+        .max_states
+        .map(|v| v as usize)
+        .unwrap_or(DEFAULT_GRAPH_MAX_STATES);
+    let init = JsState(opts.init);
+    let has_state_key = opts.state_key.is_some();
+
+    let _guard = RuntimeGuard::install(Runtime {
+        env,
+        transition: opts.transition,
+        events: opts.events,
+        phase: opts.phase,
+        describe: opts.describe,
+        is_terminal: opts.is_terminal,
+        state_key: opts.state_key,
+        held: None,
+        requested: None,
+        invariants: Vec::new(),
+        pre: Vec::new(),
+        post: Vec::new(),
+        effect_preds: Vec::new(),
+        effect_allowed: Vec::new(),
+        can_always_reach: Vec::new(),
+        count_transitions: Vec::new(),
+        track_max: Vec::new(),
+        error: None,
+    })?;
+
+    let graph = if has_state_key {
+        PhaseGraph::from_machine_bounded_with_key::<JsMachine, _, u32, _>(
+            &init,
+            &(),
+            call_events,
+            max_states,
+            call_state_key,
+        )
+    } else {
+        PhaseGraph::from_machine_bounded::<JsMachine, _>(&init, &(), call_events, max_states)
+    };
+
+    if let Some(err) = take_runtime_error() {
+        return Err(err);
+    }
+
+    let mermaid = graph.to_mermaid();
+    let dot = graph.to_dot();
+    let latex = graph.to_latex();
+    if let Some(err) = take_runtime_error() {
+        return Err(err);
+    }
+
+    Ok(JsPhaseGraph {
+        initial: graph.initial.0,
+        phases: graph.phases.into_iter().map(|p| p.0).collect(),
+        terminals: graph.terminals.into_iter().map(|p| p.0).collect(),
+        edges: graph
+            .edges
+            .into_iter()
+            .map(|((from, to), events)| JsPhaseGraphEdge {
+                from: from.0,
+                to: to.0,
+                events: events.into_iter().collect(),
+            })
+            .collect(),
+        mermaid,
+        dot,
+        latex,
+    })
 }

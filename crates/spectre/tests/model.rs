@@ -1,7 +1,7 @@
 #![cfg(feature = "verify")]
 
 use spectre::verify::rules::ensure;
-use spectre::verify::{Model, RuleSet, Runner, StepOutcome, VerifyConfig, ViolationKind};
+use spectre::verify::{Model, RuleSet, Runner, StepOutcome, VerifyResultExt, ViolationKind};
 use spectre::{HasPhase, Machine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -141,21 +141,14 @@ fn model_verify_seeds_graph_replay_and_runner() {
     let rules = vault_rules(&ctx);
     let model = Model::with_ctx(init.clone(), ctx, vault_events, rules);
 
-    // Model::check, Model::verify, Model::verify_parallel, and Model::verify_from_seeds
-    let checked = model.check(500);
+    // Model::verify + VerifyResultExt::assert_ok and Model::verify_from_seeds
+    let checked = model.verify(500).assert_ok();
     assert!(checked.exhaustive);
     assert_eq!(checked.phases_covered, 3);
 
-    let report = model
-        .verify(VerifyConfig::exhaustive(500))
-        .expect("valid model should verify");
+    let report = model.verify(500).expect("valid model should verify");
     assert!(report.exhaustive);
     assert_eq!(report.phases_covered, 3);
-
-    let par_report = model
-        .verify_parallel(VerifyConfig::exhaustive(500))
-        .expect("valid model should verify in parallel");
-    assert_eq!(par_report, report);
 
     let alt_report = model
         .verify_from_seeds(
@@ -164,7 +157,7 @@ fn model_verify_seeds_graph_replay_and_runner() {
                 balance: 5,
                 failed_attempts: 0,
             }],
-            VerifyConfig::exhaustive(500),
+            500,
         )
         .expect("alternate init should verify");
     assert!(alt_report.exhaustive);
@@ -179,7 +172,7 @@ fn model_verify_seeds_graph_replay_and_runner() {
                     failed_attempts: 0,
                 },
             ],
-            VerifyConfig::exhaustive(500),
+            500,
         )
         .expect("valid seeds should verify");
     assert!(seeded.exhaustive);
@@ -348,8 +341,8 @@ fn model_verify_seeds_graph_replay_and_runner() {
 }
 
 #[test]
-#[should_panic(expected = "Model::check failed with violation")]
-fn model_check_panics_on_violation() {
+#[should_panic(expected = "verification failed with violation")]
+fn verify_assert_ok_panics_on_violation() {
     let init = VaultState {
         phase: VaultPhase::Locked,
         balance: 0,
@@ -360,12 +353,14 @@ fn model_check_panics_on_violation() {
         allow_bug: true,
     };
     let rules = vault_rules(&ctx);
-    let _ = Model::with_ctx(init, ctx, vault_events, rules).check(500);
+    let _ = Model::with_ctx(init, ctx, vault_events, rules)
+        .verify(500)
+        .assert_ok();
 }
 
 #[test]
 #[should_panic(expected = "did not exhaust state space")]
-fn model_check_panics_on_non_exhaustive_truncation() {
+fn verify_assert_ok_panics_on_non_exhaustive_truncation() {
     let init = VaultState {
         phase: VaultPhase::Locked,
         balance: 0,
@@ -376,12 +371,14 @@ fn model_check_panics_on_non_exhaustive_truncation() {
         allow_bug: false,
     };
     let rules = vault_rules(&ctx);
-    let _ = Model::with_ctx(init, ctx, vault_events, rules).check(2);
+    let _ = Model::with_ctx(init, ctx, vault_events, rules)
+        .verify(2)
+        .assert_ok();
 }
 
 #[test]
 #[should_panic(expected = "lint warning")]
-fn model_check_panics_on_lint_warning() {
+fn verify_assert_ok_panics_on_lint_warning() {
     let init = VaultState {
         phase: VaultPhase::Locked,
         balance: 0,
@@ -392,7 +389,9 @@ fn model_check_panics_on_lint_warning() {
         allow_bug: false,
     };
     let rules = vault_rules(&ctx).lint("always_warn", |_| Err("synthetic lint".to_owned()));
-    let _ = Model::with_ctx(init, ctx, vault_events, rules).check(500);
+    let _ = Model::with_ctx(init, ctx, vault_events, rules)
+        .verify(500)
+        .assert_ok();
 }
 
 #[cfg(feature = "derive")]

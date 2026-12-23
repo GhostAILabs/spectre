@@ -27,7 +27,7 @@ Here's the fixed machine and its test. Enable `verify` on `spectre-fsm` and keep
 
 ```rust
 use spectre::{Machine, Phase};
-use spectre::verify::{Model, RuleSet};
+use spectre::verify::{Model, RuleSet, VerifyResultExt};
 
 #[derive(Clone, Debug)]
 enum Event { Retry, Finish }
@@ -59,12 +59,12 @@ fn retries_are_bounded() {
         })
         .terminal_immutable();
     let model = Model::new(Job::Running(0), |_| vec![Event::Retry, Event::Finish], rules);
-    let report = model.check(100);
+    let report = model.verify(100).assert_ok();
     assert!(report.exhaustive);
 }
 ```
 
-**Pass: 4 reachable states, 8 transitions.** Both events were checked in every state, even `Done`. No third retry, no reopening a finished job. `check` fails on a broken rule, an incomplete search or any lint warning.
+**Pass: 4 reachable states, 8 transitions.** Both events were checked in every state, even `Done`. No third retry, no reopening a finished job. `.assert_ok()` fails on a broken rule, an incomplete search or any lint warning.
 
 In production, a `Driver` supplies events and performs effects. An `Actor` runs it with the same `Machine`. [Write your first proof](docs/guide.md) and test the driver's I/O separately.
 

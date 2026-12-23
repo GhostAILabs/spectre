@@ -3,7 +3,7 @@
 //! Compile- and run-tests the exact Rust quickstart snippet in the repository `README.md`
 //! so documentation can never silently drift from the current API.
 
-use spectre::verify::{Model, RuleSet, VerifyConfig, VerifyReport};
+use spectre::verify::{Model, RuleSet, VerifyReport, VerifyResultExt};
 use spectre::{Machine, Phase};
 
 #[derive(Clone, Debug)]
@@ -53,7 +53,7 @@ fn readme_quickstart_compiles_and_passes() {
         |_| vec![Event::Retry, Event::Finish],
         rules,
     );
-    let report = model.check(100);
+    let report = model.verify(100).assert_ok();
     assert!(report.exhaustive);
     assert!(!report.used_state_key);
     assert_eq!(report.phases_covered, 2);
@@ -71,8 +71,8 @@ fn readme_quickstart_compiles_and_passes() {
         "README.md quickstart drifted from Model::new(init, events, rules)"
     );
     assert!(
-        readme.contains("model.check(100);"),
-        "README.md quickstart drifted from model.check(100)"
+        readme.contains("model.verify(100).assert_ok();"),
+        "README.md quickstart drifted from model.verify(100).assert_ok()"
     );
 }
 
@@ -113,7 +113,7 @@ fn readme_quickstart_buggy_guard_matches_documented_counterexample() {
             |_| vec![Event::Retry, Event::Finish],
             rules,
         )
-        .verify(VerifyConfig::exhaustive(100)),
+        .verify(100),
     );
     assert!(!report.is_ok());
     let pretty = report.format_pretty();
