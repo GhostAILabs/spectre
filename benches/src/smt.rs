@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
-use spectre::smt::{SmtBackend, SmtConfig, SmtOutcome, SmtProof, SymInt};
+use spectre::smt::backend::BuiltIn;
+use spectre::smt::{SmtOutcome, SmtProof, SymInt};
 
 const ORDER_CAP: i128 = 1_000_000_000;
 
@@ -47,7 +48,6 @@ pub(crate) fn bench_smt(markdown: bool) {
 
     let valid_proof = smt_order_cap_valid();
     let buggy_proof = smt_order_cap_off_by_one();
-    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
 
     println!();
     println!(
@@ -70,7 +70,7 @@ pub(crate) fn bench_smt(markdown: bool) {
         let sample = || {
             let start = Instant::now();
             for _ in 0..BATCH {
-                let report = std::hint::black_box(proof.verify(&cfg));
+                let report = std::hint::black_box(proof.verify::<BuiltIn>());
                 match &report.outcome {
                     SmtOutcome::Proved { method } => {
                         assert_eq!(expected_outcome, "Proved", "{name}");

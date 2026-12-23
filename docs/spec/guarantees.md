@@ -31,7 +31,7 @@ Before merging two states, ask: **could any future input distinguish them in a w
 
 ## Symbolic integer proofs (Rust, `smt` feature)
 
-Use `spectre::smt::SmtProof` for huge or unbounded integer domains. Write `I` for the declared bounds and invariants together. `SmtProof::verify` checks two obligations without enumerating the reachable graph:
+Use `spectre::smt::SmtProof` for huge or unbounded integer domains with `smt::backend::BuiltIn` (zero-dependency pure Rust) or `smt::backend::Z3`. Write `I` for the declared bounds and invariants together. `SmtProof::verify::<B>()` checks two obligations without enumerating the reachable graph:
 
 1. **`Init ⇒ I`**: every allowed initial assignment satisfies `I`.
 2. **`I && Step ⇒ I′`**: for each guarded transition, every assignment satisfying `I` and the guard still satisfies `I` after the updates.

@@ -84,7 +84,7 @@ In production, a `Driver` supplies events and performs effects. An `Actor` runs 
 | HTTP Server | [Rust](examples/rust/http_server/http_server.rs) | [Python](examples/python/http_server/README.md) | [TypeScript](examples/typescript/http_server/README.md) |
 | Inventory Management (`smt`) | [Rust](examples/rust/inventory_management/inventory_management.rs) | — | — |
 
-The `smt` feature can prove bounds on individual variables without an external solver. For relationships such as `x == y`, use an SMT-LIB2 solver such as `z3` or `cvc5`.
+The `smt` feature proves bounds on individual variables with the zero-dependency `smt::backend::BuiltIn` backend. For relational invariants such as `x == y`, use `smt::backend::Z3` (or implement `SmtBackend` for another SMT-LIB2 solver).
 
 `PhaseGraph::to_mermaid()` turns the Rust payments example into this diagram:
 

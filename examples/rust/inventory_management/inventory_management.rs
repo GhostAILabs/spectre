@@ -6,7 +6,8 @@
 //! Stage 2 interval refinement, and catches an off-by-one guard bug in
 //! microseconds via Stage 1 boundary refutation.
 
-use spectre::smt::{SmtBackend, SmtConfig, SmtProof, SymInt};
+use spectre::smt::backend::BuiltIn;
+use spectre::smt::{SmtProof, SymInt};
 
 const MAX_STOCK: i128 = 1_000_000_000;
 
@@ -50,15 +51,13 @@ fn buggy_inventory_proof() -> SmtProof {
 }
 
 fn main() {
-    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
-
     println!("=== Valid Warehouse Inventory Proof (0 <= stock <= {MAX_STOCK}) ===");
-    let valid_report = valid_inventory_proof().verify(&cfg);
+    let valid_report = valid_inventory_proof().verify::<BuiltIn>();
     println!("{}", valid_report.format_pretty());
     assert!(valid_report.is_proved(), "expected valid proof to pass");
 
     println!("\n=== Off-by-One Bug Proof (guard: stock <= {MAX_STOCK}) ===");
-    let buggy_report = buggy_inventory_proof().verify(&cfg);
+    let buggy_report = buggy_inventory_proof().verify::<BuiltIn>();
     println!("{}", buggy_report.format_pretty());
     assert!(
         buggy_report.is_counterexample(),
@@ -73,8 +72,7 @@ mod tests {
 
     #[test]
     fn proves_one_billion_stock_bounds_via_interval_refinement() {
-        let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
-        let report = valid_inventory_proof().verify(&cfg);
+        let report = valid_inventory_proof().verify::<BuiltIn>();
         assert_eq!(
             report.outcome,
             SmtOutcome::Proved {
@@ -85,8 +83,7 @@ mod tests {
 
     #[test]
     fn catches_off_by_one_restock_bug_via_boundary_refuter() {
-        let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
-        let report = buggy_inventory_proof().verify(&cfg);
+        let report = buggy_inventory_proof().verify::<BuiltIn>();
         match report.outcome {
             SmtOutcome::Counterexample {
                 phase,

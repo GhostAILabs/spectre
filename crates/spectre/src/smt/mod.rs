@@ -19,10 +19,10 @@
 //!    per-variable integer intervals from `init`, `invariant`, `guard`, and
 //!    `ite` branch conditions, then evaluates next-state invariants with sound
 //!    interval arithmetic.
-//! 3. **External SMT-LIB2 subprocess** (`z3`, `cvc5`, or [`SmtBackend::Custom`]):
-//!    invoked only when Stage 1 did not refute, Stage 2 was inconclusive, and
-//!    `backend != SmtBackend::HeuristicOnly`, under a strict wall-clock
-//!    deadline (`SmtConfig::timeout_ms`).
+//! 3. **External SMT-LIB2 subprocess** ([`backend::Z3`] or a custom
+//!    [`SmtBackend`] using [`backend::solve_via_smtlib_command`]): invoked only
+//!    when Stage 1 did not refute and Stage 2 was inconclusive, under a strict
+//!    wall-clock deadline ([`SmtConfig::timeout_ms`]).
 //!
 //! # Performance Disclaimer
 //!
@@ -31,11 +31,13 @@
 //! and fall back to `VerifyConfig::fuzz(...)` when a query returns
 //! [`SmtOutcome::Unknown`].
 
+pub mod backend;
 mod expr;
 mod interval;
 mod probe;
 mod proof;
 mod smtlib;
 
+pub use backend::SmtBackend;
 pub use expr::{SymBool, SymInt};
-pub use proof::{SmtBackend, SmtConfig, SmtOutcome, SmtProof, SmtReport};
+pub use proof::{SmtConfig, SmtOutcome, SmtProof, SmtReport};

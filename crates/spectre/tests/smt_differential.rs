@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 use std::process::Command;
 
-use spectre::smt::{SmtBackend, SmtConfig, SmtOutcome, SmtProof, SymBool, SymInt};
+use spectre::smt::backend::{BuiltIn, Z3};
+use spectre::smt::{SmtConfig, SmtOutcome, SmtProof, SymBool, SymInt};
 
 // ============================================================================
 // Deterministic SplitMix64 PRNG & Mirror Expression AST for Ground-Truth Eval
@@ -419,7 +420,6 @@ fn check_soundness(case: &Case, outcome: &SmtOutcome, idx: usize, allow_solver_e
 #[test]
 fn heuristic_prover_differential_soundness() {
     let mut rng = Rng::new(0x5DEC_70E1_CAFE_BABEu64);
-    let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
 
     let mut proved = 0usize;
     let mut refuted = 0usize;
@@ -427,7 +427,7 @@ fn heuristic_prover_differential_soundness() {
 
     for idx in 0..500 {
         let case = Case::generate(&mut rng);
-        let report = case.to_proof().verify(&cfg);
+        let report = case.to_proof().verify::<BuiltIn>();
         check_soundness(&case, &report.outcome, idx, true);
         match report.outcome {
             SmtOutcome::Proved { .. } => proved += 1,
@@ -458,9 +458,8 @@ fn z3_differential_soundness() {
         return;
     }
 
-    let cfg = SmtConfig::default()
-        .with_backend(SmtBackend::Z3)
-        .with_timeout_ms(2_000);
+    let z3 = Z3::default();
+    let cfg = SmtConfig::default().with_timeout_ms(2_000);
 
     // Edge case 1: (2 + 1) * x constant-folded so QF_LIA succeeds in Z3 without syntax errors.
     let x = SymInt::var("x");
@@ -475,7 +474,7 @@ fn z3_differential_soundness() {
             .to_smtlib2_base()
             .contains("(set-logic QF_LIA)")
     );
-    let fold_report = linear_fold_proof.verify(&cfg);
+    let fold_report = linear_fold_proof.verify::<Z3>();
     assert!(
         matches!(fold_report.outcome, SmtOutcome::Proved { method: "z3" }),
         "expected Z3 to prove constant-folded (2 + 1) * x under QF_LIA, got:\n{}",
@@ -504,7 +503,7 @@ fn z3_differential_soundness() {
             t0.lt(100).and(let_v.lt(100)),
             [("_t0", &t0 + 1), ("let", &let_v + 1)],
         );
-    let adv_report = adversarial_proof.verify(&cfg);
+    let adv_report = adversarial_proof.verify::<Z3>();
     assert!(
         matches!(adv_report.outcome, SmtOutcome::Proved { method: "z3" }),
         "expected Z3 to prove adversarial variable-name formula, got:\n{}",
@@ -515,7 +514,7 @@ fn z3_differential_soundness() {
     let mut rng = Rng::new(0x23_D1FF_500D_A11Eu64);
     for idx in 0..100 {
         let case = Case::generate(&mut rng);
-        let report = case.to_proof().verify(&cfg);
+        let report = case.to_proof().verify_with(&z3, cfg.clone());
         check_soundness(&case, &report.outcome, idx, false);
     }
 }

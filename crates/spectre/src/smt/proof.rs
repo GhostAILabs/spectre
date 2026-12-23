@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::fmt_util::write_json_str;
 
+use super::backend::{ExternalSolverSpec, SmtBackend};
 use super::expr::{
     BoolExpr, CmpOp, IntExpr, MAX_EXPR_DEPTH, SymBool, SymInt, check_bool_depth, check_int_depth,
     collect_consts_bool, collect_consts_int, collect_vars_bool, collect_vars_int,
@@ -19,7 +20,7 @@ use super::probe::{
 };
 use super::smtlib::{
     ExternalResult, fmt_smt_bool, fmt_smt_conjunction, fmt_smt_int, fmt_smt_int_expr,
-    fresh_temp_prefix, quote_smt_ident, resolve_solver, run_external_solver,
+    fresh_temp_prefix, quote_smt_ident, run_external_solver,
 };
 
 // ============================================================================
@@ -50,7 +51,8 @@ pub(super) struct Transition {
 /// # Example
 ///
 /// ```
-/// use spectre::smt::{SmtConfig, SmtProof, SymInt};
+/// use spectre::smt::backend::BuiltIn;
+/// use spectre::smt::{SmtProof, SymInt};
 ///
 /// let count = SymInt::var("count");
 /// let report = SmtProof::new()
@@ -59,7 +61,7 @@ pub(super) struct Transition {
 ///     .invariant("non_negative", count.ge(0))
 ///     .transition("inc", count.lt(1_000_000), [("count", &count + 1)])
 ///     .transition("dec", count.gt(0), [("count", &count - 1)])
-///     .verify(&SmtConfig::default())
+///     .verify::<BuiltIn>()
 ///     .assert_proved();
 /// assert!(report.is_proved());
 /// ```
@@ -71,35 +73,10 @@ pub struct SmtProof {
     transitions: Vec<Transition>,
 }
 
-/// Solver backend selection for [`SmtProof::verify`].
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum SmtBackend {
-    /// Run pure-Rust Stage 1 (boundary refuter) and Stage 2 (interval prover),
-    /// then fall back to `z3` or `cvc5` on `PATH` if inconclusive.
-    #[default]
-    Auto,
-    /// Pure-Rust Stage 1 + Stage 2 only; never spawns an external subprocess.
-    HeuristicOnly,
-    /// Run Stage 1 + Stage 2, then invoke `z3 -in -smt2` if inconclusive.
-    Z3,
-    /// Run Stage 1 + Stage 2, then invoke `cvc5 --lang smt2 --produce-models` if inconclusive.
-    Cvc5,
-    /// Run Stage 1 + Stage 2, then invoke a custom SMT-LIB2 solver command if inconclusive.
-    Custom {
-        /// Executable path or name on `PATH`.
-        program: String,
-        /// CLI arguments passed to `program`.
-        args: Vec<String>,
-    },
-}
-
-/// Configuration for [`SmtProof::verify`].
+/// Configuration for [`SmtProof::verify_with`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmtConfig {
-    /// Solver backend strategy (default: [`SmtBackend::Auto`]).
-    pub backend: SmtBackend,
     /// Overall wall-clock timeout in milliseconds for verification (default: `5_000`).
     pub timeout_ms: u64,
     /// Number of deterministic random probes used in Stage 1 (default: `256`).
@@ -109,13 +86,6 @@ pub struct SmtConfig {
 }
 
 impl SmtConfig {
-    /// Set the solver backend strategy.
-    #[must_use]
-    pub fn with_backend(mut self, backend: SmtBackend) -> Self {
-        self.backend = backend;
-        self
-    }
-
     /// Set the overall wall-clock timeout in milliseconds.
     #[must_use]
     pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
@@ -141,7 +111,6 @@ impl SmtConfig {
 impl Default for SmtConfig {
     fn default() -> Self {
         Self {
-            backend: SmtBackend::Auto,
             timeout_ms: 5_000,
             heuristic_probes: 256,
             rng_seed: 0x5EED_5A17,
@@ -155,7 +124,7 @@ impl Default for SmtConfig {
 pub enum SmtOutcome {
     /// Every base-case and inductive-step obligation was soundly proved.
     Proved {
-        /// Name of the stage/backend that discharged the proof (e.g. `"interval-refinement"`, `"z3"`, `"cvc5"`, `"custom"`).
+        /// Name of the stage/backend that discharged the proof (e.g. `"interval-refinement"`, `"z3"`, or a custom backend's [`SmtBackend::name`]).
         method: &'static str,
     },
     /// A concrete state violating an invariant was found.
@@ -485,8 +454,23 @@ impl SmtProof {
         self.emit_step_query(tr, &inv_refs)
     }
 
-    /// Execute the 3-stage verification pipeline.
-    pub fn verify(&self, config: &SmtConfig) -> SmtReport {
+    /// Execute the verification pipeline using the default instance of backend `B`
+    /// and [`SmtConfig::default()`].
+    pub fn verify<B: SmtBackend + Default>(&self) -> SmtReport {
+        self.verify_with(&B::default(), SmtConfig::default())
+    }
+
+    /// Execute the verification pipeline using an explicit backend instance and
+    /// [`SmtConfig`].
+    pub fn verify_with<B: SmtBackend>(&self, backend: &B, config: SmtConfig) -> SmtReport {
+        backend.solve(self, &config)
+    }
+
+    pub(super) fn run_pipeline(
+        &self,
+        config: &SmtConfig,
+        external: Option<ExternalSolverSpec<'_>>,
+    ) -> SmtReport {
         let start = Instant::now();
         let deadline = start
             .checked_add(Duration::from_millis(config.timeout_ms))
@@ -511,7 +495,13 @@ impl SmtProof {
 
         // Fail fast if initial constraints are contradictory / unsatisfiable so we
         // never return a vacuous `Proved` on `false => Inv`.
-        match self.check_init_satisfiable(all_vars, config, deadline, &mut obligations_checked) {
+        match self.check_init_satisfiable(
+            all_vars,
+            config,
+            external,
+            deadline,
+            &mut obligations_checked,
+        ) {
             InitSatResult::Satisfiable => {}
             InitSatResult::Vacuous(reason) => {
                 return SmtReport {
@@ -605,27 +595,13 @@ impl SmtProof {
         }
 
         // Stage 3: Optional external SMT-LIB2 subprocess.
-        if config.backend == SmtBackend::HeuristicOnly {
+        let Some(solver) = external else {
             let first = &unresolved[0];
             return SmtReport {
                 outcome: SmtOutcome::Unknown {
                     phase: first.phase.clone(),
                     invariant: first.invariant_name.clone(),
-                    reason: "interval-refinement was inconclusive and backend is HeuristicOnly; use SmtBackend::Auto/Z3/Cvc5 or fall back to VerifyConfig::fuzz(...)"
-                        .to_string(),
-                },
-                obligations_checked,
-                elapsed_ms: elapsed_ms(start),
-            };
-        }
-
-        let Some((program, args, method)) = resolve_solver(&config.backend) else {
-            let first = &unresolved[0];
-            return SmtReport {
-                outcome: SmtOutcome::Unknown {
-                    phase: first.phase.clone(),
-                    invariant: first.invariant_name.clone(),
-                    reason: "no external SMT solver (z3 or cvc5) found on PATH; install z3/cvc5 or fall back to VerifyConfig::fuzz(...)"
+                    reason: "interval-refinement was inconclusive under the BuiltIn backend; use smt::backend::Z3 or fall back to VerifyConfig::fuzz(...)"
                         .to_string(),
                 },
                 obligations_checked,
@@ -644,7 +620,7 @@ impl SmtProof {
                 }
             };
 
-            match run_external_solver(&program, &args, &script, deadline, &declared_names) {
+            match run_external_solver(solver.bin, solver.args, &script, deadline, &declared_names) {
                 ExternalResult::Unsat => {}
                 ExternalResult::Sat(values) => {
                     return SmtReport {
@@ -652,7 +628,7 @@ impl SmtProof {
                             phase: ob.phase.clone(),
                             invariant: ob.invariant_name.clone(),
                             values,
-                            method,
+                            method: solver.name,
                         },
                         obligations_checked,
                         elapsed_ms: elapsed_ms(start),
@@ -673,7 +649,9 @@ impl SmtProof {
         }
 
         SmtReport {
-            outcome: SmtOutcome::Proved { method },
+            outcome: SmtOutcome::Proved {
+                method: solver.name,
+            },
             obligations_checked,
             elapsed_ms: elapsed_ms(start),
         }
@@ -786,6 +764,7 @@ impl SmtProof {
         &self,
         all_vars: &[VarDecl],
         config: &SmtConfig,
+        external: Option<ExternalSolverSpec<'_>>,
         deadline: Instant,
         obligations_checked: &mut usize,
     ) -> InitSatResult {
@@ -946,32 +925,31 @@ impl SmtProof {
             }
         }
 
-        // 3. External SMT-LIB2 satisfiability check if an external solver is available.
-        if config.backend != SmtBackend::HeuristicOnly {
-            if let Some((program, args, method)) = resolve_solver(&config.backend) {
-                let declared_names: BTreeSet<String> =
-                    all_vars.iter().map(|v| v.name.clone()).collect();
-                let script = self.emit_init_sat_query();
-                return match run_external_solver(
-                    &program,
-                    &args,
-                    &script,
-                    deadline,
-                    &declared_names,
-                ) {
-                    ExternalResult::Sat(_) => InitSatResult::Satisfiable,
-                    ExternalResult::Unsat => InitSatResult::Vacuous(format!(
-                        "external solver ({method}) proved initial constraints unsatisfiable"
-                    )),
-                    ExternalResult::Unknown(reason) => InitSatResult::Unknown(format!(
-                        "could not confirm initial constraints are satisfiable: {reason}"
-                    )),
-                };
-            }
+        // 3. External SMT-LIB2 satisfiability check if an external solver is configured.
+        if let Some(solver) = external {
+            let declared_names: BTreeSet<String> =
+                all_vars.iter().map(|v| v.name.clone()).collect();
+            let script = self.emit_init_sat_query();
+            return match run_external_solver(
+                solver.bin,
+                solver.args,
+                &script,
+                deadline,
+                &declared_names,
+            ) {
+                ExternalResult::Sat(_) => InitSatResult::Satisfiable,
+                ExternalResult::Unsat => InitSatResult::Vacuous(format!(
+                    "external solver ({}) proved initial constraints unsatisfiable",
+                    solver.name
+                )),
+                ExternalResult::Unknown(reason) => InitSatResult::Unknown(format!(
+                    "could not confirm initial constraints are satisfiable: {reason}"
+                )),
+            };
         }
 
         InitSatResult::Unknown(
-            "could not find a concrete initial state satisfying the init constraints within the probing budget; install z3/cvc5 or increase heuristic_probes"
+            "could not find a concrete initial state satisfying the init constraints within the probing budget; use smt::backend::Z3 or increase heuristic_probes"
                 .to_string(),
         )
     }

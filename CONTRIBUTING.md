@@ -20,7 +20,7 @@ Paths in this table are relative to `crates/spectre/src/`.
 | Rules and diagnostics | `verify/rules/{mod,primitives,derived,lints}.rs`, `fmt_util.rs` |
 | Exploration and shrinking | `verify/engine/{mod,bfs,fuzz,shrink,fxhash}.rs`, `verify/engine/parallel/` |
 | Phase graphs and concurrency | `graph.rs`, `concurrency.rs` |
-| Symbolic proofs | `smt/{mod,expr,proof,probe,interval,smtlib}.rs` |
+| Symbolic proofs | `smt/{mod,backend,expr,proof,probe,interval,smtlib}.rs` |
 
 | Elsewhere in the repository | Path |
 | --- | --- |

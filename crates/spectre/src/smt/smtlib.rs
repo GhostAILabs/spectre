@@ -1,14 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::expr::{BoolExpr, CmpOp, IntExpr, eval_const_int};
-use super::proof::SmtBackend;
 
 pub(super) fn quote_smt_ident(name: &str) -> String {
     format!("|{name}|")
@@ -201,66 +199,6 @@ pub(super) fn fmt_smt_conjunction(
 // Stage 3: External SMT-LIB2 Subprocess Execution & Model Parsing
 // ============================================================================
 
-pub(super) fn resolve_solver(backend: &SmtBackend) -> Option<(String, Vec<String>, &'static str)> {
-    match backend {
-        SmtBackend::HeuristicOnly => None,
-        SmtBackend::Z3 => Some((
-            "z3".to_string(),
-            vec!["-in".to_string(), "-smt2".to_string()],
-            "z3",
-        )),
-        SmtBackend::Cvc5 => Some((
-            "cvc5".to_string(),
-            vec![
-                "--lang".to_string(),
-                "smt2".to_string(),
-                "--produce-models".to_string(),
-            ],
-            "cvc5",
-        )),
-        SmtBackend::Custom { program, args } => Some((program.clone(), args.clone(), "custom")),
-        SmtBackend::Auto => {
-            if find_on_path("z3").is_some() {
-                Some((
-                    "z3".to_string(),
-                    vec!["-in".to_string(), "-smt2".to_string()],
-                    "z3",
-                ))
-            } else if find_on_path("cvc5").is_some() {
-                Some((
-                    "cvc5".to_string(),
-                    vec![
-                        "--lang".to_string(),
-                        "smt2".to_string(),
-                        "--produce-models".to_string(),
-                    ],
-                    "cvc5",
-                ))
-            } else {
-                None
-            }
-        }
-    }
-}
-
-fn find_on_path(program: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(program);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        #[cfg(windows)]
-        {
-            let exe = dir.join(format!("{program}.exe"));
-            if exe.is_file() {
-                return Some(exe);
-            }
-        }
-    }
-    None
-}
-
 pub(super) enum ExternalResult {
     Unsat,
     Sat(BTreeMap<String, i128>),
@@ -269,7 +207,7 @@ pub(super) enum ExternalResult {
 
 pub(super) fn run_external_solver(
     program: &str,
-    args: &[String],
+    args: &[&str],
     script: &str,
     deadline: Instant,
     declared_vars: &BTreeSet<String>,
@@ -287,6 +225,12 @@ pub(super) fn run_external_solver(
     {
         Ok(c) => c,
         Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound && program == "z3" {
+                return ExternalResult::Unknown(
+                    "z3 not found on PATH; install z3 (e.g. `brew install z3` or `apt install z3`) or fall back to VerifyConfig::fuzz(...)"
+                        .to_string(),
+                );
+            }
             return ExternalResult::Unknown(format!("failed to spawn solver '{program}': {e}"));
         }
     };

@@ -167,7 +167,9 @@ mod tests {
     use crate::bfs::{GridState, PipelineState};
     use spectre::assert_verified;
     #[cfg(feature = "smt")]
-    use spectre::smt::{SmtBackend, SmtConfig, SmtOutcome};
+    use spectre::smt::SmtOutcome;
+    #[cfg(feature = "smt")]
+    use spectre::smt::backend::BuiltIn;
     use spectre::verify::engine::{verify, verify_parallel};
     use spectre::verify::{RuleSet, VerifyConfig};
 
@@ -300,16 +302,14 @@ mod tests {
     #[cfg(feature = "smt")]
     #[test]
     fn dogfood_smt_order_cap_proofs() {
-        let cfg = SmtConfig::default().with_backend(SmtBackend::HeuristicOnly);
-
-        let valid_report = smt_order_cap_valid().verify(&cfg);
+        let valid_report = smt_order_cap_valid().verify::<BuiltIn>();
         assert!(
             valid_report.is_proved(),
             "expected valid order_cap proof to succeed: {}",
             valid_report.format_pretty()
         );
 
-        let buggy_report = smt_order_cap_off_by_one().verify(&cfg);
+        let buggy_report = smt_order_cap_off_by_one().verify::<BuiltIn>();
         assert!(
             !buggy_report.is_proved(),
             "expected off-by-1 order_cap proof to fail"
