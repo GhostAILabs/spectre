@@ -298,6 +298,14 @@ function evalRuleJs(res, ruleName) {
   );
 }
 
+function resolvePhaseFn(phase) {
+  if (typeof phase === "string") {
+    const key = phase;
+    return (state) => state[key];
+  }
+  return phase;
+}
+
 function resolveTransition(opts, callerName) {
   const hasTransition = opts.transition !== undefined;
   const hasTransitions = opts.transitions !== undefined;
@@ -323,9 +331,10 @@ function resolveTransition(opts, callerName) {
       `${callerName}: transitions must be a plain object mapping phase -> function`
     );
   }
-  if (typeof opts.phase !== "function") {
+  const phaseFn = resolvePhaseFn(opts.phase);
+  if (typeof phaseFn !== "function") {
     throw new TypeError(
-      `${callerName}: phase must be a function when using transitions`
+      `${callerName}: phase must be a function or state property key when using transitions`
     );
   }
   const handlers = Object.create(null);
@@ -337,7 +346,6 @@ function resolveTransition(opts, callerName) {
     }
     handlers[key] = fn;
   }
-  const phaseFn = opts.phase;
   const terminalFn = opts.terminal;
   return (state, event, ctx) => {
     const p = phaseFn(state);
@@ -385,11 +393,13 @@ function buildMachineBridge(opts, callerName = "Model") {
   }
   const initKey = seedKeys[0];
 
+  const rawPhaseFn = resolvePhaseFn(opts.phase);
+
   const getPhaseId = (stateId) => {
     let pId = statePhases[stateId];
     if (pId === undefined) {
       const state = states.get(stateId);
-      const p = opts.phase ? opts.phase(state) : "default";
+      const p = rawPhaseFn ? rawPhaseFn(state) : "default";
       if (typeof p === "string") {
         pId = phases.intern(p);
       } else if (p === state && typeof p === "object" && p !== null) {
@@ -913,7 +923,8 @@ class Actor {
     this._state = initialState;
     this._driver = driver;
     this._transition = resolveTransition(options, "Actor");
-    this._phase = typeof options.phase === "function" ? options.phase : undefined;
+    const resolvedPhase = resolvePhaseFn(options.phase);
+    this._phase = typeof resolvedPhase === "function" ? resolvedPhase : undefined;
     this._terminal =
       typeof options.terminal === "function" ? options.terminal : undefined;
     this._ctx = options.ctx;
@@ -1017,8 +1028,9 @@ class Model {
     if (!("init" in spec) || spec.init === undefined) {
       throw new TypeError("Model: `init` is required");
     }
-    if (spec.phase !== undefined && typeof spec.phase !== "function") {
-      throw new TypeError("Model: phase must be a function");
+    const resolvedPhase = resolvePhaseFn(spec.phase);
+    if (spec.phase !== undefined && typeof resolvedPhase !== "function") {
+      throw new TypeError("Model: phase must be a function or state property key");
     }
     if (spec.terminal !== undefined && typeof spec.terminal !== "function") {
       throw new TypeError("Model: terminal must be a function");
@@ -1029,7 +1041,7 @@ class Model {
 
     this._init = spec.init;
     this._ctx = spec.ctx;
-    this._phase = spec.phase || (() => "default");
+    this._phase = resolvedPhase || (() => "default");
     this._terminal = spec.terminal;
     this._stateKey = spec.stateKey;
     this._transition = resolveTransition(spec, "Model");
