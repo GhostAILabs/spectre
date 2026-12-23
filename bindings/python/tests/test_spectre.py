@@ -746,6 +746,67 @@ class TestSpectrePy(unittest.TestCase):
                 ],
             )
 
+    def test_runner_bounded_history_and_transactional_preview_commit(self):
+        def transition(s: dict, ev: str) -> tuple[dict, list[str]]:
+            if ev == "inc":
+                return {"count": s["count"] + 1}, ["inc_fx"]
+            if ev == "dec":
+                return {"count": s["count"] - 1}, ["dec_fx"]
+            return {"count": -1}, []
+
+        model = spectre.Model(
+            {"count": 0},
+            transition,
+            ["inc", "dec", "bad"],
+            phase=lambda s: "Valid" if s["count"] >= 0 else "Invalid",
+        ).invariant("non_negative", lambda s: s["count"] >= 0)
+
+        # history_limit=0 disables history recording
+        no_hist = model.runner(history_limit=0)
+        no_hist.step("inc")
+        no_hist.step("inc")
+        self.assertEqual(no_hist.state["count"], 2)
+        self.assertEqual(no_hist.trace, [])
+
+        # Bounded history_limit retains only the last N events
+        bounded = model.runner(history_limit=2)
+        bounded.step("inc")
+        bounded.step("inc")
+        bounded.step("dec")
+        self.assertEqual(bounded.state["count"], 1)
+        self.assertEqual(bounded.trace, ["inc", "dec"])
+
+        # Transactional preview -> commit / rollback + validate
+        tx = model.runner({"count": 5})
+        prev = tx.state
+        nxt, fx = tx.preview("inc")
+        self.assertEqual(nxt, {"count": 6})
+        self.assertEqual(fx, ["inc_fx"])
+        # preview must not mutate state or trace
+        self.assertEqual(tx.state, {"count": 5})
+        self.assertEqual(tx.trace, [])
+
+        tx.commit(nxt)
+        self.assertEqual(tx.state, {"count": 6})
+
+        with self.assertRaisesRegex(AssertionError, r"FAIL \[invariant\] non_negative"):
+            tx.preview("bad")
+        self.assertEqual(tx.state, {"count": 6})
+
+        tx.rollback(prev)
+        self.assertEqual(tx.state, {"count": 5})
+
+        tx.validate({"count": 0})
+        with self.assertRaisesRegex(AssertionError, r"FAIL \[invariant\] non_negative"):
+            tx.validate({"count": -1})
+
+        # check_rules=False skips invariant checks
+        unchecked = model.runner(check_rules=False)
+        nxt_bad, _ = unchecked.preview("bad")
+        self.assertEqual(nxt_bad, {"count": -1})
+        s_bad, _ = unchecked.step("bad")
+        self.assertEqual(s_bad, {"count": -1})
+
 
 class TestAsyncioDriver(unittest.IsolatedAsyncioTestCase):
     @staticmethod

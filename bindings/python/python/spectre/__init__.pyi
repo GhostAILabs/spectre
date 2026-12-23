@@ -195,6 +195,14 @@ class Runner:
 
     def step(self, event: Any) -> tuple[Any, list[Any]]: ...
 
+    def preview(self, event: Any) -> tuple[Any, list[Any]]: ...
+
+    def commit(self, next_state: Any) -> None: ...
+
+    def rollback(self, prev_state: Any) -> None: ...
+
+    def validate(self, state: Any) -> None: ...
+
 
 class Driver(Protocol):
     """Protocol for unverified I/O drivers passed to `Actor`."""
@@ -419,7 +427,13 @@ class Model:
         init: Any = None,
     ) -> tuple[Any, list[Any]]: ...
 
-    def runner(self, init: Any = None) -> Runner: ...
+    def runner(
+        self,
+        init: Any = None,
+        *,
+        history_limit: int = 1024,
+        check_rules: bool = True,
+    ) -> Runner: ...
 
     def actor(
         self,

@@ -39,6 +39,20 @@ pub trait Machine {
         event: &Self::Event,
         ctx: &Self::Ctx,
     ) -> (Self::State, Vec<Self::Effect>);
+
+    /// Optional fast-path for partial/fallible transitions.
+    ///
+    /// Return `None` when `event` is rejected in `state` (no state change and no
+    /// effects) so BFS and parallel exploration skip cloning `State`, computing
+    /// `state_key`, hashing, visited-table lookup, and re-running invariants.
+    #[inline]
+    fn try_transition(
+        state: &Self::State,
+        event: &Self::Event,
+        ctx: &Self::Ctx,
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
+        Some(Self::transition(state, event, ctx))
+    }
 }
 
 #[cfg(test)]

@@ -3,10 +3,17 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
-function loadNativeAddon() {
+let _nativeCache = null;
+
+function getNative() {
+  if (_nativeCache !== null) {
+    return _nativeCache;
+  }
+
   const localNode = path.join(__dirname, "spectre_js.node");
   if (fs.existsSync(localNode)) {
-    return require(localNode);
+    _nativeCache = require(localNode);
+    return _nativeCache;
   }
 
   const libName =
@@ -25,16 +32,18 @@ function loadNativeAddon() {
     if (fs.existsSync(candidate)) {
       const mod = { exports: {} };
       process.dlopen(mod, candidate);
-      return mod.exports;
+      _nativeCache = mod.exports;
+      return _nativeCache;
     }
   }
 
   throw new Error(
-    "Failed to load native spectre addon. Run `cargo build --manifest-path bindings/typescript/Cargo.toml` first."
+    `Spectre native verification addon is not available for ${process.platform}-${process.arch}. ` +
+      `Runtime APIs (Model, Runner, Actor) work in pure JS without native binaries; ` +
+      `verify(), graph(), and checkLockOrder() require a native prebuild for this platform ` +
+      `(or build locally with \`cargo build --manifest-path bindings/typescript/Cargo.toml\`).`
   );
 }
-
-const native = loadNativeAddon();
 
 /**
  * Deterministic, unambiguous canonical serialization with sorted object keys.
@@ -298,6 +307,11 @@ function resolveTransition(opts, callerName) {
 }
 
 function buildMachineBridge(opts, callerName = "Model") {
+  if (typeof opts.events !== "function") {
+    throw new TypeError(
+      `${callerName}: \`events\` is required for verification and graph extraction (pass a function (state) => Event[] or an array of events)`
+    );
+  }
   const userTransition = resolveTransition(opts, callerName);
   const ctx = opts.ctx;
   const states = createInterner();
@@ -901,7 +915,9 @@ class Model {
     this._stateKey = spec.stateKey;
     this._transition = resolveTransition(spec, "Model");
 
-    if (typeof spec.events === "function") {
+    if (spec.events === undefined) {
+      this._events = undefined;
+    } else if (typeof spec.events === "function") {
       this._events = spec.events;
     } else if (Array.isArray(spec.events)) {
       const staticEvents = spec.events.slice();
@@ -1292,7 +1308,7 @@ class Model {
     );
 
     const fuzz = normalizeFuzzOption(options.fuzz);
-    const raw = native.verifyRaw({
+    const raw = getNative().verifyRaw({
       seeds: bridge.seedKeys,
       transition: bridge.transition,
       events: bridge.eventsFn,
@@ -1344,7 +1360,7 @@ class Model {
       "Model.graph"
     );
 
-    const raw = native.graphRaw({
+    const raw = getNative().graphRaw({
       init: bridge.initKey,
       transition: bridge.transition,
       events: bridge.eventsFn,
@@ -1403,24 +1419,36 @@ class Model {
     }
   }
 
-  runner() {
-    let currentState = this._init;
+  runner(opts) {
+    if (opts !== undefined && opts !== null && (typeof opts !== "object" || Array.isArray(opts))) {
+      throw new TypeError("Model.runner: options must be an object");
+    }
+    const options = opts || {};
+    let currentState =
+      "init" in options && options.init !== undefined ? options.init : this._init;
+    const historyLimit =
+      options.historyLimit === undefined ? 1024 : options.historyLimit;
+    if (
+      typeof historyLimit !== "number" ||
+      !Number.isInteger(historyLimit) ||
+      historyLimit < 0
+    ) {
+      throw new TypeError(
+        "Model.runner: historyLimit must be a non-negative integer"
+      );
+    }
+    const checkRules = options.checkRules !== false;
+
     const history = [];
-    this._checkInvariants(currentState, history);
+    if (checkRules) {
+      this._checkInvariants(currentState, history);
+    }
 
     const self = this;
-    return {
-      get state() {
-        return currentState;
-      },
-      get phase() {
-        return self._phase(currentState);
-      },
-      get trace() {
-        return history.slice();
-      },
-      step(event) {
-        const failTrace = () => history.concat([event]);
+
+    const evaluate = (event) => {
+      const failTrace = () => history.concat([event]);
+      if (checkRules) {
         for (let i = 0; i < self._pre.length; i++) {
           const rule = self._pre[i];
           const msg = evalRuleJs(rule.check(currentState, event), rule.name);
@@ -1430,21 +1458,23 @@ class Model {
             );
           }
         }
+      }
 
-        const res = self._transition(currentState, event, self._ctx);
-        if (!Array.isArray(res) || res.length < 1) {
-          throw new TypeError(
-            "transition(state, event) must return a tuple [nextState, effects]"
-          );
-        }
-        const nextState = res[0];
-        const fxList = res[1] === undefined ? [] : res[1];
-        if (!Array.isArray(fxList)) {
-          throw new TypeError(
-            "transition(state, event) second tuple element (effects) must be an array"
-          );
-        }
+      const res = self._transition(currentState, event, self._ctx);
+      if (!Array.isArray(res) || res.length < 1) {
+        throw new TypeError(
+          "transition(state, event) must return a tuple [nextState, effects]"
+        );
+      }
+      const nextState = res[0];
+      const fxList = res[1] === undefined ? [] : res[1];
+      if (!Array.isArray(fxList)) {
+        throw new TypeError(
+          "transition(state, event) second tuple element (effects) must be an array"
+        );
+      }
 
+      if (checkRules) {
         for (let i = 0; i < self._post.length; i++) {
           const rule = self._post[i];
           const msg = evalRuleJs(
@@ -1594,10 +1624,43 @@ class Model {
         }
 
         self._checkInvariants(nextState, failTrace());
+      }
 
+      return { next: nextState, effects: fxList };
+    };
+
+    return {
+      get state() {
+        return currentState;
+      },
+      get phase() {
+        return self._phase(currentState);
+      },
+      get trace() {
+        return history.slice();
+      },
+      preview(event) {
+        return evaluate(event);
+      },
+      commit(nextState) {
         currentState = nextState;
-        history.push(event);
-        return { state: nextState, effects: fxList };
+      },
+      rollback(prevState) {
+        currentState = prevState;
+      },
+      validate(state) {
+        self._checkInvariants(state, history);
+      },
+      step(event) {
+        const { next, effects } = evaluate(event);
+        currentState = next;
+        if (historyLimit > 0) {
+          if (history.length >= historyLimit) {
+            history.splice(0, history.length - historyLimit + 1);
+          }
+          history.push(event);
+        }
+        return { state: next, effects };
       },
     };
   }
@@ -1648,7 +1711,7 @@ function checkLockOrder(opts) {
     return list.map((r) => internStringMap(resources, r));
   };
 
-  const raw = native.checkLockOrderRaw({
+  const raw = getNative().checkLockOrderRaw({
     init: bridge.initKey,
     transition: bridge.transition,
     events: bridge.eventsFn,

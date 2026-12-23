@@ -57,8 +57,9 @@ pub(crate) fn replay_state<M: Machine>(
 ) -> M::State {
     let mut state = seed.clone();
     for event in trace {
-        let (next, _effects) = M::transition(&state, event, ctx);
-        state = next;
+        if let Some((next, _effects)) = M::try_transition(&state, event, ctx) {
+            state = next;
+        }
     }
     state
 }
@@ -291,8 +292,14 @@ where
         }
 
         for event in state_events {
-            let (next, effects) = match rules.check_step(&state, &event, ctx) {
-                Ok(res) => res,
+            let (next, effects) = match rules.try_check_step(&state, &event, ctx) {
+                Ok(Some(res)) => res,
+                Ok(None) => {
+                    if track_dead_events {
+                        rules.record_dead_event_local(&mut local_dead_events, &event, false);
+                    }
+                    continue;
+                }
                 Err(mut violation) => {
                     violation.trace = reconstruct_trace(&nodes, node_idx, event);
                     violation.seed_index = node_seed_idx;
@@ -586,8 +593,14 @@ where
         }
 
         for event in state_events {
-            let (next, effects) = match rules.check_step(&state, &event, ctx) {
-                Ok(res) => res,
+            let (next, effects) = match rules.try_check_step(&state, &event, ctx) {
+                Ok(Some(res)) => res,
+                Ok(None) => {
+                    if track_dead_events {
+                        rules.record_dead_event_local(&mut local_dead_events, &event, false);
+                    }
+                    continue;
+                }
                 Err(mut violation) => {
                     violation.trace = reconstruct_trace(&nodes, node_idx, event);
                     violation.seed_index = node_seed_idx;

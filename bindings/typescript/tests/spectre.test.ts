@@ -721,4 +721,121 @@ describe("spectre-fsm", () => {
     expect(specialReport.violation!.rule).toBe("safe");
     expect(specialReport.violation!.trace).toEqual(["step", "step"]);
   });
+
+  test("Model + Runner + Actor work without events and without loading native addon", async () => {
+    const runtimeModel = new Model<{ count: number; done: boolean }, "inc" | "finish", string>({
+      init: { count: 0, done: false },
+      transition: (s, ev) => {
+        if (s.done) return [s, []];
+        if (ev === "inc") return [{ count: s.count + 1, done: false }, ["tick"]];
+        return [{ count: s.count, done: true }, ["done"]];
+      },
+      phase: (s) => (s.done ? "Done" : "Active"),
+      terminal: (s) => s.done,
+    }).invariant("non_negative", (s) => s.count >= 0);
+
+    // Runner works without `events`
+    const r = runtimeModel.runner();
+    expect(r.step("inc")).toEqual({
+      state: { count: 1, done: false },
+      effects: ["tick"],
+    });
+    expect(r.step("finish").state.done).toBe(true);
+
+    // Actor works without `events`
+    const pending: Array<"inc" | "finish"> = ["inc", "inc", "finish"];
+    const seenEffects: string[] = [];
+    const finalState = await runtimeModel.actor({
+      nextEvent: () => pending.shift(),
+      handle: (fx) => {
+        seenEffects.push(fx);
+      },
+    });
+    expect(finalState).toEqual({ count: 2, done: true });
+    expect(seenEffects).toEqual(["tick", "tick", "done"]);
+
+    // verify() and graph() require `events`
+    expect(() => runtimeModel.verify()).toThrow(/`events` is required/);
+    expect(() => runtimeModel.graph()).toThrow(/`events` is required/);
+
+    // Importing spectre and running Model/Runner/Actor must NOT load spectre_js.node
+    const proc = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+          const { Model } = require("./index.js");
+          const m = new Model({
+            init: 0,
+            transition: (s, e) => [s + e, []],
+          });
+          const r = m.runner();
+          r.step(1);
+          const loadedNative = Object.keys(require.cache).some((k) =>
+            k.endsWith("spectre_js.node") || k.includes("libspectre_js")
+          );
+          if (loadedNative) process.exit(2);
+          console.log("pure-js-ok:" + r.state);
+        `,
+      ],
+      { cwd: process.cwd() }
+    );
+    expect(proc.exitCode).toBe(0);
+    expect(proc.stdout.toString().trim()).toBe("pure-js-ok:1");
+  });
+
+  test("Runner supports bounded historyLimit, checkRules, preview, commit, rollback, validate", () => {
+    const model = new Model<{ count: number }, "inc" | "dec" | "bad", string>({
+      init: { count: 0 },
+      transition: (s, ev) => {
+        if (ev === "inc") return [{ count: s.count + 1 }, ["inc_fx"]];
+        if (ev === "dec") return [{ count: s.count - 1 }, ["dec_fx"]];
+        return [{ count: -1 }, []];
+      },
+      phase: (s) => (s.count >= 0 ? "Valid" : "Invalid"),
+    }).invariant("non_negative", (s) => s.count >= 0);
+
+    // historyLimit: 0 disables history recording completely
+    const noHist = model.runner({ historyLimit: 0 });
+    noHist.step("inc");
+    noHist.step("inc");
+    expect(noHist.state.count).toBe(2);
+    expect(noHist.trace).toEqual([]);
+
+    // Bounded historyLimit retains only the last N events
+    const bounded = model.runner({ historyLimit: 2 });
+    bounded.step("inc");
+    bounded.step("inc");
+    bounded.step("dec");
+    expect(bounded.state.count).toBe(1);
+    expect(bounded.trace).toEqual(["inc", "dec"]);
+
+    // Transactional preview -> commit / rollback + validate
+    const tx = model.runner({ init: { count: 5 } });
+    expect(tx.state.count).toBe(5);
+    const prev = tx.state;
+    const { next, effects } = tx.preview("inc");
+    expect(next).toEqual({ count: 6 });
+    expect(effects).toEqual(["inc_fx"]);
+    // preview must not mutate state or trace
+    expect(tx.state).toEqual({ count: 5 });
+    expect(tx.trace).toEqual([]);
+
+    tx.commit(next);
+    expect(tx.state).toEqual({ count: 6 });
+
+    expect(() => tx.preview("bad")).toThrow(/FAIL \[invariant\] non_negative/);
+    expect(tx.state).toEqual({ count: 6 });
+
+    tx.rollback(prev);
+    expect(tx.state).toEqual({ count: 5 });
+
+    expect(() => tx.validate({ count: 0 })).not.toThrow();
+    expect(() => tx.validate({ count: -1 })).toThrow(/FAIL \[invariant\] non_negative/);
+
+    // checkRules: false skips invariant checks
+    const unchecked = model.runner({ checkRules: false });
+    expect(unchecked.preview("bad").next).toEqual({ count: -1 });
+    expect(unchecked.step("bad").state).toEqual({ count: -1 });
+  });
 });

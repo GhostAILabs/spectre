@@ -79,6 +79,8 @@ pub(crate) fn check_py_invariants(
 pub struct PyRunner {
     pub(crate) state: Py<PyAny>,
     pub(crate) trace: Vec<Py<PyAny>>,
+    pub(crate) history_limit: usize,
+    pub(crate) check_rules: bool,
     pub(crate) transition: Py<PyAny>,
     pub(crate) phase: Py<PyAny>,
     pub(crate) is_terminal: Option<Py<PyAny>>,
@@ -97,18 +99,26 @@ pub struct PyRunner {
 }
 
 impl PyRunner {
-    pub(crate) fn step_inner(
-        &mut self,
+    pub(crate) fn preview_inner(
+        &self,
         py: Python<'_>,
         event: &Bound<'_, PyAny>,
     ) -> PyResult<(Py<PyAny>, Vec<Py<PyAny>>)> {
         let cur_state = self.state.bind(py);
-        for rule in &self.pre {
-            let res = rule.callback.bind(py).call1((cur_state, event))?;
-            if let Err(msg) = interpret_rule_result(&rule.name, &res)? {
-                let formatted =
-                    format_runner_violation(py, "pre", &rule.name, &msg, &self.trace, Some(event))?;
-                return Err(PyAssertionError::new_err(formatted));
+        if self.check_rules {
+            for rule in &self.pre {
+                let res = rule.callback.bind(py).call1((cur_state, event))?;
+                if let Err(msg) = interpret_rule_result(&rule.name, &res)? {
+                    let formatted = format_runner_violation(
+                        py,
+                        "pre",
+                        &rule.name,
+                        &msg,
+                        &self.trace,
+                        Some(event),
+                    )?;
+                    return Err(PyAssertionError::new_err(formatted));
+                }
             }
         }
 
@@ -129,6 +139,11 @@ impl PyRunner {
         for item in effects_obj.try_iter()? {
             effects_vec.push(item?.unbind());
         }
+
+        if !self.check_rules {
+            return Ok((next_state.unbind(), effects_vec));
+        }
+
         let effects_list = PyList::new(py, effects_vec.iter().map(|e| e.clone_ref(py)))?;
 
         for rule in &self.post {
@@ -320,9 +335,23 @@ impl PyRunner {
             Some(event),
         )?;
 
-        let next_py = next_state.unbind();
+        Ok((next_state.unbind(), effects_vec))
+    }
+
+    pub(crate) fn step_inner(
+        &mut self,
+        py: Python<'_>,
+        event: &Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Vec<Py<PyAny>>)> {
+        let (next_py, effects_vec) = self.preview_inner(py, event)?;
         self.state = next_py.clone_ref(py);
-        self.trace.push(event.clone().unbind());
+        if self.history_limit > 0 {
+            if self.trace.len() >= self.history_limit {
+                let excess = self.trace.len() - self.history_limit + 1;
+                self.trace.drain(..excess);
+            }
+            self.trace.push(event.clone().unbind());
+        }
         Ok((next_py, effects_vec))
     }
 }
@@ -342,6 +371,36 @@ impl PyRunner {
     #[getter]
     fn trace(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
         Ok(PyList::new(py, self.trace.iter().map(|e| e.clone_ref(py)))?.unbind())
+    }
+
+    fn preview(
+        &self,
+        py: Python<'_>,
+        event: Bound<'_, PyAny>,
+    ) -> PyResult<(Py<PyAny>, Py<PyList>)> {
+        let (next_state, effects) = self.preview_inner(py, &event)?;
+        let effects_list = PyList::new(py, effects)?.unbind();
+        Ok((next_state, effects_list))
+    }
+
+    fn commit(&mut self, next_state: Py<PyAny>) {
+        self.state = next_state;
+    }
+
+    fn rollback(&mut self, prev_state: Py<PyAny>) {
+        self.state = prev_state;
+    }
+
+    fn validate(&self, py: Python<'_>, state: Bound<'_, PyAny>) -> PyResult<()> {
+        check_py_invariants(
+            py,
+            &self.invariants,
+            &self.in_phase,
+            &self.phase,
+            &state,
+            &self.trace,
+            None,
+        )
     }
 
     fn step(

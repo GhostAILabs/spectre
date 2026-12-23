@@ -111,8 +111,14 @@ where
 
         let event = candidates.swap_remove(rng.gen_index(candidates.len()));
 
-        let (next, effects) = match rules.check_step(&state, &event, ctx) {
-            Ok(res) => res,
+        let (next, effects) = match rules.try_check_step(&state, &event, ctx) {
+            Ok(Some(res)) => res,
+            Ok(None) => {
+                if track_dead_events {
+                    rules.record_dead_event_local(local_dead_events, &event, false);
+                }
+                continue;
+            }
             Err(mut violation) => {
                 trace.push(event);
                 violation.trace = core::mem::take(trace);

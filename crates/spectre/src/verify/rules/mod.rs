@@ -464,13 +464,17 @@ impl<M: Machine> RuleSet<M> {
         Ok(())
     }
 
-    /// Execute one transition and verify pre-conditions, post-conditions, and invariants.
-    pub fn check_step(
+    /// Execute one transition via [`Machine::try_transition`] and verify pre-conditions,
+    /// post-conditions, and invariants.
+    ///
+    /// Returns `Ok(None)` when [`Machine::try_transition`] rejects the event (no state
+    /// change and no effects), skipping post-condition and invariant re-evaluation.
+    pub fn try_check_step(
         &self,
         state: &M::State,
         event: &M::Event,
         ctx: &M::Ctx,
-    ) -> Result<StepOutput<M>, Violation<M>> {
+    ) -> Result<Option<StepOutput<M>>, Violation<M>> {
         for pre in &self.pre_conditions {
             if let Err(message) = (pre.check)(state, event) {
                 return Err(Violation {
@@ -487,7 +491,9 @@ impl<M: Machine> RuleSet<M> {
             }
         }
 
-        let (next, effects) = M::transition(state, event, ctx);
+        let Some((next, effects)) = M::try_transition(state, event, ctx) else {
+            return Ok(None);
+        };
 
         for post in &self.post_conditions {
             if let Err(message) = (post.check)(state, event, &next, &effects) {
@@ -510,7 +516,20 @@ impl<M: Machine> RuleSet<M> {
             return Err(violation);
         }
 
-        Ok((next, effects))
+        Ok(Some((next, effects)))
+    }
+
+    /// Execute one transition and verify pre-conditions, post-conditions, and invariants.
+    pub fn check_step(
+        &self,
+        state: &M::State,
+        event: &M::Event,
+        ctx: &M::Ctx,
+    ) -> Result<StepOutput<M>, Violation<M>> {
+        match self.try_check_step(state, event, ctx)? {
+            Some(out) => Ok(out),
+            None => Ok((state.clone(), Vec::new())),
+        }
     }
 
     /// Replay `trace` from `init`, checking invariants and every step.

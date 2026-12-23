@@ -1840,23 +1840,33 @@ impl PyModel {
         })
     }
 
-    #[pyo3(signature = (init=None))]
-    fn runner(&self, py: Python<'_>, init: Option<Bound<'_, PyAny>>) -> PyResult<PyRunner> {
+    #[pyo3(signature = (init=None, *, history_limit=1024, check_rules=true))]
+    fn runner(
+        &self,
+        py: Python<'_>,
+        init: Option<Bound<'_, PyAny>>,
+        history_limit: usize,
+        check_rules: bool,
+    ) -> PyResult<PyRunner> {
         let init_state = init
             .filter(|i| !i.is_none())
             .unwrap_or_else(|| self.init.bind(py).clone());
-        check_py_invariants(
-            py,
-            &self.invariants,
-            &self.in_phase,
-            &self.phase,
-            &init_state,
-            &[],
-            None,
-        )?;
+        if check_rules {
+            check_py_invariants(
+                py,
+                &self.invariants,
+                &self.in_phase,
+                &self.phase,
+                &init_state,
+                &[],
+                None,
+            )?;
+        }
         Ok(PyRunner {
             state: init_state.unbind(),
             trace: Vec::new(),
+            history_limit,
+            check_rules,
             transition: self.transition.clone_ref(py),
             phase: self.phase.clone_ref(py),
             is_terminal: self.terminal.as_ref().map(|cb| cb.clone_ref(py)),
@@ -1937,7 +1947,7 @@ impl PyModel {
         trace: Bound<'_, PyAny>,
         init: Option<Bound<'_, PyAny>>,
     ) -> PyResult<(Py<PyAny>, Py<PyList>)> {
-        let mut runner = self.runner(py, init)?;
+        let mut runner = self.runner(py, init, 1024, true)?;
         let mut all_effects = Vec::new();
         for item in trace.try_iter()? {
             let event = item?;

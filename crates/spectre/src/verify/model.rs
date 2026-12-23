@@ -47,16 +47,27 @@ where
     }
 }
 
+/// Default maximum number of events retained in a [`Runner`]'s trace history.
+///
+/// Bounded by default so long-running production daemons cannot leak memory unboundedly.
+/// Pass `.with_history_limit(0)` to disable history recording completely.
+pub const DEFAULT_RUNNER_HISTORY_LIMIT: usize = 1024;
+
 /// Stateful, rule-checked runner for stepping through a [`Machine`] one event at a time.
 ///
 /// Every transition checks pre-conditions, post-conditions, and invariants against `rules`.
 /// When a step fails, the runner's state and trace are left unchanged and the returned
-/// [`Violation`] carries the full trace including the failing event.
+/// [`Violation`] carries the retained trace including the failing event.
+///
+/// Trace history is bounded to [`DEFAULT_RUNNER_HISTORY_LIMIT`] events by default; call
+/// [`Runner::with_history_limit`] with `0` to disable history recording for long-running
+/// production daemons.
 pub struct Runner<'a, M: Machine> {
     state: M::State,
     ctx: &'a M::Ctx,
     rules: &'a RuleSet<M>,
     trace: Vec<M::Event>,
+    history_limit: usize,
 }
 
 impl<'a, M: Machine> Runner<'a, M> {
@@ -72,32 +83,91 @@ impl<'a, M: Machine> Runner<'a, M> {
             ctx,
             rules,
             trace: Vec::new(),
+            history_limit: DEFAULT_RUNNER_HISTORY_LIMIT,
         })
     }
 
-    /// Apply `event` through `rules.check_step`.
+    /// Configure the maximum number of applied events retained in [`Runner::trace`].
     ///
-    /// On success, advances `self.state`, appends `event` to `self.trace`, and returns the
-    /// resulting [`StepOutcome`]. On failure, leaves `self.state` and `self.trace` unchanged
-    /// and returns the [`Violation`] with the full trace including `event`.
-    pub fn step(&mut self, event: M::Event) -> Result<StepOutcome<M>, Violation<M>> {
-        match self.rules.check_step(&self.state, &event, self.ctx) {
-            Ok((next, effects)) => {
-                self.state = next.clone();
-                self.trace.push(event);
-                Ok(StepOutcome {
-                    state: next,
-                    effects,
-                })
+    /// Pass `0` to disable history recording completely (recommended for long-running
+    /// production daemons). When `limit > 0`, older events are evicted from the front
+    /// so memory stays bounded to at most `limit` events.
+    #[must_use]
+    pub fn with_history_limit(mut self, limit: usize) -> Self {
+        self.history_limit = limit;
+        if self.trace.len() > limit {
+            let excess = self.trace.len() - limit;
+            self.trace.drain(..excess);
+        }
+        self
+    }
+
+    /// Evaluate `event` against `self.state` and `self.rules` WITHOUT mutating
+    /// `self.state` or recording history.
+    ///
+    /// Intended for transactional I/O workflows: call `preview(&event)`, execute the
+    /// returned effects, and only call [`Runner::commit`] once I/O succeeds.
+    #[allow(clippy::type_complexity)]
+    pub fn preview(&self, event: &M::Event) -> Result<(M::State, Vec<M::Effect>), Violation<M>> {
+        match self.rules.try_check_step(&self.state, event, self.ctx) {
+            Ok(Some((next, effects))) => Ok((next, effects)),
+            Ok(None) => Ok((self.state.clone(), Vec::new())),
+            Err(mut violation) => {
+                let mut full_trace = Vec::with_capacity(self.trace.len() + 1);
+                full_trace.extend_from_slice(&self.trace);
+                full_trace.push(event.clone());
+                violation.trace = full_trace;
+                Err(violation)
             }
+        }
+    }
+
+    /// Commit a previously previewed next state after side effects / I/O succeed.
+    pub fn commit(&mut self, next: M::State) {
+        self.state = next;
+    }
+
+    /// Roll back `self.state` to a previously saved state snapshot.
+    pub fn rollback(&mut self, prev: M::State) {
+        self.state = prev;
+    }
+
+    /// Validate all registered state invariants against `state`.
+    pub fn validate(&self, state: &M::State) -> Result<(), Violation<M>> {
+        self.rules.check_invariants(state)
+    }
+
+    /// Apply `event` through `rules.try_check_step`.
+    ///
+    /// On success, advances `self.state`, appends `event` to `self.trace` (subject to
+    /// `history_limit`), and returns the resulting [`StepOutcome`]. On failure, leaves
+    /// `self.state` and `self.trace` unchanged and returns the [`Violation`] with the
+    /// retained trace including `event`.
+    pub fn step(&mut self, event: M::Event) -> Result<StepOutcome<M>, Violation<M>> {
+        let (next, effects) = match self.rules.try_check_step(&self.state, &event, self.ctx) {
+            Ok(Some((next, effects))) => (next, effects),
+            Ok(None) => (self.state.clone(), Vec::new()),
             Err(mut violation) => {
                 let mut full_trace = Vec::with_capacity(self.trace.len() + 1);
                 full_trace.extend_from_slice(&self.trace);
                 full_trace.push(event);
                 violation.trace = full_trace;
-                Err(violation)
+                return Err(violation);
             }
+        };
+
+        self.state = next.clone();
+        if self.history_limit > 0 {
+            if self.trace.len() >= self.history_limit {
+                let excess = self.trace.len() - self.history_limit + 1;
+                self.trace.drain(..excess);
+            }
+            self.trace.push(event);
         }
+        Ok(StepOutcome {
+            state: next,
+            effects,
+        })
     }
 
     /// Current machine state.

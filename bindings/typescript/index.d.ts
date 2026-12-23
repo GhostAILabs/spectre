@@ -118,6 +118,17 @@ export interface StepOutcome<S, Fx = unknown> {
   effects: Fx[];
 }
 
+export interface PreviewOutcome<S, Fx = unknown> {
+  next: S;
+  effects: Fx[];
+}
+
+export interface RunnerOptions<S = unknown> {
+  init?: S;
+  historyLimit?: number;
+  checkRules?: boolean;
+}
+
 export interface PhaseGraphEdge<Phase = unknown> {
   from: Phase;
   to: Phase;
@@ -139,6 +150,10 @@ export interface MachineRunner<S, E, Fx = unknown, Phase = unknown> {
   readonly phase: Phase;
   readonly trace: E[];
   step(event: E): StepOutcome<S, Fx>;
+  preview(event: E): PreviewOutcome<S, Fx>;
+  commit(nextState: S): void;
+  rollback(prevState: S): void;
+  validate(state: S): void;
 }
 
 export interface ModelOptions<
@@ -151,7 +166,7 @@ export interface ModelOptions<
   init: S;
   transition?: TransitionFn<S, E, Fx, Ctx>;
   transitions?: PhaseTransitions<S, E, Fx, Ctx, Phase>;
-  events: ((state: S) => E[]) | readonly E[];
+  events?: ((state: S) => E[]) | readonly E[];
   phase?: (state: S) => Phase;
   phases?: readonly Phase[];
   terminal?: (state: S) => boolean;
@@ -266,7 +281,7 @@ export class Model<
   ): VerifyReport<E, S, Fx, Phase>;
   graph(maxStates?: number): PhaseGraph<Phase>;
   replay(trace: Iterable<E>): StepOutcome<S, Fx>;
-  runner(): MachineRunner<S, E, Fx, Phase>;
+  runner(options?: RunnerOptions<S>): MachineRunner<S, E, Fx, Phase>;
   actor(
     driver: Driver<S, E, Fx>,
     options?: ActorOptions

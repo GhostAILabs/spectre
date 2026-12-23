@@ -446,3 +446,225 @@ fn derive_phase_supports_graph_to_mermaid() {
     assert!(mermaid.contains("InProgress --> Closed"));
     assert!(mermaid.contains("Closed --> [*]"));
 }
+
+#[test]
+fn runner_bounded_history_and_transactional_preview_commit() {
+    let init = VaultState {
+        phase: VaultPhase::Locked,
+        balance: 0,
+        failed_attempts: 0,
+    };
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: true,
+    };
+    let rules = vault_rules(&ctx);
+    let model = Model::with_ctx(init.clone(), ctx, vault_events, rules);
+
+    // Zero history limit keeps trace empty for long-running production daemons.
+    let mut no_hist = model.runner().expect("valid init").with_history_limit(0);
+    no_hist.step(VaultEvent::Unlock).expect("unlock");
+    no_hist.step(VaultEvent::Deposit(4)).expect("deposit");
+    assert_eq!(no_hist.state().balance, 4);
+    assert!(no_hist.trace().is_empty());
+
+    // Bounded history limit retains only the most recent N events.
+    let mut bounded = model.runner().expect("valid init").with_history_limit(2);
+    bounded.step(VaultEvent::Unlock).expect("unlock");
+    bounded.step(VaultEvent::Deposit(2)).expect("deposit 2");
+    bounded.step(VaultEvent::Deposit(3)).expect("deposit 3");
+    assert_eq!(bounded.state().balance, 5);
+    assert_eq!(
+        bounded.trace(),
+        &[VaultEvent::Deposit(2), VaultEvent::Deposit(3)]
+    );
+
+    // Transactional preview -> commit / rollback + validate.
+    let mut tx = model.runner().expect("valid init");
+    let prev = tx.state().clone();
+    let (next, effects) = tx.preview(&VaultEvent::Unlock).expect("preview unlock");
+    assert_eq!(next.phase, VaultPhase::Unlocked);
+    assert!(effects.is_empty());
+    // Preview must not mutate state or history.
+    assert_eq!(tx.state(), &prev);
+    assert!(tx.trace().is_empty());
+
+    // Commit advances state after external I/O succeeds.
+    tx.commit(next);
+    assert_eq!(tx.state().phase, VaultPhase::Unlocked);
+
+    // Preview catches invariant violations without mutating state.
+    let saved = tx.state().clone();
+    let (big_next, _) = tx.preview(&VaultEvent::Deposit(6)).expect("deposit 6");
+    tx.commit(big_next);
+    let err = tx
+        .preview(&VaultEvent::Deposit(6))
+        .expect_err("deposit 6 again violates max_balance=10");
+    assert_eq!(err.kind, ViolationKind::Invariant);
+    assert_eq!(tx.state().balance, 6);
+
+    // Rollback restores prior state snapshot.
+    tx.rollback(saved);
+    assert_eq!(tx.state().balance, 0);
+
+    // Validate checks invariants on arbitrary states.
+    tx.validate(tx.state()).expect("current state is valid");
+    let invalid = VaultState {
+        phase: VaultPhase::Unlocked,
+        balance: 99,
+        failed_attempts: 0,
+    };
+    let val_err = tx
+        .validate(&invalid)
+        .expect_err("balance 99 should violate invariant");
+    assert_eq!(val_err.kind, ViolationKind::Invariant);
+}
+
+#[test]
+fn try_transition_skips_state_key_and_invariants_on_rejected_events() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum GatePhase {
+        Idle,
+        Open,
+        Closed,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct GateState {
+        phase: GatePhase,
+        count: u8,
+    }
+
+    impl HasPhase for GateState {
+        type Phase = GatePhase;
+
+        fn phase(&self) -> GatePhase {
+            self.phase
+        }
+
+        fn is_terminal(&self) -> bool {
+            self.phase == GatePhase::Closed
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum GateEvent {
+        Open,
+        Tick,
+        Close,
+        NeverAllowed,
+    }
+
+    struct GateMachine;
+
+    impl Machine for GateMachine {
+        type State = GateState;
+        type Event = GateEvent;
+        type Effect = ();
+        type Ctx = ();
+
+        fn transition(state: &GateState, event: &GateEvent, ctx: &()) -> (GateState, Vec<()>) {
+            Self::try_transition(state, event, ctx).unwrap_or_else(|| (state.clone(), Vec::new()))
+        }
+
+        fn try_transition(
+            state: &GateState,
+            event: &GateEvent,
+            _ctx: &(),
+        ) -> Option<(GateState, Vec<()>)> {
+            match (state.phase, event) {
+                (GatePhase::Idle, GateEvent::Open) => Some((
+                    GateState {
+                        phase: GatePhase::Open,
+                        count: state.count,
+                    },
+                    Vec::new(),
+                )),
+                (GatePhase::Open, GateEvent::Tick) if state.count < 2 => Some((
+                    GateState {
+                        phase: GatePhase::Open,
+                        count: state.count + 1,
+                    },
+                    Vec::new(),
+                )),
+                (GatePhase::Open, GateEvent::Close) => Some((
+                    GateState {
+                        phase: GatePhase::Closed,
+                        count: state.count,
+                    },
+                    Vec::new(),
+                )),
+                // All other events (including NeverAllowed) are rejected cleanly.
+                _ => None,
+            }
+        }
+    }
+
+    let inv_calls = Arc::new(AtomicUsize::new(0));
+    let key_calls = Arc::new(AtomicUsize::new(0));
+
+    let inv_counter = Arc::clone(&inv_calls);
+    let key_counter = Arc::clone(&key_calls);
+
+    let rules = RuleSet::<GateMachine>::new()
+        .invariant("count_bounded", move |s| {
+            inv_counter.fetch_add(1, Ordering::Relaxed);
+            s.count <= 2
+        })
+        .warn_dead_events();
+
+    let all_events = |_: &GateState| {
+        vec![
+            GateEvent::Open,
+            GateEvent::Tick,
+            GateEvent::Close,
+            GateEvent::NeverAllowed,
+        ]
+    };
+
+    let init = GateState {
+        phase: GatePhase::Idle,
+        count: 0,
+    };
+
+    // Reachable states:
+    //   Idle(0)
+    //   Open(0) --Tick--> Open(1) --Tick--> Open(2)
+    //   Closed(0), Closed(1), Closed(2)
+    // Total reachable states = 7.
+    // Enabled transitions:
+    //   Idle(0) --Open--> Open(0)                 (1)
+    //   Open(0) --Tick--> Open(1), --Close--> C0  (2)
+    //   Open(1) --Tick--> Open(2), --Close--> C1  (2)
+    //   Open(2) --Close--> C2                     (1)
+    // Total enabled transitions = 6 (out of 7 * 4 = 28 candidate event evaluations).
+    let report = Model::new(init, all_events, rules)
+        .state_key(move |s: &GateState| {
+            key_counter.fetch_add(1, Ordering::Relaxed);
+            (s.phase, s.count)
+        })
+        .verify(100)
+        .expect("verification should succeed");
+
+    assert!(report.exhaustive);
+    assert_eq!(report.states_explored, 7);
+    assert_eq!(report.transitions_checked, 6);
+    // Invariants run once on the initial seed + once per enabled transition (1 + 6 = 7),
+    // never on the 22 rejected `None` transitions.
+    assert_eq!(inv_calls.load(Ordering::Relaxed), 7);
+    // state_key runs once on the initial seed + once per enabled transition (1 + 6 = 7),
+    // never on the 22 rejected `None` transitions.
+    assert_eq!(key_calls.load(Ordering::Relaxed), 7);
+    // `NeverAllowed` always returned `None` and must be reported as a dead event.
+    assert!(
+        report
+            .lints
+            .iter()
+            .any(|w| w.rule == "dead_events" && w.message.contains("NeverAllowed")),
+        "expected dead_events lint for NeverAllowed, got: {:?}",
+        report.lints
+    );
+}
