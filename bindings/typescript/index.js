@@ -774,7 +774,7 @@ function hydrateReport(raw, bridge, isFuzzing = false) {
       const requireExhaustive =
         options && options.exhaustive !== undefined
           ? options.exhaustive
-          : !isFuzzing;
+          : true;
       if (requireExhaustive && !report.exhaustive) {
         throw new Error(
           `Spectre: exhaustive verification required (no violation found, but exploration did not saturate)\n${pretty}`

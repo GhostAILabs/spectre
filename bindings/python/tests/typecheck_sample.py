@@ -7,11 +7,23 @@ Checked in CI with `pyright` (strict mode) alongside
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterable
 from typing import Any
 
 import spectre
-from spectre import Actor, FuzzOptions, Model, Runner, VerifyReport, Violation
+from spectre import (
+    Actor,
+    Driver,
+    FuzzOptions,
+    Model,
+    RuleResult,
+    Runner,
+    TransitionFn,
+    VerifyReport,
+    Violation,
+    ViolationKind,
+)
 
 
 class SampleDriver:
@@ -67,7 +79,7 @@ def build_model() -> Model:
             terminal=_terminal,
         )
         .invariant("non_negative", lambda s: int(s["count"]) >= 0)
-        .allow_phase_transitions([("active", "done")])
+        .allow_phase_transitions([("active", "active"), ("active", "done")])
         .terminal_immutable()
         .can_always_reach_terminal()
     )
@@ -98,10 +110,32 @@ def check_runner(model: Model) -> Runner:
 
 
 async def check_actor(model: Model) -> Any:
-    driver = SampleDriver()
+    driver: Driver = SampleDriver()
     actor: Actor = model.actor(driver, max_effect_steps=64)
     _pending_fx: list[Any] = actor.pending_effects
     _pending_ev: list[Any] = actor.pending_events
     _is_term: bool = actor.is_terminal
     _, _, _ = _pending_fx, _pending_ev, _is_term
     return await actor.run()
+
+
+def _verify_runtime_exports() -> None:
+    _tr: TransitionFn = _transition
+    _rr: RuleResult = True
+    _vk: ViolationKind = "invariant"
+    assert hasattr(spectre, "Driver")
+    assert hasattr(spectre, "ViolationKind")
+    assert hasattr(spectre, "RuleResult")
+    assert hasattr(spectre, "TransitionFn")
+    _, _, _ = _tr, _rr, _vk
+
+
+if __name__ == "__main__":
+    _verify_runtime_exports()
+    _model = build_model()
+    _report = check_verify_and_report(_model)
+    assert _report.ok
+    _runner = check_runner(_model)
+    assert _runner.phase == "done"
+    _final = asyncio.run(check_actor(_model))
+    assert _final["done"] is True

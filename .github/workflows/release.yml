@@ -100,7 +100,8 @@ jobs:
                   print(f"ERROR: {err}", file=sys.stderr)
               raise SystemExit(1)
 
-          npm_tag = "alpha" if "-" in npm_ver else "latest"
+          m_tag = re.fullmatch(r"\d+\.\d+\.\d+(?:-(alpha|beta|rc)\.\d+)?", npm_ver)
+          npm_tag = m_tag.group(1) if (m_tag and m_tag.group(1)) else "latest"
           print(f"Validated release version {spectre_ver} (npm dist-tag: {npm_tag})")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:

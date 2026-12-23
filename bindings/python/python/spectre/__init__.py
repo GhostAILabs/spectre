@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
 import inspect
-from typing import Any
+from typing import Any, Literal, Protocol, Union
 
 from ._native import (
     FuzzOptions,
@@ -19,6 +19,20 @@ from ._native import (
     Violation,
     check_lock_order,
 )
+
+RuleResult = Union[bool, str]
+TransitionFn = Callable[..., Union[tuple[Any, Iterable[Any]], None]]
+ViolationKind = Literal["invariant", "pre", "post", "liveness", "lint"]
+
+
+class Driver(Protocol):
+    """Protocol for unverified I/O drivers passed to `Actor`."""
+
+    def next_event(self, state: Any) -> Any: ...
+
+    def handle(
+        self, effect: Any
+    ) -> Union[Iterable[Any], None, Awaitable[Union[Iterable[Any], None]]]: ...
 
 DEFAULT_MAX_EFFECT_STEPS = 1000
 
@@ -395,15 +409,19 @@ class Actor:
 __all__ = [
     "Actor",
     "AsyncioDriver",
+    "Driver",
     "FuzzOptions",
     "LintWarning",
     "LockOrderReport",
     "Model",
     "PhaseGraph",
     "Preview",
+    "RuleResult",
     "Runner",
     "TraceStep",
+    "TransitionFn",
     "VerifyReport",
     "Violation",
+    "ViolationKind",
     "check_lock_order",
 ]

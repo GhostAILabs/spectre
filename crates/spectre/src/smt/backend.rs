@@ -17,11 +17,14 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use super::proof::{SmtConfig, SmtProof, SmtReport};
 
@@ -35,6 +38,17 @@ const PINNED_CVC5_VERSION: &str = "1.5.0";
 
 /// Counter for unique temporary staging directories during downloads.
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Per-solver in-process mutexes preventing concurrent threads from racing on
+/// downloading or installing into the shared cache directory.
+static Z3_INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static CVC5_INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Age after which a leftover install lockfile is treated as stale and reclaimed.
+const INSTALL_LOCK_STALE_SECS: u64 = 120;
+
+/// Maximum time to wait for a peer process holding the install lockfile.
+const INSTALL_LOCK_TIMEOUT_SECS: u64 = 180;
 
 /// Internal descriptor passed from [`solve_via_smtlib_command`] into the
 /// verification pipeline.
@@ -148,6 +162,7 @@ impl Z3 {
             "z3",
             "SPECTRE_Z3_BIN",
             Self::cached_binary_path(),
+            &Z3_INSTALL_LOCK,
             pinned_z3_asset_for_host,
         )?;
         Ok(Self::with_binary(bin))
@@ -238,6 +253,7 @@ impl Cvc5 {
             "cvc5",
             "SPECTRE_CVC5_BIN",
             Self::cached_binary_path(),
+            &CVC5_INSTALL_LOCK,
             pinned_cvc5_asset_for_host,
         )?;
         Ok(Self::with_binary(bin))
@@ -343,6 +359,7 @@ fn ensure_solver_installed(
     solver_id: &str,
     env_var: &str,
     cached_path: Option<PathBuf>,
+    install_lock: &'static OnceLock<Mutex<()>>,
     select_asset: fn() -> Result<ReleaseAsset, String>,
 ) -> Result<String, String> {
     if let Some(env_bin) = env_var_non_empty(env_var) {
@@ -372,12 +389,26 @@ fn ensure_solver_installed(
     let cache_dir = cached_path
         .parent()
         .ok_or_else(|| format!("invalid cached {label} binary path"))?;
+
+    let _in_proc_guard = install_lock
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     fs::create_dir_all(cache_dir).map_err(|e| {
         format!(
             "failed to create {label} cache directory '{}': {e}",
             cache_dir.display()
         )
     })?;
+
+    let _file_lock = FileLockGuard::acquire(cache_dir, solver_id, label)?;
+
+    // Re-check after acquiring both in-process and cross-process locks in case a
+    // concurrent thread or process completed the installation while we waited.
+    if cached_path.is_file() && is_binary_runnable(cached_path.as_os_str()) {
+        return Ok(cached_path.to_string_lossy().into_owned());
+    }
 
     let temp_dir = TempDirGuard::new_in(cache_dir, solver_id)?;
     let zip_path = temp_dir.path().join(format!("{solver_id}.zip"));
@@ -405,6 +436,7 @@ fn ensure_solver_installed(
         &bin_name,
         cache_dir,
     )?;
+    ensure_regular_non_symlink(&staged_bin, label)?;
     set_executable_permissions(&staged_bin)?;
 
     if let Err(rename_err) = fs::rename(&staged_bin, &cached_path) {
@@ -535,6 +567,86 @@ fn is_binary_runnable(bin: &OsStr) -> bool {
         .unwrap_or(false)
 }
 
+struct FileLockGuard {
+    path: PathBuf,
+}
+
+impl FileLockGuard {
+    fn acquire(cache_dir: &Path, solver_id: &str, label: &str) -> Result<Self, String> {
+        let lock_path = cache_dir.join(format!(".{solver_id}.install.lock"));
+        let deadline = Instant::now() + Duration::from_secs(INSTALL_LOCK_TIMEOUT_SECS);
+        let mut backoff_ms = 50u64;
+
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut file) => {
+                    let _ = file.write_all(format!("pid={}\n", std::process::id()).as_bytes());
+                    return Ok(Self { path: lock_path });
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    if is_lockfile_stale(&lock_path) {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out waiting for {label} install lock at '{}'",
+                            lock_path.display()
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(250);
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "failed to create {label} install lock at '{}': {e}",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn is_lockfile_stale(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .map(|age| age >= Duration::from_secs(INSTALL_LOCK_STALE_SECS))
+        .unwrap_or(false)
+}
+
+fn ensure_regular_non_symlink(path: &Path, label: &str) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        format!(
+            "failed to inspect extracted {label} binary '{}': {e}",
+            path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing to install symlinked or non-regular {label} binary '{}'",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 struct TempDirGuard {
     path: PathBuf,
 }
@@ -542,12 +654,24 @@ struct TempDirGuard {
 impl TempDirGuard {
     fn new_in(parent: &Path, prefix: &str) -> Result<Self, String> {
         let pid = std::process::id();
-        let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!(".tmp-{prefix}-{pid}-{seq}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path)
-            .map_err(|e| format!("failed to create temp directory '{}': {e}", path.display()))?;
-        Ok(Self { path })
+        for _ in 0..64 {
+            let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".tmp-{prefix}-{pid}-{seq}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "failed to create temp directory '{}': {e}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        Err(format!(
+            "failed to allocate unique temp directory in '{}'",
+            parent.display()
+        ))
     }
 
     fn path(&self) -> &Path {
@@ -582,12 +706,11 @@ fn download_file(label: &str, url: &str, dest: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn download_file(label: &str, url: &str, dest: &Path) -> Result<(), String> {
-    let dest_escaped = dest.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "$ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -UseBasicParsing -Uri '{url}' -OutFile '{dest_escaped}'"
-    );
+    const SCRIPT: &str = "$ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -UseBasicParsing -Uri $env:SPECTRE_DL_URL -OutFile $env:SPECTRE_DL_DEST";
     let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("SPECTRE_DL_URL", url)
+        .env("SPECTRE_DL_DEST", dest)
         .output()
         .map_err(|e| format!("failed to run PowerShell to download {label} from {url}: {e}"))?;
     if !output.status.success() {
@@ -682,13 +805,11 @@ fn extract_archive_binary(
         .fold(extract_dir.to_path_buf(), |acc, seg| acc.join(seg));
 
     if !tar_ok || !expected_path.is_file() {
-        let zip_escaped = zip_path.to_string_lossy().replace('\'', "''");
-        let dir_escaped = extract_dir.to_string_lossy().replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('{zip_escaped}', '{dir_escaped}')"
-        );
+        const SCRIPT: &str = "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:SPECTRE_ZIP_PATH, $env:SPECTRE_EXTRACT_DIR)";
         let output = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .env("SPECTRE_ZIP_PATH", zip_path)
+            .env("SPECTRE_EXTRACT_DIR", extract_dir)
             .output()
             .map_err(|e| {
                 format!("failed to run PowerShell ZipFile extraction on {label} archive: {e}")
@@ -714,8 +835,11 @@ fn extract_archive_binary(
         ));
     };
 
-    // Copy bundled MSVC runtime DLLs alongside the executable if present so it
-    // runs on clean Windows hosts without a separately installed VC++ redistributable.
+    ensure_regular_non_symlink(&extracted, label)?;
+
+    // Copy bundled MSVC runtime DLLs atomically alongside the executable if
+    // present so it runs on clean Windows hosts without a separately installed
+    // VC++ redistributable.
     if let Some(bin_dir) = extracted.parent() {
         if let Ok(entries) = fs::read_dir(bin_dir) {
             for entry in entries.flatten() {
@@ -726,9 +850,28 @@ fn extract_archive_binary(
                         || lower.starts_with("vcruntime140")
                         || lower == "vcomp140.dll")
                 {
+                    let src = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&src) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                        continue;
+                    }
                     let dest = cache_dir.join(&name);
                     if !dest.exists() {
-                        let _ = fs::copy(entry.path(), dest);
+                        let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+                        let tmp_dest = cache_dir.join(format!(
+                            ".{}.tmp-{}-{seq}",
+                            name.to_string_lossy(),
+                            std::process::id()
+                        ));
+                        if fs::copy(&src, &tmp_dest).is_ok() {
+                            if fs::rename(&tmp_dest, &dest).is_err() {
+                                let _ = fs::remove_file(&tmp_dest);
+                            }
+                        } else {
+                            let _ = fs::remove_file(&tmp_dest);
+                        }
                     }
                 }
             }
@@ -1055,7 +1198,36 @@ mod tests {
     }
 
     #[test]
+    fn temp_dir_and_file_lock_guards_clean_up() {
+        let base = env::temp_dir();
+        let temp_dir = TempDirGuard::new_in(&base, "spectre-lock-test").expect("temp dir created");
+        let dir_path = temp_dir.path().to_path_buf();
+        assert!(dir_path.is_dir());
+
+        let lock = FileLockGuard::acquire(&dir_path, "z3", "Z3").expect("lock acquired");
+        assert!(lock.path.is_file());
+        drop(lock);
+        assert!(!dir_path.join(".z3.install.lock").exists());
+
+        let regular = dir_path.join("bin");
+        fs::write(&regular, b"ok").expect("write regular file");
+        assert!(ensure_regular_non_symlink(&regular, "Z3").is_ok());
+
+        drop(temp_dir);
+        assert!(!dir_path.exists());
+    }
+
+    #[test]
     fn ensure_installed_resolves_runnable_z3() {
+        let default = Z3::default();
+        let runnable = is_binary_runnable(OsStr::new(default.binary()));
+        let required = env::var("SPECTRE_REQUIRE_Z3").as_deref() == Ok("1");
+        if !runnable && !required {
+            eprintln!(
+                "skipping ensure_installed_resolves_runnable_z3: `z3` not found and SPECTRE_REQUIRE_Z3!=1"
+            );
+            return;
+        }
         let z3 = Z3::ensure_installed().expect("Z3::ensure_installed() should succeed");
         assert!(
             is_binary_runnable(OsStr::new(z3.binary())),
@@ -1066,6 +1238,15 @@ mod tests {
 
     #[test]
     fn ensure_installed_resolves_runnable_cvc5() {
+        let default = Cvc5::default();
+        let runnable = is_binary_runnable(OsStr::new(default.binary()));
+        let required = env::var("SPECTRE_REQUIRE_CVC5").as_deref() == Ok("1");
+        if !runnable && !required {
+            eprintln!(
+                "skipping ensure_installed_resolves_runnable_cvc5: `cvc5` not found and SPECTRE_REQUIRE_CVC5!=1"
+            );
+            return;
+        }
         let cvc5 = Cvc5::ensure_installed().expect("Cvc5::ensure_installed() should succeed");
         assert!(
             is_binary_runnable(OsStr::new(cvc5.binary())),

@@ -7,7 +7,7 @@ Start with payments to see how rules catch duplicate effects, or the HTTP server
 | **Concurrent Payments** | Rust checks lock order and authorization retries. Python and TypeScript track pending refunds and limit charges to one per payment. | [Rust](rust/concurrent_payments/concurrent_payments.rs) | [Python](python/concurrent_payments/concurrent_payments.py) | [TypeScript](typescript/concurrent_payments/concurrent_payments.ts) |
 | **Access Controls** | Read-only requests cannot gain write access. Revoked sessions emit no actions. | [Rust](rust/access_controls/access_controls.rs) | [Python](python/access_controls/access_controls.py) | [TypeScript](typescript/access_controls/access_controls.ts) |
 | **Inventory Management** (`smt`) | Prove inventory bounds by induction without enumerating every quantity. | [Rust](rust/inventory_management/inventory_management.rs) | — | — |
-| **SMT Ledger & Risk Ceiling** (`smt`, Z3) | Prove $10B ledger conservation and a linear risk ceiling with `Z3::ensure_installed()`, plus a concrete counterexample. | [Rust](rust/smt_ledger/smt_ledger.rs) | — | — |
+| **SMT Ledger & Risk Ceiling** (`smt`, Z3 & cvc5) | Prove $10B ledger conservation and a linear risk ceiling with `Z3::ensure_installed()` and `Cvc5::ensure_installed()`, plus a concrete relational counterexample. | [Rust](rust/smt_ledger/smt_ledger.rs) | — | — |
 | **HTTP Server** | Check HTTP/1.1 request framing with a state key, then run the parser over TCP. | [Rust](rust/http_server/http_server.rs) | [Python](python/http_server/http_server.py) | [TypeScript](typescript/http_server/http_server.ts) |
 
 ## By language

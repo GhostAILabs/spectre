@@ -240,12 +240,13 @@ export interface MachineRunner<S, E, Fx = unknown, Phase = unknown> {
   validate(state: S): void;
 }
 
-interface ModelOptionsBase<S, E, Ctx, Phase> {
+type ContextOptions<C> = undefined extends C ? { ctx?: C } : { ctx: C };
+
+interface ModelOptionsBase<S, E, Phase> {
   init: S;
   events?: ((state: NoInfer<S>) => readonly E[]) | readonly E[];
   phases?: readonly Phase[];
   terminal?: (state: NoInfer<S>) => boolean;
-  ctx?: Ctx;
   stateKey?: (state: NoInfer<S>) => unknown;
 }
 
@@ -263,23 +264,25 @@ export type ModelOptions<
   Phase = unknown,
   PhaseKey = never,
 > =
-  | (ModelOptionsBase<S, E, Ctx, ResolvedPhase<S, Phase, PhaseKey>> & {
-      transition: TransitionFn<S, E, Fx, Ctx>;
-      transitions?: never;
-      phase?: PhaseSelector<S, Phase, PhaseKey>;
-    })
-  | (ModelOptionsBase<S, E, Ctx, ResolvedPhase<S, Phase, PhaseKey>> & {
-      transitions: PhaseTransitions<
-        S,
-        E,
-        Fx,
-        Ctx,
-        ResolvedPhase<S, Phase, PhaseKey>,
-        PhaseKey
-      >;
-      transition?: never;
-      phase: PhaseSelector<S, Phase, PhaseKey>;
-    });
+  | (ModelOptionsBase<S, E, ResolvedPhase<S, Phase, PhaseKey>> &
+      ContextOptions<Ctx> & {
+        transition: TransitionFn<S, E, Fx, Ctx>;
+        transitions?: never;
+        phase?: PhaseSelector<S, Phase, PhaseKey>;
+      })
+  | (ModelOptionsBase<S, E, ResolvedPhase<S, Phase, PhaseKey>> &
+      ContextOptions<Ctx> & {
+        transitions: PhaseTransitions<
+          S,
+          E,
+          Fx,
+          Ctx,
+          ResolvedPhase<S, Phase, PhaseKey>,
+          PhaseKey
+        >;
+        transition?: never;
+        phase: PhaseSelector<S, Phase, PhaseKey>;
+      });
 
 export interface ActorOptions {
   maxEffectSteps?: number;
@@ -293,27 +296,27 @@ export type ActorConstructorOptions<
   Phase = unknown,
   PhaseKey = never,
 > =
-  | (ActorOptions & {
-      transition: TransitionFn<S, E, Fx, Ctx>;
-      transitions?: never;
-      phase?: PhaseSelector<S, Phase, PhaseKey>;
-      terminal?: (state: NoInfer<S>) => boolean;
-      ctx?: Ctx;
-    })
-  | (ActorOptions & {
-      transitions: PhaseTransitions<
-        S,
-        E,
-        Fx,
-        Ctx,
-        ResolvedPhase<S, Phase, PhaseKey>,
-        PhaseKey
-      >;
-      transition?: never;
-      phase: PhaseSelector<S, Phase, PhaseKey>;
-      terminal?: (state: NoInfer<S>) => boolean;
-      ctx?: Ctx;
-    });
+  | (ActorOptions &
+      ContextOptions<Ctx> & {
+        transition: TransitionFn<S, E, Fx, Ctx>;
+        transitions?: never;
+        phase?: PhaseSelector<S, Phase, PhaseKey>;
+        terminal?: (state: NoInfer<S>) => boolean;
+      })
+  | (ActorOptions &
+      ContextOptions<Ctx> & {
+        transitions: PhaseTransitions<
+          S,
+          E,
+          Fx,
+          Ctx,
+          ResolvedPhase<S, Phase, PhaseKey>,
+          PhaseKey
+        >;
+        transition?: never;
+        phase: PhaseSelector<S, Phase, PhaseKey>;
+        terminal?: (state: NoInfer<S>) => boolean;
+      });
 
 export interface Driver<S, E, Fx = unknown> {
   nextEvent(
@@ -471,11 +474,10 @@ export class Model<
   ): Actor<S, E, Fx, Ctx, ResolvedPhase<S, Phase, PhaseKey>>;
 }
 
-interface CheckLockOrderOptionsBase<S, E, Resource, Ctx> {
+interface CheckLockOrderOptionsBase<S, E, Resource> {
   init: S;
   events: (state: NoInfer<S>) => readonly E[];
   terminal?: (state: NoInfer<S>) => boolean;
-  ctx?: Ctx;
   held: (state: NoInfer<S>, event: NoInfer<E>) => readonly Resource[];
   requested: (state: NoInfer<S>, event: NoInfer<E>) => readonly Resource[];
   maxStates?: number;
@@ -490,23 +492,25 @@ export type CheckLockOrderOptions<
   Phase = unknown,
   PhaseKey = never,
 > =
-  | (CheckLockOrderOptionsBase<S, E, Resource, Ctx> & {
-      transition: TransitionFn<S, E, Fx, Ctx>;
-      transitions?: never;
-      phase?: PhaseSelector<S, Phase, PhaseKey>;
-    })
-  | (CheckLockOrderOptionsBase<S, E, Resource, Ctx> & {
-      transitions: PhaseTransitions<
-        S,
-        E,
-        Fx,
-        Ctx,
-        ResolvedPhase<S, Phase, PhaseKey>,
-        PhaseKey
-      >;
-      transition?: never;
-      phase: PhaseSelector<S, Phase, PhaseKey>;
-    });
+  | (CheckLockOrderOptionsBase<S, E, Resource> &
+      ContextOptions<Ctx> & {
+        transition: TransitionFn<S, E, Fx, Ctx>;
+        transitions?: never;
+        phase?: PhaseSelector<S, Phase, PhaseKey>;
+      })
+  | (CheckLockOrderOptionsBase<S, E, Resource> &
+      ContextOptions<Ctx> & {
+        transitions: PhaseTransitions<
+          S,
+          E,
+          Fx,
+          Ctx,
+          ResolvedPhase<S, Phase, PhaseKey>,
+          PhaseKey
+        >;
+        transition?: never;
+        phase: PhaseSelector<S, Phase, PhaseKey>;
+      });
 
 export type LockOrderResult<Resource> =
   | {

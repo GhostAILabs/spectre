@@ -6,7 +6,7 @@ Spectre tests the same state machine you run in production. Give it a starting s
 
 ```toml
 [dependencies]
-spectre-fsm = "0.0.1-alpha.1" # MSRV 1.85; add features = ["verify"] for the verifier
+spectre-fsm = { version = "0.0.1-alpha.1", features = ["verify"] } # MSRV 1.85; omit features for runtime-only
 ```
 
 Install **`spectre-fsm`** on crates.io, PyPI or npm. The `spectre` packages are unrelated. The alpha ships prebuilt Python wheels and Node addons for Linux x64 (glibc 2.34+). On other platforms, build the bindings from source or use the pure JavaScript runtime without native verification.
@@ -83,8 +83,9 @@ In production, a `Driver` supplies events and performs effects. An `Actor` runs 
 | Access Controls | [Rust](examples/rust/access_controls/access_controls.rs) | [Python](examples/python/access_controls/access_controls.py) | [TypeScript](examples/typescript/access_controls/access_controls.ts) |
 | HTTP Server | [Rust](examples/rust/http_server/http_server.rs) | [Python](examples/python/http_server/README.md) | [TypeScript](examples/typescript/http_server/README.md) |
 | Inventory Management (`smt`) | [Rust](examples/rust/inventory_management/inventory_management.rs) | — | — |
+| SMT Ledger & Risk Ceiling (`smt`, Z3/cvc5) | [Rust](examples/rust/smt_ledger/smt_ledger.rs) | — | — |
 
-The `smt` feature proves bounds on individual variables with the zero-dependency `smt::backend::BuiltIn` backend. For relational invariants such as `x == y`, use `smt::backend::Z3` or `smt::backend::Cvc5` (with `Z3::ensure_installed()` / `Cvc5::ensure_installed()` for SHA-256-verified auto-install, or implement `SmtBackend` for another SMT-LIB2 solver).
+**Exhaustive BFS + Symbolic SMT:** Explicit-state BFS (`verify`) checks protocol control flow, effect contracts, terminal immutability, lock order, and liveness across concrete reachable states. When a domain involves large numeric state spaces (such as ledger balances up to $10B), pair it with the `smt` feature to prove invariants inductively for unbounded execution lengths: `smt::backend::BuiltIn` proves per-variable bounds with zero dependencies, while `smt::backend::Z3` and `smt::backend::Cvc5` prove relational invariants such as `available + reserved + settled == total_deposited` (with `Z3::ensure_installed()` / `Cvc5::ensure_installed()` for SHA-256-verified auto-install, or implement `SmtBackend` for another SMT-LIB2 solver).
 
 `PhaseGraph::to_mermaid()` turns the Rust payments example into this diagram:
 

@@ -191,7 +191,16 @@ describe("shared cross-language conformance spec (conformance/spec.json)", () =>
         if (exp.dead_end_states !== null) {
           expect(report.deadEndStates).toBe(exp.dead_end_states);
         }
+        if (exp.exhaustive) {
+          expect(report.assertOk()).toBe(report);
+        } else {
+          expect(() => report.assertOk()).toThrow(
+            "Spectre: exhaustive verification required"
+          );
+          expect(report.assertOk({ exhaustive: false })).toBe(report);
+        }
       } else {
+        expect(() => report.assertOk()).toThrow();
         expect(report.violation).toBeDefined();
         expect(report.violation?.kind).toBe(exp.violation_kind);
         expect(report.violation?.rule).toBe(exp.rule);

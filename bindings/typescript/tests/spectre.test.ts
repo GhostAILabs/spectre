@@ -540,7 +540,10 @@ describe("spectre-fsm", () => {
       events: () => ["inc"],
       phase: (s) => s.n,
     }).verify({ maxStates: 0, fuzz: { iterations: 10, maxSteps: 5, rngSeed: 1 } });
-    expect(fuzzReport.assertOk()).toBe(fuzzReport);
+    expect(() => fuzzReport.assertOk()).toThrow(
+      "Spectre: exhaustive verification required"
+    );
+    expect(fuzzReport.assertOk({ exhaustive: false })).toBe(fuzzReport);
 
     const lintReport = new Model({
       init: { n: 0 },

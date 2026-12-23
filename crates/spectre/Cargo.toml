@@ -9,6 +9,7 @@ readme = "../../README.md"
 description = "State machine library with formal verification guarantees."
 keywords = ["state-machine", "fsm", "verification", "formal-methods", "testing"]
 categories = ["development-tools::testing", "algorithms"]
+exclude = ["tests/conformance_spec.rs", "tests/readme_quickstart.rs"]
 
 [lib]
 name = "spectre"

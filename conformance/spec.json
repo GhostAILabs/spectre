@@ -229,6 +229,37 @@
         "rule": "can_always_reach_terminal",
         "trace": ["inc", "stall"]
       }
+    },
+    {
+      "id": "non_exhaustive_max_states",
+      "description": "Truncated max_states exploration succeeds as non-exhaustive and fails default assert_ok / assertOk across Rust, Python, and TypeScript.",
+      "machine": {
+        "limit": 5,
+        "allow_stuck": false,
+        "allow_ping": false,
+        "allow_reject": false,
+        "allow_corrupt_terminal": false,
+        "allow_jump_bad": false
+      },
+      "rules": {
+        "invariant_max_count": 5,
+        "allowed_phase_transitions": null,
+        "terminal_immutable": false,
+        "can_always_reach_terminal": false
+      },
+      "config": {
+        "max_states": 3,
+        "max_depth": null
+      },
+      "expected": {
+        "ok": true,
+        "exhaustive": false,
+        "states_explored": 3,
+        "dead_end_states": 0,
+        "violation_kind": null,
+        "rule": null,
+        "trace": null
+      }
     }
   ]
 }

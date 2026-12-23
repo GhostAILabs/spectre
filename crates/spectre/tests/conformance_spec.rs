@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use spectre::verify::engine::verify;
-use spectre::verify::{RuleSet, VerifyConfig, ViolationKind};
+use spectre::verify::{RuleSet, VerifyConfig, VerifyResultExt, ViolationKind};
 use spectre::{HasPhase, Machine};
 
 // ---------------------------------------------------------------------------
@@ -536,6 +536,20 @@ fn shared_cross_language_conformance_spec() {
                     report.dead_end_states,
                     exp.field("dead_end_states").as_usize(),
                     "case `{id}`: dead_end_states mismatch"
+                );
+            }
+            let assert_ok_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                Ok(report).assert_ok()
+            }));
+            if expected_exhaustive {
+                assert!(
+                    assert_ok_res.is_ok(),
+                    "case `{id}`: default assert_ok() should pass on exhaustive ok report"
+                );
+            } else {
+                assert!(
+                    assert_ok_res.is_err(),
+                    "case `{id}`: default assert_ok() must fail on non-exhaustive report"
                 );
             }
         } else {

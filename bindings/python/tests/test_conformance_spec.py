@@ -144,7 +144,15 @@ class TestSharedConformanceSpec(unittest.TestCase):
                             exp["dead_end_states"],
                             f"{case_id}: dead_end_states mismatch",
                         )
+                    if exp["exhaustive"]:
+                        report.assert_ok()
+                    else:
+                        with self.assertRaises(AssertionError):
+                            report.assert_ok()
+                        report.assert_ok(exhaustive=False)
                 else:
+                    with self.assertRaises(AssertionError):
+                        report.assert_ok()
                     self.assertIsNotNone(report.violation, f"{case_id}: expected violation")
                     assert report.violation is not None
                     self.assertEqual(

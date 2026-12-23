@@ -372,6 +372,36 @@ type Expect<T extends true> = T;
   fnWithCtx(1, 2, { limit: 10 });
   // @ts-expect-error ctx is required when Ctx is non-undefined
   fnWithCtx(1, 2);
+
+  // Required `ctx` enforced on Model, Actor, and checkLockOrder
+  new Model<number, number, never, { limit: number }>({
+    init: 0,
+    ctx: { limit: 5 },
+    transition: (s, ev, ctx) => (s + ev <= ctx.limit ? [s + ev, []] : null),
+  });
+  // @ts-expect-error omitting required non-undefined ctx on Model
+  new Model<number, number, never, { limit: number }>({
+    init: 0,
+    transition: (s, ev, ctx) => (s + ev <= ctx.limit ? [s + ev, []] : null),
+  });
+
+  new Actor<number, number, never, { limit: number }>(
+    0,
+    { nextEvent: () => null, handle: () => undefined },
+    // @ts-expect-error omitting required non-undefined ctx on Actor
+    {
+      transition: (s, ev, ctx) => (s + ev <= ctx.limit ? [s + ev, []] : null),
+    }
+  );
+
+  // @ts-expect-error omitting required non-undefined ctx on checkLockOrder
+  checkLockOrder<number, string, never, string, { limit: number }>({
+    init: 0,
+    events: () => ["A"],
+    transition: (s, _ev, ctx) => (s < ctx.limit ? [s + 1, []] : null),
+    held: () => [],
+    requested: (_s, ev) => [ev],
+  });
 }
 
 // ---------------------------------------------------------------------------

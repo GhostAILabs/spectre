@@ -561,9 +561,9 @@ pub(super) fn validate_var_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("variable name must not be empty".to_string());
     }
-    if name.contains('|') || name.contains('\\') {
+    if name.contains('|') || name.contains('\\') || name.chars().any(char::is_control) {
         return Err(format!(
-            "invalid variable name '{name}': must not contain '|' or '\\'"
+            "invalid variable name '{name}': must not contain '|', '\\', or control characters"
         ));
     }
     Ok(())
