@@ -94,8 +94,9 @@ mod tests {
             .graph()
             .to_mermaid();
         let expected = format!("```mermaid\n{mermaid}```");
+        let readme = include_str!("README.md").replace("\r\n", "\n");
         assert!(
-            include_str!("README.md").contains(&expected),
+            readme.contains(&expected),
             "examples/rust/access_controls/README.md Mermaid diagram drifted:\n{expected}"
         );
     }

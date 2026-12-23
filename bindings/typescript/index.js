@@ -46,7 +46,7 @@ function getNative() {
 }
 
 /**
- * Deterministic, unambiguous canonical serialization with sorted object keys.
+ * Deterministic, unambiguous canonical serialization with insertion-ordered object keys.
  * Preserves own `undefined` properties and uses `#`-tagged encodings for special
  * JS values so they can never collide with ordinary plain objects.
  */
@@ -1715,6 +1715,7 @@ class Model {
       },
       rollback(prevState) {
         currentState = prevState;
+        history.length = 0;
         revision += 1;
       },
       validate(state) {

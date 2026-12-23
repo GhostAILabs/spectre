@@ -59,7 +59,7 @@ fn readme_quickstart_compiles_and_passes() {
     assert_eq!(report.phases_covered, 2);
 
     // Ensure README.md stays synced with the zero-boilerplate API (no Machine::Phase boilerplate).
-    let readme = include_str!("../../../README.md");
+    let readme = include_str!("../../../README.md").replace("\r\n", "\n");
     assert!(
         !readme.contains("type Phase = JobPhase;"),
         "README.md still contains stale `type Phase = JobPhase;` boilerplate"

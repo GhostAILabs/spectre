@@ -846,11 +846,19 @@ describe("spectre-fsm", () => {
     }
     expect(replayRunner.state).toEqual(tx.state);
 
-    // Stale preview must be rejected by commit
+    // Stale preview must be rejected by commit, and rollback must clear trace history
     const stale = tx.preview("dec");
     tx.rollback(prev);
     expect(tx.state).toEqual({ count: 5 });
+    expect(tx.trace).toEqual([]);
     expect(() => tx.commit(stale)).toThrow(/stale Preview/);
+
+    // Post-rollback steps and violations must only contain post-rollback events
+    tx.step("dec");
+    expect(tx.trace).toEqual(["dec"]);
+    expect(() => tx.preview("bad")).toThrow(
+      /FAIL \[invariant\] non_negative[\s\S]*trace \(2 steps\):[\s\S]*1\. "dec"[\s\S]*2\. "bad"/
+    );
 
     // historyLimit is respected by commit
     const boundedTx = model.runner({ init: { count: 5 }, historyLimit: 1 });

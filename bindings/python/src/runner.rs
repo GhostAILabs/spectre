@@ -482,6 +482,7 @@ impl PyRunner {
 
     fn rollback(&mut self, prev_state: Py<PyAny>) {
         self.state = prev_state;
+        self.trace.clear();
         self.revision = self.revision.wrapping_add(1);
     }
 

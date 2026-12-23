@@ -18,7 +18,7 @@ const ALL_PHASES: [Phase; 4] = [Phase::A, Phase::B, Phase::C, Phase::D];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct RandState {
-    id: u8,
+    id: u16,
     phase: Phase,
     terminal: bool,
 }
@@ -41,7 +41,7 @@ struct Ev(u8);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Eff(u8);
 
-type TransitionTable = Vec<Vec<Option<(u8, Vec<Eff>)>>>;
+type TransitionTable = Vec<Vec<Option<(u16, Vec<Eff>)>>>;
 
 #[derive(Clone, Debug)]
 struct MachineSpec {
@@ -50,16 +50,16 @@ struct MachineSpec {
     events_per_state: Vec<Vec<Ev>>,
     /// `transitions[state_id][ev_id] = Option<(next_state_id, effects)>`
     transitions: TransitionTable,
-    bad_invariant_state: Option<u8>,
-    bad_pre: Option<(u8, u8)>,
-    bad_post: Option<(u8, u8)>,
+    bad_invariant_state: Option<u16>,
+    bad_pre: Option<(u16, u8)>,
+    bad_post: Option<(u16, u8)>,
     liveness_target: Option<Vec<bool>>,
     warn_dead_ends: bool,
     max_depth: Option<usize>,
 }
 
 impl MachineSpec {
-    fn state(&self, id: u8) -> RandState {
+    fn state(&self, id: u16) -> RandState {
         let idx = usize::from(id);
         RandState {
             id,
@@ -94,6 +94,7 @@ struct OracleSummary {
     transitions_checked: usize,
     exhaustive: bool,
     lints: Vec<LintWarning>,
+    max_frontier: usize,
 }
 
 /// Independent ~40-line naive reference BFS + backward-BFS liveness oracle.
@@ -106,6 +107,7 @@ fn naive_oracle(spec: &MachineSpec) -> Result<OracleSummary, ViolationKind> {
         HashMap::from([(init.id, 0usize)]),
         VecDeque::from([(0, 0, init)]),
     );
+    let mut level_counts = vec![1usize];
     let (
         mut rev_edges,
         mut states_explored,
@@ -145,7 +147,12 @@ fn naive_oracle(spec: &MachineSpec) -> Result<OracleSummary, ViolationKind> {
                     let idx = visited.len();
                     visited.insert(next.id, idx);
                     rev_edges.push(Vec::new());
-                    queue.push_back((idx, depth + 1, next));
+                    let next_depth = depth + 1;
+                    if level_counts.len() <= next_depth {
+                        level_counts.resize(next_depth + 1, 0);
+                    }
+                    level_counts[next_depth] += 1;
+                    queue.push_back((idx, next_depth, next));
                     idx
                 }
             };
@@ -204,6 +211,7 @@ fn naive_oracle(spec: &MachineSpec) -> Result<OracleSummary, ViolationKind> {
         transitions_checked,
         exhaustive,
         lints,
+        max_frontier: level_counts.into_iter().max().unwrap_or(0),
     })
 }
 
@@ -272,7 +280,7 @@ fn generate_spec(rng: &mut Rng, scenario: Scenario) -> MachineSpec {
             if rng.chance(1, 4) {
                 row.push(None);
             } else {
-                let next_id = rng.range(num_states) as u8;
+                let next_id = rng.range(num_states) as u16;
                 let eff_count = rng.range(3);
                 let effects = (0..eff_count).map(|_| Eff(rng.range(4) as u8)).collect();
                 row.push(Some((next_id, effects)));
@@ -314,15 +322,15 @@ fn generate_spec(rng: &mut Rng, scenario: Scenario) -> MachineSpec {
             }
         }
         Scenario::FailInvariant => {
-            spec.bad_invariant_state = Some(rng.range(num_states) as u8);
+            spec.bad_invariant_state = Some(rng.range(num_states) as u16);
         }
         Scenario::FailPre => {
-            let s = rng.range(num_states) as u8;
+            let s = rng.range(num_states) as u16;
             let e = rng.range(num_events) as u8;
             spec.bad_pre = Some((s, e));
         }
         Scenario::FailPost => {
-            let s = rng.range(num_states) as u8;
+            let s = rng.range(num_states) as u16;
             let e = rng.range(num_events) as u8;
             spec.bad_post = Some((s, e));
         }
@@ -336,6 +344,161 @@ fn generate_spec(rng: &mut Rng, scenario: Scenario) -> MachineSpec {
         }
         Scenario::DepthBounded => {
             spec.max_depth = Some(1 + rng.range(3));
+            if rng.chance(1, 2) {
+                spec.liveness_target = Some(vec![false; num_states]);
+            }
+        }
+    }
+
+    spec
+}
+
+/// Generate a wide random machine (220..=360 states) whose depth-2 BFS frontier has
+/// 192 distinct states (>= `PARALLEL_MIN_FRONTIER` = 128), guaranteeing that
+/// `verify_parallel` triggers its sharded parallel worker handoff.
+fn generate_wide_spec(rng: &mut Rng, scenario: Scenario) -> MachineSpec {
+    const DEPTH1_WIDTH: usize = 16;
+    const DEPTH2_FANOUT: usize = 12; // 16 * 12 = 192 >= 128
+    const DEPTH2_START: usize = 1 + DEPTH1_WIDTH; // 17
+    const DEPTH2_END: usize = DEPTH2_START + DEPTH1_WIDTH * DEPTH2_FANOUT; // 209
+    const NUM_EVENTS: usize = DEPTH1_WIDTH; // 16
+
+    let num_states = 220 + rng.range(141); // 220..=360 states
+
+    let phases: Vec<Phase> = (0..num_states)
+        .map(|_| ALL_PHASES[rng.range(ALL_PHASES.len())])
+        .collect();
+
+    // Keep depths 0..=1 non-terminal so BFS always reaches the 192-state depth-2 frontier.
+    let terminals: Vec<bool> = (0..num_states)
+        .map(|i| i >= DEPTH2_START && rng.chance(1, 6))
+        .collect();
+
+    let mut events_per_state = Vec::with_capacity(num_states);
+    let mut transitions = Vec::with_capacity(num_states);
+
+    // Depth 0: state 0 fans out to depth-1 states 1..=16.
+    events_per_state.push((0..NUM_EVENTS).map(|e| Ev(e as u8)).collect());
+    transitions.push(
+        (0..NUM_EVENTS)
+            .map(|e| Some(((1 + e) as u16, vec![])))
+            .collect(),
+    );
+
+    // Depth 1: each of states 1..=16 fans out to 12 distinct depth-2 states in 17..209.
+    for d1 in 0..DEPTH1_WIDTH {
+        events_per_state.push((0..DEPTH2_FANOUT).map(|e| Ev(e as u8)).collect());
+        let mut row = Vec::with_capacity(NUM_EVENTS);
+        for e in 0..NUM_EVENTS {
+            if e < DEPTH2_FANOUT {
+                let next_id = (DEPTH2_START + d1 * DEPTH2_FANOUT + e) as u16;
+                row.push(Some((next_id, vec![])));
+            } else {
+                row.push(None);
+            }
+        }
+        transitions.push(row);
+    }
+
+    // Depth >= 2 (states 17..num_states): random sparse transitions across the whole graph.
+    for s in DEPTH2_START..num_states {
+        let mut evs = Vec::new();
+        for e in 0..NUM_EVENTS {
+            if rng.chance(1, 4) {
+                evs.push(Ev(e as u8));
+            }
+        }
+        if evs.is_empty() && rng.chance(4, 5) {
+            evs.push(Ev(0));
+        }
+
+        let mut row = Vec::with_capacity(NUM_EVENTS);
+        for e in 0..NUM_EVENTS {
+            if rng.chance(1, 4) {
+                row.push(None);
+            } else {
+                let next_id = if s < DEPTH2_END && e == 0 && rng.chance(1, 2) {
+                    // Bias some depth-2 edges into depth-3+ states (209..num_states).
+                    (DEPTH2_END + rng.range(num_states - DEPTH2_END)) as u16
+                } else {
+                    rng.range(num_states) as u16
+                };
+                let eff_count = rng.range(2);
+                let effects = (0..eff_count).map(|_| Eff(rng.range(4) as u8)).collect();
+                row.push(Some((next_id, effects)));
+            }
+        }
+        events_per_state.push(evs);
+        transitions.push(row);
+    }
+
+    let warn_dead_ends = rng.chance(1, 2);
+
+    let mut spec = MachineSpec {
+        phases,
+        terminals,
+        events_per_state,
+        transitions,
+        bad_invariant_state: None,
+        bad_pre: None,
+        bad_post: None,
+        liveness_target: None,
+        warn_dead_ends,
+        max_depth: None,
+    };
+
+    match scenario {
+        Scenario::Passing => {
+            if rng.chance(1, 2) {
+                let mut targets = vec![false; num_states];
+                for t in &mut targets {
+                    *t = rng.chance(1, 2);
+                }
+                if !targets.iter().any(|&t| t) {
+                    targets[0] = true;
+                }
+                spec.liveness_target = Some(targets);
+            }
+        }
+        Scenario::FailInvariant => {
+            // Place invariant failure at depth >= 3 so it fires AFTER the depth-2 parallel handoff.
+            let bad = (DEPTH2_END + rng.range(num_states - DEPTH2_END)) as u16;
+            let src = DEPTH2_START + rng.range(DEPTH2_END - DEPTH2_START);
+            if spec.events_per_state[src].is_empty() {
+                spec.events_per_state[src].push(Ev(0));
+            }
+            let ev_id = usize::from(spec.events_per_state[src][0].0);
+            spec.transitions[src][ev_id] = Some((bad, vec![]));
+            spec.bad_invariant_state = Some(bad);
+        }
+        Scenario::FailPre => {
+            // Place pre-condition failure on a depth-2 state so it fires inside parallel workers.
+            let src = DEPTH2_START + rng.range(DEPTH2_END - DEPTH2_START);
+            if spec.events_per_state[src].is_empty() {
+                spec.events_per_state[src].push(Ev(0));
+            }
+            let ev_id = spec.events_per_state[src][0].0;
+            spec.bad_pre = Some((src as u16, ev_id));
+        }
+        Scenario::FailPost => {
+            // Place post-condition failure on a depth-2 state so it fires inside parallel workers.
+            let src = DEPTH2_START + rng.range(DEPTH2_END - DEPTH2_START);
+            if spec.events_per_state[src].is_empty() {
+                spec.events_per_state[src].push(Ev(0));
+            }
+            let ev_id = spec.events_per_state[src][0].0;
+            spec.bad_post = Some((src as u16, ev_id));
+        }
+        Scenario::FailLiveness => {
+            let mut targets = vec![false; num_states];
+            if rng.chance(1, 2) {
+                targets[rng.range(num_states)] = true;
+            }
+            spec.liveness_target = Some(targets);
+        }
+        Scenario::DepthBounded => {
+            // Depth 3 ensures depth-2 frontier (192 >= 128) hands off to parallel workers before bounding.
+            spec.max_depth = Some(3);
             if rng.chance(1, 2) {
                 spec.liveness_target = Some(vec![false; num_states]);
             }
@@ -471,15 +634,23 @@ fn verify_and_compare(case_idx: usize, spec: &MachineSpec) {
 }
 
 #[test]
-fn differential_80_random_machines_agree_across_all_engines() {
+fn differential_100_random_machines_agree_across_all_engines() {
     let mut rng = Rng(0x5EEC_7E00_D1FF_0001);
-    let scenarios = [
+    let small_scenarios = [
         (Scenario::Passing, 30),
         (Scenario::FailInvariant, 12),
         (Scenario::FailPre, 12),
         (Scenario::FailPost, 12),
         (Scenario::FailLiveness, 12),
         (Scenario::DepthBounded, 10),
+    ];
+    let wide_scenarios = [
+        (Scenario::Passing, 2),
+        (Scenario::FailInvariant, 2),
+        (Scenario::FailPre, 2),
+        (Scenario::FailPost, 2),
+        (Scenario::FailLiveness, 2),
+        (Scenario::DepthBounded, 2),
     ];
 
     let mut case_idx = 0usize;
@@ -490,8 +661,9 @@ fn differential_80_random_machines_agree_across_all_engines() {
     let mut live_count = 0usize;
     let mut non_exhaustive_count = 0usize;
     let mut lint_count = 0usize;
+    let mut wide_parallel_handoff_count = 0usize;
 
-    for (scenario, count) in scenarios {
+    for (scenario, count) in small_scenarios {
         for _ in 0..count {
             let spec = generate_spec(&mut rng, scenario);
             match naive_oracle(&spec) {
@@ -515,7 +687,44 @@ fn differential_80_random_machines_agree_across_all_engines() {
         }
     }
 
-    assert!(case_idx >= 80, "expected >= 80 differential cases");
+    for (scenario, count) in wide_scenarios {
+        for _ in 0..count {
+            let spec = generate_wide_spec(&mut rng, scenario);
+            match naive_oracle(&spec) {
+                Ok(summary) => {
+                    pass_count += 1;
+                    assert!(
+                        summary.max_frontier >= 128,
+                        "wide case #{case_idx} did not reach parallel frontier threshold (max_frontier={})",
+                        summary.max_frontier
+                    );
+                    wide_parallel_handoff_count += 1;
+                    if !summary.exhaustive {
+                        non_exhaustive_count += 1;
+                    }
+                    if !summary.lints.is_empty() {
+                        lint_count += 1;
+                    }
+                }
+                Err(ViolationKind::Invariant) => inv_count += 1,
+                Err(ViolationKind::PreCondition) => pre_count += 1,
+                Err(ViolationKind::PostCondition) => post_count += 1,
+                Err(ViolationKind::Liveness) => live_count += 1,
+                Err(other) => panic!("unexpected violation kind: {other:?}"),
+            }
+            verify_and_compare(case_idx, &spec);
+            case_idx += 1;
+        }
+    }
+
+    assert_eq!(
+        case_idx, 100,
+        "expected 100 differential cases (88 small + 12 wide)"
+    );
+    assert!(
+        wide_parallel_handoff_count >= 2,
+        "expected wide passing cases that cross PARALLEL_MIN_FRONTIER (128)"
+    );
     assert!(pass_count > 0, "expected passing cases");
     assert!(inv_count > 0, "expected Invariant failure cases");
     assert!(pre_count > 0, "expected PreCondition failure cases");

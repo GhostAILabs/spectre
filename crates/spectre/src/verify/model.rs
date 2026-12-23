@@ -279,10 +279,12 @@ impl<'a, M: Machine> Runner<'a, M> {
         self.record_event(preview.event);
     }
 
-    /// Roll back `self.state` to a previously saved state snapshot, invalidating any
-    /// outstanding [`Preview`] handles.
+    /// Roll back `self.state` to a previously saved state snapshot, clearing the
+    /// recorded trace history and invalidating any outstanding [`Preview`] handles
+    /// so subsequent traces and violation counterexamples never contain undone events.
     pub fn rollback(&mut self, prev: M::State) {
         self.state = prev;
+        self.trace.clear();
         self.revision = self.revision.wrapping_add(1);
     }
 

@@ -524,14 +524,38 @@ fn runner_bounded_history_and_transactional_preview_commit() {
     assert_eq!(replayed_err.rule, err.rule);
     assert_eq!(replayed_err.trace, err.trace);
 
-    // Stale preview must be rejected by commit.
+    // Stale preview must be rejected by commit, and rollback must clear trace history
+    // so subsequent traces and violations never contain undone events.
     let stale = tx.preview(&VaultEvent::Lock).expect("preview lock");
-    tx.rollback(saved);
+    tx.rollback(saved.clone());
     assert_eq!(tx.state().balance, 0);
+    assert!(
+        tx.trace().is_empty(),
+        "rollback must clear trace history so undone events are never retained"
+    );
     let stale_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         tx.commit(stale);
     }));
     assert!(stale_result.is_err(), "committing stale preview must panic");
+
+    // Steps and violations after rollback must produce a clean trace replayable from `saved`.
+    tx.step(VaultEvent::Deposit(4))
+        .expect("deposit 4 after rollback");
+    assert_eq!(tx.trace(), &[VaultEvent::Deposit(4)]);
+    let post_rb_err = tx
+        .preview(&VaultEvent::Deposit(7))
+        .expect_err("4 + 7 exceeds max_balance=10");
+    assert_eq!(post_rb_err.kind, ViolationKind::Invariant);
+    assert_eq!(
+        post_rb_err.trace,
+        vec![VaultEvent::Deposit(4), VaultEvent::Deposit(7)]
+    );
+    let replayed_post_rb = model
+        .replay_from(&saved, &post_rb_err.trace)
+        .expect_err("post-rollback violation trace must replay cleanly from rolled-back state");
+    assert_eq!(replayed_post_rb.kind, post_rb_err.kind);
+    assert_eq!(replayed_post_rb.rule, post_rb_err.rule);
+    assert_eq!(replayed_post_rb.trace, post_rb_err.trace);
 
     // history_limit is respected by commit.
     let mut bounded_tx = model.runner().expect("valid init").with_history_limit(1);

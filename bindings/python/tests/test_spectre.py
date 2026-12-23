@@ -833,12 +833,22 @@ class TestSpectrePy(unittest.TestCase):
             replay_runner.step(ev)
         self.assertEqual(replay_runner.state, tx.state)
 
-        # Stale preview must be rejected by commit
+        # Stale preview must be rejected by commit, and rollback must clear trace history
         stale = tx.preview("dec")
         tx.rollback(prev)
         self.assertEqual(tx.state, {"count": 5})
+        self.assertEqual(tx.trace, [])
         with self.assertRaisesRegex(ValueError, r"stale Preview"):
             tx.commit(stale)
+
+        # Post-rollback steps and violations must only contain post-rollback events
+        tx.step("dec")
+        self.assertEqual(tx.trace, ["dec"])
+        with self.assertRaisesRegex(
+            AssertionError,
+            r"FAIL \[invariant\] non_negative[\s\S]*trace \(2 steps\):[\s\S]*1\. 'dec'[\s\S]*2\. 'bad'",
+        ):
+            tx.preview("bad")
 
         # history_limit is respected by commit
         bounded_tx = model.runner({"count": 5}, history_limit=1)
