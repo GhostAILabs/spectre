@@ -1,7 +1,9 @@
-use core::future::Future;
+use core::future::{Future, IntoFuture};
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
+use std::sync::{Arc, Mutex};
 
+use spectre::driver::Actor;
 use spectre::{Driver, Machine};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,6 +253,105 @@ fn run_async_works_without_tokio_runtime() {
     );
 }
 
+#[test]
+fn actor_into_future_works_without_external_runtime() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_fx = Arc::clone(&seen);
+    let mut events = std::collections::VecDeque::from([JobEvent::Tick, JobEvent::Step(1)]);
+
+    let actor = Actor::<JobMachine, _, _>::new(
+        JobState {
+            count: 0,
+            done: false,
+        },
+        3,
+        move |_state: &JobState| {
+            let next = events.pop_front();
+            async move { next }
+        },
+        move |effect: JobEffect| {
+            let seen = Arc::clone(&seen_fx);
+            async move {
+                seen.lock().unwrap().push(effect.clone());
+                match effect {
+                    JobEffect::EmitFollowUp(n) => Ok::<_, &'static str>(vec![JobEvent::Step(n)]),
+                    JobEffect::NotifyDone(_) => Ok(Vec::new()),
+                    JobEffect::Fail => Err("actor boom"),
+                }
+            }
+        },
+    );
+
+    assert_eq!(actor.state().count, 0);
+    let final_state = block_on_ready(async move { actor.await }).unwrap();
+    assert_eq!(
+        final_state,
+        JobState {
+            count: 3,
+            done: true
+        }
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![JobEffect::EmitFollowUp(1), JobEffect::NotifyDone(3)]
+    );
+}
+
+#[test]
+fn driver_into_actor_exits_on_none_and_propagates_errors() {
+    let mut events = std::collections::VecDeque::from([JobEvent::Tick, JobEvent::Tick]);
+    let actor = Driver::<JobMachine>::new(
+        JobState {
+            count: 0,
+            done: false,
+        },
+        10,
+    )
+    .into_actor(
+        move |_state: &JobState| {
+            let next = events.pop_front();
+            async move { next }
+        },
+        |_effect| async { Ok::<_, &'static str>(Vec::new()) },
+    );
+
+    let final_state = block_on_ready(actor.into_future()).unwrap();
+    assert_eq!(
+        final_state,
+        JobState {
+            count: 2,
+            done: false
+        }
+    );
+
+    // Error propagation via Actor::run (also works with non-'static borrows).
+    let mut err_events = std::collections::VecDeque::from([JobEvent::Step(99)]);
+    let err = block_on_ready(
+        Driver::<JobMachine>::new(
+            JobState {
+                count: 0,
+                done: false,
+            },
+            10,
+        )
+        .into_actor(
+            |_state: &JobState| {
+                let next = err_events.pop_front();
+                async move { next }
+            },
+            |effect| async move {
+                match effect {
+                    JobEffect::Fail => Err("actor fail"),
+                    _ => Ok(Vec::new()),
+                }
+            },
+        )
+        .run(),
+    )
+    .unwrap_err();
+    assert_eq!(err, "actor fail");
+}
+
 #[cfg(feature = "tokio")]
 mod tokio_tests {
     use super::*;
@@ -365,6 +466,55 @@ mod tokio_tests {
         .await
         .unwrap_err();
         assert_eq!(err, "tokio boom");
+    }
+
+    #[tokio::test]
+    async fn tokio_spawn_actor_into_future_drives_to_terminal() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let rx = Arc::new(tokio::sync::Mutex::new(rx));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_fx = Arc::clone(&seen);
+
+        let actor = Driver::<JobMachine>::new(
+            JobState {
+                count: 0,
+                done: false,
+            },
+            3,
+        )
+        .into_actor(
+            move |_state: &JobState| {
+                let rx = Arc::clone(&rx);
+                async move { rx.lock().await.recv().await }
+            },
+            move |effect: JobEffect| {
+                let seen = Arc::clone(&seen_fx);
+                async move {
+                    seen.lock().unwrap().push(effect.clone());
+                    match effect {
+                        JobEffect::EmitFollowUp(n) => Ok::<_, Infallible>(vec![JobEvent::Step(n)]),
+                        JobEffect::NotifyDone(_) | JobEffect::Fail => Ok(Vec::new()),
+                    }
+                }
+            },
+        );
+
+        let handle = tokio::spawn(actor.into_future());
+        tx.send(JobEvent::Tick).await.unwrap();
+        tx.send(JobEvent::Step(1)).await.unwrap();
+
+        let final_state = handle.await.unwrap().unwrap();
+        assert_eq!(
+            final_state,
+            JobState {
+                count: 3,
+                done: true
+            }
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![JobEffect::EmitFollowUp(1), JobEffect::NotifyDone(3)]
+        );
     }
 
     #[test]

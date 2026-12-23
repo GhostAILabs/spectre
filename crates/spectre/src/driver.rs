@@ -5,12 +5,16 @@
 //!
 //! - [`Driver`]: zero-dependency synchronous (`dispatch`, `run`, `drive`) and runtime-agnostic
 //!   async (`run_async`) event/effect loop.
+//! - [`Actor`]: zero-dependency runtime-agnostic [`core::future::IntoFuture`] pairing a [`Driver`]
+//!   with an async event source and async effect handler (`.await` directly or spawn onto any
+//!   async runtime with zero hidden spawning).
 //! - [`ReconcileDriver`]: zero-dependency Kubernetes-style `Observe -> Verified Transition -> Act`
 //!   reconciliation loop with bounded effect steps and bounded rounds.
 //! - `TokioDriver` (enabled with the `tokio` feature): async Tokio channel + periodic tick loop.
 
 use core::fmt;
-use core::future::Future;
+use core::future::{Future, IntoFuture};
+use core::pin::Pin;
 use std::collections::VecDeque;
 
 use crate::Machine;
@@ -197,6 +201,111 @@ impl<M: Machine> Driver<M> {
         }
 
         Ok(())
+    }
+
+    /// Pairs this driver with an async event source and async effect handler,
+    /// returning a zero-dependency [`Actor`] that implements [`core::future::IntoFuture`].
+    pub fn into_actor<NextEv, HandleFx>(
+        self,
+        next_event: NextEv,
+        handle_effect: HandleFx,
+    ) -> Actor<M, NextEv, HandleFx> {
+        Actor {
+            driver: self,
+            next_event,
+            handle_effect,
+        }
+    }
+}
+
+/// A live state-machine actor pairing a verified [`Machine`] (via [`Driver`])
+/// with an async event source and async effect handler.
+///
+/// Implements [`core::future::IntoFuture`] so it can be `.await`ed directly
+/// or spawned onto any async runtime (`tokio::spawn(actor.into_future())`,
+/// `smol::spawn(...)`, etc.) with zero hidden spawning.
+pub struct Actor<M: Machine, NextEv, HandleFx> {
+    driver: Driver<M>,
+    next_event: NextEv,
+    handle_effect: HandleFx,
+}
+
+impl<M: Machine, NextEv, HandleFx> Actor<M, NextEv, HandleFx> {
+    /// Creates a new actor initialized at `initial_state` with read-only context `ctx`,
+    /// async event source `next_event`, and async effect handler `handle_effect`.
+    pub fn new(
+        initial_state: M::State,
+        ctx: M::Ctx,
+        next_event: NextEv,
+        handle_effect: HandleFx,
+    ) -> Self {
+        Self {
+            driver: Driver::new(initial_state, ctx),
+            next_event,
+            handle_effect,
+        }
+    }
+
+    /// Returns a reference to the current machine state.
+    pub fn state(&self) -> &M::State {
+        self.driver.state()
+    }
+
+    /// Returns a reference to the underlying [`Driver`].
+    pub fn driver(&self) -> &Driver<M> {
+        &self.driver
+    }
+
+    /// Returns a mutable reference to the underlying [`Driver`].
+    pub fn driver_mut(&mut self) -> &mut Driver<M> {
+        &mut self.driver
+    }
+
+    /// Consumes the actor and returns the underlying [`Driver`].
+    pub fn into_driver(self) -> Driver<M> {
+        self.driver
+    }
+
+    /// Drives the actor loop until the machine reaches a terminal state or
+    /// `next_event` returns `None`.
+    pub async fn run<E, EvFut, FxFut>(mut self) -> Result<M::State, E>
+    where
+        NextEv: FnMut(&M::State) -> EvFut,
+        EvFut: Future<Output = Option<M::Event>>,
+        HandleFx: FnMut(M::Effect) -> FxFut,
+        FxFut: Future<Output = Result<Vec<M::Event>, E>>,
+    {
+        while !self.driver.is_terminal() {
+            let next_fut = (self.next_event)(self.driver.state());
+            let Some(event) = next_fut.await else {
+                break;
+            };
+            self.driver
+                .run_async(event, &mut self.handle_effect)
+                .await?;
+        }
+        Ok(self.driver.into_state())
+    }
+}
+
+impl<M, NextEv, EvFut, HandleFx, FxFut, E> IntoFuture for Actor<M, NextEv, HandleFx>
+where
+    M: Machine + 'static,
+    M::State: Send + 'static,
+    M::Ctx: Send + 'static,
+    M::Event: Send + 'static,
+    M::Effect: Send + 'static,
+    NextEv: FnMut(&M::State) -> EvFut + Send + 'static,
+    EvFut: Future<Output = Option<M::Event>> + Send + 'static,
+    HandleFx: FnMut(M::Effect) -> FxFut + Send + 'static,
+    FxFut: Future<Output = Result<Vec<M::Event>, E>> + Send + 'static,
+    E: Send + 'static,
+{
+    type Output = Result<M::State, E>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.run())
     }
 }
 

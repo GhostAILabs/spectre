@@ -63,16 +63,34 @@ const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPh
 
 ## The Driver Boundary (`spectre::driver`)
 
-Spectre intentionally separates the **verified pure core** from the **unverified runtime shell**:
+Spectre intentionally separates the **verified pure core** from the **unverified runtime shell** with a three-layer mental model:
 
-- **Verified pure core (`Machine::transition`):** Pure, deterministic state transitions `(state, event, ctx) -> (next_state, effects)` that Spectre model-checks exhaustively and fuzzes.
-- **Unverified shell (drivers):** Event sources (`observe`, channels, timers), effect execution (`handle_effect`), persistence, and network I/O. Drivers feed external observations into the same verified transition function and translate emitted effects into real-world side effects and follow-up events. Your application still owns persistence and delivery; integration-test adapters against real storage and providers.
+- **`Machine`** (pure verified logic): Pure, deterministic state transitions `(state, event, ctx) -> (next_state, effects)` that Spectre model-checks exhaustively and fuzzes.
+- **`Driver`** (sync / async / reconcile loop): Runtime-agnostic event and effect execution (`dispatch`, `run`, `drive`, `run_async`, or `ReconcileDriver`).
+- **`Actor`** (`IntoFuture`): Pairs a `Driver` with an async event source and effect handler. Spectre **never** calls `tokio::spawn` behind your back—`.await` an `Actor` directly or spawn it onto *any* async runtime (`tokio::spawn(actor.into_future())`, `smol::spawn(...)`, etc.).
+
+Your application still owns persistence, network I/O, and delivery; integration-test adapters against real storage and providers.
 
 ### Rust (`spectre::driver`)
 
 All Rust drivers live under the `spectre::driver` namespace and are also re-exported at the crate root for convenience:
 
-- **`spectre::driver::Driver`** (`spectre::Driver`, zero dependencies): Use `dispatch` for one event, `run` for a synchronous effect handler, or `run_async` to await the handler on any async runtime. Loops stop when the event queue drains or the machine reaches a terminal state (handling effects from the final transition while skipping remaining queued events).
+- **`spectre::driver::Driver`** (`spectre::Driver`, zero dependencies): Use `dispatch` for one event, `run` / `drive` for a synchronous effect handler, or `run_async` to await the handler on any async runtime. Loops stop when the event queue drains or the machine reaches a terminal state (handling effects from the final transition while skipping remaining queued events).
+- **`spectre::driver::Actor`** (`spectre::Actor`, zero dependencies): Wraps a `Driver` with an async `next_event` source and async `handle_effect` handler, implementing `core::future::IntoFuture` with zero hidden spawning:
+
+```rust
+use core::future::IntoFuture;
+use spectre::Driver;
+
+let actor = Driver::<JobMachine>::new(init, ctx).into_actor(next_event, handle_effect);
+
+// Either `.await` directly on any runtime:
+let final_state = actor.await?;
+
+// Or spawn explicitly onto your runtime of choice:
+// let handle = tokio::spawn(actor.into_future());
+```
+
 - **`spectre::driver::ReconcileDriver`** (`spectre::ReconcileDriver`, zero dependencies): Kubernetes-style `Observe -> Verified Transition -> Act` control loop with bounded `max_effect_steps` protection (`DriverError::MaxEffectStepsExceeded`) and bounded rounds (`reconcile_until_idle` / `DriverError::MaxRoundsExceeded`):
 
 ```rust

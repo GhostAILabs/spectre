@@ -1,5 +1,6 @@
-//! Verified HTTP/1.1 connection state machine driving a loopback Tokio TCP server.
+//! Verified HTTP/1.1 connection state machine spawned as one [`Actor`] per TCP connection.
 
+use std::future::IntoFuture;
 use std::io;
 use std::sync::Arc;
 
@@ -47,35 +48,25 @@ enum HttpEffect {
 struct HttpMachine;
 
 impl HttpMachine {
-    fn fail(mut state: HttpState, msg: &str) -> (HttpState, Vec<HttpEffect>) {
-        state.stage = Stage::Error;
-        (
-            state,
-            vec![HttpEffect::Respond(400, msg.as_bytes().to_vec())],
-        )
+    fn fail(mut s: HttpState, msg: &str) -> (HttpState, Vec<HttpEffect>) {
+        s.stage = Stage::Error;
+        (s, vec![HttpEffect::Respond(400, msg.as_bytes().to_vec())])
     }
 
-    fn on_request_line(
-        s: &HttpState,
-        ev: &HttpEvent,
-        _max_body: &usize,
-    ) -> (HttpState, Vec<HttpEffect>) {
+    fn on_request_line(s: &HttpState, ev: &HttpEvent, _: &usize) -> (HttpState, Vec<HttpEffect>) {
         let mut next = s.clone();
-        match ev {
-            HttpEvent::Line(line) => {
-                let mut p = line.split(' ');
-                match (p.next(), p.next(), p.next(), p.next()) {
-                    (Some("GET" | "POST"), Some(t), Some("HTTP/1.1"), None)
-                        if t.starts_with('/') =>
-                    {
-                        next.stage = Stage::Headers;
-                        (next, Vec::new())
-                    }
-                    _ => Self::fail(next, "bad request line"),
-                }
+        if let HttpEvent::Line(line) = ev {
+            let mut p = line.split(' ');
+            if let (Some("GET" | "POST"), Some(t), Some("HTTP/1.1"), None) =
+                (p.next(), p.next(), p.next(), p.next())
+                && t.starts_with('/')
+            {
+                next.stage = Stage::Headers;
+                return (next, Vec::new());
             }
-            _ => Self::fail(next, "bad request"),
+            return Self::fail(next, "bad request line");
         }
+        Self::fail(next, "bad request")
     }
 
     fn on_headers(s: &HttpState, ev: &HttpEvent, max_body: &usize) -> (HttpState, Vec<HttpEffect>) {
@@ -116,24 +107,22 @@ impl HttpMachine {
         }
     }
 
-    fn on_body(s: &HttpState, ev: &HttpEvent, _max_body: &usize) -> (HttpState, Vec<HttpEffect>) {
+    fn on_body(s: &HttpState, ev: &HttpEvent, _: &usize) -> (HttpState, Vec<HttpEffect>) {
         let mut next = s.clone();
-        match ev {
-            HttpEvent::BodyChunk(chunk) => {
-                let want = next.content_length.unwrap_or(0);
-                if next.body.len() + chunk.len() > want {
-                    return Self::fail(next, "body exceeds content-length");
-                }
-                next.body.extend_from_slice(chunk);
-                if next.body.len() == want {
-                    let body = next.body.clone();
-                    next.stage = Stage::Complete;
-                    return (next, vec![HttpEffect::Respond(200, body)]);
-                }
-                (next, Vec::new())
+        if let HttpEvent::BodyChunk(chunk) = ev {
+            let want = next.content_length.unwrap_or(0);
+            if next.body.len() + chunk.len() > want {
+                return Self::fail(next, "body exceeds content-length");
             }
-            _ => Self::fail(next, "bad request"),
+            next.body.extend_from_slice(chunk);
+            if next.body.len() == want {
+                let body = next.body.clone();
+                next.stage = Stage::Complete;
+                return (next, vec![HttpEffect::Respond(200, body)]);
+            }
+            return (next, Vec::new());
         }
+        Self::fail(next, "bad request")
     }
 }
 
@@ -141,17 +130,15 @@ impl Machine for HttpMachine {
     type State = HttpState;
     type Event = HttpEvent;
     type Effect = HttpEffect;
-    type Ctx = usize; // max body bytes
+    type Ctx = usize;
     type Phase = HttpPhase;
 
     fn phase(s: &HttpState) -> HttpPhase {
         s.stage.phase()
     }
-
     fn is_terminal(s: &HttpState) -> bool {
         s.stage.is_terminal()
     }
-
     fn transition(s: &HttpState, ev: &HttpEvent, max_body: &usize) -> (HttpState, Vec<HttpEffect>) {
         spectre::phase_transitions!(Self::phase(s), s, ev, max_body; {
             HttpPhase::RequestLine => Self::on_request_line,
@@ -210,13 +197,9 @@ fn verify_http() {
     );
 }
 
-fn next_event(s: &HttpState, buf: &mut Vec<u8>) -> Option<HttpEvent> {
-    if s.stage.phase() == HttpPhase::Body {
-        let take = s
-            .content_length
-            .unwrap_or(0)
-            .saturating_sub(s.body.len())
-            .min(buf.len());
+fn decode_event(in_body: bool, want: usize, buf: &mut Vec<u8>) -> Option<HttpEvent> {
+    if in_body {
+        let take = want.min(buf.len());
         return (take > 0).then(|| HttpEvent::BodyChunk(buf.drain(..take).collect()));
     }
     let pos = buf.windows(2).position(|w| w == b"\r\n")?;
@@ -229,54 +212,65 @@ fn next_event(s: &HttpState, buf: &mut Vec<u8>) -> Option<HttpEvent> {
     })
 }
 
-async fn handle_connection(stream: TcpStream, max_body: usize) -> io::Result<()> {
-    let (mut reader, writer) = stream.into_split();
-    let writer = Arc::new(Mutex::new(writer));
-    let mut driver = Driver::<HttpMachine>::new(HttpState::default(), max_body);
-    let (mut buf, mut chunk) = (Vec::new(), [0u8; 512]);
+fn spawn_connection(
+    stream: TcpStream,
+    max_body: usize,
+) -> tokio::task::JoinHandle<io::Result<HttpState>> {
+    let (reader, writer) = stream.into_split();
+    let rx = Arc::new(Mutex::new((reader, Vec::<u8>::new())));
+    let tx = Arc::new(Mutex::new(writer));
 
-    let respond = |HttpEffect::Respond(code, body)| {
-        let w = Arc::clone(&writer);
-        async move {
-            let status = if code == 200 {
-                "200 OK"
-            } else {
-                "400 Bad Request"
-            };
-            let head = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            );
-            let mut g = w.lock().await;
-            g.write_all(head.as_bytes()).await?;
-            g.write_all(&body).await?;
-            g.shutdown().await?;
-            Ok::<_, io::Error>(Vec::new())
-        }
-    };
+    let actor = Driver::<HttpMachine>::new(HttpState::default(), max_body).into_actor(
+        move |s: &HttpState| {
+            let in_body = s.stage.phase() == HttpPhase::Body;
+            let want = s.content_length.unwrap_or(0).saturating_sub(s.body.len());
+            let rx = Arc::clone(&rx);
+            async move {
+                let mut g = rx.lock().await;
+                let (reader, buf) = &mut *g;
+                loop {
+                    if let Some(ev) = decode_event(in_body, want, buf) {
+                        return Some(ev);
+                    }
+                    let mut chunk = [0u8; 512];
+                    match reader.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return Some(HttpEvent::Eof),
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+            }
+        },
+        move |HttpEffect::Respond(code, body)| {
+            let tx = Arc::clone(&tx);
+            async move {
+                let status = if code == 200 {
+                    "200 OK"
+                } else {
+                    "400 Bad Request"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let mut g = tx.lock().await;
+                g.write_all(head.as_bytes()).await?;
+                g.write_all(&body).await?;
+                g.shutdown().await?;
+                Ok::<_, io::Error>(Vec::new())
+            }
+        },
+    );
 
-    while !driver.is_terminal() {
-        let n = reader.read(&mut chunk).await?;
-        if n == 0 {
-            driver.run_async(HttpEvent::Eof, respond).await?;
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        while !driver.is_terminal() {
-            let Some(ev) = next_event(driver.state(), &mut buf) else {
-                break;
-            };
-            driver.run_async(ev, respond).await?;
-        }
-    }
-    Ok(())
+    tokio::spawn(actor.into_future())
 }
 
 async fn roundtrip(wire: &[u8]) -> io::Result<String> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let srv =
-        tokio::spawn(async move { handle_connection(listener.accept().await?.0, 1024).await });
+    let srv = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        spawn_connection(stream, 1024).await.unwrap()
+    });
     let mut client = TcpStream::connect(addr).await?;
     client.write_all(wire).await?;
     let mut resp = Vec::new();

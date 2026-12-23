@@ -1,9 +1,9 @@
 //! Pure, deterministic state machines with built-in formal verification.
 //!
 //! Model protocol or workflow logic as a pure transition function via [`Machine`],
-//! drive it synchronously with [`Driver`] (or asynchronously with `TokioDriver`),
-//! and prove invariants, pre/post-conditions, phase reachability, and lock-order
-//! freedom with the `verify` feature.
+//! drive it synchronously with [`Driver`], run it on any async runtime with [`Actor`]
+//! (or `TokioDriver` with the `tokio` feature), and prove invariants, pre/post-conditions,
+//! phase reachability, and lock-order freedom with the `verify` feature.
 //!
 //! # Crate Features
 //!
@@ -56,7 +56,7 @@
 pub mod driver;
 mod machine;
 
-pub use driver::{Driver, DriverError, ReconcileDriver, ReconcileOutcome};
+pub use driver::{Actor, Driver, DriverError, ReconcileDriver, ReconcileOutcome};
 pub use machine::{HasPhase, Machine};
 
 #[cfg(feature = "derive")]
