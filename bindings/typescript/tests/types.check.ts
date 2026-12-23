@@ -9,7 +9,7 @@ import {
   checkLockOrder,
   type Driver,
   type LintReport,
-  type NarrowStateForPhase,
+  type NarrowState,
   type PhaseTransitions,
   type TransitionFn,
   type VerifyReport,
@@ -53,19 +53,18 @@ type Expect<T extends true> = T;
 
   const report = model.verify(100);
   if (!report.ok) {
-    // Discriminated union narrows `violation` to non-undefined when `ok === false`.
-    const rule: string = report.violation.rule;
-    const trace: ("retry" | "finish")[] = report.violation.trace;
+    // `violation` is optional on failed reports because `verify(0)` fails with no violation.
+    const rule: string | undefined = report.violation?.rule;
+    const trace: ("retry" | "finish")[] | undefined = report.violation?.trace;
     void rule;
     void trace;
+    // @ts-expect-error violation may be undefined on empty-exploration failure (e.g. verify(0))
+    const _mustCheck: string = report.violation.rule;
+    void _mustCheck;
   } else {
     const undef: undefined = report.violation;
     void undef;
   }
-
-  // @ts-expect-error violation is possibly undefined before narrowing `report.ok`
-  const _unqualifiedRule: string = report.violation.rule;
-  void _unqualifiedRule;
 
   const okReport = model.verify(100).assertOk();
   type _OkTrue = Expect<Equal<typeof okReport.ok, true>>;
@@ -81,7 +80,7 @@ type Expect<T extends true> = T;
 }
 
 // ---------------------------------------------------------------------------
-// 2. Discriminated-union state narrowing in `transitions` and phase rule helpers
+// 2. Sound discriminated-union narrowing via `phase: "phase"` (property key)
 // ---------------------------------------------------------------------------
 
 {
@@ -118,14 +117,14 @@ type Expect<T extends true> = T;
   const ALL_PHASES = ["Idle", "Thinking", "ToolRunning", "Done"] as const;
   type TurnPhase = (typeof ALL_PHASES)[number];
 
-  // Pattern A: typed `PhaseTransitions` with automatic discriminated-union state narrowing
-  // and zero generic parameters on `new Model(...)`!
+  // Pattern A: typed `PhaseTransitions` with `PhaseKey = "phase"` + zero generics on `new Model(...)`
   const transitions: PhaseTransitions<
     TurnState,
     TurnEvent,
     TurnEffect,
     TurnCtx,
-    TurnPhase
+    TurnPhase,
+    "phase"
   > = {
     Idle(s, ev) {
       type _S = Expect<Equal<typeof s, { phase: "Idle" }>>;
@@ -185,7 +184,7 @@ type Expect<T extends true> = T;
     init: { phase: "Idle" } as TurnState,
     ctx: { maxAttempts: 2 } as TurnCtx,
     events: () => ALL_EVENTS,
-    phase: (s) => s.phase,
+    phase: "phase",
     phases: ALL_PHASES,
     terminal: (s) => s.phase === "Done",
     transitions,
@@ -236,12 +235,18 @@ type Expect<T extends true> = T;
       return report.statesExplored > 0;
     });
 
-  // Pattern B: inline `transitions` with zero annotations anywhere also narrows `s`!
+  // Narrowed state forbids accessing fields from other phases:
+  turnModel.inPhase("Idle", "bad field", (s) => {
+    // @ts-expect-error `attempt` does not exist on `{ phase: "Idle" }`
+    return s.attempt > 0;
+  });
+
+  // Pattern B: inline `transitions` with `phase: "phase"` and ZERO annotations anywhere
+  // (doesn't even need `phases` to narrow `s`!)
   const inlineModel = new Model({
     init: { phase: "Idle" } as TurnState,
     events: ALL_EVENTS,
-    phase: (s) => s.phase,
-    phases: ALL_PHASES,
+    phase: "phase",
     transitions: {
       Idle(s, ev) {
         type _S = Expect<Equal<typeof s, { phase: "Idle" }>>;
@@ -261,10 +266,16 @@ type Expect<T extends true> = T;
   });
   void inlineModel;
 
-  // Narrowed state forbids accessing fields from other phases:
-  turnModel.inPhase("Idle", "bad field", (s) => {
-    // @ts-expect-error `attempt` does not exist on `{ phase: "Idle" }`
-    return s.attempt > 0;
+  // Pattern C: custom `phase` function does NOT unsafely guess narrowing!
+  const customPhaseModel = new Model({
+    init: { phase: "Idle" } as TurnState,
+    events: ALL_EVENTS,
+    phase: (s) => (s.phase === "Idle" ? "Done" : "Idle"),
+    transition: (s) => [s, []],
+  });
+  customPhaseModel.inPhase("Done", "un-narrowed for custom phase fn", (s) => {
+    type _S = Expect<Equal<typeof s, TurnState>>;
+    return s.phase === "Idle" || s.phase === "Done";
   });
 
   // Actor driver supports readonly follow-up arrays:
@@ -277,37 +288,40 @@ type Expect<T extends true> = T;
 }
 
 // ---------------------------------------------------------------------------
-// 3. `NarrowStateForPhase` edge cases (status discriminant, direct union, ambiguous fallback)
+// 3. `NarrowState` works for ANY discriminant field name and falls back cleanly
 // ---------------------------------------------------------------------------
 
 {
-  // Direct string-literal union state
-  type Role = "SignedOut" | "Viewer" | "Editor";
-  type _Direct = Expect<Equal<NarrowStateForPhase<Role, "Viewer">, "Viewer">>;
-
-  // `status` discriminant
   type PayState =
     | { status: "Draft"; amount: number }
     | { status: "Captured"; captured: number };
   type _Status = Expect<
     Equal<
-      NarrowStateForPhase<PayState, "Captured">,
+      NarrowState<PayState, "Captured", "status">,
       { status: "Captured"; captured: number }
     >
   >;
+
+  // Custom discriminant name (`stage`) works too
+  type CustomState =
+    | { stage: "Init"; seed: number }
+    | { stage: "Ready"; url: string };
+  type _Custom = Expect<
+    Equal<
+      NarrowState<CustomState, "Ready", "stage">,
+      { stage: "Ready"; url: string }
+    >
+  >;
+
+  // Default PhaseKey = never leaves S untouched (sound for custom phase functions)
+  type _NoKey = Expect<Equal<NarrowState<PayState, "Captured">, PayState>>;
 
   // Non-discriminated interface falls back cleanly to S
   interface FlatState {
     status: "Draft" | "Captured";
     amount: number;
   }
-  type _Flat = Expect<Equal<NarrowStateForPhase<FlatState, "Draft">, FlatState>>;
-
-  // Ambiguous dual-key union falls back safely to S instead of guessing
-  type Ambiguous =
-    | { phase: "A"; status: "B"; aOnly: number }
-    | { phase: "B"; status: "A"; bOnly: string };
-  type _Amb = Expect<Equal<NarrowStateForPhase<Ambiguous, "A">, Ambiguous>>;
+  type _Flat = Expect<Equal<NarrowState<FlatState, "Draft", "status">, FlatState>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -316,7 +330,6 @@ type Expect<T extends true> = T;
 
 {
   const fnNoCtx: TransitionFn<number, number, never> = (s, ev) => [s + ev, []];
-  // Callable with 2 args (no bogus TS2554!) AND 3 args
   fnNoCtx(1, 2);
   fnNoCtx(1, 2, undefined);
 

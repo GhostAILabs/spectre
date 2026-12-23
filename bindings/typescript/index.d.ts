@@ -6,32 +6,28 @@
  */
 export type RuleResult = boolean | string;
 
-type DiscriminantKey = "phase" | "status" | "type" | "kind" | "tag";
-
-type MatchingDiscriminantKeys<S, P> = {
-  [K in DiscriminantKey]: [Extract<S, Record<K, P>>] extends [never] ? never : K;
-}[DiscriminantKey];
-
-type IsUnion<T, U = T> = T extends unknown
-  ? [U] extends [T]
-    ? false
-    : true
-  : never;
-
 /**
- * Narrows a discriminated-union state `S` to the member(s) matching phase `P`.
+ * Soundly narrows a discriminated-union state `S` to the member(s) where
+ * `S[PhaseKey]` matches phase `P`.
  *
- * Matches when `S` itself is a union containing `P` (e.g. string-literal states)
- * or when `S` has a single unambiguous discriminant field among
- * `phase | status | type | kind | tag` matching `P`. Otherwise falls back to `S`.
+ * Only narrows when `PhaseKey` is bound via a property-key `phase` option
+ * (e.g. `phase: "phase"` or `phase: "status"`), guaranteeing 100% alignment
+ * with runtime phase dispatch. When `PhaseKey` is `never` (custom `phase`
+ * function), returns `S` unchanged.
  */
-export type NarrowStateForPhase<S, P> = [Extract<S, P>] extends [never]
-  ? [MatchingDiscriminantKeys<S, P>] extends [never]
-    ? S
-    : IsUnion<MatchingDiscriminantKeys<S, P>> extends true
+export type NarrowState<S, P, PhaseKey = never> = [PhaseKey] extends [never]
+  ? S
+  : [PhaseKey] extends [keyof S]
+    ? [Extract<S, Record<PhaseKey, P>>] extends [never]
       ? S
-      : Extract<S, Record<MatchingDiscriminantKeys<S, P>, P>>
-  : Extract<S, P>;
+      : Extract<S, Record<PhaseKey, P>>
+    : S;
+
+type ResolvedPhase<S, Phase, PhaseKey> = [PhaseKey] extends [never]
+  ? Phase
+  : [PhaseKey] extends [keyof S]
+    ? S[PhaseKey]
+    : Phase;
 
 export type TransitionResult<S, Fx = unknown> =
   | readonly [S, readonly Fx[]]
@@ -48,17 +44,18 @@ export type PhaseTransitions<
   Fx = unknown,
   Ctx = undefined,
   Phase = unknown,
+  PhaseKey = never,
 > = [Phase] extends [string | number]
   ? {
       [P in Phase]?: TransitionFn<
-        NarrowStateForPhase<S, P>,
+        NoInfer<NarrowState<S, P, PhaseKey>>,
         E,
         Fx,
         Ctx,
-        S
+        NoInfer<S>
       >;
     }
-  : Partial<Record<string, TransitionFn<S, E, Fx, Ctx, S>>>;
+  : Partial<Record<string, TransitionFn<NoInfer<S>, E, Fx, Ctx, NoInfer<S>>>>;
 
 export type InvariantFn<S> = (state: S) => RuleResult;
 
@@ -150,6 +147,10 @@ export interface VerifyReportOk<
   violation?: undefined;
 }
 
+/**
+ * Failed verification report. Note that `violation` may be `undefined` when
+ * verification failed due to empty exploration (e.g. `verify(0)`).
+ */
 export interface VerifyReportFail<
   E,
   S = unknown,
@@ -157,7 +158,7 @@ export interface VerifyReportFail<
   Phase = unknown,
 > extends VerifyReportBase<E, S, Fx, Phase> {
   ok: false;
-  violation: Violation<E, S, Fx>;
+  violation?: Violation<E, S, Fx>;
 }
 
 export type VerifyReport<
@@ -234,22 +235,34 @@ interface ModelOptionsBase<S, E, Ctx, Phase> {
   stateKey?: (state: NoInfer<S>) => unknown;
 }
 
+type PhaseSelector<S, Phase, PhaseKey> =
+  | (PhaseKey & keyof S & string)
+  | ((state: NoInfer<S>) => Phase);
+
 export type ModelOptions<
   S,
   E,
   Fx = unknown,
   Ctx = undefined,
   Phase = unknown,
+  PhaseKey = never,
 > =
-  | (ModelOptionsBase<S, E, Ctx, Phase> & {
+  | (ModelOptionsBase<S, E, Ctx, ResolvedPhase<S, Phase, PhaseKey>> & {
       transition: TransitionFn<S, E, Fx, Ctx>;
       transitions?: never;
-      phase?: (state: NoInfer<S>) => Phase;
+      phase?: PhaseSelector<S, Phase, PhaseKey>;
     })
-  | (ModelOptionsBase<S, E, Ctx, Phase> & {
-      transitions: PhaseTransitions<S, E, Fx, Ctx, Phase>;
+  | (ModelOptionsBase<S, E, Ctx, ResolvedPhase<S, Phase, PhaseKey>> & {
+      transitions: PhaseTransitions<
+        S,
+        E,
+        Fx,
+        Ctx,
+        ResolvedPhase<S, Phase, PhaseKey>,
+        PhaseKey
+      >;
       transition?: never;
-      phase: (state: NoInfer<S>) => Phase;
+      phase: PhaseSelector<S, Phase, PhaseKey>;
     });
 
 export interface ActorOptions {
@@ -262,18 +275,26 @@ export type ActorConstructorOptions<
   Fx = unknown,
   Ctx = undefined,
   Phase = unknown,
+  PhaseKey = never,
 > =
   | (ActorOptions & {
       transition: TransitionFn<S, E, Fx, Ctx>;
       transitions?: never;
-      phase?: (state: NoInfer<S>) => Phase;
+      phase?: PhaseSelector<S, Phase, PhaseKey>;
       terminal?: (state: NoInfer<S>) => boolean;
       ctx?: Ctx;
     })
   | (ActorOptions & {
-      transitions: PhaseTransitions<S, E, Fx, Ctx, Phase>;
+      transitions: PhaseTransitions<
+        S,
+        E,
+        Fx,
+        Ctx,
+        ResolvedPhase<S, Phase, PhaseKey>,
+        PhaseKey
+      >;
       transition?: never;
-      phase: (state: NoInfer<S>) => Phase;
+      phase: PhaseSelector<S, Phase, PhaseKey>;
       terminal?: (state: NoInfer<S>) => boolean;
       ctx?: Ctx;
     });
@@ -299,15 +320,16 @@ export class Actor<
   Fx = unknown,
   Ctx = undefined,
   Phase = unknown,
+  PhaseKey = never,
 > implements PromiseLike<S>
 {
   constructor(
     initialState: S,
     driver: Driver<S, E, Fx>,
-    options: ActorConstructorOptions<S, E, Fx, Ctx, Phase>
+    options: ActorConstructorOptions<S, E, Fx, Ctx, Phase, PhaseKey>
   );
   readonly state: S;
-  readonly phase: Phase | undefined;
+  readonly phase: ResolvedPhase<S, Phase, PhaseKey> | undefined;
   readonly isTerminal: boolean;
   readonly ctx: Ctx | undefined;
   readonly driver: Driver<S, E, Fx>;
@@ -324,8 +346,9 @@ export class Model<
   Fx = unknown,
   Ctx = undefined,
   Phase = unknown,
+  PhaseKey = never,
 > {
-  constructor(options: ModelOptions<S, E, Fx, Ctx, Phase>);
+  constructor(options: ModelOptions<S, E, Fx, Ctx, Phase, PhaseKey>);
 
   // Layer 0 primitives
   invariant(name: string, fn: InvariantFn<S>): this;
@@ -337,41 +360,47 @@ export class Model<
     pred: (prevState: S, event: E, nextState: S, effects: Fx[]) => boolean
   ): this;
   trackMax(name: string, value: (state: S) => number): this;
-  lint(name: string, fn: LintFn<E, S, Fx, Phase>): this;
+  lint(name: string, fn: LintFn<E, S, Fx, ResolvedPhase<S, Phase, PhaseKey>>): this;
 
   // Layer 1 derived helpers
   never(name: string, pred: (state: S) => boolean): this;
-  inPhase<P extends Phase>(
+  inPhase<P extends ResolvedPhase<S, Phase, PhaseKey>>(
     phase: P,
     name: string,
-    pred: InvariantFn<NarrowStateForPhase<S, P>>
+    pred: InvariantFn<NarrowState<S, P, PhaseKey>>
   ): this;
-  onEnter<P extends Phase>(
+  onEnter<P extends ResolvedPhase<S, Phase, PhaseKey>>(
     phase: P,
     name: string,
-    pred: PostConditionFn<S, E, Fx, NarrowStateForPhase<S, P>>
+    pred: PostConditionFn<S, E, Fx, NarrowState<S, P, PhaseKey>>
   ): this;
-  onExit<P extends Phase>(
+  onExit<P extends ResolvedPhase<S, Phase, PhaseKey>>(
     phase: P,
     name: string,
-    pred: PostConditionFn<NarrowStateForPhase<S, P>, E, Fx, S>
+    pred: PostConditionFn<NarrowState<S, P, PhaseKey>, E, Fx, S>
   ): this;
-  onTransition<From extends Phase, To extends Phase>(
+  onTransition<
+    From extends ResolvedPhase<S, Phase, PhaseKey>,
+    To extends ResolvedPhase<S, Phase, PhaseKey>,
+  >(
     fromPhase: From,
     toPhase: To,
     name: string,
     pred: PostConditionFn<
-      NarrowStateForPhase<S, From>,
+      NarrowState<S, From, PhaseKey>,
       E,
       Fx,
-      NarrowStateForPhase<S, To>
+      NarrowState<S, To, PhaseKey>
     >
   ): this;
-  forbidPhase(phase: Phase): this;
-  forbidTransition(fromPhase: Phase, toPhase: Phase): this;
-  noEffectsIn(phase: Phase): this;
+  forbidPhase(phase: ResolvedPhase<S, Phase, PhaseKey>): this;
+  forbidTransition(
+    fromPhase: ResolvedPhase<S, Phase, PhaseKey>,
+    toPhase: ResolvedPhase<S, Phase, PhaseKey>
+  ): this;
+  noEffectsIn(phase: ResolvedPhase<S, Phase, PhaseKey>): this;
   forbidEffectIn(
-    phase: Phase,
+    phase: ResolvedPhase<S, Phase, PhaseKey>,
     name: string,
     isEffect: (effect: Fx) => boolean
   ): this;
@@ -382,16 +411,27 @@ export class Model<
   ): this;
   allowPhaseTransitions(
     allowed:
-      | ReadonlyArray<readonly [Phase, Phase]>
-      | ((from: Phase, to: Phase) => boolean)
+      | ReadonlyArray<
+          readonly [
+            ResolvedPhase<S, Phase, PhaseKey>,
+            ResolvedPhase<S, Phase, PhaseKey>,
+          ]
+        >
+      | ((
+          from: ResolvedPhase<S, Phase, PhaseKey>,
+          to: ResolvedPhase<S, Phase, PhaseKey>
+        ) => boolean)
   ): this;
   allowPhaseTransitions(
     name: string,
-    allow: (from: Phase, to: Phase) => boolean
+    allow: (
+      from: ResolvedPhase<S, Phase, PhaseKey>,
+      to: ResolvedPhase<S, Phase, PhaseKey>
+    ) => boolean
   ): this;
   canAlwaysReachTerminal(): this;
   terminalImmutable(): this;
-  requirePhases(phases: readonly Phase[]): this;
+  requirePhases(phases: readonly ResolvedPhase<S, Phase, PhaseKey>[]): this;
   warnVacuousRules(): this;
   warnHighBranching(maxBranching: number): this;
   warnDeadEvents(events?: readonly E[]): this;
@@ -400,14 +440,16 @@ export class Model<
   // Verification & runtime
   verify(
     maxStatesOrOptions?: number | VerifyOptions<S>
-  ): VerifyReport<E, S, Fx, Phase>;
-  graph(maxStates?: number): PhaseGraph<Phase>;
+  ): VerifyReport<E, S, Fx, ResolvedPhase<S, Phase, PhaseKey>>;
+  graph(maxStates?: number): PhaseGraph<ResolvedPhase<S, Phase, PhaseKey>>;
   replay(trace: Iterable<E>): StepOutcome<S, Fx>;
-  runner(options?: RunnerOptions<S>): MachineRunner<S, E, Fx, Phase>;
+  runner(
+    options?: RunnerOptions<S>
+  ): MachineRunner<S, E, Fx, ResolvedPhase<S, Phase, PhaseKey>>;
   actor(
     driver: Driver<S, E, Fx>,
     options?: ActorOptions
-  ): Actor<S, E, Fx, Ctx, Phase>;
+  ): Actor<S, E, Fx, Ctx, ResolvedPhase<S, Phase, PhaseKey>>;
 }
 
 interface CheckLockOrderOptionsBase<S, E, Resource, Ctx> {
@@ -415,7 +457,6 @@ interface CheckLockOrderOptionsBase<S, E, Resource, Ctx> {
   events: (state: NoInfer<S>) => readonly E[];
   terminal?: (state: NoInfer<S>) => boolean;
   ctx?: Ctx;
-  stateKey?: (state: NoInfer<S>) => unknown;
   held: (state: NoInfer<S>, event: NoInfer<E>) => readonly Resource[];
   requested: (state: NoInfer<S>, event: NoInfer<E>) => readonly Resource[];
   maxStates?: number;
@@ -428,16 +469,24 @@ export type CheckLockOrderOptions<
   Resource = string,
   Ctx = undefined,
   Phase = unknown,
+  PhaseKey = never,
 > =
   | (CheckLockOrderOptionsBase<S, E, Resource, Ctx> & {
       transition: TransitionFn<S, E, Fx, Ctx>;
       transitions?: never;
-      phase?: (state: NoInfer<S>) => Phase;
+      phase?: PhaseSelector<S, Phase, PhaseKey>;
     })
   | (CheckLockOrderOptionsBase<S, E, Resource, Ctx> & {
-      transitions: PhaseTransitions<S, E, Fx, Ctx, Phase>;
+      transitions: PhaseTransitions<
+        S,
+        E,
+        Fx,
+        Ctx,
+        ResolvedPhase<S, Phase, PhaseKey>,
+        PhaseKey
+      >;
       transition?: never;
-      phase: (state: NoInfer<S>) => Phase;
+      phase: PhaseSelector<S, Phase, PhaseKey>;
     });
 
 export type LockOrderResult<Resource> =
@@ -461,6 +510,7 @@ export function checkLockOrder<
   Resource = string,
   Ctx = undefined,
   Phase = unknown,
+  PhaseKey = never,
 >(
-  options: CheckLockOrderOptions<S, E, Fx, Resource, Ctx, Phase>
+  options: CheckLockOrderOptions<S, E, Fx, Resource, Ctx, Phase, PhaseKey>
 ): LockOrderResult<Resource>;

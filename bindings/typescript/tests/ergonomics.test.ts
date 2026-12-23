@@ -40,7 +40,7 @@ function makeTurnModel(maxAttempts = 2) {
     init: { phase: "Idle" } as TurnState,
     ctx: { maxAttempts },
     events: () => ALL_EVENTS,
-    phase: (s) => s.phase,
+    phase: "phase",
     phases: ALL_PHASES,
     terminal: (s) => s.phase === "Done" || s.phase === "Failed",
     transitions: {
@@ -111,14 +111,18 @@ describe("TypeScript ergonomics: Ghost-style async/effectful turn machine", () =
     expect(report.phasesReached).toBe(5);
   });
 
-  test("VerifyReport narrows violation cleanly on failure", () => {
+  test("VerifyReport handles failure with violation and verify(0) empty exploration", () => {
     const buggy = makeTurnModel(2).inPhase("ToolRunning", "impossible", (s) => s.attempt > 99);
     const report = buggy.verify(500);
     expect(report.ok).toBe(false);
     if (!report.ok) {
-      expect(report.violation.rule).toBe("impossible");
-      expect(report.violation.trace.length).toBeGreaterThan(0);
+      expect(report.violation?.rule).toBe("impossible");
+      expect(report.violation?.trace.length).toBeGreaterThan(0);
     }
+
+    const empty = makeTurnModel(2).verify(0);
+    expect(empty.ok).toBe(false);
+    expect(empty.violation).toBeUndefined();
   });
 
   test("runs async Actor driver with follow-up effects to terminal state", async () => {
