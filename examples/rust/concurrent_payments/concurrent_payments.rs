@@ -1,14 +1,14 @@
 //! Concurrent payment and refund state machine built with `Machine` + `Actor`.
 //! Verifies:
 //! - Refunded amount never exceeds captured amount.
-//! - Authorization attempts never exceed `MAX_RETRIES`.
+//! - Authorization attempts never exceed `MAX_ATTEMPTS`.
 //! - At most one `Charge` effect per transition, emitted only on `Submit` or `AuthFail` retry.
 //! - Cancelling an in-flight authorization emits a compensating `Void` effect.
 //! - Every reachable state can reach `Refunded` or `Cancelled`, and terminals are immutable.
 //! - Lock acquisitions follow `Account < Ledger < Audit`.
 
 use spectre::{Actor, HasPhase, Machine, Phase};
-const MAX_RETRIES: u8 = 2;
+const MAX_ATTEMPTS: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PaymentLock {
@@ -62,7 +62,7 @@ fn on_draft(s: &S, ev: &Ev, _: &()) -> Step {
 fn on_authorizing(s: &S, ev: &Ev, _: &()) -> Step {
     match (*s, *ev) {
         (S::Authorizing(a, _), Ev::AuthOk) => Some((S::Captured(a, 0), vec![Fx::Lock(L::Ledger)])),
-        (S::Authorizing(a, n), Ev::AuthFail) if n < MAX_RETRIES => {
+        (S::Authorizing(a, n), Ev::AuthFail) if n < MAX_ATTEMPTS => {
             Some((S::Authorizing(a, n + 1), vec![Fx::Charge(a)]))
         }
         (S::Authorizing(_, _), Ev::AuthFail) => Some((S::Cancelled, vec![])),
@@ -137,8 +137,8 @@ mod tests {
                 |s| matches!(*s, S::Captured(c, r) if r > c),
             )
             .never(
-                "authorization attempts never exceed MAX_RETRIES",
-                |s| matches!(*s, S::Authorizing(_, n) if n > MAX_RETRIES),
+                "authorization attempts never exceed MAX_ATTEMPTS",
+                |s| matches!(*s, S::Authorizing(_, n) if n > MAX_ATTEMPTS),
             )
             .post("at most one Charge per transition", |_, _, _, fx| {
                 fx.iter().filter(|e| matches!(e, Fx::Charge(_))).count() <= 1

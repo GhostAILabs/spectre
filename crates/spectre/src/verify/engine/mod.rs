@@ -183,7 +183,7 @@ fn dispatch_verify_mode<M: Machine>(
         }
     };
 
-    if report.is_ok() {
+    if report.violation.is_none() {
         if !seeds_empty
             && report.transitions_checked == 0
             && !seeds.iter().all(HasPhase::is_terminal)

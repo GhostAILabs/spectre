@@ -19,28 +19,28 @@ ALL_PHASES = ("SignedOut", "Viewer", "Editor", "Revoked")
 EVENTS = ("LoginViewer", "LoginEditor", "Read", "Write", "DropToViewer", "Revoke")
 
 
-def on_signed_out(s: str, ev: str) -> tuple[str, list[str]]:
+def on_signed_out(s: str, ev: str) -> tuple[str, list[str]] | None:
     if ev == "LoginViewer":
         return "Viewer", []
     if ev == "LoginEditor":
         return "Editor", []
-    return ("Revoked", []) if ev == "Revoke" else (s, [])
+    return ("Revoked", []) if ev == "Revoke" else None
 
 
-def on_viewer(s: str, ev: str) -> tuple[str, list[str]]:
+def on_viewer(s: str, ev: str) -> tuple[str, list[str]] | None:
     if ev == "Read":
         return s, ["ReadOk"]
-    return ("Revoked", []) if ev == "Revoke" else (s, [])
+    return ("Revoked", []) if ev == "Revoke" else None
 
 
-def on_editor(s: str, ev: str) -> tuple[str, list[str]]:
+def on_editor(s: str, ev: str) -> tuple[str, list[str]] | None:
     if ev == "Read":
         return s, ["ReadOk"]
     if ev == "Write":
         return s, ["WriteOk"]
     if ev == "DropToViewer":
         return "Viewer", []
-    return ("Revoked", []) if ev == "Revoke" else (s, [])
+    return ("Revoked", []) if ev == "Revoke" else None
 
 
 def make_model(init: str = "SignedOut") -> spectre.Model:

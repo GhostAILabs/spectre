@@ -145,6 +145,10 @@ assert second == []
 
 Rust's `run.step(ev).unwrap()` and TypeScript's `run.step(ev)` return `state` and `effects`. A failed check leaves the runner at the last successful step.
 
+### Commit state only after I/O succeeds
+
+When external I/O can fail, evaluate a transition before mutating the runner: call `preview(event)`, execute `preview.effects`, and call `commit(preview)` only after I/O succeeds. If I/O fails after committing (or you need to restore a saved snapshot), call `rollback(prev_state)`. `rollback` restores machine state, invalidates outstanding `Preview` handles, and resets the runner's recorded trace history; it does **not** undo external side effects already performed.
+
 ## Inspect traces, formatters, and advisory lints
 
 A search that never reaches `Captured` can pass every refund rule. Before trusting a clean run, ask:
@@ -175,6 +179,8 @@ use spectre::Actor;
 let actor = Actor::new(HttpState::default(), MAX_BODY, HttpConn { stream });
 let final_state = actor.await?;
 ```
+
+`actor.await` consumes the actor and returns its final state. To inspect or recover the actor and its driver after an I/O error, call `actor.run().await` on `&mut actor` instead. Note that the actor advances machine state **before** running the transition's effects, so a driver error during effect handling leaves `actor.state()` at the post-transition state.
 
 For a synchronous test, `Actor::<M>::standalone(init, ctx).dispatch(&event)` returns one step's effects without running a driver.
 
@@ -222,6 +228,6 @@ To check a billion-order cap without visiting a billion states, enable `smt`. Gi
 
 `SmtProof::verify` checks that the initial count is in bounds and that every allowed step preserves the bound. This proves a property of the symbolic transition, not its equivalence to your production code.
 
-A failed induction step can start in an unreachable state. Check whether the state is reachable before treating it as a bug. `is_unknown()` means the result is inconclusive.
+A failed induction step can start in an unreachable state. Check whether the state is reachable before treating it as a bug. `SmtOutcome::Vacuous` (`report.is_vacuous()`) flags an unsatisfiable initial state or invariant where induction holds trivially without any valid execution; `is_unknown()` means the result is inconclusive.
 
 **Next:** [Try the inventory proof](../examples/rust/inventory_management/inventory_management.rs), [review proof limits](spec/guarantees.md) or [browse all documentation](README.md).

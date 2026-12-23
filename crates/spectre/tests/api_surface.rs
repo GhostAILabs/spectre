@@ -21,7 +21,7 @@ enum Job {
     Done,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Event {
     Retry,
     Finish,

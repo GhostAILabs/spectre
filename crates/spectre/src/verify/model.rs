@@ -234,6 +234,11 @@ impl<'a, M: Machine> Runner<'a, M> {
     ///
     /// Intended for transactional I/O workflows: call `preview(&event)`, execute the
     /// returned `preview.effects`, and only call [`Runner::commit`] once I/O succeeds.
+    ///
+    /// If [`Machine::transition`] returns `None` (rejected event) and all rules pass,
+    /// this returns `Ok(Preview)` with `next == self.state` and empty `effects`.
+    /// The returned [`Preview`] is tied to the runner's current revision and becomes
+    /// stale if any `step`, `commit`, or `rollback` occurs before [`Runner::commit`].
     pub fn preview(&self, event: &M::Event) -> Result<Preview<M>, Box<Violation<M>>> {
         match self.rules.check_step(&self.state, event, self.ctx) {
             Ok(Some((next, effects))) => Ok(Preview {
@@ -261,8 +266,10 @@ impl<'a, M: Machine> Runner<'a, M> {
     /// Commit a previously previewed transition after side effects / I/O succeed.
     ///
     /// Advances `self.state`, increments the internal revision, and records
-    /// `preview.event` in `self.trace` (respecting `history_limit`) so subsequent
-    /// traces and violation counterexamples remain replayable from `init`.
+    /// `preview.event` in `self.trace` (including rejected events where
+    /// [`Machine::transition`] returned `None`, subject to `history_limit`).
+    /// Note that `self.trace` only reflects retained events since `init`, the last
+    /// [`Runner::rollback`], or the most recent `history_limit` eviction.
     ///
     /// # Panics
     ///
@@ -282,6 +289,9 @@ impl<'a, M: Machine> Runner<'a, M> {
     /// Roll back `self.state` to a previously saved state snapshot, clearing the
     /// recorded trace history and invalidating any outstanding [`Preview`] handles
     /// so subsequent traces and violation counterexamples never contain undone events.
+    ///
+    /// This only restores in-memory machine state and resets `self.trace`; it does
+    /// not undo external side effects already executed.
     pub fn rollback(&mut self, prev: M::State) {
         self.state = prev;
         self.trace.clear();
@@ -338,7 +348,12 @@ impl<'a, M: Machine> Runner<'a, M> {
         HasPhase::phase(&self.state)
     }
 
-    /// Sequence of events successfully applied so far.
+    /// Sequence of rule-checked events retained so far (including rejected events
+    /// where [`Machine::transition`] returned `None`, which `step` and `commit` still
+    /// record).
+    ///
+    /// Older events are evicted from the front when `history_limit` is exceeded, and
+    /// [`Runner::rollback`] clears the trace.
     #[must_use]
     pub fn trace(&self) -> &[M::Event] {
         &self.trace

@@ -28,7 +28,7 @@ const model = new Model<Job, Event, never, undefined, "running" | "done">({
     if (!job.done && job.retries < 2) {
       return [{ ...job, retries: job.retries + 1 }, []];
     }
-    return [job, []];
+    return null;
   },
 })
   .invariant("retryLimit", (job) => job.retries <= 2)

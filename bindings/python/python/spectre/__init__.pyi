@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, S
 from typing import Any, Literal, Protocol, overload
 
 RuleResult = bool | str
-TransitionFn = Callable[..., tuple[Any, Iterable[Any]]]
+TransitionFn = Callable[..., tuple[Any, Iterable[Any]] | None]
 PhaseTransitions = Mapping[Any, TransitionFn]
 InvariantFn = Callable[[Any], RuleResult]
 PreConditionFn = Callable[[Any, Any], RuleResult]

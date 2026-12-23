@@ -607,6 +607,14 @@ fn verify_and_compare(case_idx: usize, spec: &MachineSpec) {
             assert!(!par.used_state_key, "case #{case_idx}: par used_state_key");
         }
         Err(expected_kind) => {
+            let expected_rule = match expected_kind {
+                ViolationKind::Invariant => "inv_check",
+                ViolationKind::PreCondition => "pre_check",
+                ViolationKind::PostCondition => "post_check",
+                ViolationKind::Liveness => "live_target",
+                other => panic!("case #{case_idx}: unexpected violation kind {other:?}"),
+            };
+
             let seq_v = res_seq.expect_err(&format!(
                 "case #{case_idx}: oracle failed ({expected_kind:?}) but sequential verify passed"
             ));
@@ -617,18 +625,75 @@ fn verify_and_compare(case_idx: usize, spec: &MachineSpec) {
                 "case #{case_idx}: oracle failed ({expected_kind:?}) but parallel verify passed"
             ));
 
-            assert_eq!(
-                seq_v.kind, expected_kind,
-                "case #{case_idx} (sequential): violation kind mismatch"
-            );
-            assert_eq!(
-                key_v.kind, expected_kind,
-                "case #{case_idx} (identity_keyed): violation kind mismatch"
-            );
-            assert_eq!(
-                par_v.kind, expected_kind,
-                "case #{case_idx} (parallel): violation kind mismatch"
-            );
+            let replay_model =
+                Model::with_ctx(init, spec.clone(), events.clone(), build_rules(spec));
+            for (engine_name, v) in [
+                ("sequential", &seq_v),
+                ("identity_keyed", &key_v),
+                ("parallel", &par_v),
+            ] {
+                assert_eq!(
+                    v.kind, expected_kind,
+                    "case #{case_idx} ({engine_name}): violation kind mismatch"
+                );
+                assert_eq!(
+                    v.rule, expected_rule,
+                    "case #{case_idx} ({engine_name}): failing rule name mismatch"
+                );
+
+                match expected_kind {
+                    ViolationKind::Invariant
+                    | ViolationKind::PreCondition
+                    | ViolationKind::PostCondition => {
+                        let replayed = replay_model.replay(&v.trace).expect_err(&format!(
+                            "case #{case_idx} ({engine_name}): counterexample trace {:?} did not reproduce violation on replay",
+                            v.trace
+                        ));
+                        assert_eq!(
+                            replayed.kind, expected_kind,
+                            "case #{case_idx} ({engine_name}): replayed violation kind mismatch"
+                        );
+                        assert_eq!(
+                            replayed.rule, expected_rule,
+                            "case #{case_idx} ({engine_name}): replayed violation rule mismatch"
+                        );
+                    }
+                    ViolationKind::Liveness => {
+                        let final_state = replay_model
+                            .replay(&v.trace)
+                            .unwrap_or_else(|err| {
+                                panic!(
+                                    "case #{case_idx} ({engine_name}): liveness counterexample trace {:?} failed replay: {err:?}",
+                                    v.trace
+                                )
+                            })
+                            .state;
+                        assert_eq!(
+                            final_state, *v.state,
+                            "case #{case_idx} ({engine_name}): liveness replay final state mismatch"
+                        );
+                        let sub_model = Model::with_ctx(
+                            final_state,
+                            spec.clone(),
+                            events.clone(),
+                            build_rules(spec),
+                        );
+                        let sub_v = sub_model.verify(cfg).expect_err(&format!(
+                            "case #{case_idx} ({engine_name}): liveness counterexample state {final_state:?} unexpectedly passed verification"
+                        ));
+                        assert_eq!(
+                            sub_v.kind,
+                            ViolationKind::Liveness,
+                            "case #{case_idx} ({engine_name}): liveness counterexample state reproduced wrong violation kind"
+                        );
+                        assert_eq!(
+                            sub_v.rule, expected_rule,
+                            "case #{case_idx} ({engine_name}): liveness counterexample state reproduced wrong rule"
+                        );
+                    }
+                    other => panic!("case #{case_idx}: unexpected violation kind {other:?}"),
+                }
+            }
         }
     }
 }

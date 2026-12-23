@@ -43,11 +43,11 @@ def _resolve_terminal(
 
 
 def _resolve_transition(
-    transition: Callable[[Any, Any], tuple[Any, Iterable[Any]]] | None,
-    transitions: Mapping[Any, Callable[[Any, Any], tuple[Any, Iterable[Any]]]] | None,
+    transition: Callable[[Any, Any], tuple[Any, Iterable[Any]] | None] | None,
+    transitions: Mapping[Any, Callable[[Any, Any], tuple[Any, Iterable[Any]] | None]] | None,
     phase: Callable[[Any], Any] | None,
     is_terminal: Callable[[Any], bool] | None,
-) -> Callable[[Any, Any], tuple[Any, Iterable[Any]]]:
+) -> Callable[[Any, Any], tuple[Any, Iterable[Any]] | None]:
     if transition is not None and transitions is not None:
         raise ValueError("pass either `transition` or `transitions`, not both")
     if transition is None and transitions is None:
@@ -66,7 +66,7 @@ def _resolve_transition(
         if not callable(handler):
             raise TypeError(f"transitions[{key!r}] must be callable")
 
-    def _dispatch(state: Any, event: Any) -> tuple[Any, Iterable[Any]]:
+    def _dispatch(state: Any, event: Any) -> tuple[Any, Iterable[Any]] | None:
         p = phase(state)
         handler = handlers.get(p)
         if handler is not None:
@@ -94,9 +94,9 @@ class AsyncioDriver:
     def __init__(
         self,
         init: Any,
-        transition: Callable[[Any, Any], tuple[Any, Iterable[Any]]] | None = None,
+        transition: Callable[[Any, Any], tuple[Any, Iterable[Any]] | None] | None = None,
         *,
-        transitions: Mapping[Any, Callable[[Any, Any], tuple[Any, Iterable[Any]]]]
+        transitions: Mapping[Any, Callable[[Any, Any], tuple[Any, Iterable[Any]] | None]]
         | None = None,
         phase: Callable[[Any], Any] | None = None,
         terminal: Callable[[Any], bool] | None = None,
@@ -217,8 +217,8 @@ class Actor:
     def __init__(
         self,
         *args: Any,
-        transition: Callable[[Any, Any], tuple[Any, Iterable[Any]]] | None = None,
-        transitions: Mapping[Any, Callable[[Any, Any], tuple[Any, Iterable[Any]]]]
+        transition: Callable[[Any, Any], tuple[Any, Iterable[Any]] | None] | None = None,
+        transitions: Mapping[Any, Callable[[Any, Any], tuple[Any, Iterable[Any]] | None]]
         | None = None,
         phase: Callable[[Any], Any] | None = None,
         terminal: Callable[[Any], bool] | None = None,

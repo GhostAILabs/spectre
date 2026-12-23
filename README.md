@@ -4,6 +4,11 @@
 
 [Browse the documentation](docs/README.md)
 
+```toml
+[dependencies]
+spectre-fsm = "0.0.1-alpha.1" # MSRV 1.85; add features = ["verify"] for the verifier
+```
+
 ## The job that retried three times
 
 A worker allows two retries. The first two work, so the happy-path test passes. What happens if the queue delivers one more `Retry`? Spectre prints the sequence that breaks the rule:

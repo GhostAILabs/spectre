@@ -10,7 +10,7 @@ export type TransitionFn<S, E, Fx = unknown, Ctx = undefined> = (
   state: S,
   event: E,
   ctx: Ctx
-) => [S, Fx[]];
+) => [S, Fx[]] | null;
 
 export type PhaseTransitions<
   S,

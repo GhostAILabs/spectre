@@ -14,7 +14,7 @@ For example, a timeout after sending a charge is not evidence that the provider 
 
 > Implement the payment driver without changing the machine, event generator or rules. Preserve the idempotency key across retries. Test a timeout after the provider accepts a charge, duplicate callbacks and a restart with a pending charge. If an outcome has no matching event, describe the missing case before changing the model. Report the proof results and integration tests separately.
 
-For Rust, implement `Driver<M>` and await `Actor::new(init, ctx, driver)`. Use `Actor::standalone(init, ctx)` to step through individual events. In Python and TypeScript, use `await model.actor(driver)`. See the [runtime guide](guide.md#rust) for driver methods and alternatives.
+For Rust, implement `Driver<M>` and await `Actor::new(init, ctx, driver)` (or call `actor.run().await` on `&mut actor` to preserve the actor and driver for error recovery; note that state advances before effects run). Use `Actor::standalone(init, ctx)` to step through individual events. In Python and TypeScript, use `await model.actor(driver)`. See the [runtime guide](guide.md#rust) for driver methods and alternatives.
 
 ## Review the proof
 

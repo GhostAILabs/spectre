@@ -21,20 +21,20 @@ const EVENTS: readonly SessionEvent[] = [
 ];
 
 const TRANSITIONS: PhaseTransitions<SessionPhase, SessionEvent, SessionEffect, undefined, SessionPhase> = {
-  SignedOut(s, ev) {
+  SignedOut(_s, ev) {
     if (ev === "LoginViewer") return ["Viewer", []];
     if (ev === "LoginEditor") return ["Editor", []];
-    return ev === "Revoke" ? ["Revoked", []] : [s, []];
+    return ev === "Revoke" ? ["Revoked", []] : null;
   },
   Viewer(s, ev) {
     if (ev === "Read") return [s, ["ReadOk"]];
-    return ev === "Revoke" ? ["Revoked", []] : [s, []];
+    return ev === "Revoke" ? ["Revoked", []] : null;
   },
   Editor(s, ev) {
     if (ev === "Read") return [s, ["ReadOk"]];
     if (ev === "Write") return [s, ["WriteOk"]];
     if (ev === "DropToViewer") return ["Viewer", []];
-    return ev === "Revoke" ? ["Revoked", []] : [s, []];
+    return ev === "Revoke" ? ["Revoked", []] : null;
   },
 };
 

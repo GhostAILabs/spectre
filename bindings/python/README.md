@@ -21,7 +21,7 @@ def transition(job, event):
         return {**job, "done": True}, []
     if not job["done"] and job["retries"] < 2:
         return {**job, "retries": job["retries"] + 1}, []
-    return job, []
+    return None
 
 
 model = (
@@ -42,7 +42,7 @@ report = model.verify(100).assert_ok()
 
 ## Production and lock checks
 
-- `model.actor(driver)` runs your verified model with a `Driver` object; `spectre.AsyncioDriver` runs your transition on events from an `asyncio.Queue` with `on_tick(interval_seconds, make_event)` for periodic events.
+- `await model.actor(driver)` runs your verified model with a `Driver` object; `spectre.AsyncioDriver` runs your transition on events from an `asyncio.Queue` with `on_tick(interval_seconds, make_event)` for periodic events.
 - `model.graph()` extracts a `PhaseGraph` with `.to_mermaid()`, `.to_dot()`, and `.to_latex()`.
 - `spectre.check_lock_order` returns a `LockOrderReport` with `ok`, `cycle`, `states_explored` and `is_exhaustive`. Require both `ok` and `is_exhaustive` to rule out cycles in the model.
 

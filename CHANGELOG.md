@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `PhaseGraph` extraction with Mermaid, Graphviz DOT, and LaTeX/TikZ export.
   - `check_lock_order` directed resource-acquisition cycle detection.
 - **Symbolic inductive prover (`smt` feature):**
-  - `SmtProof`, `SymInt`, `SymBool`, `SmtConfig`, `SmtReport` with 3-stage pipeline (boundary refuter, sound interval prover, optional `z3`/`cvc5`/custom SMT-LIB2 solver).
+  - `SmtProof`, `SymInt`, `SymBool`, `SmtConfig`, `SmtReport` with 3-stage pipeline (boundary refuter, sound interval prover, optional `z3`/`cvc5`/custom SMT-LIB2 solver) and `SmtOutcome::Vacuous` vacuity detection.
 - **Cross-language native bindings:**
   - Python (`spectre-py` via PyO3) and TypeScript/Node/Bun (`spectre-js` via napi-rs) bindings sharing the Rust verification engine.
 - **Safety & API ergonomics:**

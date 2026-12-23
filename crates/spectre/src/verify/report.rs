@@ -300,6 +300,31 @@ impl<M: Machine> Clone for Violation<M> {
     }
 }
 
+impl<M: Machine> PartialEq for Violation<M>
+where
+    M::Event: PartialEq,
+    M::Effect: PartialEq,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.rule == other.rule
+            && self.message == other.message
+            && self.trace == other.trace
+            && self.state == other.state
+            && self.seed_index == other.seed_index
+            && self.steps == other.steps
+            && self.shrunk_from == other.shrunk_from
+            && self.fuzz_repro == other.fuzz_repro
+    }
+}
+
+impl<M: Machine> Eq for Violation<M>
+where
+    M::Event: Eq,
+    M::Effect: Eq,
+{
+}
+
 impl<M: Machine> fmt::Debug for Violation<M>
 where
     M::State: fmt::Debug,
@@ -429,27 +454,17 @@ impl<M: Machine> Clone for VerifyReport<M> {
     }
 }
 
-impl<M: Machine> PartialEq for VerifyReport<M> {
+impl<M: Machine> PartialEq for VerifyReport<M>
+where
+    M::Event: PartialEq,
+    M::Effect: PartialEq,
+{
     fn eq(&self, other: &Self) -> bool {
         let phases_eq = self.reached_phases.len() == other.reached_phases.len()
             && self
                 .reached_phases
                 .iter()
                 .all(|p| other.reached_phases.contains(p));
-        let violation_eq = match (&self.violation, &other.violation) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                a.kind == b.kind
-                    && a.rule == b.rule
-                    && a.message == b.message
-                    && a.state == b.state
-                    && a.seed_index == b.seed_index
-                    && a.shrunk_from == b.shrunk_from
-                    && a.fuzz_repro == b.fuzz_repro
-                    && a.trace.len() == b.trace.len()
-            }
-            _ => false,
-        };
         self.states_explored == other.states_explored
             && self.transitions_checked == other.transitions_checked
             && self.phases_covered == other.phases_covered
@@ -461,11 +476,16 @@ impl<M: Machine> PartialEq for VerifyReport<M> {
             && self.maxima == other.maxima
             && self.lints == other.lints
             && phases_eq
-            && violation_eq
+            && self.violation == other.violation
     }
 }
 
-impl<M: Machine> Eq for VerifyReport<M> {}
+impl<M: Machine> Eq for VerifyReport<M>
+where
+    M::Event: Eq,
+    M::Effect: Eq,
+{
+}
 
 impl<M: Machine> fmt::Debug for VerifyReport<M>
 where
@@ -493,10 +513,10 @@ where
 }
 
 impl<M: Machine> VerifyReport<M> {
-    /// Returns `true` when verification passed with no violation.
+    /// Returns `true` when verification explored at least one state and found no violation.
     #[must_use]
     pub const fn is_ok(&self) -> bool {
-        self.violation.is_none()
+        self.violation.is_none() && self.states_explored > 0
     }
 
     /// Returns `true` when one or more advisory lint warnings were recorded.
@@ -985,4 +1005,81 @@ macro_rules! assert_verified {
         }
         report
     }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    struct DummyState(u8);
+
+    impl HasPhase for DummyState {
+        type Phase = u8;
+        fn phase(&self) -> u8 {
+            self.0
+        }
+    }
+
+    struct DummyMachine;
+
+    impl Machine for DummyMachine {
+        type State = DummyState;
+        type Event = u8;
+        type Effect = ();
+        type Ctx = ();
+
+        fn transition(
+            s: &Self::State,
+            e: &Self::Event,
+            _: &Self::Ctx,
+        ) -> Option<(Self::State, Vec<()>)> {
+            Some((DummyState(s.0.wrapping_add(*e)), Vec::new()))
+        }
+    }
+
+    #[test]
+    fn verify_report_partial_eq_distinguishes_same_length_traces() {
+        let v1 = Violation::<DummyMachine>::new(
+            ViolationKind::Invariant,
+            "rule",
+            "msg",
+            vec![1, 2],
+            DummyState(3),
+        );
+        let v2 = Violation::<DummyMachine>::new(
+            ViolationKind::Invariant,
+            "rule",
+            "msg",
+            vec![2, 1],
+            DummyState(3),
+        );
+        let r1 = VerifyReport::<DummyMachine> {
+            violation: Some(v1.clone()),
+            ..VerifyReport::default()
+        };
+        let r2 = VerifyReport::<DummyMachine> {
+            violation: Some(v2),
+            ..VerifyReport::default()
+        };
+        let r1_dup = VerifyReport::<DummyMachine> {
+            violation: Some(v1),
+            ..VerifyReport::default()
+        };
+
+        assert_ne!(
+            r1, r2,
+            "same-length traces with different events must not be equal"
+        );
+        assert_eq!(r1, r1_dup, "identical reports must be equal");
+    }
+
+    #[test]
+    fn verify_report_default_is_not_ok() {
+        let report = VerifyReport::<DummyMachine>::default();
+        assert!(
+            !report.is_ok(),
+            "0-state default report must not report is_ok() == true"
+        );
+    }
 }

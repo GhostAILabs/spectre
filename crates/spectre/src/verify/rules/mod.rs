@@ -433,9 +433,9 @@ impl<M: Machine> RuleSet<M> {
         }
     }
 
-    /// Evaluate all registered lint hooks on `report` when `report.is_ok()`.
+    /// Evaluate all registered lint hooks on `report` when no violation occurred.
     pub(crate) fn run_lints(&self, report: &mut VerifyReport<M>, diag: &RunDiagnostics) {
-        if !report.is_ok() {
+        if report.violation.is_some() {
             return;
         }
         let liveness_skipped = !self.liveness_targets.is_empty() && !report.exhaustive;
