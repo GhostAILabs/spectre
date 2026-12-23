@@ -180,6 +180,10 @@ pub trait Driver<M: Machine> {
     /// Override this to persist `(next, effects)` together in a single durable
     /// transaction / outbox write. If this returns `Err`, the actor's state is
     /// left untouched and no effects are queued.
+    ///
+    /// Make `on_commit` idempotent (for example, keyed by transition or event ID)
+    /// in case [`Actor::run`] is cancelled while `on_commit` is in flight and the
+    /// retained triggering event is retried on a subsequent run.
     fn on_commit(
         &mut self,
         _next: &M::State,
@@ -330,15 +334,14 @@ where
                 .await
                 .map_err(DriverError::Driver)?;
             if !HasPhase::is_terminal(state) {
-                for follow_up in follow_ups {
-                    if effect_steps >= max_effect_steps {
-                        return Err(DriverError::MaxEffectStepsExceeded {
-                            max_steps: max_effect_steps,
-                        });
-                    }
-                    effect_steps += 1;
-                    pending_events.push_back(follow_up);
+                let count = follow_ups.len();
+                pending_events.extend(follow_ups);
+                if effect_steps.saturating_add(count) > max_effect_steps {
+                    return Err(DriverError::MaxEffectStepsExceeded {
+                        max_steps: max_effect_steps,
+                    });
                 }
+                effect_steps += count;
             }
         }
 

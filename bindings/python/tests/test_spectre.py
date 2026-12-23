@@ -1575,6 +1575,41 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
         final_state = await task
         self.assertEqual(final_state, {"step": 2, "done": True})
 
+    async def test_max_effect_steps_preserves_all_follow_up_events_for_resume(self) -> None:
+        def transition(state: dict, ev: int):
+            if ev == 0:
+                return state, ["emit_batch"]
+            return {
+                "total": state["total"] + ev,
+                "processed": [*state["processed"], ev],
+            }, []
+
+        model = spectre.Model(
+            init={"total": 0, "processed": []},
+            transition=transition,
+            events=lambda _s: [],
+            phase=lambda s: str(s["total"]),
+        )
+
+        class BatchFollowUpDriver:
+            def __init__(self) -> None:
+                self.events = [0]
+
+            def next_event(self, _state: dict):
+                return self.events.pop(0) if self.events else None
+
+            def handle(self, effect: str):
+                return [1, 2, 3, 4, 5] if effect == "emit_batch" else []
+
+        actor = model.actor(BatchFollowUpDriver(), max_effect_steps=2)
+        with self.assertRaisesRegex(RuntimeError, r"max_effect_steps \(2\) exceeded"):
+            await actor.run()
+        self.assertEqual(actor.pending_events, [1, 2, 3, 4, 5])
+
+        final_state = await actor.run()
+        self.assertEqual(final_state, {"total": 15, "processed": [1, 2, 3, 4, 5]})
+        self.assertEqual(actor.pending_events, [])
+
 
 if __name__ == "__main__":
     unittest.main()

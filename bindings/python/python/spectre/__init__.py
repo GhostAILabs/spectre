@@ -340,14 +340,14 @@ class Actor:
                 if inspect.isawaitable(result):
                     result = await result
                 if result is not None and not self.is_terminal:
-                    for follow_up in result:
-                        if effect_steps >= self._max_effect_steps:
-                            raise RuntimeError(
-                                f"Actor: max_effect_steps ({self._max_effect_steps}) exceeded; "
-                                "possible runaway effect cycle"
-                            )
-                        effect_steps += 1
-                        self._pending_events.append(follow_up)
+                    follow_ups = list(result)
+                    self._pending_events.extend(follow_ups)
+                    effect_steps += len(follow_ups)
+                    if effect_steps > self._max_effect_steps:
+                        raise RuntimeError(
+                            f"Actor: max_effect_steps ({self._max_effect_steps}) exceeded; "
+                            "possible runaway effect cycle"
+                        )
 
             if not self._pending_events or self.is_terminal:
                 break

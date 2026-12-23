@@ -1510,4 +1510,42 @@ describe("spectre-fsm", () => {
     const final3 = await firstRun;
     expect(final3).toEqual({ step: 2, done: true });
   });
+
+  test("Actor preserves all follow-up events when maxEffectSteps is exceeded", async () => {
+    interface SumState {
+      total: number;
+      processed: number[];
+    }
+
+    const model = new Model<SumState, number, string>({
+      init: { total: 0, processed: [] },
+      transition(s, ev) {
+        if (ev === 0) {
+          return [s, ["emit_batch"]];
+        }
+        return [
+          { total: s.total + ev, processed: [...s.processed, ev] },
+          [],
+        ];
+      },
+    });
+
+    const events: number[] = [0];
+    const actor = model.actor(
+      {
+        nextEvent: () => events.shift() ?? null,
+        handle(fx) {
+          return fx === "emit_batch" ? [1, 2, 3, 4, 5] : [];
+        },
+      },
+      { maxEffectSteps: 2 }
+    );
+
+    await expect(actor.run()).rejects.toThrow(/maxEffectSteps \(2\) exceeded/);
+    expect(actor.pendingEvents).toEqual([1, 2, 3, 4, 5]);
+
+    const finalState = await actor.run();
+    expect(finalState).toEqual({ total: 15, processed: [1, 2, 3, 4, 5] });
+    expect(actor.pendingEvents).toEqual([]);
+  });
 });

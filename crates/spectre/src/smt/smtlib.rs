@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::expr::{BoolExpr, CmpOp, IntExpr};
+use super::expr::{BoolExpr, CmpOp, IntExpr, eval_const_int};
 use super::proof::SmtBackend;
 
 pub(super) fn quote_smt_ident(name: &str) -> String {
@@ -87,6 +87,9 @@ fn fmt_smt_int_expr_inner(
     temp_prefix: &str,
     next_temp: &mut usize,
 ) -> String {
+    if let Some(c) = eval_const_int(expr) {
+        return fmt_smt_int(c);
+    }
     match expr {
         IntExpr::Var(name) => rename
             .and_then(|m| m.get(name))
@@ -375,6 +378,7 @@ fn parse_solver_output(
     declared_vars: &BTreeSet<String>,
 ) -> ExternalResult {
     let mut lines = stdout.lines().peekable();
+    let mut first_line = None;
     let mut status_token = None;
     let mut rest = String::new();
 
@@ -384,6 +388,7 @@ fn parse_solver_output(
             continue;
         }
         if status_token.is_none() {
+            first_line = Some(trimmed.to_string());
             // Take the first whitespace-delimited word if there is trailing content.
             let mut parts = trimmed.splitn(2, char::is_whitespace);
             status_token = parts.next().map(str::to_string);
@@ -404,12 +409,13 @@ fn parse_solver_output(
             ExternalResult::Sat(model)
         }
         Some("unknown") => ExternalResult::Unknown("solver returned unknown".to_string()),
-        Some(other) => {
+        Some(_) => {
+            let line = first_line.as_deref().unwrap_or("");
             let detail = if stderr.trim().is_empty() {
-                format!("unexpected solver output: {other}")
+                format!("unexpected solver output: {line}")
             } else {
                 format!(
-                    "unexpected solver output: {other} (stderr: {})",
+                    "unexpected solver output: {line} (stderr: {})",
                     stderr.trim()
                 )
             };

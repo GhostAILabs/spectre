@@ -795,3 +795,64 @@ fn smtlib_min_max_temps_never_collide_with_declared_variable_names() {
         );
     }
 }
+
+#[test]
+fn smtlib_folds_constant_int_subexpressions_for_qf_lia() {
+    let x = SymInt::var("x");
+    let coeff = SymInt::constant(2) + SymInt::constant(1);
+    let proof = SmtProof::new()
+        .var("x", 0, 10)
+        .init(x.eq(0))
+        .invariant("linear_mul", (&coeff * &x).eq(&x + &x + &x))
+        .transition("step", x.lt(10), [("x", &x + 1)]);
+
+    let base_smt = proof.to_smtlib2_base();
+    let step_smt = proof.to_smtlib2_step(0);
+
+    for (label, script) in [("base", &base_smt), ("step", &step_smt)] {
+        assert!(
+            script.contains("(set-logic QF_LIA)"),
+            "{label} SMT-LIB should stay QF_LIA:\n{script}"
+        );
+        assert!(
+            script.contains("(* 3 |x|)"),
+            "{label} SMT-LIB should constant-fold (2 + 1) * x to (* 3 |x|):\n{script}"
+        );
+        assert!(
+            !script.contains("(+ 2 1)"),
+            "{label} SMT-LIB should not leave unfolded (+ 2 1):\n{script}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn external_solver_error_line_is_reported_in_full() {
+    let x = SymInt::var("x");
+    let y = SymInt::var("y");
+    // Relational tautology that Stage 2 interval refinement leaves Unknown so Stage 3 runs.
+    let proof = SmtProof::new()
+        .var("x", -100, 100)
+        .var("y", -100, 100)
+        .init(x.ge(-100).and(x.le(100)).and(x.eq(&y)))
+        .invariant("eq_sum", (&x + &y).eq(&y + &x));
+
+    let cfg = SmtConfig::default().with_backend(SmtBackend::Custom {
+        program: "sh".to_string(),
+        args: vec![
+            "-c".to_string(),
+            "cat >/dev/null; printf '(error \"line 7 column 12: synthetic solver error\")\\n'"
+                .to_string(),
+        ],
+    });
+    let report = proof.verify(&cfg);
+    match &report.outcome {
+        SmtOutcome::Unknown { reason, .. } => {
+            assert!(
+                reason.contains("line 7 column 12: synthetic solver error"),
+                "expected full solver error line, got: {reason}"
+            );
+        }
+        other => panic!("expected Unknown with full solver error line, got: {other:?}"),
+    }
+}

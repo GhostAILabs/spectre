@@ -700,17 +700,21 @@ pub(super) fn collect_consts_bool(expr: &BoolExpr, out: &mut BTreeSet<i128>) {
     }
 }
 
-pub(super) fn is_const_int(expr: &IntExpr) -> bool {
+pub(super) fn eval_const_int(expr: &IntExpr) -> Option<i128> {
     match expr {
-        IntExpr::Const(_) => true,
-        IntExpr::Neg(a) => is_const_int(a),
-        IntExpr::Add(a, b)
-        | IntExpr::Sub(a, b)
-        | IntExpr::Mul(a, b)
-        | IntExpr::Min(a, b)
-        | IntExpr::Max(a, b) => is_const_int(a) && is_const_int(b),
-        IntExpr::Var(_) | IntExpr::Ite(_, _, _) => false,
+        IntExpr::Const(c) => Some(*c),
+        IntExpr::Neg(a) => eval_const_int(a)?.checked_neg(),
+        IntExpr::Add(a, b) => eval_const_int(a)?.checked_add(eval_const_int(b)?),
+        IntExpr::Sub(a, b) => eval_const_int(a)?.checked_sub(eval_const_int(b)?),
+        IntExpr::Mul(a, b) => eval_const_int(a)?.checked_mul(eval_const_int(b)?),
+        IntExpr::Min(a, b) => Some(eval_const_int(a)?.min(eval_const_int(b)?)),
+        IntExpr::Max(a, b) => Some(eval_const_int(a)?.max(eval_const_int(b)?)),
+        IntExpr::Var(_) | IntExpr::Ite(_, _, _) => None,
     }
+}
+
+pub(super) fn is_const_int(expr: &IntExpr) -> bool {
+    eval_const_int(expr).is_some()
 }
 
 pub(super) fn has_nonlinear_int(expr: &IntExpr) -> bool {

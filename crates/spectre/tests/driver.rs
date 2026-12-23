@@ -1530,4 +1530,86 @@ mod commit_and_pending_effects_tests {
             vec![BatchEffect::First, BatchEffect::Second]
         );
     }
+
+    #[test]
+    fn max_effect_steps_preserves_all_follow_up_events_for_resume() {
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        struct SumState {
+            total: u32,
+            processed: Vec<u32>,
+        }
+
+        impl HasPhase for SumState {
+            type Phase = u32;
+            fn phase(&self) -> u32 {
+                self.total
+            }
+            fn is_terminal(&self) -> bool {
+                false
+            }
+        }
+
+        struct SumMachine;
+        impl Machine for SumMachine {
+            type State = SumState;
+            type Event = u32;
+            type Effect = &'static str;
+            type Ctx = ();
+
+            fn transition(
+                state: &SumState,
+                event: &u32,
+                _ctx: &(),
+            ) -> Option<(SumState, Vec<&'static str>)> {
+                if *event == 0 {
+                    return Some((state.clone(), vec!["emit_batch"]));
+                }
+                let mut next = state.clone();
+                next.total += *event;
+                next.processed.push(*event);
+                Some((next, Vec::new()))
+            }
+        }
+
+        struct BatchFollowUpDriver {
+            events: VecDeque<u32>,
+        }
+
+        impl Driver<SumMachine> for BatchFollowUpDriver {
+            type Error = std::convert::Infallible;
+
+            async fn next_event(&mut self, _state: &SumState) -> Option<u32> {
+                self.events.pop_front()
+            }
+
+            async fn handle(&mut self, effect: &'static str) -> Result<Vec<u32>, Self::Error> {
+                if effect == "emit_batch" {
+                    return Ok(vec![1, 2, 3, 4, 5]);
+                }
+                Ok(Vec::new())
+            }
+        }
+
+        let driver = BatchFollowUpDriver {
+            events: VecDeque::from([0]),
+        };
+        let init = SumState {
+            total: 0,
+            processed: Vec::new(),
+        };
+        let mut actor = Actor::<SumMachine, _>::new(init, (), driver).with_max_effect_steps(2);
+
+        let err = block_on(actor.run()).unwrap_err();
+        assert_eq!(err, DriverError::MaxEffectStepsExceeded { max_steps: 2 });
+        assert_eq!(
+            actor.pending_events(),
+            &VecDeque::from([1, 2, 3, 4, 5]),
+            "all 5 follow-up events must be preserved when max_effect_steps is exceeded"
+        );
+
+        let final_state = block_on(actor.run()).unwrap().clone();
+        assert_eq!(final_state.processed, vec![1, 2, 3, 4, 5]);
+        assert_eq!(final_state.total, 15);
+        assert!(actor.pending_events().is_empty());
+    }
 }

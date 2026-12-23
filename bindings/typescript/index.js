@@ -997,14 +997,14 @@ class Actor {
         const out = await this._driver.handle(effect);
         if (out !== undefined && out !== null && !this.isTerminal) {
           const followUps = Array.isArray(out) ? out : [out];
-          for (let j = 0; j < followUps.length; j++) {
-            if (effectSteps >= this._maxEffectSteps) {
+          if (followUps.length > 0) {
+            this._pendingEvents.push(...followUps);
+            effectSteps += followUps.length;
+            if (effectSteps > this._maxEffectSteps) {
               throw new Error(
                 `Actor: maxEffectSteps (${this._maxEffectSteps}) exceeded; possible runaway effect cycle`
               );
             }
-            effectSteps += 1;
-            this._pendingEvents.push(followUps[j]);
           }
         }
       }
