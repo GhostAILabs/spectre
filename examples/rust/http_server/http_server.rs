@@ -323,6 +323,8 @@ mod tests {
         body_len: usize,
     }
 
+    // The server keeps the actual bytes. BFS groups states by phase, header flags and
+    // lengths so it doesn't explore every byte sequence. This skips some partial lines.
     fn state_key(s: &HttpState) -> Key {
         match s {
             HttpState::Headers {
@@ -387,6 +389,8 @@ mod tests {
             .verify(&HttpState::default(), VerifyConfig::exhaustive(10_000))
     }
 
+    // If a proxy trusts Content-Length and the server trusts Transfer-Encoding,
+    // they can disagree on where a request ends, letting a second request slip through.
     fn no_cl_te_smuggling(s: &HttpState) -> Result<(), &'static str> {
         ensure(
             !matches!(
@@ -401,6 +405,7 @@ mod tests {
         )
     }
 
+    // Cap the declared size before allocation and catch extra bytes as the body arrives.
     fn bounded_body(s: &HttpState, max_body: usize) -> Result<(), &'static str> {
         match s {
             HttpState::Headers {
@@ -421,6 +426,8 @@ mod tests {
         }
     }
 
+    // Host can arrive last, so check it only when leaving Headers. Missing Host or
+    // unsupported Transfer-Encoding must lead to Error, never Body or Complete.
     fn mandatory_host_and_no_te(
         prev: &HttpState,
         _: &HttpEvent,
@@ -441,6 +448,7 @@ mod tests {
         )
     }
 
+    // A 200 must accompany the transition into Complete, never an earlier or later step.
     fn effect_matches_phase(
         prev: &HttpState,
         _: &HttpEvent,
@@ -460,6 +468,7 @@ mod tests {
 
     #[test]
     fn verify_http_protocol() {
+        // The model tries both sides of the limit: 4 bytes should fit, 5 must fail.
         let max_body = 4;
 
         let rules = RuleSet::<HttpMachine>::new()
@@ -471,6 +480,7 @@ mod tests {
                 mandatory_host_and_no_te,
             )
             .post("effect_matches_phase", effect_matches_phase)
+            // Every reachable state has a path to Complete or Error. Not every run must finish.
             .can_always_reach_terminal()
             .terminal_immutable()
             .require_phases(HttpPhase::ALL);
@@ -482,6 +492,7 @@ mod tests {
 
     #[test]
     fn catches_protocol_violation_with_counterexample() {
+        // Deliberately reject a valid empty body. A request line, Host and blank line suffice.
         let rules = RuleSet::<HttpMachine>::new().invariant("non_empty_body_only", |s| {
             ensure(
                 !matches!(s, HttpState::Complete { body } if body.is_empty()),
@@ -491,6 +502,8 @@ mod tests {
 
         let report = VerifyReport::from_result(run_verify(4, rules));
         assert!(!report.is_ok());
+        // FAIL [invariant] non_empty_body_only: completed request with empty body
+        assert!(report.format_pretty().contains("non_empty_body_only"));
         let violation = report.violation.expect("expected counterexample");
         assert_eq!(violation.rule, "non_empty_body_only");
         assert_eq!(violation.trace.len(), 3);
