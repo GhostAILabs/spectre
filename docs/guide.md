@@ -1,21 +1,19 @@
 # Writing proofs with Spectre
 
-Start with a promise you can check after a finite sequence of events. For example: **a payment must never commit to refunding more than it captured.** Checking only completed refunds misses a bug: a second request could send money out while the first refund is still pending.
+Start with a promise you can check after any sequence of events: **a payment must never commit to refunding more than it captured.** Counting only completed refunds misses a bug: a second request could send money out while the first refund is still pending.
 
 ## Model the decision, not the I/O
 
 - **State** is the current **phase** plus the data needed to make the next decision. Two payments can both be `Captured` but have different amounts left to refund.
 - An **event** is an input, such as `RequestRefund(40)` or `RefundSucceeded`.
 - An **effect** describes work to do, such as `Refund(40)`. It is not evidence that the work succeeded.
-- A pure **transition** takes the state and event, plus any read-only context, and returns the next state and a list of effects. The same inputs must give the same outputs.
+- A pure **transition** takes the state, event and any read-only context and returns the next state and a list of effects. The same inputs must give the same outputs.
 
-For a 100-cent capture, accepting a 40-cent request moves the payment to `Refunding`, reserves 40 cents and emits one `Refund(40)`. Only `RefundSucceeded` moves those 40 cents from pending to refunded. A definitive failure releases the reservation.
+For a 100-cent capture, accepting a 40-cent request moves the payment to `Refunding`, reserves 40 cents and emits one `Refund(40)`. Only `RefundSucceeded` moves those 40 cents from pending to refunded. A definitive failure releases the reservation. A timeout alone does not tell you whether the refund failed.
 
 ## Split large transitions by phase
 
-Multi-phase machines stay readable when each phase has its own small handler instead of one giant `transition` switch. Terminal phases automatically stay immutable and emit no effects unless overridden.
-
-- **Rust (`spectre::phase_transitions!`):** Expands directly to a `match` on `Self::phase(state)`, giving compile-time exhaustiveness and zero runtime overhead:
+Give each phase a handler. In Rust, `phase_transitions!` checks that you covered every phase. List phases that should return the original state and no effects under `terminal:`.
 
 ```rust
 fn transition(s: &PaymentState, e: &PaymentEvent, ctx: &PaymentCtx) -> (PaymentState, Vec<PaymentEffect>) {
@@ -29,122 +27,81 @@ fn transition(s: &PaymentState, e: &PaymentEvent, ctx: &PaymentCtx) -> (PaymentS
 }
 ```
 
-- **Python (`transitions={...}`):** Pass `transitions` instead of `transition` to `Model`, `verify`, `AsyncioDriver`, or `check_lock_order`:
+In Python and TypeScript, supply either a single `transition` function or a `transitions` mapping. With a mapping, provide `phase` and mark terminal states with `is_terminal` or `isTerminal` so you can omit their handlers.
 
 ```python
-model = spectre.Model(
-    transitions={
-        "Draft": on_draft,
-        "Authorizing": on_authorizing,
-        "Captured": on_captured,
-        "Refunding": on_refunding,
-    },
-    events=BFS_EVENTS,
-    phase=phase,
-    is_terminal=is_terminal,
-)
+TRANSITIONS = {
+    "Draft": on_draft,
+    "Authorizing": on_authorizing,
+    "Captured": on_captured,
+    "Refunding": on_refunding,
+}
 ```
-
-- **TypeScript (`transitions: { ... }`):** Pass `transitions` instead of `transition` to `defineMachine`, `verify`, or `checkLockOrder`:
 
 ```ts
-const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPhase>({
-  transitions: {
-    Draft: onDraft,
-    Authorizing: onAuthorizing,
-    Captured: onCaptured,
-    Refunding: onRefunding,
-  },
-  events: BFS_EVENTS,
-  phase: (s) => s.status,
-  isTerminal,
-});
+const TRANSITIONS = {
+  Draft: onDraft,
+  Authorizing: onAuthorizing,
+  Captured: onCaptured,
+  Refunding: onRefunding,
+};
 ```
 
-## The Runtime Model: `Machine` + `Driver` = `Actor`
+## Runtime: `Machine` + `Driver` = `Actor`
 
-Spectre separates the **verified pure core** from the **unverified I/O shell** with three concepts:
+The `Machine` decides which effects to emit. The `Driver` supplies events, performs effects and can return follow-up events. The `Actor` runs the loop until the machine reaches a terminal state or the driver stops supplying events. You decide where to run it.
 
-1. **`Machine`** — your pure, formally verified state machine (`transition`, `phase`, `is_terminal`).
-2. **`Driver`** — your unverified I/O struct or object (e.g. `struct HttpConn { stream: TcpStream }`) that produces events (`next_event` / `nextEvent`) and executes emitted effects (`handle`).
-3. **`Actor`** — pairs a `Machine` with a `Driver` and runs the loop until the machine reaches a terminal state or the driver stops producing events. Spectre **never** spawns tasks behind your back: in Rust `Actor` implements `IntoFuture` (`actor.await` or `tokio::spawn(actor.into_future())`), in Python `Actor` implements `__await__` (`await actor`), and in TypeScript `Actor` implements `PromiseLike` (`await actor`).
+Verification checks the machine against the events and rules you supply. **The actor does not run those checks at runtime.** Test the driver separately, including how it handles timeouts, duplicate deliveries and restarts.
 
-Your application still owns persistence, network I/O, and delivery; integration-test adapters against real storage and providers.
+### Rust
 
-### Rust (`spectre::driver`)
-
-All Rust runtime types live under `spectre::driver` and are re-exported at the crate root:
-
-- **`trait Driver<M: Machine>`** (zero dependencies): Implement `next_event(&mut self, state: &M::State)` and `handle(&mut self, effect: M::Effect)` directly on your I/O struct so reading and writing share `&mut self` with zero `Arc<Mutex<_>>` or stream splitting. For quick closure-based drivers, use `driver::fn_driver(next_event, handle_effect)` (`FnDriver`).
-- **`struct Actor<M, D = ()>`** (zero dependencies):
-  - `Actor::new(init, ctx, driver)` pairs a `Machine` with any `impl Driver<M>` (with optional `.with_max_effect_steps(n)`). It implements `core::future::IntoFuture`:
+Implement the `Driver<M>` trait on the object that owns the I/O. In the [HTTP server](../examples/rust/http_server/http_server.rs), `HttpConn` implements `Driver<HttpMachine>`. Its async `next_event` returns `Option<HttpEvent>` (`None` stops the loop). Its async `handle` writes a response and returns `io::Result<Vec<HttpEvent>>`.
 
 ```rust
-use core::future::IntoFuture;
-use spectre::{Actor, Driver};
+use spectre::Actor;
 
-impl Driver<HttpMachine> for HttpConn {
-    type Error = std::io::Error;
-
-    async fn next_event(&mut self, state: &HttpState) -> Option<HttpEvent> {
-        self.read_next_event(state).await
-    }
-
-    async fn handle(&mut self, effect: HttpEffect) -> std::io::Result<Vec<HttpEvent>> {
-        self.write_response(effect).await?;
-        Ok(Vec::new())
-    }
-}
-
-let actor = Actor::<HttpMachine, _>::new(HttpState::default(), max_body, conn);
-
-// Either `.await` directly on any runtime:
+let driver = HttpConn::new(stream);
+let actor = Actor::<HttpMachine, _>::new(HttpState::RequestLine, MAX_BODY, driver);
 let final_state = actor.await?;
-
-// Or spawn explicitly onto your runtime of choice:
-// let handle = tokio::spawn(actor.into_future());
 ```
 
-  - `Actor::<M>::standalone(init, ctx)` (`Actor<M, ()>`) provides synchronous and single-event driving (`dispatch`, `drive`, `try_drive`, `run_async`), plus `.with_driver(driver)` to upgrade into a full `Actor<M, D>`.
-- **`ReconcileDriver<M>`** (zero dependencies): Kubernetes-style `Observe -> Verified Transition -> Act` control loop with bounded `max_effect_steps` protection (`DriverError::MaxEffectStepsExceeded`) and bounded rounds (`reconcile_until_idle` / `DriverError::MaxRoundsExceeded`):
+`Actor::new(init, ctx, driver)` creates an actor that implements `IntoFuture` with the required `Send` and `'static` bounds. To spawn it instead of awaiting it directly, import `core::future::IntoFuture` and call `tokio::spawn(actor.into_future())`. Use `.with_max_effect_steps(n)` to limit follow-up events per input.
+
+For synchronous stepping, use `Actor::standalone(init, ctx)`. `dispatch` returns the effects for one event; `drive` and `try_drive` also process follow-up events. Use `run_async` for an async effect handler or `with_driver` to attach a driver.
 
 ```rust
-use spectre::driver::{ReconcileDriver, ReconcileOutcome};
-
-let mut driver = ReconcileDriver::<ReplicaSetMachine>::new(init, max_pods)
-    .with_max_effect_steps(100);
-
-match driver.reconcile_once(observe_cluster, apply_effect)? {
-    ReconcileOutcome::Idle => {}
-    ReconcileOutcome::Reconciled { transitions, effects_handled } => {
-        // State converged cleanly through verified transitions.
-    }
-}
+let mut actor = Actor::<PaymentMachine>::standalone(PaymentState::new(100), PaymentCtx);
+let effects = actor.dispatch(&PaymentEvent::Submit);
+assert_eq!(effects, vec![PaymentEffect::Charge { cents: 100 }]);
 ```
 
-- **`TokioDriver<M>`** (enabled with `features = ["tokio"]`): Reads events from a Tokio `mpsc::Receiver` until the channel closes or the machine reaches a terminal state. Use `on_tick(interval, make_event)` for periodic events.
+Other ways to run a machine:
 
-### Python (`spectre.Actor` & `spectre.AsyncioDriver`)
+- `spectre::fn_driver(next_event, handle_effect)` builds a `FnDriver` from two closures that return futures.
+- `ReconcileDriver::<M>::new(init, ctx)` lets you observe external state and apply effects. Use `reconcile_once` for one round or `reconcile_until_idle` with a round limit.
+- `TokioDriver::<M>::new(init, ctx)` reads from a Tokio channel with `run(rx, handle_effect)`. Enable the `tokio` feature. Use `on_tick(interval, make_event)` for periodic events and include those events in verification.
 
-Pair any `Model` (or `transition`/`transitions`) with a driver object exposing `next_event(state)` and `handle(effect)` (sync or async) via `model.actor(init, driver)` or `spectre.Actor(model, init, driver)`:
+### Python
+
+Give the driver `next_event(state)` and `handle(effect)` methods. Either can be synchronous or async. Return `None` from `next_event` to stop. Return an iterable of follow-up events or `None` from `handle`.
 
 ```python
-actor = model.actor(init, my_driver)
-final_state = await actor  # or: await actor.run()
+actor = model.actor(init, driver)  # equivalent to spectre.Actor(model, init, driver)
+final_state = await actor
 ```
 
-For queue + periodic tick loops, `spectre.AsyncioDriver` remains available (`step_async`, `run(queue, handle_effect)`, `on_tick`).
+For an asyncio queue, use `spectre.AsyncioDriver` with `run(queue, handle_effect)` and optional `on_tick` events. See the [lease example](../examples/python/distributed_lock/distributed_lock.py).
 
-### TypeScript (`Actor` & `AsyncDriver`)
+### TypeScript
 
-Pair a `defineMachine(...)` model (or `transition`/`transitions`) with a `{ nextEvent(state), handle(effect) }` driver via `model.actor(init, driver)` or `createActor(init, driver, opts)`:
+Give the driver `nextEvent(state)` and `handle(effect)` methods. Both can return promises. Return `null` or `undefined` from `nextEvent` to stop. `handle` can return one event, an array of events, or nothing.
 
 ```ts
-const actor = model.actor(init, myDriver);
-const finalState = await actor; // or: await actor.run()
+const actor = model.actor(init, driver);
+const finalState = await actor;
 ```
 
-For direct dispatch and reconciliation loops, `AsyncDriver` / `createDriver` / `model.driver(init, opts?)` remain available (`dispatch`, `reconcileOnce`).
+`createActor(init, driver, options)` also constructs an `Actor` without a model. For direct `dispatch` or `reconcileOnce` calls, use the `AsyncDriver` returned by `model.driver(init)` or `createDriver(init, options)`.
 
 ## Choose the rule that matches the promise
 
@@ -160,85 +117,69 @@ Check effects as well as state. A transition can leave the balance untouched and
 
 ## Run the same proof in three languages
 
-Build one model for verification, replay and step-by-step tests. These snippets use the linked examples’ payment definitions and rules. Each starts with 100 cents and tries refunds of 0, 40, 60, 100 and 150 cents. After a successful 60-cent refund, a 40-cent request should succeed and another 60-cent request should fail.
+These snippets use the linked examples’ definitions and rules. Each starts with 100 cents and tries refunds of 0, 20, 40, 60, 100 and 150 cents. After a successful 60-cent refund, a 40-cent request should succeed and another 60-cent request should fail.
 
-Python and TypeScript accept a fixed event list or array, as shown below, or an `events(state)` callback. Use a callback to test boundaries that move with the balance.
+Python and TypeScript accept a fixed list of events or an `events(state)` callback. Use a callback to test boundaries that move with the balance.
 
 ### [Rust](../examples/rust/payment_saga/payment_saga.rs)
 
+Enable `verify` and use the example’s `bfs_events` and `rule_set` test helpers:
+
 ```rust
-use spectre::verify::{Model, assert_verified};
+use spectre::verify::{Model, VerifyConfig, assert_verified};
 
 let init = PaymentState::new(100);
 let ctx = PaymentCtx;
 let model = Model::new(ctx, bfs_events, rule_set());
-let cfg = VerifyConfig::exhaustive(10_000);
-let result = model.verify(&init, cfg);
+let result = model.verify(&init, VerifyConfig::exhaustive(10_000));
 assert_verified!(result, &init, &ctx, exhaustive);
 ```
 
-Passing `&init` and `&ctx` prints a step-by-step replay on failure. Use `assert_verified!(result, exhaustive)` for a shorter failure report. To inspect reachable phase changes, use `model.graph(&init)` on a machine whose phases implement `Ord + Debug` and events implement `Debug`.
+Passing `&init` and `&ctx` prints a step-by-step replay on failure. Use `assert_verified!(result, exhaustive)` for a shorter report. For parallel search, use `verify_parallel(&init, &ctx, &rules, events, cfg)`.
 
-For common rules, chain these helpers on `RuleSet`:
+Use these `RuleSet` helpers to express common rules:
 
-- `.terminal_immutable()` checks that events in a terminal state leave it unchanged and emit nothing. Keep generating events there.
-- `.forbid_phase(name, phase)` rejects that phase even in the initial state.
-- `.allow_phase_transitions(name, allow)` calls `allow(old_phase, next_phase)` on every step. Return `true` for permitted pairs, including valid stays in the same phase.
-- `.in_phase(phase, name, |s| ...)` checks a state invariant only while `M::phase(s) == phase`.
-- `.on_enter(phase, name, |prev, ev, next, fx| ...)` and `.on_exit(phase, name, ...)` check post-conditions specifically when entering or leaving `phase` (excluding same-phase self-transitions).
-- `.on_transition(from, to, name, |prev, ev, next, fx| ...)` checks a post-condition only on `from -> to` phase transitions (including same-phase self-transitions when `from == to`).
-- `.can_always_reach_terminal()` runs a reverse-BFS after exhaustive BFS to check that every reachable state has some path to a terminal state (not that every execution necessarily terminates); reachable states from which no terminal state is reachable are reported as `ViolationKind::Liveness`, and incomplete exploration produces an advisory lint rather than a proof.
+- `.terminal_immutable()` checks that events in terminal states change nothing and emit nothing. Keep generating events there.
+- `.forbid_phase(name, phase)` rejects a phase even in the initial state.
+- `.allow_phase_transitions(name, allow)` checks `allow(old_phase, next_phase)` on every step, including steps that stay in the same phase.
+- `.in_phase(phase, name, check)` checks a state invariant only in that phase.
+- `.on_enter(phase, name, check)` and `.on_exit(phase, name, check)` check steps that change phase. `.on_transition(from, to, name, check)` also supports `from == to`.
+- `.can_always_reach_terminal()` checks that every reachable state has **some** path to a terminal state. It does not prove every execution terminates. Incomplete exploration yields a warning, not a proof.
+
+For example, require exactly one refund effect matching the pending amount:
 
 ```rust
-let rules = RuleSet::<PaymentMachine>::new()
-    .in_phase(PaymentPhase::Refunding, "pending_nonzero", |s| {
-        let pending = match s.status {
-            PaymentStatus::Refunding { pending_cents } => pending_cents,
-            _ => 0,
+let rules = rule_set().on_transition(
+    PaymentPhase::Captured,
+    PaymentPhase::Refunding,
+    "one_matching_refund",
+    |_, _, next, fx| {
+        let PaymentStatus::Refunding { pending_cents } = next.status else {
+            return Err("expected Refunding");
         };
-        ensure(pending > 0, "Refunding must track a positive pending_cents")
-    })
-    .on_enter(PaymentPhase::Refunded, "exact_full_refund", |_prev, _ev, next, _fx| {
-        ensure(
-            next.refunded_cents == next.captured_cents,
-            "entering Refunded requires refunded_cents == captured_cents",
+        spectre::verify::ensure(
+            fx == [PaymentEffect::Refund { cents: pending_cents }],
+            "expected one refund for the pending amount",
         )
-    })
-    .on_transition(
-        PaymentPhase::Captured,
-        PaymentPhase::Refunding,
-        "emits_refund_effect",
-        |_prev, _ev, next, fx| {
-            let pending = match next.status {
-                PaymentStatus::Refunding { pending_cents } => pending_cents,
-                _ => 0,
-            };
-            ensure(
-                fx.contains(&PaymentEffect::Refund { cents: pending }),
-                "Captured -> Refunding must emit matching Refund effect",
-            )
-        },
-    )
-    .can_always_reach_terminal();
+    },
+);
 ```
 
 ### [Python](../examples/python/payment_saga/payment_saga.py)
 
 ```python
 init = make_payment(100)
-model = (
-    spectre.Model(
-        transition, BFS_EVENTS, phase,
-        is_terminal=is_terminal,
-        invariants=INVARIANTS,
-        post=POST_CONDITIONS,
-    )
-    .in_phase("Refunding", "pending_nonzero", lambda s: s["pending_cents"] > 0)
-    .on_enter("Refunded", "exact_full_refund", lambda _p, _e, n, _fx: n["refunded_cents"] == n["captured_cents"])
-    .on_exit("Draft", "leaves_draft_cleanly", lambda _p, _e, n, _fx: n["status"] != "Draft")
-    .on_transition("Captured", "Refunding", "emits_refund", lambda _p, _e, n, fx: len(fx) == 1)
-    .can_always_reach_terminal()
-)
+model = spectre.Model(
+    transitions=TRANSITIONS,
+    events=BFS_EVENTS,
+    phase=phase,
+    is_terminal=is_terminal,
+    invariants=INVARIANTS,
+    in_phase=IN_PHASE,
+    on_enter=ON_ENTER,
+    on_transition=ON_TRANSITION,
+    post=POST_CONDITIONS,
+).can_always_reach_terminal()
 report = model.verify(init, max_states=10_000, fuzz=False)
 report.assert_ok(exhaustive=True)
 ```
@@ -249,32 +190,46 @@ report.assert_ok(exhaustive=True)
 import { assertVerified, defineMachine } from "spectre-fsm";
 
 const init = makePayment(100);
-const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect>({
-  transition,
+const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPhase>({
+  transitions: TRANSITIONS,
   events: BFS_EVENTS,
   phase: (s) => s.status,
   isTerminal,
   invariants: INVARIANTS,
+  inPhase: IN_PHASE,
+  onEnter: ON_ENTER,
+  onTransition: ON_TRANSITION,
   post: POST_CONDITIONS,
-})
-  .inPhase("Refunding", "pending_nonzero", (s) => s.pendingCents > 0)
-  .onEnter("Refunded", "exact_full_refund", (_p, _e, n) => n.refundedCents === n.capturedCents)
-  .onExit("Draft", "leaves_draft_cleanly", (_p, _e, n) => n.status !== "Draft")
-  .onTransition("Captured", "Refunding", "emits_refund", (_p, _e, _n, fx) => fx.length === 1)
-  .canAlwaysReachTerminal();
+}).canAlwaysReachTerminal();
 const report = model.verify(init, { maxStates: 10_000, fuzz: false });
 assertVerified(report, { exhaustive: true });
 ```
 
-Disabling fuzzing asks for breadth-first search only. It does **not** guarantee that the search finished. A passing, exhaustive report covers all reachable states and generated events for these inputs, not every possible payment amount or provider behavior.
+Disabling fuzzing asks for breadth-first search (BFS) only. It does **not** guarantee that the search finished. A passing, exhaustive report covers the reachable states and generated events for these inputs, not every possible payment amount or provider behavior.
 
-For large Rust searches or heavy fuzzing, pass the same `RuleSet` to `verify_parallel(&init, &ctx, &rules, events, cfg)`.
+## State abstraction
+
+Suppose a job carries a request ID for logging. If the ID changes on every retry, BFS may visit thousands of otherwise equivalent states. Use a **state key** to decide which states BFS treats as the same. Transitions and rules still receive the full state, but BFS expands only one representative per key.
+
+For a job whose only fields are phase, retry count and request ID, keep the phase and retry count:
+
+| Language | Custom key | Ignore a top-level field instead |
+| --- | --- | --- |
+| Rust | `model.state_key(\|s\| (s.phase.clone(), s.retries))` | Select the fields to keep in the key. |
+| Python | `state_key=lambda s: (s["phase"], s["retries"])` | `ignore=["request_id"]` |
+| TypeScript | `stateKey: (s) => [s.phase, s.retries]` | `ignore: ["requestId"]` |
+
+In Rust, call `.state_key(...)` on `Model` before `verify`, or use `verify_with_key`. In Python, pass one option to `spectre.Model` or `spectre.verify`. In TypeScript, pass one option to `defineMachine` or `verify`. Do not combine a custom key with `ignore`.
+
+The [HTTP example](../examples/rust/http_server/http_server.rs) keeps the phase, header flags, declared length and number of body bytes. Phase alone would merge requests with and without a `Host` header.
+
+> **Soundness:** States sharing a key must agree on generated events, terminal status, rule outcomes and, for each event, relevant effects and successor keys. Otherwise BFS can miss a bug. Keep the request ID if it controls deduplication.
 
 ## Replay a failure and keep it as a test
 
-Read the failing rule and trace from Rust’s `Err` or `report.violation` in Python and TypeScript. For multiple starting states, use the violation’s zero-based `seed_index` (Rust and Python) or `seedIndex` (TypeScript) to pick the right start. Count `init` first if you supplied it alongside `seeds`.
+Read the failing rule and trace from Rust’s `Err` or `report.violation` in Python and TypeScript. For multiple starting states, use the violation’s zero-based `seed_index` (Rust and Python) or `seedIndex` (TypeScript). Count `init` first if supplied alongside `seeds`.
 
-Use `replay` to check the whole sequence. It checks initial invariants and every step. On success you get the final state and all effects in order. Use a checked runner to see which step emitted each effect.
+`replay` checks initial invariants and every step. On success you get the final state and all effects in order. Use a checked runner to see which step emitted each effect.
 
 | Language | Replay a saved trace | Start a runner | Inspect successful steps |
 | --- | --- | --- | --- |
@@ -296,67 +251,27 @@ In Rust, `run.step(ev).unwrap()` returns a `StepOutcome` with `state` and `effec
 
 ## Inspect traces, formatters, and advisory lints
 
-Every counterexample populates `violation.steps` with `TraceStep` records (`step`, `event`, `prev_state` / `prevState`, `next_state` / `nextState`, and `effects`), and `VerifyReport` (plus `Violation` in Rust and Python) exposes three formatters:
+Inspect `violation.steps` to compare each event, previous state, next state and emitted effects. Name rules after the promise they check, such as `refund_within_capture`. Include the actual and expected amounts in the failure message.
 
-- **Rust & Python:** `format_pretty()` (human-readable multi-line trace with state diffs, also used by `Display` / `str()`), `format_compact()` (single-line summary for logs), and `format_json()` (structured JSON for tooling).
-- **TypeScript (`VerifyReport`):** `formatPretty()`, `formatCompact()`, and `formatJson()`.
+| Output | Rust and Python | TypeScript report |
+| --- | --- | --- |
+| Readable trace | `format_pretty()` | `formatPretty()` |
+| One-line summary | `format_compact()` | `formatCompact()` |
+| Structured JSON | `format_json()` | `formatJson()` |
 
-> **Writing rules that pretty-print well:** Name rules in `snake_case` (e.g. `"refund_within_capture"`) so headers stay scannable in logs and JSON.
-> Include concrete offending values in `ensure(cond, format!("refunded {} > captured {}", s.refunded, s.captured))` rather than generic strings.
-> In Rust, `VerifyReport`, `SmtReport`, and `LockOrderReport` all share the exact same `.format_pretty()`, `.format_compact()`, `.format_json()`, and `Display` API.
-> Use `.format_compact()` for CI one-liners and `.format_json()` when piping diagnostics into tooling.
+Rust’s `VerifyReport`, `SmtReport` and `LockOrderReport` share these formatters. To visualize reachable phase changes, use `model.graph(&init)` on a Rust model with hashable states, `Ord + Debug` phases and `Debug` events.
 
-To catch weak event generators or stuck states on passing runs, attach post-verification lints. Lints are **advisory warnings** — they are collected in `report.lints` and rendered by the formatters, and they do **not** fail `is_ok()` (`report.ok` in Python and TypeScript).
+Lints appear in `report.lints` but do not fail verification. Check them for gaps in the model:
 
-- **Phase coverage (`require_phases` / `requirePhases`):** In Rust, `#[derive(Phase)]` generates a `MyPhase::ALL` constant listing every phase variant; pass it to `RuleSet::require_phases(MyPhase::ALL)` (or pass the expected phase list to `require_phases=...` in Python / `requirePhases: [...]` in TypeScript) to warn when any phase was not reached.
-- **Dead-end detection (`warn_dead_ends` / `warnDeadEnds`):** Warns when BFS finds non-terminal states with no progress transitions (no events or self-loops only).
-- **Vacuous phase rules (`warn_vacuous_rules` / `warnVacuousRules`):** Warns (`vacuous_rule`) if any phase-scoped rule (`in_phase`, `on_enter`, `on_exit`, `on_transition`) was never triggered (0 hits) during the run. Per-run hit trackers reset automatically before each verification so a `RuleSet` / `Model` can be safely reused across runs.
-- **High branching factor (`warn_high_branching(limit)` / `warnHighBranching`):** Tracks the maximum number of candidate events generated for any explored state (`report.max_branching` / `report.maxBranching`) and warns (`high_branching`) if it exceeds `limit`.
-- **Dead events (`warn_dead_events` / `warnDeadEvents`):** Warns (`dead_events`) if any generated event was a 100% no-op across the entire run (never mutated state and never emitted effects). Incurs zero overhead when disabled.
-- **Custom lints (`lint` / `lints`):** Register your own post-verification check with `RuleSet::lint(name, |report| ...)` in Rust, `lints={...}` in Python, or `lints: { ... }` in TypeScript.
+| Rust / Python | TypeScript | What to look for |
+| --- | --- | --- |
+| `require_phases` | `requirePhases` | Expected phases the search never reached. In Rust, `#[derive(Phase)]` generates a list such as `PaymentPhase::ALL`. |
+| `warn_dead_ends` | `warnDeadEnds` | Nonterminal states with no events or only self-loops. |
+| `warn_vacuous_rules` | `warnVacuousRules` | Phase rules that never ran. |
+| `warn_high_branching` | `warnHighBranching` | States with more candidate events than your limit. |
+| `warn_dead_events` | `warnDeadEvents` | Events that never changed state or emitted effects. |
 
-## State Abstraction (`.state_key(...)` / `ignore`)
-
-Real protocol and workflow states often carry runtime payloads such as `body: Vec<u8>`, `path: String`, or a monotonically increasing `request_id`. Hashing the full state during BFS would explode the state space — even when transitions and invariants only depend on metadata like `phase` and `body.len()`.
-
-Instead of splitting your state into separate "model" and "runtime" structs, project the BFS deduplication key directly with `.state_key(...)` (or `ignore` in Python/TypeScript). Transitions, rules, liveness checks (`can_always_reach_terminal`), and counterexample shrinking still run on the **full** concrete state, while BFS deduplicates visited states by the projected key:
-
-**Rust (`Model::state_key` / `verify_with_key`):**
-```rust
-let report = Model::new(max_body, events, rules)
-    .state_key(|s: &HttpState| (HttpMachine::phase(s), s.body_len()))
-    .verify(&HttpState::RequestLine, VerifyConfig::exhaustive(10_000));
-```
-
-**Python (`state_key=` or `ignore=` on `Model` and `verify`):**
-```python
-report = spectre.verify(
-    init={"phase": "idle", "request_id": 0, "body": b""},
-    transition=transition,
-    events=events,
-    phase=lambda s: s["phase"],
-    state_key=lambda s: (s["phase"], len(s["body"])),
-    fuzz=False,
-)
-# Or ignore specific fields on dicts / dataclasses:
-report = spectre.verify(..., ignore=["request_id"], fuzz=False)
-```
-
-**TypeScript (`stateKey` or `ignore` on `defineMachine` and `verify`):**
-```ts
-const report = verify({
-  init: { phase: "idle", requestId: 0, body: "" },
-  transition,
-  events,
-  phase: (s) => s.phase,
-  stateKey: (s) => [s.phase, s.body.length],
-  fuzz: false,
-});
-// Or ignore specific fields on plain object states:
-const report2 = verify({ ..., ignore: ["requestId"], fuzz: false });
-```
-
-> **Soundness note:** Only abstract away fields that do **not** affect the verified transitions, event generator, invariants, or liveness properties. If two states with different behavior map to the same key, BFS will explore only the first representative and may miss a bug reachable from the second.
+For custom warnings, use `.lint(name, check)` on a Rust `RuleSet` or `lints` in Python and TypeScript.
 
 ## Check lock acquisition order
 
@@ -364,22 +279,17 @@ Use `spectre::concurrency::check_lock_order` (`check_lock_order` in Python, `che
 
 If one worker can request `ledger` while holding `account`, the order includes `account → ledger`. A retry path that takes the locks in reverse adds `ledger → account`. The cycle flags a possible deadlock. Make both paths acquire `account` first and check again.
 
-An acyclic order rules out circular waits only if the model covers every possible held-to-requested pair. In Rust, check the returned `LockOrderGraph` before claiming coverage:
+An acyclic order rules out circular waits only if the model covers every possible held-to-requested pair. Check that the search finished:
 
-```rust
-assert!(graph.is_exhaustive(), "stopped after {} states", graph.states_explored());
-```
-
-In Python and TypeScript, check completeness on the lock-order result itself:
-
-- Python’s `spectre.check_lock_order` returns a `LockOrderReport`. Require `ok` and `is_exhaustive`. Inspect `cycle` on failure and `states_explored` for the search size.
-- TypeScript’s `checkLockOrder` returns `{ ok, cycle, statesExplored, isExhaustive }` on failure and `edges` instead of `cycle` on success. Require both `ok` and `isExhaustive`.
+- **Rust:** `check_lock_order` returns `Err` for a cycle. On success, require `graph.is_exhaustive()` on the `LockOrderGraph`. Use `check_lock_order_report` for a `LockOrderReport`.
+- **Python:** Require `report.ok` and `report.is_exhaustive`. Inspect `report.cycle` on failure.
+- **TypeScript:** Require `report.ok` and `report.isExhaustive`. Inspect `report.cycle` on failure or `report.edges` on success.
 
 If the search stopped early, raise `max_states` (`maxStates` in TypeScript) or simplify the model.
 
-## Symbolic / SMT Proofs (Rust Only — Optional `smt` Feature)
+## Symbolic proofs with SMT (Rust)
 
-Explicit-state BFS cannot enumerate a billion integer values like `0 <= orders <= 1_000_000_000`. In Rust, enable `features = ["smt"]` on `spectre-fsm` (100% pure Rust with zero external crate dependencies) to prove integer safety invariants by **mathematical induction** using `spectre::smt::SmtProof`:
+Enable the `smt` feature to prove integer bounds by induction instead of visiting every possible value. For example, this counter stops at one billion orders:
 
 ```rust
 use spectre::smt::{SmtConfig, SmtProof, SymInt};
@@ -397,28 +307,12 @@ let report = proof.verify(&SmtConfig::default());
 assert!(report.is_proved());
 ```
 
-`SmtProof::verify` runs a 3-stage pipeline under a single wall-clock deadline (`SmtConfig::timeout_ms`):
-1. **Boundary & heuristic refuter** (pure Rust, microseconds): probes variable bounds, AST constant neighborhoods (`c - 2..=c + 2`), and deterministic SplitMix64 samples to catch off-by-one bugs immediately.
-2. **Sound interval & guard-refinement prover** (pure Rust, microseconds): refines intervals from `init`, `invariant`, `guard`, and `ite` conditions to discharge bounded arithmetic proofs with zero external binaries.
-3. **External SMT-LIB2 subprocess** (`z3`, `cvc5`, or `SmtBackend::Custom`): the default `SmtBackend::Auto` may launch an installed `z3` or `cvc5` executable on `PATH` if Stage 2 is inconclusive; set `SmtBackend::HeuristicOnly` to stay strictly in-process.
+Spectre checks the declared variable bounds and invariants at initialization and after each transition. A failed induction step can start in a state that satisfies the invariants but is unreachable from `init`. Check reachability before treating it as an execution trace. You may need a stronger invariant.
 
-Declared `.var(name, lo, hi)` bounds are checked as implicit inductive invariants (`bounds:<name>`) in both the base case and every transition. Step counterexamples (`phase: "step:<transition>"`) witness **failed induction** — a pre-state satisfying the invariants and guard whose successor violates an invariant. That pre-state may be unreachable from `init` if your invariant needs strengthening to be inductive.
-
-> **Practical guidance:** Keep formulas linear (`QF_LIA`) and invariants small when possible; non-linear multiplication (`QF_NIA`) or deeply nested `ite` trees can stall external solvers. Keep `SmtConfig::timeout_ms` bounded (default `5_000` ms), check `report.is_unknown()`, and pair symbolic proofs with explicit-state `VerifyConfig::fuzz(...)` when a query returns `SmtOutcome::Unknown`.
+`SmtBackend::Auto` may run an installed `z3` or `cvc5` executable. Choose `SmtBackend::HeuristicOnly` to stay in process. Set a time limit with `SmtConfig::timeout_ms`. If `report.is_unknown()` is true, the result is inconclusive. Fuzzing can help find a counterexample but cannot replace the proof.
 
 ## Where to use Spectre
 
-Use it when the order of inputs matters:
+Model the event order that could break a rule: split a protocol message across reads, revoke a role before a queued action runs, or deliver a stale release after a new worker acquires a lease.
 
-- **Protocol parsers:** split a message across reads, then end the stream mid-field.
-- **Payment and refund sagas:** retry a request before the first response arrives.
-- **Authentication and permissions:** revoke a role, then reuse an existing session.
-- **Leases and locks:** deliver a stale release after another worker acquires the lease.
-- **Interacting machines:** cancel an order while its payment confirmation is in flight.
-
-Use other tools for these questions:
-
-- **Database or Redis internals:** model the service as an adversarial boundary. Include outcomes its contract permits, such as a timeout after a successful write. Integration-test the adapter instead of simulating the storage engine.
-- **Timing and latency:** benchmark the running system. A timeout event tests the response to a timeout, not how long a request takes.
-- **Liveness:** “every refund eventually completes” needs a progress argument. “No refund completes twice” is a safety rule Spectre can check.
-- **Huge or unbounded data:** model the distinctions the rule needs. For a queue overflow rule, start with a small capacity and exercise empty, nearly full and full states rather than storing an entire production backlog.
+Keep external systems at the boundary. Model a timeout after a successful database write, then integration-test the adapter against the database. Benchmark latency separately. A timeout event checks the response to a delay, not how long a request takes.

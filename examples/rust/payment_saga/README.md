@@ -14,12 +14,13 @@ stateDiagram-v2
     Refunding --> Refunded: remaining balance refunded
 ```
 
-## What Spectre Proves
+## What the model checks
 
 - Only a `Draft` payment can emit `Charge`, and only once.
 - Pending and completed refunds together never exceed the captured amount. `Refunded` requires an exact match.
 - `Cancelled` and `Refunded` ignore further events and emit no effects.
-- The Rust tests reject an 80-cent refund after 40 of 100 cents have been refunded.
+
+A regression test refunds 40 of 100 cents, then checks that the machine rejects an 80-cent request.
 
 ## Verify & Run
 
@@ -29,6 +30,6 @@ From the repository root:
 # Verify the machine
 cargo test -p spectre-examples --bin payment-saga
 
-# Run the production actor demo
+# Handle effects and follow-up events with Actor::standalone and drive
 cargo run -p spectre-examples --bin payment-saga
 ```

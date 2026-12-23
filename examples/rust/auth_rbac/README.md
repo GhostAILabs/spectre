@@ -7,6 +7,9 @@ stateDiagram-v2
     [*] --> Anonymous
     Anonymous --> Authenticated: Login
     Anonymous --> Locked: failure limit reached
+    Authenticated --> Locked: failure limit reached
+    AdminSession --> Locked: failure limit reached
+    Anonymous --> Revoked: Revoke
     Authenticated --> AdminSession: RequestAdmin after MFA and allowlist check
     Authenticated --> Anonymous: Logout
     AdminSession --> Anonymous: Logout
@@ -14,7 +17,7 @@ stateDiagram-v2
     AdminSession --> Revoked: Revoke
 ```
 
-## What Spectre Proves
+## What the model checks
 
 - Anonymous users have the guest role, no identity, and no verified MFA.
 - Only allowlisted users can become admins. Admin actions require an existing `AdminSession` with MFA verified.
@@ -29,6 +32,6 @@ From the repository root:
 # Verify the machine
 cargo test -p spectre-examples --bin auth-rbac
 
-# Run the production actor demo
+# Step through the session with Actor::standalone and dispatch
 cargo run -p spectre-examples --bin auth-rbac
 ```

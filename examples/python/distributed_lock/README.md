@@ -11,12 +11,15 @@ stateDiagram-v2
     Held --> Unlocked: Release
 ```
 
-## What Spectre Proves
+## What the model checks
+
+The exhaustive search covers two workers, up to six ticks and up to three lease grants.
 
 - An unexpired lease keeps its owner and token until a matching release or expiry.
 - Each grant increases the fencing token. Only the active owner can write with the current token.
 - `check_lock_order` accepts a shared acquisition order and detects `Lease → Storage → Lease` when one worker reverses it.
-- `AsyncioDriver` uses `on_tick` to expire worker 1’s lease. Its stale write is rejected, and worker 2 writes with token 2.
+
+In the runtime demo, `AsyncioDriver` supplies `Tick` events with `on_tick`. After worker 1’s lease expires, the machine rejects its stale write and accepts worker 2’s write with token 2.
 
 ## Run
 

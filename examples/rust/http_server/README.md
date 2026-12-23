@@ -14,12 +14,18 @@ stateDiagram-v2
     Body --> Error: early EOF or excess bytes
 ```
 
-## What Spectre Proves
+## What the model checks
 
-- The model never accepts both `Content-Length` and `Transfer-Encoding` or buffers more than its four-byte limit.
-- A 200 response requires `Complete` and a `Host` header. A 400 response requires `Error`.
-- Both terminal phases ignore further events and emit no more responses.
-- The `Actor` + `Driver<HttpMachine>` loopback test checks a successful echo and rejection of conflicting headers.
+The test limits bodies to four bytes. The running server allows 1,024 bytes. The test uses [state abstraction](../../../docs/guide.md#state-abstraction) to keep the phase, header flags, declared length and body length in the search key, not the payload bytes.
+
+- The machine never accepts both `Content-Length` and `Transfer-Encoding`.
+- Entering `Body` or `Complete` from `Headers` requires `Host` and no `Transfer-Encoding`.
+- Completing a body requires the declared byte count and a matching response payload.
+- Every reachable state has a path to a terminal phase. Both terminal phases ignore the modeled end-of-stream event.
+
+## How the server runs
+
+`HttpMachine` decides when to respond. `HttpConn` implements `Driver<HttpMachine>` to read the socket and write responses. The server spawns one `Actor` per connection. A separate loopback test checks a fragmented request and rejection of conflicting headers.
 
 ## Verify & Run
 

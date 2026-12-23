@@ -7,6 +7,9 @@ stateDiagram-v2
     [*] --> Anonymous
     Anonymous --> Authenticated: Login
     Anonymous --> Locked: failure limit reached
+    Authenticated --> Locked: failure limit reached
+    AdminSession --> Locked: failure limit reached
+    Anonymous --> Revoked: Revoke
     Authenticated --> AdminSession: RequestAdmin after MFA and allowlist check
     Authenticated --> Anonymous: Logout
     AdminSession --> Anonymous: Logout
@@ -14,12 +17,13 @@ stateDiagram-v2
     AdminSession --> Revoked: Revoke
 ```
 
-## What Spectre Proves
+## What the model checks
 
 - Anonymous users have the guest role, no identity, and no verified MFA.
 - Only allowlisted users can become admins. Admin actions require an existing `AdminSession` with MFA verified.
 - The failure limit ends the session. `Locked` and `Revoked` never change or emit effects.
-- `verify` finds a four-event counterexample to a rule that forbids even authorized admin actions.
+
+To show how a failure looks, the example also forbids **all** admin actions. `verify` finds a valid counterexample: `Login → VerifyMfa → RequestAdmin → RunAdminAction`.
 
 ## Run
 

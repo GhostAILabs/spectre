@@ -1,12 +1,12 @@
 # Spectre
 
-Spectre is a state machine library designed for keeping agent-driven development tractable.
+Spectre checks state machines in Rust, Python, and TypeScript. Write the decision logic once, verify it against your rules, then run it with real I/O.
 
-Spectre exposes state machine utilities for production code with formal verification guarantees. Instead of writing complex implementation details, just prove the key behaviors of your system!
+**`Machine` + `Driver` = `Actor`.** The `Machine` decides what should happen. The `Driver` supplies events and performs effects. The `Actor` runs the two together. Verification covers the modeled behavior, not the driver's I/O.
 
 ## When to use
 
-Use Spectre when a rule must hold without exception. As agents write more code, line-by-line review can miss edge cases, but Spectre can check the rule across every reachable path and interleaving in a finite model. Skip it for subjective goals and stateless glue, or when continuous or unbounded inputs make exhaustive checks impractical.
+Use Spectre when the order of events matters. An exhaustive search checks every reachable state and generated transition in a finite model.
 
 **Good for**
 
@@ -26,9 +26,15 @@ See the [full walkthrough in Rust, Python, and TypeScript](docs/guide.md).
 
 ### 1. Define states and transitions
 
-Derive `Phase` for the job states and write a pure `transition` function that returns the next state and any effects.
+Enable the `verify` feature on `spectre-fsm` and keep the default `derive` feature. Define a job that can retry or finish:
 
 ```rust
+use spectre::{HasPhase, Machine, Phase};
+use spectre::verify::{Model, RuleSet, VerifyConfig, assert_verified};
+
+#[derive(Clone, Debug)]
+enum Event { Retry, Finish }
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Phase)]
 enum Job { Running(u8), #[terminal] Done }
 
@@ -89,11 +95,13 @@ See complete runnable examples in [Rust](examples/rust/payment_saga/), [Python](
 
 ## Features
 
-- **Verification** — Run exhaustive breadth-first search (BFS) or deterministic fuzzing on one thread or in parallel (`verify_parallel`). Scope rules with `in_phase`, `on_enter`, `on_exit`, and `on_transition`. Check that every reachable state has a path to a terminal state with `can_always_reach_terminal`. Spectre automatically shrinks failing traces.
-- **Diagnostics & lints** — All Rust reports support `format_pretty()`, `format_compact()`, and `format_json()`. Inspect state diffs for each `TraceStep`, step through transitions with `Runner`, or reproduce failures with `replay()`. Get advisory warnings for missed phases (`require_phases(Phase::ALL)`), dead ends (`warn_dead_ends`), or custom checks (`lint`).
-- **Symbolic proofs / SMT** (Rust, `smt` feature) — Prove bounds such as `0 <= orders <= 1_000_000_000` by induction without enumerating every value. The pure-Rust solver checks boundaries and refines intervals. It can send unresolved queries to `z3` or `cvc5` via SMT-LIB2. Set the time limit with `SmtConfig::timeout_ms`.
-- **Concurrency** — Detect circular lock-order deadlocks with `check_lock_order`. `LockOrderReport` tells you whether the search was exhaustive.
-- **Production runtime (`Machine` + `Driver` = `Actor`) & diagrams** — Pair any verified `Machine` with an unverified `Driver` into a zero-dependency `Actor` (`IntoFuture` in Rust, `await actor` in Python and TypeScript) with zero hidden spawning, plus `ReconcileDriver`, `TokioDriver`, `AsyncioDriver`, and `AsyncDriver`. Disable `verify` to remove all verification overhead. Export a `PhaseGraph` to Mermaid, Graphviz DOT, or LaTeX.
+- **Verification** — Explore a finite model with breadth-first search (BFS) or sample longer traces with seeded fuzzing. Scope rules to phases and transitions. Use `can_always_reach_terminal` to check that every reachable state has a path to a terminal state.
+- **[State abstraction](docs/guide.md#state-abstraction)** — Group equivalent states with `.state_key(...)` in Rust, `state_key` in Python, or `stateKey` in TypeScript. Python and TypeScript also accept `ignore` for fields such as a request ID that never affects behavior or rules.
+- **Runtime** — In Rust, implement `Driver<M>` and await `Actor::new(init, ctx, driver)`, or step synchronously with `Actor::standalone(init, ctx)`. In Python and TypeScript, use `await model.actor(init, driver)`.
+- **Diagnostics** — Replay a failing trace, inspect effects one step at a time with `Runner`, and check warnings for missed phases, dead ends, and unused rules.
+- **Lock ordering** — Use `check_lock_order` to find acquisition cycles that could cause deadlocks.
+- **Symbolic proofs** — Enable Rust’s `smt` feature to prove integer bounds by induction without enumerating every value.
+- **Diagrams** — Export a Rust `PhaseGraph` to Mermaid, Graphviz DOT, or LaTeX.
 
 ## Performance
 
@@ -107,7 +115,7 @@ Throughput from one release build of `v0.0.1-alpha.1`:
 | `fuzz_stress_parallel` | Parallel fuzzing | 38,107,101 transitions/s |
 | `order_cap_1e9` (valid) | SMT proof | 3,613 proofs/s |
 
-Reproduce with `cargo run --release -p spectre-bench --bin bench --features smt`. Production builds with `default-features = false` and `verify` off compile out the verifier entirely, with zero runtime overhead.
+Reproduce with `cargo run --release -p spectre-bench --bin bench --features smt`. Rust builds omit the verifier unless you enable `verify` or a feature that requires it.
 
 ## Language Support
 

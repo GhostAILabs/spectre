@@ -14,12 +14,13 @@ stateDiagram-v2
     Refunding --> Refunded: remaining balance refunded
 ```
 
-## What Spectre Proves
+## What the model checks
 
 - Only a `Draft` payment can emit `Charge`, and only once.
 - Pending and completed refunds together never exceed the captured amount. `Refunded` requires an exact match.
 - `Cancelled` and `Refunded` ignore further events and emit no effects.
-- `spectre.verify` finds a four-event counterexample to the deliberately false rule that `Refunded` is unreachable.
+
+The example also asks `spectre.verify` to check a deliberately false rule: `Refunded` is unreachable. The counterexample takes four events: `Submit → ChargeSucceeded → RequestRefund(100) → RefundSucceeded`.
 
 ## Run
 

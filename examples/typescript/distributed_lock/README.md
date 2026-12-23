@@ -11,12 +11,15 @@ stateDiagram-v2
     Held --> Unlocked: Release
 ```
 
-## What Spectre Proves
+## What the model checks
+
+The exhaustive search covers two workers, up to six ticks and up to three lease grants.
 
 - An unexpired lease keeps its owner and token until a matching release or expiry.
 - Each grant increases the fencing token. Only the active owner can write with the current token.
 - `checkLockOrder` accepts a shared acquisition order and detects `Lease → Storage → Lease` when one worker reverses it.
-- A deliberately false ban on writes fails in two events: `Acquire`, then `Write`.
+
+The example also checks a deliberately false ban on all writes. Two events disprove it: `Acquire`, then `Write` with the owner’s current token.
 
 ## Run
 

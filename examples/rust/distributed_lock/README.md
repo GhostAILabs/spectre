@@ -11,11 +11,14 @@ stateDiagram-v2
     Held --> Unlocked: Release
 ```
 
-## What Spectre Proves
+## What the model checks
+
+The exhaustive search covers two workers, up to six ticks and up to three lease grants.
 
 - An unexpired lease keeps its owner and token until a matching release or expiry.
 - Each grant increases the fencing token. Only the active owner can write with the current token.
-- `TokioDriver` uses `on_tick` to expire worker 1’s lease. Its stale write is rejected, and worker 2 writes with token 2.
+
+In the runtime demo, `TokioDriver` supplies `Tick` events with `on_tick`. After worker 1’s lease expires, the machine rejects its stale write and accepts worker 2’s write with token 2.
 
 ## Verify & Run
 
@@ -25,6 +28,6 @@ From the repository root:
 # Verify the machine
 cargo test -p spectre-examples --bin distributed-lock
 
-# Run the production actor demo
+# Run the standalone Actor and TokioDriver demos
 cargo run -p spectre-examples --bin distributed-lock
 ```
