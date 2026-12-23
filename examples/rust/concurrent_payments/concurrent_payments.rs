@@ -192,5 +192,9 @@ mod tests {
             include_str!("../../../README.md").contains(&expected),
             "README.md Mermaid diagram drifted from PhaseGraph::to_mermaid():\n{expected}"
         );
+        assert!(
+            include_str!("README.md").contains(&expected),
+            "examples/rust/concurrent_payments/README.md Mermaid diagram drifted:\n{expected}"
+        );
     }
 }
