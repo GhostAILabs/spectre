@@ -7,7 +7,7 @@ use crate::Machine;
 
 use super::super::SeededRunResult;
 use super::super::report::{VerifyReport, Violation, ViolationKind};
-use super::super::rules::RuleSet;
+use super::super::rules::{RuleSet, RunDiagnostics};
 use super::bfs::{
     BfsConfig, BfsNode, VisitedTable, compute_can_reach, find_non_reaching_state,
     make_liveness_violation, reconstruct_trace, reconstruct_trace_to_node, replay_state,
@@ -267,11 +267,14 @@ struct BfsWorkerOutput<M: Machine> {
     transitions_checked: usize,
     dead_end_states: usize,
     max_branching: usize,
+    counters: Vec<u64>,
+    maxima: Vec<u64>,
     dead_events: FxHashMap<String, bool>,
+    phase_hits: Vec<bool>,
     phases: FxHashSet<M::Phase>,
     nodes: Vec<ShardedNode<M::Event>>,
     edges: Vec<(usize, usize, NodeRef)>,
-    terminal_nodes: Vec<usize>,
+    target_nodes: Vec<Vec<usize>>,
     violation: Option<(usize, M::Event, RawViolation<M>)>,
 }
 
@@ -305,6 +308,7 @@ where
                 ..VerifyReport::default()
             },
             FxHashSet::default(),
+            RunDiagnostics::default(),
         ));
     }
 
@@ -316,10 +320,14 @@ where
     }
 
     if config.max_states == 0 {
-        return Ok((VerifyReport::default(), FxHashSet::default()));
+        return Ok((
+            VerifyReport::default(),
+            FxHashSet::default(),
+            RunDiagnostics::default(),
+        ));
     }
 
-    let check_liveness = rules.check_can_always_reach_terminal;
+    let check_liveness = rules.has_liveness_targets();
     let max_threads = worker_count();
     let initial_cap = config.max_states.min(4096);
     let mut visited: VisitedTable<M::State, usize> =
@@ -331,7 +339,7 @@ where
     } else {
         Vec::new()
     };
-    let mut prefix_terminal: Vec<usize> = Vec::new();
+    let mut prefix_targets: Vec<Vec<usize>> = vec![Vec::new(); rules.liveness_targets.len()];
     let mut frontier: Vec<(usize, M::State)> = Vec::with_capacity(initial_cap.min(512));
     let mut exhaustive_inline = true;
 
@@ -365,8 +373,10 @@ where
                             parent: None,
                         });
                         prefix_rev_edges.push(Vec::new());
-                        if M::is_terminal(seed) {
-                            prefix_terminal.push(node_idx);
+                        for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
+                            if pred(seed) {
+                                prefix_targets[t_idx].push(node_idx);
+                            }
                         }
                         frontier.push((node_idx, seed.clone()));
                     } else {
@@ -382,7 +392,13 @@ where
     let mut dead_end_states = 0usize;
     let mut max_branching = 0usize;
     let track_dead_events = rules.tracks_dead_events();
+    let track_vacuity = rules.tracks_vacuity();
+    let track_counters = rules.has_transition_counters();
+    let track_maxima = rules.has_state_maxima();
     let mut inline_dead_events: FxHashMap<String, bool> = FxHashMap::default();
+    let mut inline_phase_hits = rules.init_phase_hits();
+    let mut inline_counters = vec![0u64; rules.transition_counters.len()];
+    let mut inline_maxima = vec![0u64; rules.state_maxima.len()];
     let mut current_depth = 0usize;
 
     // Expand early / narrow BFS waves inline on the current thread so small machines
@@ -392,11 +408,21 @@ where
 
         if config.max_depth.is_some_and(|limit| current_depth >= limit) {
             for (_, state) in &frontier {
+                if track_maxima {
+                    rules.record_state_maxima(&mut inline_maxima, state);
+                }
+                if track_vacuity {
+                    rules.record_state_vacuity(&mut inline_phase_hits, state);
+                }
                 let n = events(state).len();
                 if n > max_branching {
                     max_branching = n;
                 }
-                if n > 0 {
+                if n == 0 {
+                    if !M::is_terminal(state) {
+                        dead_end_states += 1;
+                    }
+                } else {
                     exhaustive_inline = false;
                 }
             }
@@ -406,6 +432,12 @@ where
 
         let mut next_frontier = Vec::new();
         for (node_idx, state) in frontier.drain(..) {
+            if track_maxima {
+                rules.record_state_maxima(&mut inline_maxima, &state);
+            }
+            if track_vacuity {
+                rules.record_state_vacuity(&mut inline_phase_hits, &state);
+            }
             let node_seed_idx = prefix_nodes[node_idx].seed_idx;
             let is_terminal = M::is_terminal(&state);
             let mut has_progress = false;
@@ -423,6 +455,18 @@ where
                     }
                 };
                 transitions_checked += 1;
+                if track_vacuity {
+                    rules.record_transition_vacuity(&mut inline_phase_hits, &state, &next);
+                }
+                if track_counters {
+                    rules.record_transition_counters(
+                        &mut inline_counters,
+                        &state,
+                        &event,
+                        &next,
+                        &effects,
+                    );
+                }
                 let state_changed = next != state;
                 if state_changed {
                     has_progress = true;
@@ -468,8 +512,10 @@ where
                                 parent: Some((node_idx, event)),
                             });
                             prefix_rev_edges.push(vec![node_idx]);
-                            if M::is_terminal(&next) {
-                                prefix_terminal.push(next_idx);
+                            for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
+                                if pred(&next) {
+                                    prefix_targets[t_idx].push(next_idx);
+                                }
                             }
                             next_frontier.push((next_idx, next));
                         } else {
@@ -489,22 +535,22 @@ where
     }
 
     if frontier.is_empty() {
-        if check_liveness
-            && exhaustive_inline
-            && let Some(bad_idx) =
-                find_non_reaching_state(prefix_nodes.len(), &prefix_rev_edges, &prefix_terminal)
-        {
-            let seed_idx = prefix_nodes[bad_idx].seed_idx;
-            let trace = reconstruct_trace_to_node(&prefix_nodes, bad_idx);
-            let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
-            return Err((
-                seed_idx,
-                make_liveness_violation(seed_idx, trace, bad_state),
-            ));
-        }
-
-        if track_dead_events {
-            rules.merge_dead_events(inline_dead_events);
+        if check_liveness && exhaustive_inline {
+            for (t_idx, (rule_name, _)) in rules.liveness_targets.iter().enumerate() {
+                if let Some(bad_idx) = find_non_reaching_state(
+                    prefix_nodes.len(),
+                    &prefix_rev_edges,
+                    &prefix_targets[t_idx],
+                ) {
+                    let seed_idx = prefix_nodes[bad_idx].seed_idx;
+                    let trace = reconstruct_trace_to_node(&prefix_nodes, bad_idx);
+                    let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
+                    return Err((
+                        seed_idx,
+                        make_liveness_violation(rule_name, seed_idx, trace, bad_state),
+                    ));
+                }
+            }
         }
 
         let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
@@ -517,10 +563,16 @@ where
                 reached_phases,
                 dead_end_states,
                 max_branching,
+                counters: rules.build_counters_map(&inline_counters),
+                maxima: rules.build_maxima_map(&inline_maxima),
                 lints: Vec::new(),
                 violation: None,
             },
             phases,
+            RunDiagnostics {
+                phase_rule_hits: inline_phase_hits,
+                dead_events: inline_dead_events,
+            },
         ));
     }
 
@@ -591,7 +643,8 @@ where
                     let mut my_phases: FxHashSet<M::Phase> = FxHashSet::default();
                     let mut nodes: Vec<ShardedNode<M::Event>> = Vec::with_capacity(shard_cap);
                     let mut my_edges: Vec<(usize, usize, NodeRef)> = Vec::new();
-                    let mut my_terminal_nodes: Vec<usize> = Vec::new();
+                    let mut my_target_nodes: Vec<Vec<usize>> =
+                        vec![Vec::new(); rules.liveness_targets.len()];
                     let mut my_frontier: Vec<(usize, M::State)> =
                         Vec::with_capacity(my_frontier_seeds.len().max(64));
 
@@ -613,6 +666,9 @@ where
                     let mut local_dead_end_states = 0usize;
                     let mut local_max_branching = 0usize;
                     let mut local_dead_events: FxHashMap<String, bool> = FxHashMap::default();
+                    let mut local_phase_hits = rules.init_phase_hits();
+                    let mut local_counters = vec![0u64; rules.transition_counters.len()];
+                    let mut local_maxima = vec![0u64; rules.state_maxima.len()];
                     let mut depth = handoff_depth;
                     let mut my_violation: Option<(usize, M::Event, RawViolation<M>)> = None;
 
@@ -627,11 +683,22 @@ where
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     let mut has_more = false;
                                     for (_, state) in &my_frontier {
+                                        if track_maxima {
+                                            rules.record_state_maxima(&mut local_maxima, state);
+                                        }
+                                        if track_vacuity {
+                                            rules
+                                                .record_state_vacuity(&mut local_phase_hits, state);
+                                        }
                                         let n = events(state).len();
                                         if n > local_max_branching {
                                             local_max_branching = n;
                                         }
-                                        if n > 0 {
+                                        if n == 0 {
+                                            if !M::is_terminal(state) {
+                                                local_dead_end_states += 1;
+                                            }
+                                        } else {
                                             has_more = true;
                                         }
                                     }
@@ -662,6 +729,12 @@ where
                                 {
                                     break;
                                 }
+                                if track_maxima {
+                                    rules.record_state_maxima(&mut local_maxima, &state);
+                                }
+                                if track_vacuity {
+                                    rules.record_state_vacuity(&mut local_phase_hits, &state);
+                                }
                                 let node_seed_idx = nodes[node_idx].seed_idx;
                                 let is_terminal = M::is_terminal(&state);
                                 let mut has_progress = false;
@@ -687,6 +760,22 @@ where
                                             }
                                         };
                                     local_transitions_checked += 1;
+                                    if track_vacuity {
+                                        rules.record_transition_vacuity(
+                                            &mut local_phase_hits,
+                                            &state,
+                                            &next,
+                                        );
+                                    }
+                                    if track_counters {
+                                        rules.record_transition_counters(
+                                            &mut local_counters,
+                                            &state,
+                                            &event,
+                                            &next,
+                                            &effects,
+                                        );
+                                    }
                                     let state_changed = next != state;
                                     if state_changed {
                                         has_progress = true;
@@ -826,8 +915,12 @@ where
                                             let dst_ref = NodeRef::Shard(worker_id, next_idx);
                                             map.insert(next.clone(), dst_ref);
                                             my_edges.push((parent_shard, parent_idx, dst_ref));
-                                            if M::is_terminal(&next) {
-                                                my_terminal_nodes.push(next_idx);
+                                            for (t_idx, (_, pred)) in
+                                                rules.liveness_targets.iter().enumerate()
+                                            {
+                                                if pred(&next) {
+                                                    my_target_nodes[t_idx].push(next_idx);
+                                                }
                                             }
                                         }
                                     }
@@ -886,11 +979,14 @@ where
                         transitions_checked: local_transitions_checked,
                         dead_end_states: local_dead_end_states,
                         max_branching: local_max_branching,
+                        counters: local_counters,
+                        maxima: local_maxima,
                         dead_events: local_dead_events,
+                        phase_hits: local_phase_hits,
                         phases: my_phases,
                         nodes,
                         edges: my_edges,
-                        terminal_nodes: my_terminal_nodes,
+                        target_nodes: my_target_nodes,
                         violation: my_violation,
                     }
                 })
@@ -935,18 +1031,18 @@ where
     }
 
     let is_exhaustive = exhaustive.load(Ordering::Relaxed);
+    let mut diag = RunDiagnostics {
+        phase_rule_hits: inline_phase_hits,
+        dead_events: inline_dead_events,
+    };
 
     if check_liveness && is_exhaustive {
         let mut all_nodes: Vec<Vec<ShardedNode<M::Event>>> = Vec::with_capacity(outputs.len());
         let mut all_edges: Vec<Vec<(usize, usize, NodeRef)>> = Vec::with_capacity(outputs.len());
-        let mut all_terminals: Vec<Vec<usize>> = Vec::with_capacity(outputs.len());
+        let mut all_targets: Vec<Vec<Vec<usize>>> = Vec::with_capacity(outputs.len());
 
         let extra_phase_hint: usize = outputs.iter().map(|out| out.phases.len()).sum();
         phases.reserve(extra_phase_hint);
-
-        if track_dead_events {
-            rules.merge_dead_events(inline_dead_events);
-        }
 
         for out in outputs {
             states_explored += out.states_explored;
@@ -955,13 +1051,22 @@ where
             if out.max_branching > max_branching {
                 max_branching = out.max_branching;
             }
-            if track_dead_events {
-                rules.merge_dead_events(out.dead_events);
+            for (acc, val) in inline_counters.iter_mut().zip(out.counters) {
+                *acc += val;
             }
+            for (acc, val) in inline_maxima.iter_mut().zip(out.maxima) {
+                if val > *acc {
+                    *acc = val;
+                }
+            }
+            diag.merge(RunDiagnostics {
+                phase_rule_hits: out.phase_hits,
+                dead_events: out.dead_events,
+            });
             phases.extend(out.phases);
             all_nodes.push(out.nodes);
             all_edges.push(out.edges);
-            all_terminals.push(out.terminal_nodes);
+            all_targets.push(out.target_nodes);
         }
 
         let mut global_depth: Vec<usize> = prefix_nodes.iter().map(|n| n.depth).collect();
@@ -1002,44 +1107,42 @@ where
             }
         }
 
-        let mut terminal_nodes = prefix_terminal;
-        for (shard_id, shard_terms) in all_terminals.iter().enumerate() {
-            for &local_idx in shard_terms {
-                terminal_nodes.push(shard_to_global[shard_id][local_idx]);
+        for (t_idx, (rule_name, _)) in rules.liveness_targets.iter().enumerate() {
+            let mut target_gids = core::mem::take(&mut prefix_targets[t_idx]);
+            for (shard_id, shard_targets) in all_targets.iter().enumerate() {
+                for &local_idx in &shard_targets[t_idx] {
+                    target_gids.push(shard_to_global[shard_id][local_idx]);
+                }
             }
-        }
 
-        let can_reach = compute_can_reach(total_nodes, &rev_edges, &terminal_nodes);
-        if let Some(bad_gid) = can_reach
-            .iter()
-            .enumerate()
-            .filter(|&(_, &ok)| !ok)
-            .min_by_key(|&(gid, _)| (global_depth[gid], gid))
-            .map(|(gid, _)| gid)
-        {
-            let (seed_idx, trace) = match global_origin[bad_gid] {
-                NodeRef::Prefix(p) => (
-                    prefix_nodes[p].seed_idx,
-                    reconstruct_trace_to_node(&prefix_nodes, p),
-                ),
-                NodeRef::Shard(s, i) => (
-                    all_nodes[s][i].seed_idx,
-                    reconstruct_sharded_trace_to_node(&prefix_nodes, &all_nodes, s, i),
-                ),
-            };
-            let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
-            return Err((
-                seed_idx,
-                make_liveness_violation(seed_idx, trace, bad_state),
-            ));
+            let can_reach = compute_can_reach(total_nodes, &rev_edges, &target_gids);
+            if let Some(bad_gid) = can_reach
+                .iter()
+                .enumerate()
+                .filter(|&(_, &ok)| !ok)
+                .min_by_key(|&(gid, _)| (global_depth[gid], gid))
+                .map(|(gid, _)| gid)
+            {
+                let (seed_idx, trace) = match global_origin[bad_gid] {
+                    NodeRef::Prefix(p) => (
+                        prefix_nodes[p].seed_idx,
+                        reconstruct_trace_to_node(&prefix_nodes, p),
+                    ),
+                    NodeRef::Shard(s, i) => (
+                        all_nodes[s][i].seed_idx,
+                        reconstruct_sharded_trace_to_node(&prefix_nodes, &all_nodes, s, i),
+                    ),
+                };
+                let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
+                return Err((
+                    seed_idx,
+                    make_liveness_violation(rule_name, seed_idx, trace, bad_state),
+                ));
+            }
         }
     } else {
         let extra_phase_hint: usize = outputs.iter().map(|out| out.phases.len()).sum();
         phases.reserve(extra_phase_hint);
-
-        if track_dead_events {
-            rules.merge_dead_events(inline_dead_events);
-        }
 
         for out in outputs {
             states_explored += out.states_explored;
@@ -1048,9 +1151,18 @@ where
             if out.max_branching > max_branching {
                 max_branching = out.max_branching;
             }
-            if track_dead_events {
-                rules.merge_dead_events(out.dead_events);
+            for (acc, val) in inline_counters.iter_mut().zip(out.counters) {
+                *acc += val;
             }
+            for (acc, val) in inline_maxima.iter_mut().zip(out.maxima) {
+                if val > *acc {
+                    *acc = val;
+                }
+            }
+            diag.merge(RunDiagnostics {
+                phase_rule_hits: out.phase_hits,
+                dead_events: out.dead_events,
+            });
             phases.extend(out.phases);
         }
     }
@@ -1064,10 +1176,12 @@ where
         reached_phases,
         dead_end_states,
         max_branching,
+        counters: rules.build_counters_map(&inline_counters),
+        maxima: rules.build_maxima_map(&inline_maxima),
         lints: Vec::new(),
         violation: None,
     };
-    Ok((report, phases))
+    Ok((report, phases, diag))
 }
 
 pub(crate) fn verify_fuzz_parallel_seeds<M, F>(
@@ -1086,7 +1200,11 @@ where
     F: Fn(&M::State) -> Vec<M::Event> + Sync,
 {
     if seeds.is_empty() {
-        return Ok((VerifyReport::default(), FxHashSet::default()));
+        return Ok((
+            VerifyReport::default(),
+            FxHashSet::default(),
+            RunDiagnostics::default(),
+        ));
     }
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
@@ -1098,8 +1216,18 @@ where
     }
 
     let mut phases: FxHashSet<M::Phase> = FxHashSet::default();
+    let mut seed_maxima = vec![0u64; rules.state_maxima.len()];
+    let mut seed_phase_hits = rules.init_phase_hits();
+    let track_maxima = rules.has_state_maxima();
+    let track_vacuity = rules.tracks_vacuity();
     for seed in seeds {
         phases.insert(M::phase(seed));
+        if track_maxima {
+            rules.record_state_maxima(&mut seed_maxima, seed);
+        }
+        if track_vacuity {
+            rules.record_state_vacuity(&mut seed_phase_hits, seed);
+        }
     }
 
     if config.iterations == 0 {
@@ -1113,15 +1241,20 @@ where
                 reached_phases,
                 dead_end_states: 0,
                 max_branching: 0,
+                counters: rules.build_counters_map(&vec![0u64; rules.transition_counters.len()]),
+                maxima: rules.build_maxima_map(&seed_maxima),
                 lints: Vec::new(),
                 violation: None,
             },
             phases,
+            RunDiagnostics {
+                phase_rule_hits: seed_phase_hits,
+                dead_events: FxHashMap::default(),
+            },
         ));
     }
 
     let max_threads = worker_count();
-    let track_dead_events = rules.tracks_dead_events();
 
     if config.iterations < PARALLEL_MIN_FUZZ_ITERS || max_threads <= 1 {
         let mut trace: Vec<M::Event> = Vec::with_capacity(config.max_steps);
@@ -1129,6 +1262,9 @@ where
         let mut local_transitions = 0usize;
         let mut local_max_branching = 0usize;
         let mut local_dead_events: FxHashMap<String, bool> = FxHashMap::default();
+        let mut local_phase_hits = seed_phase_hits;
+        let mut local_counters = vec![0u64; rules.transition_counters.len()];
+        let mut local_maxima = seed_maxima;
         for iter_idx in 0..config.iterations {
             let (st, tr, mb) = run_fuzz_iteration(
                 seeds,
@@ -1140,15 +1276,15 @@ where
                 &mut phases,
                 &mut trace,
                 &mut local_dead_events,
+                &mut local_phase_hits,
+                &mut local_counters,
+                &mut local_maxima,
             )?;
             local_states += st;
             local_transitions += tr;
             if mb > local_max_branching {
                 local_max_branching = mb;
             }
-        }
-        if track_dead_events {
-            rules.merge_dead_events(local_dead_events);
         }
         let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
         let report = VerifyReport {
@@ -1159,10 +1295,19 @@ where
             reached_phases,
             dead_end_states: 0,
             max_branching: local_max_branching,
+            counters: rules.build_counters_map(&local_counters),
+            maxima: rules.build_maxima_map(&local_maxima),
             lints: Vec::new(),
             violation: None,
         };
-        return Ok((report, phases));
+        return Ok((
+            report,
+            phases,
+            RunDiagnostics {
+                phase_rule_hits: local_phase_hits,
+                dead_events: local_dead_events,
+            },
+        ));
     }
 
     let workers = (config.iterations / 32).clamp(1, max_threads);
@@ -1175,8 +1320,11 @@ where
         states: usize,
         transitions: usize,
         max_branching: usize,
+        counters: Vec<u64>,
+        maxima: Vec<u64>,
         phases: FxHashSet<P>,
         dead_events: FxHashMap<String, bool>,
+        phase_hits: Vec<bool>,
     }
 
     let worker_stats: Vec<FuzzWorkerOutput<M::Phase>> = thread::scope(|scope| {
@@ -1189,6 +1337,9 @@ where
                     let mut local_transitions = 0usize;
                     let mut local_max_branching = 0usize;
                     let mut local_dead_events: FxHashMap<String, bool> = FxHashMap::default();
+                    let mut local_phase_hits = rules.init_phase_hits();
+                    let mut local_counters = vec![0u64; rules.transition_counters.len()];
+                    let mut local_maxima = vec![0u64; rules.state_maxima.len()];
 
                     for iter_idx in (worker_id..config.iterations).step_by(workers) {
                         if iter_idx >= earliest_ref.load(Ordering::Acquire) {
@@ -1204,6 +1355,9 @@ where
                             &mut local_phases,
                             &mut trace,
                             &mut local_dead_events,
+                            &mut local_phase_hits,
+                            &mut local_counters,
+                            &mut local_maxima,
                         ) {
                             Ok((st, tr, mb)) => {
                                 local_states += st;
@@ -1234,8 +1388,11 @@ where
                         states: local_states,
                         transitions: local_transitions,
                         max_branching: local_max_branching,
+                        counters: local_counters,
+                        maxima: local_maxima,
                         phases: local_phases,
                         dead_events: local_dead_events,
+                        phase_hits: local_phase_hits,
                     }
                 })
             })
@@ -1256,6 +1413,12 @@ where
     let mut states_explored = seeds.len();
     let mut transitions_checked = 0usize;
     let mut max_branching = 0usize;
+    let mut total_counters = vec![0u64; rules.transition_counters.len()];
+    let mut total_maxima = seed_maxima;
+    let mut diag = RunDiagnostics {
+        phase_rule_hits: seed_phase_hits,
+        dead_events: FxHashMap::default(),
+    };
 
     for out in worker_stats {
         states_explored += out.states;
@@ -1263,10 +1426,19 @@ where
         if out.max_branching > max_branching {
             max_branching = out.max_branching;
         }
-        phases.extend(out.phases);
-        if track_dead_events {
-            rules.merge_dead_events(out.dead_events);
+        for (acc, val) in total_counters.iter_mut().zip(out.counters) {
+            *acc += val;
         }
+        for (acc, val) in total_maxima.iter_mut().zip(out.maxima) {
+            if val > *acc {
+                *acc = val;
+            }
+        }
+        phases.extend(out.phases);
+        diag.merge(RunDiagnostics {
+            phase_rule_hits: out.phase_hits,
+            dead_events: out.dead_events,
+        });
     }
 
     let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
@@ -1278,8 +1450,10 @@ where
         reached_phases,
         dead_end_states: 0,
         max_branching,
+        counters: rules.build_counters_map(&total_counters),
+        maxima: rules.build_maxima_map(&total_maxima),
         lints: Vec::new(),
         violation: None,
     };
-    Ok((report, phases))
+    Ok((report, phases, diag))
 }

@@ -269,4 +269,134 @@ describe("RuleSet utility wrappers on MachineModel", () => {
       makeModel().forbidEffectIn("Active", "bad", 123)
     ).toThrow(TypeError);
   });
+
+  test("canAlwaysReach: terminating and cyclic pass & fail", () => {
+    // 1. Terminating machine: pass
+    const mPass = makeModel().canAlwaysReach("reach_done", (s) => s.phase === "Done");
+    const repPass = mPass.verify({ phase: "Init", n: 0 }, { maxStates: 1_000, fuzz: false });
+    expect(repPass.ok).toBe(true);
+    expect(repPass.exhaustive).toBe(true);
+
+    // 2. Terminating machine: fail on trap state
+    const mTrap = defineMachine<{ phase: string }, string, never, string>({
+      transition: (s, ev) => {
+        if (s.phase === "Init" && ev === "Go") return [{ phase: "Done" }, []];
+        if (s.phase === "Init" && ev === "Trap") return [{ phase: "Trapped" }, []];
+        return [s, []];
+      },
+      events: ["Go", "Trap"],
+      phase: (s) => s.phase,
+      isTerminal: (s) => s.phase === "Done",
+    }).canAlwaysReach("reach_done", (s) => s.phase === "Done");
+    const repTrap = mTrap.verify({ phase: "Init" }, { maxStates: 1_000, fuzz: false });
+    expect(repTrap.ok).toBe(false);
+    expect(repTrap.violation?.kind).toBe("Liveness");
+    expect(repTrap.violation?.rule).toBe("reach_done");
+    expect(repTrap.violation?.trace).toEqual(["Trap"]);
+
+    // 3. Cyclic non-terminating machine: pass
+    const mCycleOk = defineMachine<{ phase: string }, string, never, string>({
+      transition: (s, ev) => {
+        if (s.phase === "Idle" && ev === "Work") return [{ phase: "Busy" }, []];
+        if (s.phase === "Busy" && ev === "Reset") return [{ phase: "Idle" }, []];
+        return [s, []];
+      },
+      events: ["Work", "Reset"],
+      phase: (s) => s.phase,
+    }).canAlwaysReach("return_idle", (s) => s.phase === "Idle");
+    const repCycleOk = mCycleOk.verify({ phase: "Idle" }, { maxStates: 1_000, fuzz: false });
+    expect(repCycleOk.ok).toBe(true);
+    expect(repCycleOk.exhaustive).toBe(true);
+
+    // 4. Cyclic non-terminating machine: fail on trap cycle
+    const mCycleFail = defineMachine<{ phase: string }, string, never, string>({
+      transition: (s, ev) => {
+        if (s.phase === "Idle" && ev === "Work") return [{ phase: "Busy" }, []];
+        if (s.phase === "Busy" && ev === "Reset") return [{ phase: "Idle" }, []];
+        if (s.phase === "Busy" && ev === "Leak") return [{ phase: "StuckA" }, []];
+        if (s.phase === "StuckA" && ev === "Work") return [{ phase: "StuckB" }, []];
+        if (s.phase === "StuckB" && ev === "Reset") return [{ phase: "StuckA" }, []];
+        return [s, []];
+      },
+      events: ["Work", "Reset", "Leak"],
+      phase: (s) => s.phase,
+    }).canAlwaysReach("return_idle", (s) => s.phase === "Idle");
+    const repCycleFail = mCycleFail.verify({ phase: "Idle" }, { maxStates: 1_000, fuzz: false });
+    expect(repCycleFail.ok).toBe(false);
+    expect(repCycleFail.violation?.kind).toBe("Liveness");
+    expect(repCycleFail.violation?.rule).toBe("return_idle");
+    expect(repCycleFail.violation?.trace).toEqual(["Work", "Leak"]);
+  });
+
+  test("countTransitions and trackMax: values, lint visibility, and validation", () => {
+    const m = makeModel()
+      .countTransitions("inc_steps", (prev, ev, next) => ev === "Step" && next.n > prev.n)
+      .countTransitions("never_matches", () => false)
+      .trackMax("max_n", (s) => s.n);
+
+    let lintCounters: Record<string, number> | undefined;
+    let lintMaxima: Record<string, number> | undefined;
+    const rep = m.verify(
+      { phase: "Init", n: 0 },
+      {
+        maxStates: 1_000,
+        fuzz: false,
+        lints: {
+          capture_stats: (r) => {
+            lintCounters = { ...r.counters };
+            lintMaxima = { ...r.maxima };
+            return true;
+          },
+        },
+      }
+    );
+    expect(rep.ok).toBe(true);
+    expect(rep.counters).toEqual({ inc_steps: 2, never_matches: 0 });
+    expect(rep.maxima).toEqual({ max_n: 2 });
+    expect(lintCounters).toEqual({ inc_steps: 2, never_matches: 0 });
+    expect(lintMaxima).toEqual({ max_n: 2 });
+
+    // Duplicate names throw Error
+    expect(() =>
+      makeModel()
+        .countTransitions("dup", () => true)
+        .countTransitions("dup", () => false)
+    ).toThrow(/duplicate/i);
+    expect(() =>
+      makeModel()
+        .trackMax("dup", (s) => s.n)
+        .trackMax("dup", () => 0)
+    ).toThrow(/duplicate/i);
+
+    // Negative / non-integer / unsafe integer in trackMax throws Error
+    expect(() =>
+      makeModel()
+        .trackMax("neg", () => -1)
+        .verify({ phase: "Init", n: 0 }, { maxStates: 1_000, fuzz: false })
+    ).toThrow(/non-negative safe integer/i);
+    expect(() =>
+      makeModel()
+        .trackMax("frac", () => 1.5)
+        .verify({ phase: "Init", n: 0 }, { maxStates: 1_000, fuzz: false })
+    ).toThrow(/non-negative safe integer/i);
+    expect(() =>
+      makeModel()
+        .trackMax("unsafe", () => Number.MAX_SAFE_INTEGER + 2)
+        .verify({ phase: "Init", n: 0 }, { maxStates: 1_000, fuzz: false })
+    ).toThrow(/non-negative safe integer/i);
+  });
+
+  test("empty counters and maxima normalize to empty objects", () => {
+    const repOk = makeModel().verify({ phase: "Init", n: 0 }, { maxStates: 1_000, fuzz: false });
+    expect(repOk.ok).toBe(true);
+    expect(repOk.counters).toEqual({});
+    expect(repOk.maxima).toEqual({});
+
+    const repFail = makeModel()
+      .forbidPhase("Done")
+      .verify({ phase: "Init", n: 0 }, { maxStates: 1_000, fuzz: false });
+    expect(repFail.ok).toBe(false);
+    expect(repFail.counters).toEqual({});
+    expect(repFail.maxima).toEqual({});
+  });
 });

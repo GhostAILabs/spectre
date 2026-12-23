@@ -7,10 +7,10 @@
 //!
 //! Verification strategies are configured via [`VerifyConfig`] and [`Mode`]:
 //! - [`Mode::Auto`] runs bounded BFS up to [`DEFAULT_AUTO_MAX_STATES`] and
-//!   automatically falls back to deterministic coverage-guided fuzzing if the
+//!   automatically falls back to deterministic random-walk fuzzing if the
 //!   state space does not saturate.
 //! - [`Mode::Exhaustive`] runs BFS only up to a configured state cap.
-//! - [`Mode::Fuzz`] runs deterministic coverage-guided fuzzing directly.
+//! - [`Mode::Fuzz`] runs deterministic random-walk fuzzing directly.
 //!
 //! Counterexamples are automatically minimized with [`shrink_trace`] and can be
 //! asserted ergonomically with [`assert_verified!`].
@@ -20,7 +20,7 @@
 pub(crate) mod engine;
 mod model;
 mod report;
-mod rules;
+pub mod rules;
 
 use core::hash::Hash;
 
@@ -31,12 +31,19 @@ use engine::fuzz::{FuzzOptions, verify_fuzz_seeds};
 use engine::fxhash::FxHashSet;
 use engine::parallel::{verify_bfs_parallel_seeds, verify_fuzz_parallel_seeds};
 use report::build_trace_steps;
+use rules::RunDiagnostics;
 
-pub(crate) type SeededRunResult<M> =
-    Result<(VerifyReport<M>, FxHashSet<<M as Machine>::Phase>), (usize, Violation<M>)>;
+pub(crate) type SeededRunResult<M> = Result<
+    (
+        VerifyReport<M>,
+        FxHashSet<<M as Machine>::Phase>,
+        RunDiagnostics,
+    ),
+    (usize, Violation<M>),
+>;
 
 pub use crate::assert_verified;
-pub use engine::shrink::shrink_trace;
+pub use engine::shrink::{shrink_trace, shrink_trace_with_events};
 pub use model::{KeyedModel, Model, Runner, StepOutcome};
 pub use report::{LintWarning, TraceStep, VerifyReport, Violation, ViolationKind};
 pub use rules::{RuleOutcome, RuleSet, ensure};
@@ -54,13 +61,13 @@ pub const DEFAULT_FUZZ_SEED: u64 = 0x5EED_C0DE;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
     /// Saturate reachable states via BFS up to [`DEFAULT_AUTO_MAX_STATES`] (`10_000`),
-    /// automatically falling back to deterministic coverage-guided fuzzing if the
+    /// automatically falling back to deterministic random-walk fuzzing if the
     /// state space does not saturate.
     #[default]
     Auto,
     /// Breadth-first search only up to `max_states` unique states (no fuzzing).
     Exhaustive { max_states: usize },
-    /// Deterministic coverage-guided fuzzing only (skips BFS; for huge state spaces).
+    /// Deterministic random-walk fuzzing only (skips BFS; for huge state spaces).
     Fuzz {
         iterations: usize,
         max_steps: usize,
@@ -188,9 +195,7 @@ fn dispatch_verify_mode<M: Machine>(
     run_fuzz: impl FnOnce(FuzzOptions) -> SeededRunResult<M>,
     shrink: impl Fn(usize, Violation<M>) -> Violation<M>,
 ) -> Result<VerifyReport<M>, Violation<M>> {
-    rules.reset_run_trackers();
-
-    let mut report = match VerifyPlan::from(config) {
+    let (mut report, diag) = match VerifyPlan::from(config) {
         VerifyPlan::Exhaustive {
             max_states,
             max_depth,
@@ -200,7 +205,7 @@ fn dispatch_verify_mode<M: Machine>(
                 max_depth,
             };
             match run_bfs(bfs_cfg) {
-                Ok((report, _phases)) => report,
+                Ok((report, _phases, diag)) => (report, diag),
                 Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
             }
         }
@@ -215,7 +220,16 @@ fn dispatch_verify_mode<M: Machine>(
                 rng_seed: seed,
             };
             match run_fuzz(fuzz_opts) {
-                Ok((report, _phases)) => report,
+                Ok((mut report, _phases, diag)) => {
+                    if rules.checks_dead_ends() {
+                        report.lints.push(LintWarning {
+                            rule: "warn_dead_ends".to_owned(),
+                            message: "warn_dead_ends skipped in fuzz mode (dead-end detection requires BFS)"
+                                .to_owned(),
+                        });
+                    }
+                    (report, diag)
+                }
                 Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
             }
         }
@@ -230,27 +244,35 @@ fn dispatch_verify_mode<M: Machine>(
                 max_states: bfs_max_states,
                 max_depth: bfs_max_depth,
             };
-            let (bfs_report, mut bfs_phases) = match run_bfs(bfs_cfg) {
+            let (bfs_report, mut bfs_phases, mut bfs_diag) = match run_bfs(bfs_cfg) {
                 Ok(res) => res,
                 Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
             };
 
             if bfs_report.exhaustive || seeds_empty {
-                bfs_report
+                (bfs_report, bfs_diag)
             } else {
                 let fuzz_opts = FuzzOptions {
                     iterations: fuzz_iterations,
                     max_steps: fuzz_max_steps,
                     rng_seed: fuzz_seed,
                 };
-                let (fuzz_report, fuzz_phases) = match run_fuzz(fuzz_opts) {
+                let (fuzz_report, fuzz_phases, fuzz_diag) = match run_fuzz(fuzz_opts) {
                     Ok(res) => res,
                     Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
                 };
 
                 bfs_phases.extend(fuzz_phases);
+                bfs_diag.merge(fuzz_diag);
                 let reached_phases: Vec<M::Phase> = bfs_phases.into_iter().collect();
-                VerifyReport {
+                let mut maxima = bfs_report.maxima;
+                for (name, val) in fuzz_report.maxima {
+                    maxima
+                        .entry(name)
+                        .and_modify(|v| *v = (*v).max(val))
+                        .or_insert(val);
+                }
+                let combined = VerifyReport {
                     states_explored: bfs_report.states_explored + fuzz_report.states_explored,
                     transitions_checked: bfs_report.transitions_checked
                         + fuzz_report.transitions_checked,
@@ -259,32 +281,40 @@ fn dispatch_verify_mode<M: Machine>(
                     reached_phases,
                     dead_end_states: bfs_report.dead_end_states,
                     max_branching: bfs_report.max_branching.max(fuzz_report.max_branching),
-                    lints: Vec::new(),
+                    counters: bfs_report.counters,
+                    maxima,
+                    lints: bfs_report.lints,
                     violation: None,
-                }
+                };
+                (combined, bfs_diag)
             }
         }
     };
 
     if report.is_ok() {
-        rules.run_lints(&mut report);
+        rules.run_lints(&mut report, &diag);
     }
     Ok(report)
 }
 
-fn finalize_violation<M: Machine>(
+fn finalize_violation<M, F>(
     rules: &RuleSet<M>,
     seed: &M::State,
     seed_idx: usize,
     ctx: &M::Ctx,
+    events: &F,
     violation: Violation<M>,
-) -> Violation<M> {
+) -> Violation<M>
+where
+    M: Machine,
+    F: Fn(&M::State) -> Vec<M::Event>,
+{
     let orig_len = violation.trace.len();
     let fuzz_repro = violation.fuzz_repro;
     let mut shrunk = if violation.kind == ViolationKind::Liveness {
         violation
     } else {
-        shrink_trace(rules, seed, &violation.trace, ctx).unwrap_or(violation)
+        shrink_trace_with_events(rules, seed, &violation.trace, ctx, events).unwrap_or(violation)
     };
     shrunk.seed_index = seed_idx;
     shrunk.fuzz_repro = fuzz_repro;
@@ -299,9 +329,9 @@ fn finalize_violation<M: Machine>(
 ///
 /// Behavior is governed by `config.mode`:
 /// - [`Mode::Auto`]: runs bounded BFS up to `10_000` states (and `config.max_depth` if set),
-///   falling back to deterministic coverage-guided fuzzing if BFS does not saturate.
+///   falling back to deterministic random-walk fuzzing if BFS does not saturate.
 /// - [`Mode::Exhaustive`]: runs BFS only up to `max_states` (no fuzzing).
-/// - [`Mode::Fuzz`]: runs deterministic coverage-guided fuzzing only (skips BFS).
+/// - [`Mode::Fuzz`]: runs deterministic random-walk fuzzing only (skips BFS).
 ///
 /// Any violation is automatically shrunk before being returned.
 pub fn verify<M, F>(
@@ -340,7 +370,9 @@ where
         config,
         |bfs_cfg| verify_bfs_seeds(seeds, ctx, rules, &events, bfs_cfg),
         |fuzz_opts| verify_fuzz_seeds(seeds, ctx, rules, &events, fuzz_opts),
-        |seed_idx, violation| finalize_violation(rules, &seeds[seed_idx], seed_idx, ctx, violation),
+        |seed_idx, violation| {
+            finalize_violation(rules, &seeds[seed_idx], seed_idx, ctx, &events, violation)
+        },
     )
 }
 
@@ -398,7 +430,9 @@ where
         config,
         |bfs_cfg| verify_bfs_seeds_with_key(seeds, ctx, rules, &events, bfs_cfg, &state_key),
         |fuzz_opts| verify_fuzz_seeds(seeds, ctx, rules, &events, fuzz_opts),
-        |seed_idx, violation| finalize_violation(rules, &seeds[seed_idx], seed_idx, ctx, violation),
+        |seed_idx, violation| {
+            finalize_violation(rules, &seeds[seed_idx], seed_idx, ctx, &events, violation)
+        },
     )
 }
 
@@ -449,6 +483,8 @@ where
         config,
         |bfs_cfg| verify_bfs_parallel_seeds(seeds, ctx, rules, &events, bfs_cfg),
         |fuzz_opts| verify_fuzz_parallel_seeds(seeds, ctx, rules, &events, fuzz_opts),
-        |seed_idx, violation| finalize_violation(rules, &seeds[seed_idx], seed_idx, ctx, violation),
+        |seed_idx, violation| {
+            finalize_violation(rules, &seeds[seed_idx], seed_idx, ctx, &events, violation)
+        },
     )
 }

@@ -58,7 +58,7 @@ class FuzzConfigDict(TypedDict, total=False):
 
 
 class FuzzOptions:
-    """Configuration for deterministic coverage-guided fuzzing."""
+    """Configuration for deterministic random-walk fuzzing."""
 
     iterations: int
     max_steps: int
@@ -175,6 +175,12 @@ class VerifyReport:
 
     @property
     def max_branching(self) -> int: ...
+
+    @property
+    def counters(self) -> dict[str, int]: ...
+
+    @property
+    def maxima(self) -> dict[str, int]: ...
 
     def has_lints(self) -> bool: ...
 
@@ -365,6 +371,16 @@ class Model:
 
     def can_always_reach_terminal(self) -> Model: ...
 
+    def can_always_reach(self, name: str, pred: Callable[[Any], bool]) -> Model: ...
+
+    def count_transitions(
+        self,
+        name: str,
+        pred: Callable[[Any, Any, Any, list[Any]], bool],
+    ) -> Model: ...
+
+    def track_max(self, name: str, metric: Callable[[Any], int]) -> Model: ...
+
     def warn_vacuous_rules(self) -> Model: ...
 
     def warn_high_branching(self, limit: int) -> Model: ...
@@ -461,7 +477,7 @@ def verify(
     """Verify a state machine from `init` and/or `seeds`.
 
     Runs bounded BFS first; if BFS hits its state/depth bound and `fuzz` is enabled,
-    continues with deterministic coverage-guided fuzzing and automatic trace shrinking.
+    continues with deterministic random-walk fuzzing and automatic trace shrinking.
     Pass `fuzz=False` or `fuzz=None` for exhaustive-only BFS.
     """
     ...

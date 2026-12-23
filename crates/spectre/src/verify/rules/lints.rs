@@ -1,0 +1,81 @@
+//! Built-in graph diagnostic lint hooks on [`RuleSet`].
+
+use core::fmt;
+
+use crate::Machine;
+
+use super::RuleSet;
+
+impl<M: Machine> RuleSet<M> {
+    /// Add a lint hook warning if any phase in `expected` was not reached during verification.
+    #[must_use]
+    pub fn require_phases(self, expected: &[M::Phase]) -> Self
+    where
+        M::Phase: PartialEq + Clone + fmt::Debug + Send + Sync + 'static,
+    {
+        let expected = expected.to_vec();
+        self.lint("require_phases", move |report| {
+            let missing = report.missing_phases(&expected);
+            if missing.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("phase(s) not reached: {missing:?}"))
+            }
+        })
+    }
+
+    /// Add a lint hook warning if BFS discovered non-terminal dead-end states with no
+    /// progress transitions (zero events or only self-loops).
+    #[must_use]
+    pub fn warn_dead_ends(mut self) -> Self {
+        self.check_dead_ends = true;
+        self.lint("warn_dead_ends", |report| {
+            if report.dead_end_states == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{} non-terminal dead-end state(s) with no progress transitions",
+                    report.dead_end_states
+                ))
+            }
+        })
+    }
+
+    /// Add a lint hook warning if any phase-scoped rule ([`Self::in_phase`],
+    /// [`Self::on_enter`], [`Self::on_exit`], or [`Self::on_transition`]) was never
+    /// triggered during verification (0 hits).
+    #[must_use]
+    pub fn warn_vacuous_rules(mut self) -> Self {
+        self.check_vacuous_rules = true;
+        self
+    }
+
+    /// Add a lint hook warning if any explored state generated more than
+    /// `max_events_per_state` candidate events.
+    #[must_use]
+    pub fn warn_high_branching(self, max_events_per_state: usize) -> Self {
+        self.lint("high_branching", move |report| {
+            if report.max_branching > max_events_per_state {
+                Err(format!(
+                    "observed max branching factor {} exceeds threshold {}",
+                    report.max_branching, max_events_per_state
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Add a lint hook warning if any generated event was a 100% no-op across the
+    /// entire verification run (never mutated state and never emitted effects).
+    ///
+    /// Incurs zero overhead when disabled.
+    #[must_use]
+    pub fn warn_dead_events(mut self) -> Self
+    where
+        M::Event: fmt::Debug,
+    {
+        self.event_formatter = Some(Box::new(|ev| format!("{ev:?}")));
+        self
+    }
+}

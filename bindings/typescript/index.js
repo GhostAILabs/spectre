@@ -477,6 +477,9 @@ function buildMachineBridge(opts, callerName = "verify") {
     phases,
     wrapPost
   );
+  const canAlwaysReach = normalizeRules(opts.canAlwaysReach, wrapInv);
+  const countTransitions = normalizeRules(opts.countTransitions, wrapPost);
+  const trackMax = normalizeRules(opts.trackMax, wrapInv);
 
   let batchBuf = new Uint32Array(4096);
   const userEvents = opts.events;
@@ -600,6 +603,9 @@ function buildMachineBridge(opts, callerName = "verify") {
     onEnter,
     onExit,
     onTransition,
+    canAlwaysReach,
+    countTransitions,
+    trackMax,
     expandBatch,
   };
 }
@@ -634,6 +640,8 @@ function buildLintReportView(rawSnap, phases) {
     reachedPhases,
     deadEndStates: rawSnap.deadEndStates,
     maxBranching: rawSnap.maxBranching,
+    counters: rawSnap.counters || {},
+    maxima: rawSnap.maxima || {},
     lints: [],
     hasLints: false,
     missingPhases: buildMissingPhasesFn(reachedPhases),
@@ -655,6 +663,8 @@ function hydrateReport(raw, bridge) {
     reachedPhases,
     deadEndStates: raw.deadEndStates,
     maxBranching: raw.maxBranching,
+    counters: raw.counters || {},
+    maxima: raw.maxima || {},
     hasLints: raw.hasLints,
     pretty,
     compact,
@@ -761,6 +771,9 @@ function verify(opts) {
     onExit: bridge.onExit,
     onTransition: bridge.onTransition,
     canAlwaysReachTerminal: opts.canAlwaysReachTerminal ? true : undefined,
+    canAlwaysReach: bridge.canAlwaysReach,
+    countTransitions: bridge.countTransitions,
+    trackMax: bridge.trackMax,
     isTerminal: bridge.isTerminalFn,
     maxStates: opts.maxStates,
     maxDepth: opts.maxDepth,
@@ -886,6 +899,12 @@ function defineMachine(spec) {
   const onTransitionRules = Array.isArray(spec.onTransition)
     ? spec.onTransition.slice()
     : [];
+  const rawCanAlwaysReach = normalizeRawRules(spec.canAlwaysReach);
+  const rawCountTransitions = normalizeRawRules(spec.countTransitions);
+  const rawTrackMax = normalizeRawRules(spec.trackMax);
+  const canAlwaysReachRules = rawCanAlwaysReach ? rawCanAlwaysReach.slice() : [];
+  const countTransitionsRules = rawCountTransitions ? rawCountTransitions.slice() : [];
+  const trackMaxRules = rawTrackMax ? rawTrackMax.slice() : [];
   let canAlwaysReachTerminalFlag = Boolean(spec.canAlwaysReachTerminal);
   let warnVacuousRulesFlag = Boolean(spec.warnVacuousRules);
   let warnHighBranchingLimit = spec.warnHighBranching;
@@ -1121,6 +1140,33 @@ function defineMachine(spec) {
       canAlwaysReachTerminalFlag = true;
       return model;
     },
+    canAlwaysReach(name, pred) {
+      if (typeof pred !== "function") {
+        throw new TypeError("canAlwaysReach: predicate must be a function");
+      }
+      canAlwaysReachRules.push({ name, check: pred });
+      return model;
+    },
+    countTransitions(name, pred) {
+      if (typeof pred !== "function") {
+        throw new TypeError("countTransitions: predicate must be a function");
+      }
+      if (countTransitionsRules.some((r) => r.name === name)) {
+        throw new Error(`duplicate transition counter name: \`${name}\``);
+      }
+      countTransitionsRules.push({ name, check: pred });
+      return model;
+    },
+    trackMax(name, metric) {
+      if (typeof metric !== "function") {
+        throw new TypeError("trackMax: metric must be a function");
+      }
+      if (trackMaxRules.some((r) => r.name === name)) {
+        throw new Error(`duplicate state maximum tracker name: \`${name}\``);
+      }
+      trackMaxRules.push({ name, check: metric });
+      return model;
+    },
     warnVacuousRules() {
       warnVacuousRulesFlag = true;
       return model;
@@ -1145,6 +1191,9 @@ function defineMachine(spec) {
         onEnter: onEnterRules,
         onExit: onExitRules,
         onTransition: onTransitionRules,
+        canAlwaysReach: canAlwaysReachRules.length > 0 ? canAlwaysReachRules : undefined,
+        countTransitions: countTransitionsRules.length > 0 ? countTransitionsRules : undefined,
+        trackMax: trackMaxRules.length > 0 ? trackMaxRules : undefined,
         canAlwaysReachTerminal:
           options && options.canAlwaysReachTerminal !== undefined
             ? options.canAlwaysReachTerminal

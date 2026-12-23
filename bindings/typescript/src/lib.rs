@@ -2,7 +2,7 @@
 #![deny(clippy::all)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use napi::{
     Env, Error, JsFunction, JsObject, JsTypedArray, JsUnknown, Result, Status, TypedArrayType,
@@ -205,6 +205,9 @@ struct Runtime {
     invariants: Vec<JsFunction>,
     pre: Vec<JsFunction>,
     post: Vec<JsFunction>,
+    can_always_reach: Vec<JsFunction>,
+    count_transitions: Vec<JsFunction>,
+    track_max: Vec<JsFunction>,
     error: Option<Error>,
 }
 
@@ -653,10 +656,116 @@ fn call_post(
     })
 }
 
+fn call_can_always_reach(idx: usize, state: &JsState) -> bool {
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return true;
+        };
+        if rt.error.is_some() {
+            return true;
+        }
+        let res = (|| -> Result<bool> {
+            let js_state = rt.env.create_uint32(state.0)?.into_unknown();
+            let out = rt.can_always_reach[idx].call(None, &[js_state])?;
+            out.coerce_to_bool()?.get_value()
+        })();
+        match res {
+            Ok(v) => v,
+            Err(err) => {
+                rt.error = Some(err);
+                true
+            }
+        }
+    })
+}
+
+fn call_count_transitions(
+    idx: usize,
+    prev: &JsState,
+    event: &JsEvent,
+    next: &JsState,
+    effects: &[JsEffect],
+) -> bool {
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return false;
+        };
+        if rt.error.is_some() {
+            return false;
+        }
+        let res = (|| -> Result<bool> {
+            let js_prev = rt.env.create_uint32(prev.0)?.into_unknown();
+            let js_event = rt.env.create_uint32(event.0)?.into_unknown();
+            let js_next = rt.env.create_uint32(next.0)?.into_unknown();
+            let mut js_effects = rt.env.create_array_with_length(effects.len())?;
+            for (fx_idx, fx) in effects.iter().enumerate() {
+                js_effects.set_element(fx_idx as u32, rt.env.create_uint32(fx.0)?)?;
+            }
+            let out = rt.count_transitions[idx].call(
+                None,
+                &[js_prev, js_event, js_next, js_effects.into_unknown()],
+            )?;
+            out.coerce_to_bool()?.get_value()
+        })();
+        match res {
+            Ok(v) => v,
+            Err(err) => {
+                rt.error = Some(err);
+                false
+            }
+        }
+    })
+}
+
+fn call_track_max(idx: usize, rule_name: &str, state: &JsState) -> u64 {
+    const MAX_SAFE_INT: f64 = 9_007_199_254_740_991.0;
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return 0;
+        };
+        if rt.error.is_some() {
+            return 0;
+        }
+        let res = (|| -> Result<u64> {
+            let js_state = rt.env.create_uint32(state.0)?.into_unknown();
+            let out = rt.track_max[idx].call(None, &[js_state])?;
+            if out.get_type()? != ValueType::Number {
+                return Err(Error::new(
+                    Status::InvalidArg,
+                    format!("trackMax `{rule_name}` must return a non-negative safe integer"),
+                ));
+            }
+            let val = out.coerce_to_number()?.get_double()?;
+            if !val.is_finite() || val < 0.0 || val.fract() != 0.0 || val > MAX_SAFE_INT {
+                return Err(Error::new(
+                    Status::InvalidArg,
+                    format!(
+                        "trackMax `{rule_name}` must return a non-negative safe integer (got {val})"
+                    ),
+                ));
+            }
+            Ok(val as u64)
+        })();
+        match res {
+            Ok(v) => v,
+            Err(err) => {
+                rt.error = Some(err);
+                0
+            }
+        }
+    })
+}
+
 struct RuleCallbacks {
     invariants: Vec<JsFunction>,
     pre: Vec<JsFunction>,
     post: Vec<JsFunction>,
+    can_always_reach: Vec<JsFunction>,
+    count_transitions: Vec<JsFunction>,
+    track_max: Vec<JsFunction>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -669,14 +778,20 @@ fn build_ruleset(
     on_exit: Option<Vec<JsPhaseRuleEntry>>,
     on_transition: Option<Vec<JsTransitionRuleEntry>>,
     can_always_reach_terminal: bool,
+    can_always_reach: Option<Vec<JsRuleEntry>>,
+    count_transitions: Option<Vec<JsRuleEntry>>,
+    track_max: Option<Vec<JsRuleEntry>>,
     warn_vacuous_rules: bool,
     warn_high_branching: Option<usize>,
     warn_dead_events: bool,
-) -> (RuleSet<JsMachine>, RuleCallbacks) {
+) -> Result<(RuleSet<JsMachine>, RuleCallbacks)> {
     let mut rules = RuleSet::new();
     let mut inv_fns = Vec::new();
     let mut pre_fns = Vec::new();
     let mut post_fns = Vec::new();
+    let mut can_always_reach_fns = Vec::new();
+    let mut count_transitions_fns = Vec::new();
+    let mut track_max_fns = Vec::new();
 
     for entry in invariants.unwrap_or_default() {
         let idx = inv_fns.len();
@@ -761,6 +876,48 @@ fn build_ruleset(
         rules = rules.can_always_reach_terminal();
     }
 
+    for entry in can_always_reach.unwrap_or_default() {
+        let idx = can_always_reach_fns.len();
+        can_always_reach_fns.push(entry.check);
+        rules = rules.can_always_reach(entry.name, move |state: &JsState| {
+            call_can_always_reach(idx, state)
+        });
+    }
+
+    let mut seen_counters = HashSet::new();
+    for entry in count_transitions.unwrap_or_default() {
+        if !seen_counters.insert(entry.name.clone()) {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!("duplicate transition counter name: `{}`", entry.name),
+            ));
+        }
+        let idx = count_transitions_fns.len();
+        count_transitions_fns.push(entry.check);
+        rules = rules.count_transitions(
+            entry.name,
+            move |prev: &JsState, event: &JsEvent, next: &JsState, effects: &[JsEffect]| {
+                call_count_transitions(idx, prev, event, next, effects)
+            },
+        );
+    }
+
+    let mut seen_maxima = HashSet::new();
+    for entry in track_max.unwrap_or_default() {
+        if !seen_maxima.insert(entry.name.clone()) {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!("duplicate state maximum tracker name: `{}`", entry.name),
+            ));
+        }
+        let idx = track_max_fns.len();
+        let rule_name = entry.name.clone();
+        track_max_fns.push(entry.check);
+        rules = rules.track_max(entry.name, move |state: &JsState| {
+            call_track_max(idx, &rule_name, state)
+        });
+    }
+
     if warn_vacuous_rules {
         rules = rules.warn_vacuous_rules();
     }
@@ -773,14 +930,17 @@ fn build_ruleset(
         rules = rules.warn_dead_events();
     }
 
-    (
+    Ok((
         rules,
         RuleCallbacks {
             invariants: inv_fns,
             pre: pre_fns,
             post: post_fns,
+            can_always_reach: can_always_reach_fns,
+            count_transitions: count_transitions_fns,
+            track_max: track_max_fns,
         },
-    )
+    ))
 }
 
 fn kind_to_string(kind: ViolationKind) -> String {
@@ -838,6 +998,16 @@ fn apply_post_lints(
         js_report.set_named_property("exhaustive", report.exhaustive)?;
         js_report.set_named_property("deadEndStates", report.dead_end_states as u32)?;
         js_report.set_named_property("maxBranching", report.max_branching as u32)?;
+        let mut js_counters = env.create_object()?;
+        for (k, v) in &report.counters {
+            js_counters.set_named_property(k, *v as f64)?;
+        }
+        js_report.set_named_property("counters", js_counters)?;
+        let mut js_maxima = env.create_object()?;
+        for (k, v) in &report.maxima {
+            js_maxima.set_named_property(k, *v as f64)?;
+        }
+        js_report.set_named_property("maxima", js_maxima)?;
         let mut js_phases = env.create_array_with_length(report.reached_phases.len())?;
         for (idx, phase) in report.reached_phases.iter().enumerate() {
             js_phases.set_element(idx as u32, env.create_uint32(phase.0)?)?;
@@ -915,6 +1085,17 @@ fn finalize_verify_result(
             .map(|(iters, max_steps, seed)| vec![iters as f64, max_steps as f64, seed as f64]),
     });
 
+    let counters: HashMap<String, f64> = report
+        .counters
+        .into_iter()
+        .map(|(k, v)| (k, v as f64))
+        .collect();
+    let maxima: HashMap<String, f64> = report
+        .maxima
+        .into_iter()
+        .map(|(k, v)| (k, v as f64))
+        .collect();
+
     Ok(JsVerifyReport {
         ok,
         states_explored: report.states_explored as u32,
@@ -926,6 +1107,8 @@ fn finalize_verify_result(
         reached_phases,
         dead_end_states: report.dead_end_states as u32,
         max_branching: report.max_branching as u32,
+        counters,
+        maxima,
         has_lints,
         pretty,
         compact,
@@ -977,6 +1160,9 @@ pub struct JsVerifyOptions {
     pub on_exit: Option<Vec<JsPhaseRuleEntry>>,
     pub on_transition: Option<Vec<JsTransitionRuleEntry>>,
     pub can_always_reach_terminal: Option<bool>,
+    pub can_always_reach: Option<Vec<JsRuleEntry>>,
+    pub count_transitions: Option<Vec<JsRuleEntry>>,
+    pub track_max: Option<Vec<JsRuleEntry>>,
     pub is_terminal: Option<JsFunction>,
     pub max_states: Option<u32>,
     pub max_depth: Option<u32>,
@@ -1040,6 +1226,8 @@ pub struct JsVerifyReport {
     pub reached_phases: Vec<u32>,
     pub dead_end_states: u32,
     pub max_branching: u32,
+    pub counters: HashMap<String, f64>,
+    pub maxima: HashMap<String, f64>,
     pub has_lints: bool,
     pub pretty: String,
     pub compact: String,
@@ -1290,6 +1478,8 @@ fn run_batched_bfs(
         reached_phases,
         dead_end_states,
         max_branching,
+        counters: BTreeMap::new(),
+        maxima: BTreeMap::new(),
         lints: Vec::new(),
         violation: None,
     }))
@@ -1311,8 +1501,22 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         || opts.on_enter.as_ref().is_some_and(|v| !v.is_empty())
         || opts.on_exit.as_ref().is_some_and(|v| !v.is_empty())
         || opts.on_transition.as_ref().is_some_and(|v| !v.is_empty());
+    let can_always_reach_names: Vec<String> = opts
+        .can_always_reach
+        .as_ref()
+        .map(|v| v.iter().map(|e| e.name.clone()).collect())
+        .unwrap_or_default();
+    let has_can_always_reach = !can_always_reach_names.is_empty();
+    let has_count_transitions = opts
+        .count_transitions
+        .as_ref()
+        .is_some_and(|v| !v.is_empty());
+    let has_track_max = opts.track_max.as_ref().is_some_and(|v| !v.is_empty());
     let has_state_key = opts.state_key.is_some();
     let use_rust_bfs = can_always_reach_terminal
+        || has_can_always_reach
+        || has_count_transitions
+        || has_track_max
         || has_phase_rules
         || warn_vacuous_rules
         || warn_high_branching.is_some()
@@ -1328,10 +1532,13 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         opts.on_exit,
         opts.on_transition,
         can_always_reach_terminal,
+        opts.can_always_reach,
+        opts.count_transitions,
+        opts.track_max,
         warn_vacuous_rules,
         warn_high_branching,
         warn_dead_events,
-    );
+    )?;
 
     let max_states = opts.max_states.map(|v| v as usize);
     let max_depth = opts.max_depth.map(|v| v as usize);
@@ -1373,6 +1580,9 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         invariants: rule_cbs.invariants,
         pre: rule_cbs.pre,
         post: rule_cbs.post,
+        can_always_reach: rule_cbs.can_always_reach,
+        count_transitions: rule_cbs.count_transitions,
+        track_max: rule_cbs.track_max,
         error: None,
     })?;
 
@@ -1385,6 +1595,12 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                 if can_always_reach_terminal {
                     report.lints.push(LintWarning {
                         rule: "can_always_reach_terminal".to_owned(),
+                        message: "skipped because exploration was not exhaustive".to_owned(),
+                    });
+                }
+                for name in &can_always_reach_names {
+                    report.lints.push(LintWarning {
+                        rule: name.clone(),
                         message: "skipped because exploration was not exhaustive".to_owned(),
                     });
                 }
@@ -1463,6 +1679,17 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                             fuzz_report.lints.push(bfs_hb);
                         }
                     }
+                    let mut counters = bfs_report.counters;
+                    for (k, v) in fuzz_report.counters {
+                        *counters.entry(k).or_insert(0) += v;
+                    }
+                    let mut maxima = bfs_report.maxima;
+                    for (k, v) in fuzz_report.maxima {
+                        maxima
+                            .entry(k)
+                            .and_modify(|cur| *cur = (*cur).max(v))
+                            .or_insert(v);
+                    }
                     SpectreVerifyReport {
                         states_explored: bfs_report.states_explored + fuzz_report.states_explored,
                         transitions_checked: bfs_report.transitions_checked
@@ -1472,6 +1699,8 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                         reached_phases: merged_phases,
                         dead_end_states: bfs_report.dead_end_states,
                         max_branching,
+                        counters,
+                        maxima,
                         lints: fuzz_report.lints,
                         violation: None,
                     }
@@ -1501,6 +1730,9 @@ pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLock
         invariants: Vec::new(),
         pre: Vec::new(),
         post: Vec::new(),
+        can_always_reach: Vec::new(),
+        count_transitions: Vec::new(),
+        track_max: Vec::new(),
         error: None,
     })?;
 

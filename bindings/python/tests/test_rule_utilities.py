@@ -244,6 +244,144 @@ class TestRuleUtilities(unittest.TestCase):
         with self.assertRaises(TypeError):
             make_model().forbid_effect_in("Active", "bad", 123)  # type: ignore[arg-type]
 
+    def test_can_always_reach_terminating_and_cyclic(self) -> None:
+        # 1. Terminating machine: pass when all states can reach Done
+        m_pass = make_model().can_always_reach("reach_done", lambda s: s[0] == "Done")
+        rep_pass = m_pass.verify(("Init", 0), max_states=1_000, fuzz=False)
+        self.assertTrue(rep_pass.ok)
+        self.assertTrue(rep_pass.exhaustive)
+
+        # 2. Terminating machine: fail when a trap state cannot reach Done
+        def trap_transition(s: dict, ev: str) -> tuple[dict, list[str]]:
+            p = s["phase"]
+            if p == "Init" and ev == "Go":
+                return {"phase": "Done"}, []
+            if p == "Init" and ev == "Trap":
+                return {"phase": "Trapped"}, []
+            return s, []
+
+        m_trap = spectre.Model(
+            transition=trap_transition,
+            events=["Go", "Trap"],
+            phase=lambda s: s["phase"],
+            is_terminal=lambda s: s["phase"] == "Done",
+        ).can_always_reach("reach_done", lambda s: s["phase"] == "Done")
+        rep_trap = m_trap.verify({"phase": "Init"}, max_states=1_000, fuzz=False)
+        self.assertFalse(rep_trap.ok)
+        self.assertIsNotNone(rep_trap.violation)
+        assert rep_trap.violation is not None
+        self.assertEqual(rep_trap.violation.kind, "liveness")
+        self.assertEqual(rep_trap.violation.rule, "reach_done")
+        self.assertEqual(rep_trap.violation.trace, ["Trap"])
+
+        # 3. Cyclic non-terminating machine: pass when every state can return to Idle
+        def cyclic_transition(s: dict, ev: str) -> tuple[dict, list[str]]:
+            p = s["phase"]
+            if p == "Idle" and ev == "Work":
+                return {"phase": "Busy"}, []
+            if p == "Busy" and ev == "Reset":
+                return {"phase": "Idle"}, []
+            return s, []
+
+        m_cycle_ok = spectre.Model(
+            transition=cyclic_transition,
+            events=["Work", "Reset"],
+            phase=lambda s: s["phase"],
+        ).can_always_reach("return_idle", lambda s: s["phase"] == "Idle")
+        rep_cycle_ok = m_cycle_ok.verify({"phase": "Idle"}, max_states=1_000, fuzz=False)
+        self.assertTrue(rep_cycle_ok.ok)
+        self.assertTrue(rep_cycle_ok.exhaustive)
+
+        # 4. Cyclic non-terminating machine: fail when a cycle traps outside Idle
+        def leaky_cycle_transition(s: dict, ev: str) -> tuple[dict, list[str]]:
+            p = s["phase"]
+            if p == "Idle" and ev == "Work":
+                return {"phase": "Busy"}, []
+            if p == "Busy" and ev == "Reset":
+                return {"phase": "Idle"}, []
+            if p == "Busy" and ev == "Leak":
+                return {"phase": "StuckA"}, []
+            if p == "StuckA" and ev == "Work":
+                return {"phase": "StuckB"}, []
+            if p == "StuckB" and ev == "Reset":
+                return {"phase": "StuckA"}, []
+            return s, []
+
+        m_cycle_fail = spectre.Model(
+            transition=leaky_cycle_transition,
+            events=["Work", "Reset", "Leak"],
+            phase=lambda s: s["phase"],
+        ).can_always_reach("return_idle", lambda s: s["phase"] == "Idle")
+        rep_cycle_fail = m_cycle_fail.verify({"phase": "Idle"}, max_states=1_000, fuzz=False)
+        self.assertFalse(rep_cycle_fail.ok)
+        self.assertIsNotNone(rep_cycle_fail.violation)
+        assert rep_cycle_fail.violation is not None
+        self.assertEqual(rep_cycle_fail.violation.kind, "liveness")
+        self.assertEqual(rep_cycle_fail.violation.rule, "return_idle")
+        self.assertEqual(rep_cycle_fail.violation.trace, ["Work", "Leak"])
+
+    def test_count_transitions_and_track_max(self) -> None:
+        m = (
+            make_model()
+            .count_transitions("inc_steps", lambda prev, ev, nxt, fx: ev == "Step" and nxt[1] > prev[1])
+            .count_transitions("never_matches", lambda prev, ev, nxt, fx: False)
+            .track_max("max_n", lambda s: s[1])
+        )
+        seen_in_lint: dict[str, dict[str, int]] = {}
+
+        def capture_stats(rep: spectre.VerifyReport) -> bool:
+            seen_in_lint["counters"] = dict(rep.counters)
+            seen_in_lint["maxima"] = dict(rep.maxima)
+            return True
+
+        rep = m.verify(
+            ("Init", 0),
+            max_states=1_000,
+            fuzz=False,
+            lints={"capture_stats": capture_stats},
+        )
+        self.assertTrue(rep.ok)
+        self.assertEqual(rep.counters, {"inc_steps": 2, "never_matches": 0})
+        self.assertEqual(rep.maxima, {"max_n": 2})
+        self.assertEqual(seen_in_lint["counters"], {"inc_steps": 2, "never_matches": 0})
+        self.assertEqual(seen_in_lint["maxima"], {"max_n": 2})
+
+        # Duplicate names raise ValueError
+        with self.assertRaises(ValueError):
+            make_model().count_transitions("dup", lambda *_: True).count_transitions("dup", lambda *_: False)
+        with self.assertRaises(ValueError):
+            make_model().track_max("dup", lambda s: s[1]).track_max("dup", lambda s: 0)
+
+        # Negative integer or non-int in track_max raises ValueError
+        m_neg = make_model().track_max("neg", lambda s: -1)
+        with self.assertRaises(ValueError):
+            m_neg.verify(("Init", 0), max_states=1_000, fuzz=False)
+
+        m_bool = make_model().track_max("bool_val", lambda s: True)
+        with self.assertRaises(ValueError):
+            m_bool.verify(("Init", 0), max_states=1_000, fuzz=False)
+
+    def test_empty_counters_and_maxima_normalization(self) -> None:
+        # Passing run without trackers -> {} (never None)
+        rep_ok = make_model().verify(("Init", 0), max_states=1_000, fuzz=False)
+        self.assertTrue(rep_ok.ok)
+        self.assertIsInstance(rep_ok.counters, dict)
+        self.assertIsInstance(rep_ok.maxima, dict)
+        self.assertEqual(rep_ok.counters, {})
+        self.assertEqual(rep_ok.maxima, {})
+
+        # Failing run -> {} (never None)
+        rep_fail = (
+            make_model()
+            .forbid_phase("Done")
+            .verify(("Init", 0), max_states=1_000, fuzz=False)
+        )
+        self.assertFalse(rep_fail.ok)
+        self.assertIsInstance(rep_fail.counters, dict)
+        self.assertIsInstance(rep_fail.maxima, dict)
+        self.assertEqual(rep_fail.counters, {})
+        self.assertEqual(rep_fail.maxima, {})
+
 
 if __name__ == "__main__":
     unittest.main()

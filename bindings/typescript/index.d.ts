@@ -114,6 +114,8 @@ export interface VerifyReport<
   reachedPhases: Phase[];
   deadEndStates: number;
   maxBranching: number;
+  counters: Record<string, number>;
+  maxima: Record<string, number>;
   hasLints: boolean;
   pretty: string;
   compact: string;
@@ -152,6 +154,11 @@ export interface VerifyOptions<
     TransitionRule<Phase, PostConditionFn<State, Event, Effect>>
   >;
   canAlwaysReachTerminal?: boolean;
+  canAlwaysReach?: RuleCollection<(state: State) => boolean>;
+  countTransitions?: RuleCollection<
+    (prevState: State, event: Event, nextState: State, effects: Effect[]) => boolean
+  >;
+  trackMax?: RuleCollection<(state: State) => number>;
   isTerminal?: (state: State) => boolean;
   maxStates?: number;
   maxDepth?: number;
@@ -258,6 +265,11 @@ export interface MachineSpec<
     TransitionRule<Phase, PostConditionFn<State, Event, Effect>>
   >;
   canAlwaysReachTerminal?: boolean;
+  canAlwaysReach?: RuleCollection<(state: State) => boolean>;
+  countTransitions?: RuleCollection<
+    (prevState: State, event: Event, nextState: State, effects: Effect[]) => boolean
+  >;
+  trackMax?: RuleCollection<(state: State) => number>;
   isTerminal?: (state: State) => boolean;
   requirePhases?: readonly Phase[];
   warnDeadEnds?: boolean;
@@ -345,6 +357,23 @@ export interface MachineModel<
     pred: (effect: Effect) => boolean
   ): MachineModel<State, Event, Effect, Phase>;
   canAlwaysReachTerminal(): MachineModel<State, Event, Effect, Phase>;
+  canAlwaysReach(
+    name: string,
+    pred: (state: State) => boolean
+  ): MachineModel<State, Event, Effect, Phase>;
+  countTransitions(
+    name: string,
+    pred: (
+      prevState: State,
+      event: Event,
+      nextState: State,
+      effects: Effect[]
+    ) => boolean
+  ): MachineModel<State, Event, Effect, Phase>;
+  trackMax(
+    name: string,
+    metric: (state: State) => number
+  ): MachineModel<State, Event, Effect, Phase>;
   warnVacuousRules(): MachineModel<State, Event, Effect, Phase>;
   warnHighBranching(limit: number): MachineModel<State, Event, Effect, Phase>;
   warnDeadEvents(): MachineModel<State, Event, Effect, Phase>;

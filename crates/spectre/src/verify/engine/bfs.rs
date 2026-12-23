@@ -4,8 +4,8 @@ use std::collections::VecDeque;
 use crate::Machine;
 
 use super::super::SeededRunResult;
-use super::super::report::{VerifyReport, Violation, ViolationKind};
-use super::super::rules::RuleSet;
+use super::super::report::{LintWarning, VerifyReport, Violation, ViolationKind};
+use super::super::rules::{RuleSet, RunDiagnostics};
 use super::fxhash::{FxHashMap, FxHashSet};
 
 /// Configuration for bounded breadth-first search verification.
@@ -98,14 +98,20 @@ pub(crate) fn find_non_reaching_state(
 }
 
 pub(crate) fn make_liveness_violation<M: Machine>(
+    rule: &str,
     seed_idx: usize,
     trace: Vec<M::Event>,
     state: M::State,
 ) -> Violation<M> {
+    let message = if rule == "can_always_reach_terminal" {
+        "state cannot reach any terminal state (livelock or dead-end cycle)".to_owned()
+    } else {
+        format!("state cannot reach any `{rule}` target state (livelock or dead-end cycle)")
+    };
     Violation {
         kind: ViolationKind::Liveness,
-        rule: "can_always_reach_terminal".to_owned(),
-        message: "state cannot reach any terminal state (livelock or dead-end cycle)".to_owned(),
+        rule: rule.to_owned(),
+        message,
         trace,
         state: Box::new(state),
         seed_index: seed_idx,
@@ -160,6 +166,7 @@ where
                 ..VerifyReport::default()
             },
             FxHashSet::default(),
+            RunDiagnostics::default(),
         ));
     }
 
@@ -171,10 +178,14 @@ where
     }
 
     if config.max_states == 0 {
-        return Ok((VerifyReport::default(), FxHashSet::default()));
+        return Ok((
+            VerifyReport::default(),
+            FxHashSet::default(),
+            RunDiagnostics::default(),
+        ));
     }
 
-    let check_liveness = rules.check_can_always_reach_terminal;
+    let check_liveness = rules.has_liveness_targets();
     let initial_cap = config.max_states.min(4096);
     let mut visited: VisitedTable<M::State, usize> =
         VisitedTable::with_capacity(initial_cap, check_liveness);
@@ -186,7 +197,7 @@ where
     } else {
         Vec::new()
     };
-    let mut terminal_nodes: Vec<usize> = Vec::new();
+    let mut target_nodes: Vec<Vec<usize>> = vec![Vec::new(); rules.liveness_targets.len()];
     let mut exhaustive = true;
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
@@ -219,8 +230,10 @@ where
                             parent: None,
                         });
                         rev_edges.push(Vec::new());
-                        if M::is_terminal(seed) {
-                            terminal_nodes.push(node_idx);
+                        for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
+                            if pred(seed) {
+                                target_nodes[t_idx].push(node_idx);
+                            }
                         }
                         queue.push_back((node_idx, seed.clone()));
                     } else {
@@ -236,10 +249,22 @@ where
     let mut dead_end_states = 0usize;
     let mut max_branching = 0usize;
     let track_dead_events = rules.tracks_dead_events();
+    let track_vacuity = rules.tracks_vacuity();
+    let track_counters = rules.has_transition_counters();
+    let track_maxima = rules.has_state_maxima();
     let mut local_dead_events: FxHashMap<String, bool> = FxHashMap::default();
+    let mut local_phase_hits = rules.init_phase_hits();
+    let mut local_counters = vec![0u64; rules.transition_counters.len()];
+    let mut local_maxima = vec![0u64; rules.state_maxima.len()];
 
     while let Some((node_idx, state)) = queue.pop_front() {
         states_explored += 1;
+        if track_maxima {
+            rules.record_state_maxima(&mut local_maxima, &state);
+        }
+        if track_vacuity {
+            rules.record_state_vacuity(&mut local_phase_hits, &state);
+        }
         let node_seed_idx = nodes[node_idx].seed_idx;
         let node_depth = nodes[node_idx].depth;
 
@@ -248,7 +273,11 @@ where
             if state_events.len() > max_branching {
                 max_branching = state_events.len();
             }
-            if !state_events.is_empty() {
+            if state_events.is_empty() {
+                if !M::is_terminal(&state) {
+                    dead_end_states += 1;
+                }
+            } else {
                 exhaustive = false;
             }
             continue;
@@ -271,6 +300,18 @@ where
                 }
             };
             transitions_checked += 1;
+            if track_vacuity {
+                rules.record_transition_vacuity(&mut local_phase_hits, &state, &next);
+            }
+            if track_counters {
+                rules.record_transition_counters(
+                    &mut local_counters,
+                    &state,
+                    &event,
+                    &next,
+                    &effects,
+                );
+            }
             let state_changed = next != state;
             if state_changed {
                 has_progress = true;
@@ -316,8 +357,10 @@ where
                             parent: Some((node_idx, event)),
                         });
                         rev_edges.push(vec![node_idx]);
-                        if M::is_terminal(&next) {
-                            terminal_nodes.push(next_idx);
+                        for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
+                            if pred(&next) {
+                                target_nodes[t_idx].push(next_idx);
+                            }
                         }
                         queue.push_back((next_idx, next));
                     } else {
@@ -333,21 +376,20 @@ where
         }
     }
 
-    if check_liveness
-        && exhaustive
-        && let Some(bad_idx) = find_non_reaching_state(nodes.len(), &rev_edges, &terminal_nodes)
-    {
-        let seed_idx = nodes[bad_idx].seed_idx;
-        let trace = reconstruct_trace_to_node(&nodes, bad_idx);
-        let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
-        return Err((
-            seed_idx,
-            make_liveness_violation(seed_idx, trace, bad_state),
-        ));
-    }
-
-    if track_dead_events {
-        rules.merge_dead_events(local_dead_events);
+    if check_liveness && exhaustive {
+        for (t_idx, (rule_name, _)) in rules.liveness_targets.iter().enumerate() {
+            if let Some(bad_idx) =
+                find_non_reaching_state(nodes.len(), &rev_edges, &target_nodes[t_idx])
+            {
+                let seed_idx = nodes[bad_idx].seed_idx;
+                let trace = reconstruct_trace_to_node(&nodes, bad_idx);
+                let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
+                return Err((
+                    seed_idx,
+                    make_liveness_violation(rule_name, seed_idx, trace, bad_state),
+                ));
+            }
+        }
     }
 
     let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
@@ -359,10 +401,16 @@ where
         reached_phases,
         dead_end_states,
         max_branching,
+        counters: rules.build_counters_map(&local_counters),
+        maxima: rules.build_maxima_map(&local_maxima),
         lints: Vec::new(),
         violation: None,
     };
-    Ok((report, phases))
+    let diag = RunDiagnostics {
+        phase_rule_hits: local_phase_hits,
+        dead_events: local_dead_events,
+    };
+    Ok((report, phases, diag))
 }
 
 /// Multi-seed bounded BFS helper deduplicating visited states by `state_key(&state)`
@@ -391,6 +439,7 @@ where
                 ..VerifyReport::default()
             },
             FxHashSet::default(),
+            RunDiagnostics::default(),
         ));
     }
 
@@ -402,10 +451,18 @@ where
     }
 
     if config.max_states == 0 {
-        return Ok((VerifyReport::default(), FxHashSet::default()));
+        return Ok((
+            VerifyReport::default(),
+            FxHashSet::default(),
+            RunDiagnostics::default(),
+        ));
     }
 
-    let check_liveness = rules.check_can_always_reach_terminal;
+    let check_liveness = rules.has_liveness_targets();
+    let track_dead_events = rules.tracks_dead_events();
+    let track_vacuity = rules.tracks_vacuity();
+    let track_counters = rules.has_transition_counters();
+    let track_maxima = rules.has_state_maxima();
     let initial_cap = config.max_states.min(4096);
     let mut visited: VisitedTable<K, usize> =
         VisitedTable::with_capacity(initial_cap, check_liveness);
@@ -417,10 +474,20 @@ where
     } else {
         Vec::new()
     };
-    let mut terminal_nodes: Vec<usize> = Vec::new();
+    let mut target_nodes: Vec<Vec<usize>> = vec![Vec::new(); rules.liveness_targets.len()];
+    let mut node_target_masks: Vec<Vec<bool>> = if check_liveness {
+        Vec::with_capacity(initial_cap)
+    } else {
+        Vec::new()
+    };
+    let mut liveness_key_mismatches = vec![false; rules.liveness_targets.len()];
+    let mut local_maxima = vec![0u64; rules.state_maxima.len()];
     let mut exhaustive = true;
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
+        if track_maxima {
+            rules.record_state_maxima(&mut local_maxima, seed);
+        }
         let key = state_key(seed);
         match &mut visited {
             VisitedTable::Set(set) => {
@@ -440,24 +507,36 @@ where
                 }
             }
             VisitedTable::Map(map) => {
-                if !map.contains_key(&key) {
-                    if map.len() < config.max_states {
-                        let node_idx = nodes.len();
-                        map.insert(key, node_idx);
-                        phases.insert(M::phase(seed));
-                        nodes.push(BfsNode {
-                            seed_idx,
-                            depth: 0,
-                            parent: None,
-                        });
-                        rev_edges.push(Vec::new());
-                        if M::is_terminal(seed) {
-                            terminal_nodes.push(node_idx);
+                if let Some(&dst_idx) = map.get(&key) {
+                    for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
+                        if !liveness_key_mismatches[t_idx]
+                            && pred(seed) != node_target_masks[dst_idx][t_idx]
+                        {
+                            liveness_key_mismatches[t_idx] = true;
                         }
-                        queue.push_back((node_idx, seed.clone()));
-                    } else {
-                        exhaustive = false;
                     }
+                } else if map.len() < config.max_states {
+                    let node_idx = nodes.len();
+                    map.insert(key, node_idx);
+                    phases.insert(M::phase(seed));
+                    nodes.push(BfsNode {
+                        seed_idx,
+                        depth: 0,
+                        parent: None,
+                    });
+                    rev_edges.push(Vec::new());
+                    let mut mask = Vec::with_capacity(rules.liveness_targets.len());
+                    for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
+                        let is_target = pred(seed);
+                        mask.push(is_target);
+                        if is_target {
+                            target_nodes[t_idx].push(node_idx);
+                        }
+                    }
+                    node_target_masks.push(mask);
+                    queue.push_back((node_idx, seed.clone()));
+                } else {
+                    exhaustive = false;
                 }
             }
         }
@@ -467,11 +546,18 @@ where
     let mut transitions_checked = 0usize;
     let mut dead_end_states = 0usize;
     let mut max_branching = 0usize;
-    let track_dead_events = rules.tracks_dead_events();
     let mut local_dead_events: FxHashMap<String, bool> = FxHashMap::default();
+    let mut local_phase_hits = rules.init_phase_hits();
+    let mut local_counters = vec![0u64; rules.transition_counters.len()];
 
     while let Some((node_idx, state)) = queue.pop_front() {
         states_explored += 1;
+        if track_maxima {
+            rules.record_state_maxima(&mut local_maxima, &state);
+        }
+        if track_vacuity {
+            rules.record_state_vacuity(&mut local_phase_hits, &state);
+        }
         let node_seed_idx = nodes[node_idx].seed_idx;
         let node_depth = nodes[node_idx].depth;
 
@@ -480,7 +566,11 @@ where
             if state_events.len() > max_branching {
                 max_branching = state_events.len();
             }
-            if !state_events.is_empty() {
+            if state_events.is_empty() {
+                if !M::is_terminal(&state) {
+                    dead_end_states += 1;
+                }
+            } else {
                 exhaustive = false;
             }
             continue;
@@ -503,6 +593,21 @@ where
                 }
             };
             transitions_checked += 1;
+            if track_maxima {
+                rules.record_state_maxima(&mut local_maxima, &next);
+            }
+            if track_vacuity {
+                rules.record_transition_vacuity(&mut local_phase_hits, &state, &next);
+            }
+            if track_counters {
+                rules.record_transition_counters(
+                    &mut local_counters,
+                    &state,
+                    &event,
+                    &next,
+                    &effects,
+                );
+            }
             let state_changed = next != state;
             if state_changed {
                 has_progress = true;
@@ -536,6 +641,13 @@ where
                 }
                 VisitedTable::Map(map) => {
                     if let Some(&dst_idx) = map.get(&next_key) {
+                        for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
+                            if !liveness_key_mismatches[t_idx]
+                                && pred(&next) != node_target_masks[dst_idx][t_idx]
+                            {
+                                liveness_key_mismatches[t_idx] = true;
+                            }
+                        }
                         if dst_idx != node_idx {
                             rev_edges[dst_idx].push(node_idx);
                         }
@@ -549,9 +661,15 @@ where
                             parent: Some((node_idx, event)),
                         });
                         rev_edges.push(vec![node_idx]);
-                        if M::is_terminal(&next) {
-                            terminal_nodes.push(next_idx);
+                        let mut mask = Vec::with_capacity(rules.liveness_targets.len());
+                        for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
+                            let is_target = pred(&next);
+                            mask.push(is_target);
+                            if is_target {
+                                target_nodes[t_idx].push(next_idx);
+                            }
                         }
+                        node_target_masks.push(mask);
                         queue.push_back((next_idx, next));
                     } else {
                         phases.insert(M::phase(&next));
@@ -566,21 +684,32 @@ where
         }
     }
 
-    if check_liveness
-        && exhaustive
-        && let Some(bad_idx) = find_non_reaching_state(nodes.len(), &rev_edges, &terminal_nodes)
-    {
-        let seed_idx = nodes[bad_idx].seed_idx;
-        let trace = reconstruct_trace_to_node(&nodes, bad_idx);
-        let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
-        return Err((
-            seed_idx,
-            make_liveness_violation(seed_idx, trace, bad_state),
-        ));
+    if check_liveness && exhaustive {
+        for (t_idx, (rule_name, _)) in rules.liveness_targets.iter().enumerate() {
+            if let Some(bad_idx) =
+                find_non_reaching_state(nodes.len(), &rev_edges, &target_nodes[t_idx])
+            {
+                let seed_idx = nodes[bad_idx].seed_idx;
+                let trace = reconstruct_trace_to_node(&nodes, bad_idx);
+                let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
+                return Err((
+                    seed_idx,
+                    make_liveness_violation(rule_name, seed_idx, trace, bad_state),
+                ));
+            }
+        }
     }
 
-    if track_dead_events {
-        rules.merge_dead_events(local_dead_events);
+    let mut lints = Vec::new();
+    for (t_idx, (rule_name, _)) in rules.liveness_targets.iter().enumerate() {
+        if liveness_key_mismatches[t_idx] {
+            lints.push(LintWarning {
+                rule: rule_name.clone().into_owned(),
+                message: format!(
+                    "state_key abstraction collided states that disagree on liveness target `{rule_name}`; liveness result may be unsound — refine state_key to preserve target predicate"
+                ),
+            });
+        }
     }
 
     let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
@@ -592,8 +721,14 @@ where
         reached_phases,
         dead_end_states,
         max_branching,
-        lints: Vec::new(),
+        counters: rules.build_counters_map(&local_counters),
+        maxima: rules.build_maxima_map(&local_maxima),
+        lints,
         violation: None,
     };
-    Ok((report, phases))
+    let diag = RunDiagnostics {
+        phase_rule_hits: local_phase_hits,
+        dead_events: local_dead_events,
+    };
+    Ok((report, phases, diag))
 }

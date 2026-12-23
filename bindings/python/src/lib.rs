@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -1230,6 +1230,9 @@ fn build_ruleset(
     on_exit_rules: Vec<InternedPhaseRule>,
     on_transition_rules: Vec<InternedTransitionRule>,
     can_always_reach_terminal: bool,
+    can_always_reach_rules: Vec<NamedRule>,
+    count_transitions_rules: Vec<NamedRule>,
+    track_max_rules: Vec<NamedRule>,
     warn_vacuous_rules: bool,
     warn_high_branching: Option<usize>,
     warn_dead_events: bool,
@@ -1321,6 +1324,111 @@ fn build_ruleset(
 
     if can_always_reach_terminal {
         rules = rules.can_always_reach_terminal();
+    }
+
+    for rule in can_always_reach_rules {
+        let cb = rule.callback;
+        rules = rules.can_always_reach(rule.name, move |state: &InternedVal| {
+            if has_py_err() {
+                return true;
+            }
+            Python::attach(|py| {
+                let Some(py_state) = lookup_py(py, *state) else {
+                    return true;
+                };
+                let res = (|| -> PyResult<bool> { cb.bind(py).call1((py_state,))?.is_truthy() })();
+                match res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        record_py_err(err);
+                        true
+                    }
+                }
+            })
+        });
+    }
+
+    for rule in count_transitions_rules {
+        let cb = rule.callback;
+        rules = rules.count_transitions(
+            rule.name,
+            move |prev: &InternedVal,
+                  event: &InternedVal,
+                  next: &InternedVal,
+                  effects: &[InternedVal]| {
+                if has_py_err() {
+                    return false;
+                }
+                Python::attach(|py| {
+                    let Some((py_prev, py_event, py_next, py_effects)) = ACTIVE_CTX.with(|slot| {
+                        let borrow = slot.borrow();
+                        let ctx = borrow.as_ref()?;
+                        if ctx.py_err.is_some() {
+                            return None;
+                        }
+                        let fx: Vec<Py<PyAny>> =
+                            effects.iter().map(|id| ctx.get_py(py, *id)).collect();
+                        Some((
+                            ctx.get_py(py, *prev),
+                            ctx.get_py(py, *event),
+                            ctx.get_py(py, *next),
+                            fx,
+                        ))
+                    }) else {
+                        return false;
+                    };
+                    let res = (|| -> PyResult<bool> {
+                        let fx_list = PyList::new(py, py_effects)?;
+                        cb.bind(py)
+                            .call1((py_prev, py_event, py_next, fx_list))?
+                            .is_truthy()
+                    })();
+                    match res {
+                        Ok(v) => v,
+                        Err(err) => {
+                            record_py_err(err);
+                            false
+                        }
+                    }
+                })
+            },
+        );
+    }
+
+    for rule in track_max_rules {
+        let rule_name = rule.name.clone();
+        let cb = rule.callback;
+        rules = rules.track_max(rule.name, move |state: &InternedVal| {
+            if has_py_err() {
+                return 0;
+            }
+            Python::attach(|py| {
+                let Some(py_state) = lookup_py(py, *state) else {
+                    return 0;
+                };
+                let res = (|| -> PyResult<u64> {
+                    let out = cb.bind(py).call1((py_state,))?;
+                    if out.is_instance_of::<PyBool>() || !out.is_instance_of::<PyInt>() {
+                        return Err(PyValueError::new_err(format!(
+                            "track_max `{rule_name}` must return a non-negative int, got {}",
+                            out.get_type().name()?
+                        )));
+                    }
+                    out.extract::<u64>().map_err(|_| {
+                        PyValueError::new_err(format!(
+                            "track_max `{rule_name}` must return a non-negative int within u64 range"
+                        ))
+                    })
+                })();
+                match res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        record_py_err(err);
+                        0
+                    }
+                }
+            })
+        });
     }
 
     if warn_vacuous_rules {
@@ -1660,7 +1768,7 @@ impl PyViolation {
     }
 }
 
-/// Configuration for deterministic coverage-guided fuzzing passed to [`verify`].
+/// Configuration for deterministic random-walk fuzzing passed to [`verify`].
 #[pyclass(name = "FuzzOptions")]
 #[derive(Clone, Copy)]
 pub struct PyFuzzOptions {
@@ -1783,6 +1891,10 @@ pub struct PyVerifyReport {
     pub dead_end_states: usize,
     #[pyo3(get)]
     pub max_branching: usize,
+    #[pyo3(get)]
+    pub counters: Py<PyDict>,
+    #[pyo3(get)]
+    pub maxima: Py<PyDict>,
     inner: SpectreVerifyReport<PyFormattedMachine>,
 }
 
@@ -1910,6 +2022,14 @@ fn finalize_verify_result(
 
     match result {
         Ok(report) => {
+            let py_counters = PyDict::new(py);
+            for (k, v) in &report.counters {
+                py_counters.set_item(k, *v)?;
+            }
+            let py_maxima = PyDict::new(py);
+            for (k, v) in &report.maxima {
+                py_maxima.set_item(k, *v)?;
+            }
             let inner = SpectreVerifyReport::<PyFormattedMachine> {
                 states_explored: report.states_explored,
                 transitions_checked: report.transitions_checked,
@@ -1918,6 +2038,8 @@ fn finalize_verify_result(
                 reached_phases: Vec::new(),
                 dead_end_states: report.dead_end_states,
                 max_branching: report.max_branching,
+                counters: report.counters,
+                maxima: report.maxima,
                 lints: Vec::new(),
                 violation: None,
             };
@@ -1934,6 +2056,8 @@ fn finalize_verify_result(
                     reached_phases: py_reached_phases.unbind(),
                     dead_end_states: report.dead_end_states,
                     max_branching: report.max_branching,
+                    counters: py_counters.unbind(),
+                    maxima: py_maxima.unbind(),
                     inner,
                 },
             )?;
@@ -2068,6 +2192,8 @@ fn finalize_verify_result(
                 reached_phases: Vec::new(),
                 dead_end_states: 0,
                 max_branching: 0,
+                counters: BTreeMap::new(),
+                maxima: BTreeMap::new(),
                 lints: Vec::new(),
                 violation: Some(fmt_violation),
             };
@@ -2084,6 +2210,8 @@ fn finalize_verify_result(
                     reached_phases: py_reached_phases.unbind(),
                     dead_end_states: 0,
                     max_branching: 0,
+                    counters: PyDict::new(py).unbind(),
+                    maxima: PyDict::new(py).unbind(),
                     inner,
                 },
             )
@@ -2549,7 +2677,7 @@ fn parse_require_phases(
 }
 
 /// Verify a state machine from `init` and/or `seeds` using bounded BFS followed
-/// automatically by deterministic coverage-guided fuzzing (when `fuzz` is enabled
+/// automatically by deterministic random-walk fuzzing (when `fuzz` is enabled
 /// and BFS hits its state/depth bound) and counterexample shrinking.
 #[allow(clippy::too_many_arguments)]
 fn verify_impl(
@@ -2568,6 +2696,9 @@ fn verify_impl(
     on_exit_rules: Vec<PhaseRule>,
     on_transition_rules: Vec<TransitionRule>,
     can_always_reach_terminal: bool,
+    can_always_reach_rules: Vec<NamedRule>,
+    count_transitions_rules: Vec<NamedRule>,
+    track_max_rules: Vec<NamedRule>,
     max_states: usize,
     max_depth: Option<usize>,
     fuzz: Py<PyAny>,
@@ -2616,6 +2747,9 @@ fn verify_impl(
     let on_exit_interned = intern_phase_rules(py, &mut ctx, on_exit_rules)?;
     let on_transition_interned = intern_transition_rules(py, &mut ctx, on_transition_rules)?;
     let use_rust_bfs = can_always_reach_terminal
+        || !can_always_reach_rules.is_empty()
+        || !count_transitions_rules.is_empty()
+        || !track_max_rules.is_empty()
         || !in_phase_interned.is_empty()
         || !on_enter_interned.is_empty()
         || !on_exit_interned.is_empty()
@@ -2638,6 +2772,9 @@ fn verify_impl(
             on_exit_interned,
             on_transition_interned,
             can_always_reach_terminal,
+            can_always_reach_rules,
+            count_transitions_rules,
+            track_max_rules,
             warn_vacuous_rules,
             warn_high_branching,
             warn_dead_events,
@@ -2665,13 +2802,19 @@ fn verify_impl(
         );
     }
 
-    // Delegate phase-scoped rules and liveness directly into Rust's `RuleSet` + `verify_from_seeds`.
+    // Delegate phase-scoped rules, liveness, and stat trackers directly into Rust's `RuleSet` + `verify_from_seeds`.
     if use_rust_bfs {
         if max_states == 0 {
             let mut report = SpectreVerifyReport::default();
             if can_always_reach_terminal {
                 report.lints.push(SpectreLintWarning {
                     rule: "can_always_reach_terminal".to_owned(),
+                    message: "skipped because exploration was not exhaustive".to_owned(),
+                });
+            }
+            for rule in &can_always_reach_rules {
+                report.lints.push(SpectreLintWarning {
+                    rule: rule.name.clone(),
                     message: "skipped because exploration was not exhaustive".to_owned(),
                 });
             }
@@ -2695,6 +2838,9 @@ fn verify_impl(
             on_exit_interned,
             on_transition_interned,
             can_always_reach_terminal,
+            can_always_reach_rules,
+            count_transitions_rules,
+            track_max_rules,
             warn_vacuous_rules,
             warn_high_branching,
             warn_dead_events,
@@ -2752,6 +2898,17 @@ fn verify_impl(
                             fuzz_report.lints.push(bfs_hb);
                         }
                     }
+                    let mut counters = bfs_report.counters;
+                    for (k, v) in fuzz_report.counters {
+                        *counters.entry(k).or_insert(0) += v;
+                    }
+                    let mut maxima = bfs_report.maxima;
+                    for (k, v) in fuzz_report.maxima {
+                        maxima
+                            .entry(k)
+                            .and_modify(|cur| *cur = (*cur).max(v))
+                            .or_insert(v);
+                    }
                     SpectreVerifyReport {
                         states_explored: bfs_report.states_explored + fuzz_report.states_explored,
                         transitions_checked: bfs_report.transitions_checked
@@ -2760,6 +2917,8 @@ fn verify_impl(
                         exhaustive: false,
                         dead_end_states: bfs_report.dead_end_states,
                         max_branching,
+                        counters,
+                        maxima,
                         lints: fuzz_report.lints,
                         ..SpectreVerifyReport::default()
                     }
@@ -2816,6 +2975,9 @@ fn verify_impl(
                 Vec::new(),
                 Vec::new(),
                 false,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
                 false,
                 None,
                 false,
@@ -2875,6 +3037,9 @@ fn verify_impl(
                     Vec::new(),
                     Vec::new(),
                     false,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
                     false,
                     None,
                     false,
@@ -2995,6 +3160,9 @@ fn verify(
         on_exit_rules,
         on_transition_rules,
         can_always_reach_terminal,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
         max_states,
         max_depth,
         fuzz,
@@ -3551,6 +3719,9 @@ pub struct PyModel {
     on_exit: Vec<PhaseRule>,
     on_transition: Vec<TransitionRule>,
     can_always_reach_terminal: bool,
+    can_always_reach: Vec<NamedRule>,
+    count_transitions: Vec<NamedRule>,
+    track_max: Vec<NamedRule>,
     warn_vacuous_rules: bool,
     warn_high_branching: Option<usize>,
     warn_dead_events: bool,
@@ -3642,6 +3813,9 @@ impl PyModel {
             on_exit: on_exit_rules,
             on_transition: on_transition_rules,
             can_always_reach_terminal,
+            can_always_reach: Vec::new(),
+            count_transitions: Vec::new(),
+            track_max: Vec::new(),
             warn_vacuous_rules,
             warn_high_branching,
             warn_dead_events,
@@ -3825,6 +3999,55 @@ impl PyModel {
         slf
     }
 
+    fn can_always_reach<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        name: String,
+        pred: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        ensure_callable(&pred, "can_always_reach")?;
+        slf.can_always_reach.push(NamedRule {
+            name,
+            callback: pred.unbind(),
+        });
+        Ok(slf)
+    }
+
+    fn count_transitions<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        name: String,
+        pred: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        ensure_callable(&pred, "count_transitions")?;
+        if slf.count_transitions.iter().any(|r| r.name == name) {
+            return Err(PyValueError::new_err(format!(
+                "duplicate transition counter name: `{name}`"
+            )));
+        }
+        slf.count_transitions.push(NamedRule {
+            name,
+            callback: pred.unbind(),
+        });
+        Ok(slf)
+    }
+
+    fn track_max<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        name: String,
+        metric: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        ensure_callable(&metric, "track_max")?;
+        if slf.track_max.iter().any(|r| r.name == name) {
+            return Err(PyValueError::new_err(format!(
+                "duplicate state maximum tracker name: `{name}`"
+            )));
+        }
+        slf.track_max.push(NamedRule {
+            name,
+            callback: metric.unbind(),
+        });
+        Ok(slf)
+    }
+
     fn warn_vacuous_rules<'py>(mut slf: PyRefMut<'py, Self>) -> PyRefMut<'py, Self> {
         slf.warn_vacuous_rules = true;
         slf
@@ -3907,6 +4130,9 @@ impl PyModel {
             clone_phase_rules(py, &self.on_exit),
             clone_transition_rules(py, &self.on_transition),
             can_always_reach_terminal.unwrap_or(self.can_always_reach_terminal),
+            clone_named_rules(py, &self.can_always_reach),
+            clone_named_rules(py, &self.count_transitions),
+            clone_named_rules(py, &self.track_max),
             max_states,
             max_depth,
             fuzz,

@@ -105,11 +105,28 @@ const finalState = await actor;
 
 ## Choose the rule that matches the promise
 
-| Rule | Question | Payment example |
+Spectre organizes verification rules into two clean layers plus concurrency checks:
+
+### Layer 0 — Core Primitives
+
+| Primitive (Rust / Python / TypeScript) | Question | Payment example |
 | --- | --- | --- |
 | `invariant` | What must hold in every reachable state, including the initial one? | Refunded plus pending cents never exceed captured cents. |
 | `pre` | What must be true about an incoming event before the transition runs? | If the decoder guarantees whole cents, every refund request must contain a whole number of cents. |
 | `post` | Given the old state and event, what may change or be emitted? | A second request while refunding must leave the payment unchanged and emit no effects. |
+| `can_always_reach` / `canAlwaysReach` | Can every reachable state still reach some state satisfying a target predicate (`AG EF`)? | From any reachable state, a payment can still reach a settled state (or a cyclic server can return to `Idle`). |
+| `count_transitions` / `countTransitions` | How many explored transitions matched a predicate? Recorded in `report.counters`. | Count how many transitions emitted a `Refund` effect. |
+| `track_max` / `trackMax` | What was the maximum non-negative integer metric observed across reachable states? Recorded in `report.maxima`. | Track the peak pending refund count or queue depth. |
+| `lint` | Advisory post-verification check over `VerifyReport` (including `counters` and `maxima`). | Warn if `report.counters["refunds"] == 0`. |
+
+### Layer 1 — Derived Utilities & Concurrency
+
+Built directly on Layer 0 primitives, these ergonomic helpers express common state-machine patterns without boilerplate:
+
+- **State & phase utilities**: `never`, `in_phase` / `inPhase`, `forbid_phase` / `forbidPhase`.
+- **Transition & effect utilities**: `on_enter` / `onEnter`, `on_exit` / `onExit`, `on_transition` / `onTransition`, `allow_phase_transitions`, `forbid_transition` / `forbidTransition`, `no_effects_in` / `noEffectsIn`, `forbid_effect_in` / `forbidEffectIn`, `terminal_immutable`.
+- **Liveness utility**: `can_always_reach_terminal` / `canAlwaysReachTerminal` (implemented via `can_always_reach` targeting terminal states).
+- **Concurrency (`spectre::verify::rules::concurrency`)**: Directed resource acquisition lock-order cycle detection (`check_lock_order` / `checkLockOrder`).
 
 A failed `pre` is a violation, not a way to skip an event. If callers can ask for too much, include that request and check rejection with `post`. Otherwise you assume away the bug you meant to find.
 

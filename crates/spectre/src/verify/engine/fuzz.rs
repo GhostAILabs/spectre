@@ -1,7 +1,7 @@
 use crate::Machine;
 
 use super::super::report::{VerifyReport, Violation};
-use super::super::rules::RuleSet;
+use super::super::rules::{RuleSet, RunDiagnostics};
 use super::super::{
     DEFAULT_FUZZ_ITERATIONS, DEFAULT_FUZZ_MAX_STEPS, DEFAULT_FUZZ_SEED, SeededRunResult,
 };
@@ -79,6 +79,9 @@ pub(crate) fn run_fuzz_iteration<M, F>(
     phases: &mut FxHashSet<M::Phase>,
     trace: &mut Vec<M::Event>,
     local_dead_events: &mut FxHashMap<String, bool>,
+    local_phase_hits: &mut [bool],
+    local_counters: &mut [u64],
+    local_maxima: &mut [u64],
 ) -> Result<(usize, usize, usize), (usize, Violation<M>)>
 where
     M: Machine,
@@ -90,6 +93,9 @@ where
     trace.clear();
 
     let track_dead_events = rules.tracks_dead_events();
+    let track_vacuity = !local_phase_hits.is_empty();
+    let track_counters = !local_counters.is_empty();
+    let track_maxima = !local_maxima.is_empty();
     let mut states_explored = 0usize;
     let mut transitions_checked = 0usize;
     let mut max_branching = 0usize;
@@ -116,6 +122,16 @@ where
             }
         };
 
+        if track_vacuity {
+            rules.record_transition_vacuity(local_phase_hits, &state, &next);
+            rules.record_state_vacuity(local_phase_hits, &next);
+        }
+        if track_counters {
+            rules.record_transition_counters(local_counters, &state, &event, &next, &effects);
+        }
+        if track_maxima {
+            rules.record_state_maxima(local_maxima, &next);
+        }
         if track_dead_events {
             rules.record_dead_event_local(
                 local_dead_events,
@@ -152,7 +168,11 @@ where
     F: Fn(&M::State) -> Vec<M::Event>,
 {
     if seeds.is_empty() {
-        return Ok((VerifyReport::default(), FxHashSet::default()));
+        return Ok((
+            VerifyReport::default(),
+            FxHashSet::default(),
+            RunDiagnostics::default(),
+        ));
     }
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
@@ -164,8 +184,19 @@ where
     }
 
     let mut phases: FxHashSet<M::Phase> = FxHashSet::default();
+    let mut local_counters = vec![0u64; rules.transition_counters.len()];
+    let mut local_maxima = vec![0u64; rules.state_maxima.len()];
+    let mut local_phase_hits = rules.init_phase_hits();
+    let track_maxima = rules.has_state_maxima();
+    let track_vacuity = rules.tracks_vacuity();
     for seed in seeds {
         phases.insert(M::phase(seed));
+        if track_maxima {
+            rules.record_state_maxima(&mut local_maxima, seed);
+        }
+        if track_vacuity {
+            rules.record_state_vacuity(&mut local_phase_hits, seed);
+        }
     }
 
     let mut trace: Vec<M::Event> = Vec::with_capacity(config.max_steps);
@@ -185,16 +216,15 @@ where
             &mut phases,
             &mut trace,
             &mut local_dead_events,
+            &mut local_phase_hits,
+            &mut local_counters,
+            &mut local_maxima,
         )?;
         local_states += st;
         transitions_checked += tr;
         if mb > max_branching {
             max_branching = mb;
         }
-    }
-
-    if rules.tracks_dead_events() {
-        rules.merge_dead_events(local_dead_events);
     }
 
     let reached_phases: Vec<M::Phase> = phases.iter().cloned().collect();
@@ -206,8 +236,14 @@ where
         reached_phases,
         dead_end_states: 0,
         max_branching,
+        counters: rules.build_counters_map(&local_counters),
+        maxima: rules.build_maxima_map(&local_maxima),
         lints: Vec::new(),
         violation: None,
     };
-    Ok((report, phases))
+    let diag = RunDiagnostics {
+        phase_rule_hits: local_phase_hits,
+        dead_events: local_dead_events,
+    };
+    Ok((report, phases, diag))
 }

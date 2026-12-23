@@ -305,7 +305,7 @@ where
         self.verify(init, VerifyConfig::exhaustive(max_states))
     }
 
-    /// Run deterministic coverage-guided fuzzing on this model.
+    /// Run deterministic random-walk fuzzing on this model.
     pub fn verify_fuzz<K>(
         &self,
         init: &M::State,

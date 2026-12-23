@@ -1,4 +1,5 @@
 use core::fmt::{self, Write as _};
+use std::collections::BTreeMap;
 
 use crate::Machine;
 pub(crate) use crate::fmt_util::write_json_str;
@@ -363,6 +364,10 @@ pub struct VerifyReport<M: Machine> {
     pub dead_end_states: usize,
     /// Maximum number of candidate events returned by the event generator for any explored state.
     pub max_branching: usize,
+    /// Transition counter totals recorded via [`super::RuleSet::count_transitions`].
+    pub counters: BTreeMap<String, u64>,
+    /// State metric maxima recorded via [`super::RuleSet::track_max`].
+    pub maxima: BTreeMap<String, u64>,
     /// Advisory lint warnings emitted after a passing verification.
     pub lints: Vec<LintWarning>,
     /// Optional counterexample when constructed from a failed verification result.
@@ -379,6 +384,8 @@ impl<M: Machine> Default for VerifyReport<M> {
             reached_phases: Vec::new(),
             dead_end_states: 0,
             max_branching: 0,
+            counters: BTreeMap::new(),
+            maxima: BTreeMap::new(),
             lints: Vec::new(),
             violation: None,
         }
@@ -395,6 +402,8 @@ impl<M: Machine> Clone for VerifyReport<M> {
             reached_phases: self.reached_phases.clone(),
             dead_end_states: self.dead_end_states,
             max_branching: self.max_branching,
+            counters: self.counters.clone(),
+            maxima: self.maxima.clone(),
             lints: self.lints.clone(),
             violation: self.violation.clone(),
         }
@@ -428,6 +437,8 @@ impl<M: Machine> PartialEq for VerifyReport<M> {
             && self.exhaustive == other.exhaustive
             && self.dead_end_states == other.dead_end_states
             && self.max_branching == other.max_branching
+            && self.counters == other.counters
+            && self.maxima == other.maxima
             && self.lints == other.lints
             && phases_eq
             && violation_eq
@@ -452,6 +463,8 @@ where
             .field("reached_phases", &self.reached_phases)
             .field("dead_end_states", &self.dead_end_states)
             .field("max_branching", &self.max_branching)
+            .field("counters", &self.counters)
+            .field("maxima", &self.maxima)
             .field("lints", &self.lints)
             .field("violation", &self.violation)
             .finish()
@@ -550,6 +563,24 @@ impl<M: Machine> VerifyReport<M> {
             "PASS ({mode}): {} states, {} transitions, {} phases",
             self.states_explored, self.transitions_checked, self.phases_covered
         );
+        if !self.counters.is_empty() {
+            out.push_str("\n  counters: ");
+            for (idx, (name, count)) in self.counters.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{name}={count}");
+            }
+        }
+        if !self.maxima.is_empty() {
+            out.push_str("\n  maxima: ");
+            for (idx, (name, max_val)) in self.maxima.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{name}={max_val}");
+            }
+        }
         for lint in &self.lints {
             let _ = write!(out, "\n  warning [lint] {}: {}", lint.rule, lint.message);
         }
@@ -603,7 +634,7 @@ impl<M: Machine> VerifyReport<M> {
         out.push('{');
         let _ = write!(
             out,
-            "\"ok\":{},\"exhaustive\":{},\"states_explored\":{},\"transitions_explored\":{},\"phases_covered\":{},\"dead_end_states\":{},\"max_branching\":{},\"lints\":[",
+            "\"ok\":{},\"exhaustive\":{},\"states_explored\":{},\"transitions_explored\":{},\"phases_covered\":{},\"dead_end_states\":{},\"max_branching\":{}",
             self.is_ok(),
             self.exhaustive,
             self.states_explored,
@@ -612,6 +643,29 @@ impl<M: Machine> VerifyReport<M> {
             self.dead_end_states,
             self.max_branching
         );
+        if !self.counters.is_empty() {
+            out.push_str(",\"counters\":{");
+            for (idx, (name, count)) in self.counters.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_str(name, &mut out);
+                let _ = write!(out, ":{count}");
+            }
+            out.push('}');
+        }
+        if !self.maxima.is_empty() {
+            out.push_str(",\"maxima\":{");
+            for (idx, (name, max_val)) in self.maxima.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_str(name, &mut out);
+                let _ = write!(out, ":{max_val}");
+            }
+            out.push('}');
+        }
+        out.push_str(",\"lints\":[");
         for (idx, lint) in self.lints.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
