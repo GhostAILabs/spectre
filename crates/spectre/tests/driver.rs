@@ -311,7 +311,7 @@ mod tokio_tests {
     #[test]
     #[should_panic(expected = "TokioDriver::on_tick interval must be non-zero")]
     fn tokio_driver_on_tick_rejects_zero_duration() {
-        let _ = TokioDriver::<JobMachine>::new(
+        let _ = spectre::driver::TokioDriver::<JobMachine>::new(
             JobState {
                 count: 0,
                 done: false,
@@ -319,5 +319,267 @@ mod tokio_tests {
             1,
         )
         .on_tick(Duration::ZERO, || JobEvent::Tick);
+    }
+}
+
+mod reconcile_tests {
+    use std::cell::Cell;
+
+    use spectre::Machine;
+    use spectre::driver::{DriverError, ReconcileDriver, ReconcileOutcome};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ReplicaSetState {
+        desired: u32,
+        ready: u32,
+        terminated: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum ReplicaPhase {
+        Scaling,
+        Steady,
+        Terminated,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ReplicaEvent {
+        ObservedReady(u32),
+        PodCreated,
+        PodDeleted,
+        Terminate,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ReplicaEffect {
+        CreatePod,
+        DeletePod,
+        EmitDeletedAudit,
+    }
+
+    struct ReplicaSetMachine;
+
+    impl Machine for ReplicaSetMachine {
+        type State = ReplicaSetState;
+        type Event = ReplicaEvent;
+        type Effect = ReplicaEffect;
+        type Ctx = u32; // max pod cap
+        type Phase = ReplicaPhase;
+
+        fn phase(state: &Self::State) -> Self::Phase {
+            if state.terminated {
+                ReplicaPhase::Terminated
+            } else if state.ready == state.desired {
+                ReplicaPhase::Steady
+            } else {
+                ReplicaPhase::Scaling
+            }
+        }
+
+        fn is_terminal(state: &Self::State) -> bool {
+            state.terminated
+        }
+
+        fn transition(
+            state: &Self::State,
+            event: &Self::Event,
+            max_pods: &Self::Ctx,
+        ) -> (Self::State, Vec<Self::Effect>) {
+            if state.terminated {
+                return (state.clone(), Vec::new());
+            }
+            let mut next = state.clone();
+            let mut fx = Vec::new();
+            let target = state.desired.min(*max_pods);
+
+            match *event {
+                ReplicaEvent::ObservedReady(actual) => {
+                    next.ready = actual;
+                    if actual < target {
+                        fx.push(ReplicaEffect::CreatePod);
+                    } else if actual > target {
+                        fx.push(ReplicaEffect::DeletePod);
+                    }
+                }
+                ReplicaEvent::PodCreated => {
+                    next.ready += 1;
+                    if next.ready < target {
+                        fx.push(ReplicaEffect::CreatePod);
+                    }
+                }
+                ReplicaEvent::PodDeleted => {
+                    next.ready = next.ready.saturating_sub(1);
+                    if next.ready > target {
+                        fx.push(ReplicaEffect::DeletePod);
+                    }
+                }
+                ReplicaEvent::Terminate => {
+                    next.terminated = true;
+                    fx.push(ReplicaEffect::EmitDeletedAudit);
+                }
+            }
+            (next, fx)
+        }
+    }
+
+    #[test]
+    fn reconcile_once_scales_replicas_and_goes_idle() {
+        let mut driver = ReconcileDriver::<ReplicaSetMachine>::new(
+            ReplicaSetState {
+                desired: 3,
+                ready: 0,
+                terminated: false,
+            },
+            10,
+        );
+        assert_eq!(*driver.ctx(), 10);
+        *driver.ctx_mut() = 5;
+        assert_eq!(*driver.ctx(), 5);
+        assert_eq!(driver.phase(), ReplicaPhase::Scaling);
+
+        let cluster_pods = Cell::new(0u32);
+
+        // Single reconcile_once observes 0 pods, creates 3 via chained follow-ups.
+        let outcome = driver
+            .reconcile_once(
+                |s| {
+                    let actual = cluster_pods.get();
+                    if actual != s.desired {
+                        Some(ReplicaEvent::ObservedReady(actual))
+                    } else {
+                        None
+                    }
+                },
+                |fx| match fx {
+                    ReplicaEffect::CreatePod => {
+                        cluster_pods.set(cluster_pods.get() + 1);
+                        Some(ReplicaEvent::PodCreated)
+                    }
+                    ReplicaEffect::DeletePod => {
+                        cluster_pods.set(cluster_pods.get().saturating_sub(1));
+                        Some(ReplicaEvent::PodDeleted)
+                    }
+                    ReplicaEffect::EmitDeletedAudit => None,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            ReconcileOutcome::Reconciled {
+                transitions: 4, // ObservedReady(0) + 3x PodCreated
+                effects_handled: 3,
+            }
+        );
+        assert_eq!(cluster_pods.get(), 3);
+        assert_eq!(driver.state().ready, 3);
+        assert_eq!(driver.phase(), ReplicaPhase::Steady);
+
+        // Next reconcile_once observes desired == actual and reports Idle.
+        let idle = driver
+            .reconcile_once(
+                |s| {
+                    let actual = cluster_pods.get();
+                    (actual != s.desired).then_some(ReplicaEvent::ObservedReady(actual))
+                },
+                |_| None,
+            )
+            .unwrap();
+        assert_eq!(idle, ReconcileOutcome::Idle);
+
+        // Mutate desired state down to 1 and terminate after scaling down.
+        driver.state_mut().desired = 1;
+        let _ = driver
+            .reconcile_once(
+                |_| Some(ReplicaEvent::Terminate),
+                |_| Some(ReplicaEvent::PodCreated), // ignored once terminal
+            )
+            .unwrap();
+        assert!(driver.is_terminal());
+        assert_eq!(
+            driver
+                .reconcile_once(|_| Some(ReplicaEvent::PodCreated), |_| None)
+                .unwrap(),
+            ReconcileOutcome::Idle
+        );
+
+        let final_state = driver.into_state();
+        assert!(final_state.terminated);
+    }
+
+    #[test]
+    fn reconcile_until_idle_converges_across_rounds_and_enforces_max_rounds() {
+        let mut driver = ReconcileDriver::<ReplicaSetMachine>::new(
+            ReplicaSetState {
+                desired: 3,
+                ready: 0,
+                terminated: false,
+            },
+            10,
+        );
+        let cluster_pods = Cell::new(0u32);
+
+        // Each round creates one pod without chaining follow-ups; observe drives the next round.
+        let rounds = driver
+            .reconcile_until_idle(
+                5,
+                |s| {
+                    let actual = cluster_pods.get();
+                    (actual != s.desired).then_some(ReplicaEvent::ObservedReady(actual))
+                },
+                |fx| {
+                    if fx == ReplicaEffect::CreatePod {
+                        cluster_pods.set(cluster_pods.get() + 1);
+                    }
+                    None
+                },
+            )
+            .unwrap();
+
+        assert_eq!(rounds, 3);
+        assert_eq!(cluster_pods.get(), 3);
+
+        // Now require 3 more pods but cap max_rounds at 2 -> MaxRoundsExceeded.
+        driver.state_mut().desired = 6;
+        let err = driver
+            .reconcile_until_idle(
+                2,
+                |s| {
+                    let actual = cluster_pods.get();
+                    (actual != s.desired).then_some(ReplicaEvent::ObservedReady(actual))
+                },
+                |fx| {
+                    if fx == ReplicaEffect::CreatePod {
+                        cluster_pods.set(cluster_pods.get() + 1);
+                    }
+                    None
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err, DriverError::MaxRoundsExceeded { max_rounds: 2 });
+        assert!(err.to_string().contains("max_rounds (2)"));
+    }
+
+    #[test]
+    fn reconcile_driver_enforces_max_effect_steps() {
+        let mut driver = ReconcileDriver::<ReplicaSetMachine>::new(
+            ReplicaSetState {
+                desired: 10,
+                ready: 0,
+                terminated: false,
+            },
+            10,
+        )
+        .with_max_effect_steps(2);
+
+        let err = driver
+            .reconcile_once(
+                |_| Some(ReplicaEvent::ObservedReady(0)),
+                |_| Some(ReplicaEvent::PodCreated),
+            )
+            .unwrap_err();
+
+        assert_eq!(err, DriverError::MaxEffectStepsExceeded { max_steps: 2 });
+        assert!(err.to_string().contains("max_effect_steps (2)"));
     }
 }

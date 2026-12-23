@@ -333,7 +333,108 @@ export interface MachineModel<
   ): VerifyReport<Event, State, Effect, Phase>;
   replay(init: State, trace: Iterable<Event>): StepOutcome<State, Effect>;
   runner(init: State): MachineRunner<State, Event, Effect, Phase>;
+  driver<Ctx = unknown>(
+    init: State,
+    options?: ModelDriverOptions<Ctx>
+  ): AsyncDriver<State, Event, Effect, Phase, Ctx>;
 }
+
+export interface ModelDriverOptions<Ctx = unknown> {
+  ctx?: Ctx;
+  maxEffectSteps?: number;
+}
+
+export type DriverTransitionFn<
+  State,
+  Event,
+  Effect = unknown,
+  Ctx = unknown,
+> = (state: State, event: Event, ctx?: Ctx) => [State, Effect[]];
+
+export type DriverPhaseTransitions<
+  State,
+  Event,
+  Effect = unknown,
+  Phase = unknown,
+  Ctx = unknown,
+> = Partial<
+  Record<
+    Phase extends string | number ? Phase : string,
+    DriverTransitionFn<State, Event, Effect, Ctx>
+  >
+>;
+
+export interface AsyncDriverOptions<
+  State,
+  Event,
+  Effect = unknown,
+  Phase = unknown,
+  Ctx = unknown,
+> {
+  transition?: DriverTransitionFn<State, Event, Effect, Ctx>;
+  transitions?: DriverPhaseTransitions<State, Event, Effect, Phase, Ctx>;
+  phase?: (state: State) => Phase;
+  isTerminal?: (state: State) => boolean;
+  ctx?: Ctx;
+  maxEffectSteps?: number;
+}
+
+export type AsyncEffectHandler<Effect, Event> = (
+  effect: Effect
+) =>
+  | Promise<Event | Event[] | void | null | undefined>
+  | Event
+  | Event[]
+  | void
+  | null
+  | undefined;
+
+export type AsyncObserveFn<State, Event> = (
+  state: State
+) => Promise<Event | null | undefined | void> | Event | null | undefined | void;
+
+export interface ReconcileOnceOutcome<State> {
+  reconciled: boolean;
+  state: State;
+  transitions: number;
+  effectsHandled: number;
+}
+
+export class AsyncDriver<
+  State,
+  Event,
+  Effect = unknown,
+  Phase = unknown,
+  Ctx = unknown,
+> {
+  constructor(
+    initialState: State,
+    options: AsyncDriverOptions<State, Event, Effect, Phase, Ctx>
+  );
+  readonly state: State;
+  readonly phase: Phase | undefined;
+  readonly isTerminal: boolean;
+  readonly ctx: Ctx | undefined;
+  dispatch(
+    event: Event,
+    handleEffect?: AsyncEffectHandler<Effect, Event>
+  ): Promise<State>;
+  reconcileOnce(
+    observe: AsyncObserveFn<State, Event>,
+    handleEffect?: AsyncEffectHandler<Effect, Event>
+  ): Promise<ReconcileOnceOutcome<State>>;
+}
+
+export function createDriver<
+  State,
+  Event,
+  Effect = unknown,
+  Phase = unknown,
+  Ctx = unknown,
+>(
+  initialState: State,
+  options: AsyncDriverOptions<State, Event, Effect, Phase, Ctx>
+): AsyncDriver<State, Event, Effect, Phase, Ctx>;
 
 export function defineMachine<
   State,

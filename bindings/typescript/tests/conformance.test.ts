@@ -8,7 +8,13 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { defineMachine, formatReport, verify } from "../index";
+import {
+  AsyncDriver,
+  createDriver,
+  defineMachine,
+  formatReport,
+  verify,
+} from "../index";
 
 interface ConformanceState {
   count: number;
@@ -793,5 +799,147 @@ describe("diagnostics, formatters, and lints parity", () => {
     });
     expect(fastRep.maxBranching).toBe(3);
     expect(fastRep.hasLints).toBe(false);
+  });
+
+  test("AsyncDriver supports sync/async handlers, re-entrant effects, maxEffectSteps, reconcileOnce, and transitions map", async () => {
+    interface JobState {
+      phase: "idle" | "running" | "done";
+      count: number;
+    }
+    type JobEvent = "start" | "step" | "finish";
+    type JobEffect = "next_step" | "double_step" | "notify_done";
+
+    const jobTransitions = {
+      idle: (s: JobState, e: JobEvent): [JobState, JobEffect[]] => {
+        if (e === "start") {
+          return [{ phase: "running", count: s.count + 1 }, ["next_step"]];
+        }
+        return [s, []];
+      },
+      running: (
+        s: JobState,
+        e: JobEvent,
+        ctx?: { target: number }
+      ): [JobState, JobEffect[]] => {
+        const target = ctx ? ctx.target : 3;
+        if (e === "step") {
+          const count = s.count + 1;
+          if (count >= target) {
+            return [{ phase: "done", count }, ["notify_done"]];
+          }
+          return [{ phase: "running", count }, ["next_step"]];
+        }
+        if (e === "finish") {
+          return [{ phase: "done", count: s.count }, ["notify_done"]];
+        }
+        return [s, []];
+      },
+    };
+
+    // 1. AsyncDriver with transitions map, ctx, and async re-entrant effect handler.
+    const driver = new AsyncDriver<
+      JobState,
+      JobEvent,
+      JobEffect,
+      JobState["phase"],
+      { target: number }
+    >(
+      { phase: "idle", count: 0 },
+      {
+        transitions: jobTransitions,
+        phase: (s) => s.phase,
+        isTerminal: (s) => s.phase === "done",
+        ctx: { target: 4 },
+      }
+    );
+
+    const seenEffects: JobEffect[] = [];
+    const finalState = await driver.dispatch("start", async (fx) => {
+      seenEffects.push(fx);
+      await Promise.resolve();
+      if (fx === "next_step") return "step";
+      if (fx === "notify_done") return "step"; // ignored once terminal
+      return null;
+    });
+
+    expect(finalState).toEqual({ phase: "done", count: 4 });
+    expect(driver.isTerminal).toBe(true);
+    expect(driver.phase).toBe("done");
+    expect(seenEffects).toEqual([
+      "next_step",
+      "next_step",
+      "next_step",
+      "notify_done",
+    ]);
+
+    // 2. Sync handler returning array of follow-up events via createDriver().
+    const syncDriver = createDriver<JobState, JobEvent, JobEffect>(
+      { phase: "running", count: 0 },
+      {
+        transition: (s, e) => {
+          if (s.phase === "done") return [s, []];
+          if (e === "start") return [s, ["double_step"]];
+          if (e === "step") {
+            const count = s.count + 1;
+            return [
+              { phase: count >= 2 ? "done" : "running", count },
+              count >= 2 ? ["notify_done"] : [],
+            ];
+          }
+          return [s, []];
+        },
+        isTerminal: (s) => s.phase === "done",
+      }
+    );
+    await syncDriver.dispatch("start", (fx) =>
+      fx === "double_step" ? ["step", "step"] : undefined
+    );
+    expect(syncDriver.state).toEqual({ phase: "done", count: 2 });
+
+    // 3. maxEffectSteps guard catches runaway effect cycles.
+    const runaway = new AsyncDriver<number, "loop", "again">(0, {
+      transition: (s, _e) => [s + 1, ["again"]],
+      maxEffectSteps: 3,
+    });
+    await expect(runaway.dispatch("loop", () => "loop")).rejects.toThrow(
+      /maxEffectSteps \(3\) exceeded/
+    );
+
+    // 4. model.driver() + reconcileOnce() (Observe -> Verified Transition -> Act).
+    const model = defineMachine<JobState, JobEvent, JobEffect, JobState["phase"]>({
+      transitions: jobTransitions,
+      events: ["start", "step", "finish"],
+      phase: (s) => s.phase,
+      isTerminal: (s) => s.phase === "done",
+    });
+
+    const rec = model.driver({ phase: "idle", count: 0 }, { ctx: { target: 3 } });
+    const idleOutcome = await rec.reconcileOnce(() => null);
+    expect(idleOutcome).toEqual({
+      reconciled: false,
+      state: { phase: "idle", count: 0 },
+      transitions: 0,
+      effectsHandled: 0,
+    });
+
+    const activeOutcome = await rec.reconcileOnce(
+      (s) => (s.phase === "idle" ? "start" : null),
+      async (fx) => (fx === "next_step" ? "step" : undefined)
+    );
+    expect(activeOutcome).toEqual({
+      reconciled: true,
+      state: { phase: "done", count: 3 },
+      transitions: 3,
+      effectsHandled: 3,
+    });
+
+    // Once terminal, reconcileOnce returns idle without invoking observe.
+    let observeCalled = false;
+    const afterTerminal = await rec.reconcileOnce(() => {
+      observeCalled = true;
+      return "step";
+    });
+    expect(observeCalled).toBe(false);
+    expect(afterTerminal.reconciled).toBe(false);
   });
 });

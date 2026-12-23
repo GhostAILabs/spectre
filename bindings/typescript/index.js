@@ -296,12 +296,12 @@ function resolveTransition(opts, callerName) {
   }
   const phaseFn = opts.phase;
   const isTerminalFn = opts.isTerminal;
-  return (state, event) => {
+  return (state, event, ctx) => {
     const p = phaseFn(state);
     const key = String(p);
     const handler = handlers[key];
     if (handler !== undefined) {
-      return handler(state, event);
+      return handler(state, event, ctx);
     }
     if (isTerminalFn && isTerminalFn(state)) {
       return [state, EMPTY_ARRAY];
@@ -1051,6 +1051,14 @@ function defineMachine(spec) {
       });
     },
     runner,
+    driver(init, options) {
+      return new AsyncDriver(init, {
+        transition: transitionFn,
+        phase: spec.phase,
+        isTerminal: spec.isTerminal,
+        ...(options || {}),
+      });
+    },
     replay(init, trace) {
       const r = runner(init);
       const effects = [];
@@ -1066,6 +1074,139 @@ function defineMachine(spec) {
   return model;
 }
 
+const DEFAULT_MAX_EFFECT_STEPS = 1000;
+
+class AsyncDriver {
+  constructor(initialState, options) {
+    if (!options || typeof options !== "object") {
+      throw new TypeError("AsyncDriver(initialState, options) requires an options object");
+    }
+    this._state = initialState;
+    this._transition = resolveTransition(options, "AsyncDriver");
+    this._phase = typeof options.phase === "function" ? options.phase : undefined;
+    this._isTerminal =
+      typeof options.isTerminal === "function" ? options.isTerminal : undefined;
+    this._ctx = options.ctx;
+    const maxSteps =
+      options.maxEffectSteps !== undefined
+        ? options.maxEffectSteps
+        : DEFAULT_MAX_EFFECT_STEPS;
+    if (
+      typeof maxSteps !== "number" ||
+      !Number.isInteger(maxSteps) ||
+      maxSteps < 0
+    ) {
+      throw new RangeError(
+        "AsyncDriver: maxEffectSteps must be a non-negative integer"
+      );
+    }
+    this._maxEffectSteps = maxSteps;
+  }
+
+  get state() {
+    return this._state;
+  }
+
+  get phase() {
+    return this._phase ? this._phase(this._state) : undefined;
+  }
+
+  get isTerminal() {
+    return this._isTerminal ? Boolean(this._isTerminal(this._state)) : false;
+  }
+
+  get ctx() {
+    return this._ctx;
+  }
+
+  async _runEvent(event, handleEffect) {
+    if (this.isTerminal) {
+      return { state: this._state, transitions: 0, effectsHandled: 0 };
+    }
+    const queue = [event];
+    let head = 0;
+    let transitions = 0;
+    let effectsHandled = 0;
+    let effectSteps = 0;
+
+    while (head < queue.length) {
+      if (this.isTerminal) {
+        break;
+      }
+      const ev = queue[head++];
+      const result = this._transition(this._state, ev, this._ctx);
+      if (!Array.isArray(result) || result.length !== 2) {
+        throw new TypeError(
+          "AsyncDriver: transition must return a [nextState, effects] tuple"
+        );
+      }
+      const [nextState, effects] = result;
+      this._state = nextState;
+      transitions += 1;
+
+      if (handleEffect && Array.isArray(effects) && effects.length > 0) {
+        for (let i = 0; i < effects.length; i++) {
+          effectsHandled += 1;
+          const out = await handleEffect(effects[i]);
+          if (out !== undefined && out !== null && !this.isTerminal) {
+            const followUps = Array.isArray(out) ? out : [out];
+            for (let j = 0; j < followUps.length; j++) {
+              if (effectSteps >= this._maxEffectSteps) {
+                throw new Error(
+                  `AsyncDriver: maxEffectSteps (${this._maxEffectSteps}) exceeded; possible runaway effect cycle`
+                );
+              }
+              effectSteps += 1;
+              queue.push(followUps[j]);
+            }
+          }
+        }
+      }
+    }
+
+    return { state: this._state, transitions, effectsHandled };
+  }
+
+  async dispatch(event, handleEffect) {
+    const outcome = await this._runEvent(event, handleEffect);
+    return outcome.state;
+  }
+
+  async reconcileOnce(observe, handleEffect) {
+    if (typeof observe !== "function") {
+      throw new TypeError("AsyncDriver.reconcileOnce: observe must be a function");
+    }
+    if (this.isTerminal) {
+      return {
+        reconciled: false,
+        state: this._state,
+        transitions: 0,
+        effectsHandled: 0,
+      };
+    }
+    const event = await observe(this._state);
+    if (event === null || event === undefined) {
+      return {
+        reconciled: false,
+        state: this._state,
+        transitions: 0,
+        effectsHandled: 0,
+      };
+    }
+    const outcome = await this._runEvent(event, handleEffect);
+    return {
+      reconciled: outcome.transitions > 0,
+      state: outcome.state,
+      transitions: outcome.transitions,
+      effectsHandled: outcome.effectsHandled,
+    };
+  }
+}
+
+function createDriver(initialState, options) {
+  return new AsyncDriver(initialState, options);
+}
+
 module.exports = {
   verify,
   checkLockOrder,
@@ -1073,4 +1214,6 @@ module.exports = {
   formatReport,
   assertVerified,
   defineMachine,
+  AsyncDriver,
+  createDriver,
 };

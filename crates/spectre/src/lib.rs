@@ -53,10 +53,10 @@
 //! assert_eq!(effects, vec!["beep"]);
 //! ```
 
-mod driver;
+pub mod driver;
 mod machine;
 
-pub use driver::Driver;
+pub use driver::{Driver, DriverError, ReconcileDriver, ReconcileOutcome};
 pub use machine::{HasPhase, Machine};
 
 #[cfg(feature = "derive")]
@@ -66,7 +66,7 @@ pub use spectre_macros::Phase;
 mod tokio_driver;
 
 #[cfg(feature = "tokio")]
-pub use tokio_driver::TokioDriver;
+pub use driver::TokioDriver;
 
 #[cfg(any(feature = "verify", feature = "smt"))]
 pub(crate) mod fmt_util;

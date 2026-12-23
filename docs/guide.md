@@ -61,13 +61,54 @@ const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPh
 });
 ```
 
-## Run the machine in production
+## The Driver Boundary (`spectre::driver`)
 
-Use the same transition in production and in the proof. Have your effect handler return provider responses as follow-up events. Your application still owns persistence and delivery; test both against real storage and provider interfaces.
+Spectre intentionally separates the **verified pure core** from the **unverified runtime shell**:
 
-- **Rust:** `Driver` has no external dependencies. Use `dispatch` for one event, `run` for a synchronous effect handler or `run_async` to await the handler on any runtime. Both loops stop when the event queue drains or the machine reaches a terminal state. They handle effects from the final transition but skip any remaining events.
-- **Tokio:** Enable `features = ["tokio"]` for `TokioDriver`. Its `run` method reads from a Tokio channel until the channel closes or the machine reaches a terminal state. Use `on_tick(interval, make_event)` to generate periodic events.
-- **Python:** `await driver.run(queue, handle_effect)` on a `spectre.AsyncioDriver` reads an `asyncio.Queue` until it receives `None` or `is_terminal` returns true. Use `on_tick(interval_seconds, make_event)` for periodic events.
+- **Verified pure core (`Machine::transition`):** Pure, deterministic state transitions `(state, event, ctx) -> (next_state, effects)` that Spectre model-checks exhaustively and fuzzes.
+- **Unverified shell (drivers):** Event sources (`observe`, channels, timers), effect execution (`handle_effect`), persistence, and network I/O. Drivers feed external observations into the same verified transition function and translate emitted effects into real-world side effects and follow-up events. Your application still owns persistence and delivery; integration-test adapters against real storage and providers.
+
+### Rust (`spectre::driver`)
+
+All Rust drivers live under the `spectre::driver` namespace and are also re-exported at the crate root for convenience:
+
+- **`spectre::driver::Driver`** (`spectre::Driver`, zero dependencies): Use `dispatch` for one event, `run` for a synchronous effect handler, or `run_async` to await the handler on any async runtime. Loops stop when the event queue drains or the machine reaches a terminal state (handling effects from the final transition while skipping remaining queued events).
+- **`spectre::driver::ReconcileDriver`** (`spectre::ReconcileDriver`, zero dependencies): Kubernetes-style `Observe -> Verified Transition -> Act` control loop with bounded `max_effect_steps` protection (`DriverError::MaxEffectStepsExceeded`) and bounded rounds (`reconcile_until_idle` / `DriverError::MaxRoundsExceeded`):
+
+```rust
+use spectre::driver::{ReconcileDriver, ReconcileOutcome};
+
+let mut driver = ReconcileDriver::<ReplicaSetMachine>::new(init, max_pods)
+    .with_max_effect_steps(100);
+
+match driver.reconcile_once(observe_cluster, apply_effect)? {
+    ReconcileOutcome::Idle => {}
+    ReconcileOutcome::Reconciled { transitions, effects_handled } => {
+        // State converged cleanly through verified transitions.
+    }
+}
+```
+
+- **`spectre::driver::TokioDriver`** (`spectre::TokioDriver`, enabled with `features = ["tokio"]`): Reads events from a Tokio `mpsc::Receiver` until the channel closes or the machine reaches a terminal state. Use `on_tick(interval, make_event)` for periodic events.
+
+### Python (`spectre.AsyncioDriver`)
+
+`spectre.AsyncioDriver` accepts either `transition` or a per-phase `transitions` map. Call `await driver.step_async(event, handle_effect)` for a single event + follow-up chain, or `await driver.run(queue, handle_effect)` to read from an `asyncio.Queue` until it receives `None` or `is_terminal` returns true. Use `on_tick(interval_seconds, make_event)` for periodic events.
+
+### TypeScript (`AsyncDriver`)
+
+Construct a driver with `new AsyncDriver(init, opts)`, `createDriver(init, opts)`, or `model.driver(init, opts?)`. It accepts `transition` or `transitions`, optional `phase`, `isTerminal`, `ctx`, and `maxEffectSteps` (default `1000`):
+
+```ts
+const driver = model.driver(init, { maxEffectSteps: 200 });
+
+await driver.dispatch(event, async (fx) => {
+  // Execute side effect and optionally return follow-up event(s)
+  return await executeEffect(fx);
+});
+
+const outcome = await driver.reconcileOnce(observeWorld, executeEffect);
+```
 
 ## Choose the rule that matches the promise
 
