@@ -1048,4 +1048,129 @@ describe("diagnostics, formatters, and lints parity", () => {
     );
     await expect(runaway.run()).rejects.toThrow(/maxEffectSteps \(3\) exceeded/);
   });
+
+  test("stateKey and ignore support state abstraction on verify() and defineMachine()", () => {
+    type UploadPhase = "idle" | "receiving" | "done" | "failed";
+    interface UploadState {
+      phase: UploadPhase;
+      requestId: number;
+      body: string;
+    }
+    type UploadEvent =
+      | { type: "start" }
+      | { type: "chunk"; data: string }
+      | { type: "finish" }
+      | { type: "tick" };
+
+    const transition = (s: UploadState, ev: UploadEvent): [UploadState, []] => {
+      if (s.phase === "done" || s.phase === "failed") return [s, []];
+      const next: UploadState = {
+        phase: s.phase,
+        requestId: s.requestId + 1,
+        body: s.body,
+      };
+      if (s.phase === "idle" && ev.type === "start") {
+        next.phase = "receiving";
+      } else if (s.phase === "receiving" && ev.type === "chunk") {
+        if (s.body.length + ev.data.length <= 3) {
+          next.body = s.body + ev.data;
+        } else {
+          next.phase = "failed";
+        }
+      } else if (s.phase === "receiving" && ev.type === "finish") {
+        next.phase = "done";
+      }
+      return [next, []];
+    };
+
+    const events = (s: UploadState): UploadEvent[] => {
+      if (s.phase === "idle") return [{ type: "start" }, { type: "tick" }];
+      if (s.phase === "receiving") {
+        return [
+          { type: "chunk", data: "a" },
+          { type: "chunk", data: "bc" },
+          { type: "finish" },
+          { type: "tick" },
+        ];
+      }
+      return [{ type: "tick" }];
+    };
+
+    const init: UploadState = { phase: "idle", requestId: 0, body: "" };
+
+    // 1. stateKey projects (phase, body.length) while ignoring requestId and body contents.
+    const report = verify<UploadState, UploadEvent, never, UploadPhase>({
+      init,
+      transition,
+      events,
+      phase: (s) => s.phase,
+      isTerminal: (s) => s.phase === "done" || s.phase === "failed",
+      invariants: { bodyBound: (s) => s.body.length <= 3 },
+      canAlwaysReachTerminal: true,
+      stateKey: (s) => [s.phase, s.body.length],
+      maxStates: 100,
+      fuzz: false,
+    });
+    expect(report.ok).toBe(true);
+    expect(report.exhaustive).toBe(true);
+    expect(report.statesExplored).toBeLessThanOrEqual(13);
+
+    // 2. Invariant violation is still caught and shrunk on full state.
+    const badReport = verify<UploadState, UploadEvent, never, UploadPhase>({
+      init,
+      transition,
+      events,
+      phase: (s) => s.phase,
+      isTerminal: (s) => s.phase === "done" || s.phase === "failed",
+      invariants: { maxOne: (s) => s.body.length <= 1 },
+      stateKey: (s) => [s.phase, s.body.length],
+      maxStates: 100,
+      fuzz: false,
+    });
+    expect(badReport.ok).toBe(false);
+    expect(badReport.violation?.rule).toBe("maxOne");
+    expect(badReport.violation?.trace).toEqual([
+      { type: "start" },
+      { type: "chunk", data: "bc" },
+    ]);
+
+    // 3. ignore: ["requestId"] on defineMachine().
+    interface IdState {
+      phase: "open" | "done";
+      requestId: number;
+    }
+    const idModel = defineMachine<IdState, "tick" | "finish", never, "open" | "done">({
+      transition: (s, ev) => {
+        if (s.phase === "done") return [s, []];
+        return [
+          { phase: ev === "finish" ? "done" : "open", requestId: s.requestId + 1 },
+          [],
+        ];
+      },
+      events: ["tick", "finish"],
+      phase: (s) => s.phase,
+      isTerminal: (s) => s.phase === "done",
+      canAlwaysReachTerminal: true,
+      ignore: ["requestId"],
+    });
+    const idReport = idModel.verify(
+      { phase: "open", requestId: 0 },
+      { maxStates: 50, fuzz: false }
+    );
+    expect(idReport.ok).toBe(true);
+    expect(idReport.exhaustive).toBe(true);
+    expect(idReport.statesExplored).toBe(2);
+
+    // 4. Passing both stateKey and ignore throws.
+    expect(() =>
+      verify({
+        init,
+        transition,
+        events,
+        phase: (s) => s.phase,
+        stateKey: (s) => s.phase,
+        ignore: ["requestId"],
+      })
+    ).toThrow(/either `stateKey` or `ignore`/);
+  });
 });

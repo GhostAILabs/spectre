@@ -162,6 +162,8 @@ export interface VerifyOptions<
   warnHighBranching?: number;
   warnDeadEvents?: boolean;
   lints?: RuleCollection<LintFn<Event, State, Effect, Phase>>;
+  stateKey?: (state: State) => unknown;
+  ignore?: readonly string[];
 }
 
 export interface CheckLockOrderOptions<
@@ -263,6 +265,8 @@ export interface MachineSpec<
   warnHighBranching?: number;
   warnDeadEvents?: boolean;
   lints?: RuleCollection<LintFn<Event, State, Effect, Phase>>;
+  stateKey?: (state: State) => unknown;
+  ignore?: readonly string[];
 }
 
 export interface ModelVerifyOptions<
@@ -282,6 +286,8 @@ export interface ModelVerifyOptions<
   warnDeadEvents?: boolean;
   canAlwaysReachTerminal?: boolean;
   lints?: RuleCollection<LintFn<Event, State, Effect, Phase>>;
+  stateKey?: (state: State) => unknown;
+  ignore?: readonly string[];
 }
 
 export interface MachineRunner<

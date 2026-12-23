@@ -872,6 +872,129 @@ class TestCrossLanguageConformance(unittest.TestCase):
 
         asyncio.run(run_all())
 
+    def test_state_key_and_ignore(self):
+        from dataclasses import dataclass
+
+        # 1. state_key: verify body length while ignoring body bytes & monotonic request_id.
+        def transition(s: dict, ev: tuple) -> tuple[dict, list]:
+            kind = ev[0]
+            nxt = {
+                "phase": s["phase"],
+                "request_id": s["request_id"] + 1,
+                "body": s["body"],
+            }
+            if s["phase"] == "idle" and kind == "start":
+                nxt["phase"] = "receiving"
+            elif s["phase"] == "receiving" and kind == "chunk":
+                payload = ev[1]
+                if len(s["body"]) + len(payload) <= 3:
+                    nxt["body"] = s["body"] + payload
+                else:
+                    nxt["phase"] = "failed"
+            elif s["phase"] == "receiving" and kind == "finish":
+                nxt["phase"] = "done"
+            elif s["phase"] in ("done", "failed"):
+                return s, []
+            return nxt, []
+
+        def events(s: dict):
+            if s["phase"] == "idle":
+                return [("start",), ("tick",)]
+            if s["phase"] == "receiving":
+                return [("chunk", "a"), ("chunk", "bc"), ("finish",), ("tick",)]
+            return [("tick",)]
+
+        init = {"phase": "idle", "request_id": 0, "body": ""}
+        rep = spectre.verify(
+            init=init,
+            transition=transition,
+            events=events,
+            phase=lambda s: s["phase"],
+            is_terminal=lambda s: s["phase"] in ("done", "failed"),
+            invariants={"body_bound": lambda s: len(s["body"]) <= 3},
+            can_always_reach_terminal=True,
+            state_key=lambda s: (s["phase"], len(s["body"])),
+            max_states=100,
+            fuzz=False,
+        )
+        self.assertTrue(rep.ok)
+        self.assertTrue(rep.exhaustive)
+        self.assertLessEqual(rep.states_explored, 13)
+
+        # Invariant violation is still caught and shrunk on full state with state_key.
+        bad_rep = spectre.verify(
+            init=init,
+            transition=transition,
+            events=events,
+            phase=lambda s: s["phase"],
+            is_terminal=lambda s: s["phase"] in ("done", "failed"),
+            invariants={"max_one": lambda s: len(s["body"]) <= 1},
+            state_key=lambda s: (s["phase"], len(s["body"])),
+            max_states=100,
+            fuzz=False,
+        )
+        self.assertFalse(bad_rep.ok)
+        assert bad_rep.violation is not None
+        self.assertEqual(bad_rep.violation.rule, "max_one")
+        self.assertEqual(bad_rep.violation.trace, [("start",), ("chunk", "bc")])
+
+        # 2. ignore=["request_id"] on dict state via Model and verify().
+        def id_transition(s: dict, ev: str) -> tuple[dict, list]:
+            if s["phase"] == "done":
+                return s, []
+            if ev == "finish":
+                return {"phase": "done", "request_id": s["request_id"] + 1}, []
+            return {"phase": s["phase"], "request_id": s["request_id"] + 1}, []
+
+        model = spectre.Model(
+            id_transition,
+            ["tick", "finish"],
+            lambda s: s["phase"],
+            is_terminal=lambda s: s["phase"] == "done",
+            can_always_reach_terminal=True,
+            ignore=["request_id"],
+        )
+        m_rep = model.verify({"phase": "open", "request_id": 0}, max_states=50, fuzz=False)
+        self.assertTrue(m_rep.ok)
+        self.assertTrue(m_rep.exhaustive)
+        self.assertEqual(m_rep.states_explored, 2)
+
+        # 3. ignore=["request_id"] on dataclass state.
+        @dataclass(frozen=True)
+        class ReqState:
+            phase: str
+            request_id: int
+
+        dc_rep = spectre.verify(
+            init=ReqState("open", 0),
+            transition=lambda s, e: (
+                s
+                if s.phase == "done"
+                else ReqState("done" if e == "finish" else "open", s.request_id + 1),
+                [],
+            ),
+            events=lambda _s: ["tick", "finish"],
+            phase=lambda s: s.phase,
+            is_terminal=lambda s: s.phase == "done",
+            ignore=["request_id"],
+            max_states=50,
+            fuzz=False,
+        )
+        self.assertTrue(dc_rep.ok)
+        self.assertTrue(dc_rep.exhaustive)
+        self.assertEqual(dc_rep.states_explored, 2)
+
+        # 4. Passing both state_key and ignore raises ValueError.
+        with self.assertRaises(ValueError):
+            spectre.verify(
+                init=init,
+                transition=transition,
+                events=events,
+                phase=lambda s: s["phase"],
+                state_key=lambda s: s["phase"],
+                ignore=["request_id"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -315,6 +315,49 @@ To catch weak event generators or stuck states on passing runs, attach post-veri
 - **Dead events (`warn_dead_events` / `warnDeadEvents`):** Warns (`dead_events`) if any generated event was a 100% no-op across the entire run (never mutated state and never emitted effects). Incurs zero overhead when disabled.
 - **Custom lints (`lint` / `lints`):** Register your own post-verification check with `RuleSet::lint(name, |report| ...)` in Rust, `lints={...}` in Python, or `lints: { ... }` in TypeScript.
 
+## State Abstraction (`.state_key(...)` / `ignore`)
+
+Real protocol and workflow states often carry runtime payloads such as `body: Vec<u8>`, `path: String`, or a monotonically increasing `request_id`. Hashing the full state during BFS would explode the state space — even when transitions and invariants only depend on metadata like `phase` and `body.len()`.
+
+Instead of splitting your state into separate "model" and "runtime" structs, project the BFS deduplication key directly with `.state_key(...)` (or `ignore` in Python/TypeScript). Transitions, rules, liveness checks (`can_always_reach_terminal`), and counterexample shrinking still run on the **full** concrete state, while BFS deduplicates visited states by the projected key:
+
+**Rust (`Model::state_key` / `verify_with_key`):**
+```rust
+let report = Model::new(max_body, events, rules)
+    .state_key(|s: &HttpState| (HttpMachine::phase(s), s.body_len()))
+    .verify(&HttpState::RequestLine, VerifyConfig::exhaustive(10_000));
+```
+
+**Python (`state_key=` or `ignore=` on `Model` and `verify`):**
+```python
+report = spectre.verify(
+    init={"phase": "idle", "request_id": 0, "body": b""},
+    transition=transition,
+    events=events,
+    phase=lambda s: s["phase"],
+    state_key=lambda s: (s["phase"], len(s["body"])),
+    fuzz=False,
+)
+# Or ignore specific fields on dicts / dataclasses:
+report = spectre.verify(..., ignore=["request_id"], fuzz=False)
+```
+
+**TypeScript (`stateKey` or `ignore` on `defineMachine` and `verify`):**
+```ts
+const report = verify({
+  init: { phase: "idle", requestId: 0, body: "" },
+  transition,
+  events,
+  phase: (s) => s.phase,
+  stateKey: (s) => [s.phase, s.body.length],
+  fuzz: false,
+});
+// Or ignore specific fields on plain object states:
+const report2 = verify({ ..., ignore: ["requestId"], fuzz: false });
+```
+
+> **Soundness note:** Only abstract away fields that do **not** affect the verified transitions, event generator, invariants, or liveness properties. If two states with different behavior map to the same key, BFS will explore only the first representative and may miss a bug reachable from the second.
+
 ## Check lock acquisition order
 
 Use `spectre::concurrency::check_lock_order` (`check_lock_order` in Python, `checkLockOrder` in TypeScript) to check for cycles in resource acquisition order. For each event, describe the resources the acting worker already holds with `held(state, event)` and those it may block on with `requested(state, event)`.

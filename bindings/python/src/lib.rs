@@ -22,6 +22,7 @@ use spectre::verify::{
     LintWarning as SpectreLintWarning, RuleSet, TraceStep as SpectreTraceStep, VerifyConfig,
     VerifyReport as SpectreVerifyReport, Violation as SpectreViolation, ViolationKind,
     shrink_trace, verify_from_seeds as spectre_verify_from_seeds,
+    verify_from_seeds_with_key as spectre_verify_from_seeds_with_key,
 };
 
 const BFS_BATCH_SIZE: usize = 256;
@@ -125,15 +126,44 @@ struct PyBatchHelpers {
     expand_rules: Py<PyAny>,
     eval_phases: Py<PyAny>,
     json_dumps: Py<PyAny>,
+    make_ignore_key_fn: Py<PyAny>,
 }
 
 static BATCH_HELPERS: PyOnceLock<PyBatchHelpers> = PyOnceLock::new();
 
 const BATCH_HELPERS_CODE: &CStr = cr#"
+import dataclasses
 import functools
 import json
 
 json_dumps = functools.partial(json.dumps, sort_keys=True, separators=(",", ":"))
+
+def make_ignore_key_fn(ignore_fields):
+    ignored = frozenset(ignore_fields)
+    def _key(state):
+        if type(state) is dict:
+            return {k: v for k, v in state.items() if k not in ignored}
+        if dataclasses.is_dataclass(state) and not isinstance(state, type):
+            return (
+                type(state).__qualname__,
+                {
+                    f.name: getattr(state, f.name)
+                    for f in dataclasses.fields(state)
+                    if f.name not in ignored
+                },
+            )
+        if isinstance(state, tuple) and hasattr(state, "_fields"):
+            return (
+                type(state).__qualname__,
+                {k: getattr(state, k) for k in state._fields if k not in ignored},
+            )
+        if hasattr(state, "__dict__"):
+            return (
+                type(state).__qualname__,
+                {k: v for k, v in vars(state).items() if k not in ignored},
+            )
+        return state
+    return _key
 
 def _check_rule(rule_name, res):
     if res is None or res is True:
@@ -223,6 +253,7 @@ fn get_batch_helpers(py: Python<'_>) -> PyResult<&'static PyBatchHelpers> {
             expand_rules: module.getattr("expand_rules")?.unbind(),
             eval_phases: module.getattr("eval_phases")?.unbind(),
             json_dumps: module.getattr("json_dumps")?.unbind(),
+            make_ignore_key_fn: module.getattr("make_ignore_key_fn")?.unbind(),
         })
     })
 }
@@ -523,6 +554,33 @@ fn canonicalize_py(
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
         return canonicalize_dict(py, dict, out, json_dumps);
+    }
+    if obj.hasattr("__dataclass_fields__")?
+        && let Ok(fields) = obj.getattr("__dataclass_fields__")
+        && let Ok(fields_dict) = fields.cast::<PyDict>()
+    {
+        let ty = obj.get_type();
+        let qualname: String = ty.getattr("__qualname__")?.extract()?;
+        out.push_str("DC:");
+        write_json_str(&qualname, out);
+        out.push('{');
+        let mut names: Vec<String> = fields_dict
+            .keys()
+            .iter()
+            .filter_map(|k| k.extract::<String>().ok())
+            .collect();
+        names.sort_unstable();
+        for (idx, name) in names.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            write_json_str(name, out);
+            out.push(':');
+            let val = obj.getattr(name.as_str())?;
+            canonicalize_py(py, &val, out, json_dumps)?;
+        }
+        out.push('}');
+        return Ok(());
     }
 
     let dumped: String = json_dumps.bind(py).call1((obj,))?.extract()?;
@@ -1308,6 +1366,79 @@ fn make_events_callback(events_fn: Py<PyAny>) -> impl Fn(&InternedVal) -> Vec<In
                 }
             }
         })
+    }
+}
+
+fn make_state_key_callback(state_key_fn: Py<PyAny>) -> impl Fn(&InternedVal) -> InternedVal {
+    move |state: &InternedVal| {
+        Python::attach(|py| {
+            let Some(py_state) = lookup_py(py, *state) else {
+                return *state;
+            };
+            let res = (|| -> PyResult<InternedVal> {
+                let key_obj = state_key_fn.bind(py).call1((py_state,))?;
+                ACTIVE_CTX.with(|slot| {
+                    let mut borrow = slot.borrow_mut();
+                    let ctx = borrow.as_mut().ok_or_else(|| {
+                        PyRuntimeError::new_err("Internal spectre context missing")
+                    })?;
+                    ctx.intern_py(py, &key_obj)
+                })
+            })();
+            match res {
+                Ok(id) => id,
+                Err(err) => {
+                    record_py_err(err);
+                    *state
+                }
+            }
+        })
+    }
+}
+
+fn resolve_state_key_arg(
+    py: Python<'_>,
+    state_key: Option<Bound<'_, PyAny>>,
+    ignore: Option<Bound<'_, PyAny>>,
+) -> PyResult<Option<Py<PyAny>>> {
+    let state_key = state_key.filter(|v| !v.is_none());
+    let ignore = ignore.filter(|v| !v.is_none());
+    match (state_key, ignore) {
+        (Some(_), Some(_)) => Err(PyValueError::new_err(
+            "pass either `state_key` or `ignore`, not both",
+        )),
+        (Some(sk), None) => {
+            ensure_callable(&sk, "state_key")?;
+            Ok(Some(sk.unbind()))
+        }
+        (None, Some(ig)) => {
+            if ig.is_instance_of::<PyString>() || ig.is_instance_of::<PyBytes>() {
+                return Err(PyTypeError::new_err(
+                    "`ignore` must be a sequence of field name strings, not a str/bytes",
+                ));
+            }
+            let mut fields = Vec::new();
+            for item in ig.try_iter()? {
+                let item = item?;
+                if !item.is_instance_of::<PyString>() {
+                    return Err(PyTypeError::new_err(
+                        "`ignore` entries must be field name strings",
+                    ));
+                }
+                fields.push(item.extract::<String>()?);
+            }
+            if fields.is_empty() {
+                return Ok(None);
+            }
+            let helper = get_batch_helpers(py)?;
+            let key_fn = helper
+                .make_ignore_key_fn
+                .bind(py)
+                .call1((fields,))?
+                .unbind();
+            Ok(Some(key_fn))
+        }
+        (None, None) => Ok(None),
     }
 }
 
@@ -2446,6 +2577,7 @@ fn verify_impl(
     warn_high_branching: Option<usize>,
     warn_dead_events: bool,
     lint_rules: Vec<NamedRule>,
+    state_key: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyVerifyReport>> {
     ensure_callable(&events, "events")?;
     let fuzz_opts = parse_fuzz_option(Some(fuzz.into_bound(py)))?;
@@ -2490,7 +2622,8 @@ fn verify_impl(
         || !on_transition_interned.is_empty()
         || warn_vacuous_rules
         || warn_high_branching.is_some()
-        || warn_dead_events;
+        || warn_dead_events
+        || state_key.is_some();
 
     // Pure fuzz mode (max_states == 0 with fuzz enabled) skips BFS entirely.
     if let Some(f) = fuzz_opts
@@ -2572,7 +2705,19 @@ fn verify_impl(
         }
         let guard = ContextGuard::install(ctx)?;
         let events_cb = make_events_callback(events.unbind());
-        let bfs_res = spectre_verify_from_seeds(&seed_states, &(), &rules, &events_cb, bfs_cfg);
+        let bfs_res = if let Some(sk_fn) = state_key {
+            let sk_cb = make_state_key_callback(sk_fn);
+            spectre_verify_from_seeds_with_key(
+                &seed_states,
+                &(),
+                &rules,
+                &events_cb,
+                bfs_cfg,
+                sk_cb,
+            )
+        } else {
+            spectre_verify_from_seeds(&seed_states, &(), &rules, &events_cb, bfs_cfg)
+        };
         let result = match bfs_res {
             Ok(bfs_report) if bfs_report.exhaustive || fuzz_opts.is_none() => Ok(bfs_report),
             Ok(bfs_report) => {
@@ -2790,6 +2935,8 @@ fn verify_impl(
     warn_high_branching=None,
     warn_dead_events=false,
     lints=None,
+    state_key=None,
+    ignore=None,
 ))]
 fn verify(
     py: Python<'_>,
@@ -2817,6 +2964,8 @@ fn verify(
     warn_high_branching: Option<usize>,
     warn_dead_events: bool,
     lints: Option<Bound<'_, PyAny>>,
+    state_key: Option<Bound<'_, PyAny>>,
+    ignore: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyVerifyReport>> {
     let transition =
         resolve_transition_arg(py, transition, transitions, &phase, is_terminal.as_ref())?;
@@ -2829,6 +2978,7 @@ fn verify(
     let on_transition_rules = parse_transition_rules(on_transition, "on_transition")?;
     let req_phases = parse_require_phases(py, require_phases)?;
     let lint_rules = parse_rules(lints, "lints")?;
+    let resolved_state_key = resolve_state_key_arg(py, state_key, ignore)?;
     verify_impl(
         py,
         init,
@@ -2854,6 +3004,7 @@ fn verify(
         warn_high_branching,
         warn_dead_events,
         lint_rules,
+        resolved_state_key,
     )
 }
 
@@ -3282,6 +3433,7 @@ pub struct PyModel {
     warn_vacuous_rules: bool,
     warn_high_branching: Option<usize>,
     warn_dead_events: bool,
+    state_key: Option<Py<PyAny>>,
 }
 
 #[pymethods]
@@ -3306,6 +3458,8 @@ impl PyModel {
         warn_vacuous_rules=false,
         warn_high_branching=None,
         warn_dead_events=false,
+        state_key=None,
+        ignore=None,
     ))]
     fn new(
         py: Python<'_>,
@@ -3325,6 +3479,8 @@ impl PyModel {
         warn_vacuous_rules: bool,
         warn_high_branching: Option<usize>,
         warn_dead_events: bool,
+        state_key: Option<Bound<'_, PyAny>>,
+        ignore: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let events = events
             .filter(|e| !e.is_none())
@@ -3350,6 +3506,7 @@ impl PyModel {
         let on_enter_rules = parse_phase_rules(on_enter, "on_enter")?;
         let on_exit_rules = parse_phase_rules(on_exit, "on_exit")?;
         let on_transition_rules = parse_transition_rules(on_transition, "on_transition")?;
+        let resolved_state_key = resolve_state_key_arg(py, state_key, ignore)?;
 
         Ok(Self {
             transition: transition.unbind(),
@@ -3367,6 +3524,7 @@ impl PyModel {
             warn_vacuous_rules,
             warn_high_branching,
             warn_dead_events,
+            state_key: resolved_state_key,
         })
     }
 
@@ -3452,6 +3610,15 @@ impl PyModel {
         slf
     }
 
+    fn state_key<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        state_key: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        ensure_callable(&state_key, "state_key")?;
+        slf.state_key = Some(state_key.unbind());
+        Ok(slf)
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         init=None,
@@ -3467,6 +3634,8 @@ impl PyModel {
         warn_dead_events=None,
         lints=None,
         can_always_reach_terminal=None,
+        state_key=None,
+        ignore=None,
     ))]
     fn verify(
         &self,
@@ -3483,9 +3652,15 @@ impl PyModel {
         warn_dead_events: Option<bool>,
         lints: Option<Bound<'_, PyAny>>,
         can_always_reach_terminal: Option<bool>,
+        state_key: Option<Bound<'_, PyAny>>,
+        ignore: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyVerifyReport>> {
         let req_phases = parse_require_phases(py, require_phases)?;
         let lint_rules = parse_rules(lints, "lints")?;
+        let resolved_state_key = match resolve_state_key_arg(py, state_key, ignore)? {
+            Some(sk) => Some(sk),
+            None => self.state_key.as_ref().map(|f| f.clone_ref(py)),
+        };
         verify_impl(
             py,
             init,
@@ -3511,6 +3686,7 @@ impl PyModel {
             warn_high_branching.or(self.warn_high_branching),
             warn_dead_events.unwrap_or(self.warn_dead_events),
             lint_rules,
+            resolved_state_key,
         )
     }
 

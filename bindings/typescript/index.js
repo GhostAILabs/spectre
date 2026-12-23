@@ -312,6 +312,49 @@ function resolveTransition(opts, callerName) {
   };
 }
 
+function resolveStateKeyFn(opts) {
+  const hasStateKey = opts.stateKey !== undefined;
+  const hasIgnore = opts.ignore !== undefined;
+  if (hasStateKey && hasIgnore) {
+    throw new Error("pass either `stateKey` or `ignore`, not both");
+  }
+  if (hasStateKey) {
+    if (typeof opts.stateKey !== "function") {
+      throw new TypeError("stateKey must be a function");
+    }
+    return opts.stateKey;
+  }
+  if (hasIgnore) {
+    if (!Array.isArray(opts.ignore)) {
+      throw new TypeError("ignore must be an array of field name strings");
+    }
+    for (let i = 0; i < opts.ignore.length; i++) {
+      if (typeof opts.ignore[i] !== "string") {
+        throw new TypeError("ignore entries must be strings");
+      }
+    }
+    if (opts.ignore.length === 0) {
+      return undefined;
+    }
+    const ignored = new Set(opts.ignore);
+    return (state) => {
+      if (state === null || typeof state !== "object" || Array.isArray(state)) {
+        return state;
+      }
+      const out = {};
+      const keys = Object.keys(state);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (!ignored.has(k)) {
+          out[k] = state[k];
+        }
+      }
+      return out;
+    };
+  }
+  return undefined;
+}
+
 function buildMachineBridge(opts, callerName = "verify") {
   const userTransition = resolveTransition(opts, callerName);
   const states = createInterner();
@@ -396,6 +439,12 @@ function buildMachineBridge(opts, callerName = "verify") {
 
   const isTerminalFn = opts.isTerminal
     ? (stateId) => Boolean(opts.isTerminal(states.get(stateId)))
+    : undefined;
+
+  const resolvedStateKey = resolveStateKeyFn(opts);
+  const stateKeys = resolvedStateKey ? createInterner() : null;
+  const stateKeyFn = resolvedStateKey
+    ? (stateId) => stateKeys.intern(resolvedStateKey(states.get(stateId)))
     : undefined;
 
   const rawInvariants = normalizeRawRules(opts.invariants);
@@ -543,6 +592,7 @@ function buildMachineBridge(opts, callerName = "verify") {
     phaseFn,
     describe,
     isTerminalFn,
+    stateKeyFn,
     invariants,
     pre,
     post,
@@ -721,6 +771,7 @@ function verify(opts) {
     warnHighBranching,
     warnDeadEvents,
     lints,
+    stateKey: bridge.stateKeyFn,
   });
   return hydrateReport(raw, bridge);
 }
@@ -1021,7 +1072,7 @@ function defineMachine(spec) {
       return model;
     },
     verify(init, options) {
-      return verify({
+      const merged = {
         ...spec,
         transition: transitionFn,
         transitions: undefined,
@@ -1048,7 +1099,13 @@ function defineMachine(spec) {
             : warnDeadEventsFlag,
         init,
         ...(options || {}),
-      });
+      };
+      if (options && options.stateKey !== undefined && options.ignore === undefined) {
+        delete merged.ignore;
+      } else if (options && options.ignore !== undefined && options.stateKey === undefined) {
+        delete merged.stateKey;
+      }
+      return verify(merged);
     },
     runner,
     driver(init, options) {

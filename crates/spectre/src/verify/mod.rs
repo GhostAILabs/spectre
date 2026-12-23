@@ -26,7 +26,7 @@ use core::hash::Hash;
 
 use crate::Machine;
 
-use engine::bfs::{BfsConfig, verify_bfs_seeds};
+use engine::bfs::{BfsConfig, verify_bfs_seeds, verify_bfs_seeds_with_key};
 use engine::fuzz::{FuzzOptions, verify_fuzz_seeds};
 use engine::fxhash::FxHashSet;
 use engine::parallel::{verify_bfs_parallel_seeds, verify_fuzz_parallel_seeds};
@@ -37,7 +37,7 @@ pub(crate) type SeededRunResult<M> =
 
 pub use crate::assert_verified;
 pub use engine::shrink::shrink_trace;
-pub use model::{Model, Runner, StepOutcome};
+pub use model::{KeyedModel, Model, Runner, StepOutcome};
 pub use report::{LintWarning, TraceStep, VerifyReport, Violation, ViolationKind};
 pub use rules::{RuleSet, ensure};
 
@@ -339,6 +339,64 @@ where
         rules,
         config,
         |bfs_cfg| verify_bfs_seeds(seeds, ctx, rules, &events, bfs_cfg),
+        |fuzz_opts| verify_fuzz_seeds(seeds, ctx, rules, &events, fuzz_opts),
+        |seed_idx, violation| finalize_violation(rules, &seeds[seed_idx], seed_idx, ctx, violation),
+    )
+}
+
+/// Verify a [`Machine`] starting from a single initial state `init`, deduplicating
+/// visited BFS states by `state_key(&state)` instead of hashing the full `M::State`.
+///
+/// Transitions, [`RuleSet`] checks (invariants, phase-scoped rules, liveness), and
+/// counterexample shrinking still operate on the full `M::State`. Only abstract
+/// fields that do not affect verified transitions or rules.
+pub fn verify_with_key<M, F, K, KF>(
+    init: &M::State,
+    ctx: &M::Ctx,
+    rules: &RuleSet<M>,
+    events: F,
+    config: VerifyConfig,
+    state_key: KF,
+) -> Result<VerifyReport<M>, Violation<M>>
+where
+    M: Machine,
+    F: Fn(&M::State) -> Vec<M::Event>,
+    K: Eq + Hash,
+    KF: Fn(&M::State) -> K,
+{
+    verify_from_seeds_with_key(
+        core::slice::from_ref(init),
+        ctx,
+        rules,
+        events,
+        config,
+        state_key,
+    )
+}
+
+/// Verify a [`Machine`] starting from one or more initial `seeds`, deduplicating
+/// visited BFS states by `state_key(&state)` instead of hashing the full `M::State`.
+///
+/// Any violation is shrunk against its originating seed before being returned.
+pub fn verify_from_seeds_with_key<M, F, K, KF>(
+    seeds: &[M::State],
+    ctx: &M::Ctx,
+    rules: &RuleSet<M>,
+    events: F,
+    config: VerifyConfig,
+    state_key: KF,
+) -> Result<VerifyReport<M>, Violation<M>>
+where
+    M: Machine,
+    F: Fn(&M::State) -> Vec<M::Event>,
+    K: Eq + Hash,
+    KF: Fn(&M::State) -> K,
+{
+    dispatch_verify_mode(
+        seeds.is_empty(),
+        rules,
+        config,
+        |bfs_cfg| verify_bfs_seeds_with_key(seeds, ctx, rules, &events, bfs_cfg, &state_key),
         |fuzz_opts| verify_fuzz_seeds(seeds, ctx, rules, &events, fuzz_opts),
         |seed_idx, violation| finalize_violation(rules, &seeds[seed_idx], seed_idx, ctx, violation),
     )

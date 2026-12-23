@@ -4,7 +4,10 @@ use core::hash::Hash;
 use crate::Machine;
 use crate::graph::PhaseGraph;
 
-use super::{RuleSet, VerifyConfig, VerifyReport, Violation, verify, verify_from_seeds};
+use super::{
+    RuleSet, VerifyConfig, VerifyReport, Violation, verify, verify_from_seeds,
+    verify_from_seeds_with_key, verify_with_key,
+};
 
 /// Output of a checked transition step or trace replay.
 pub struct StepOutcome<M: Machine> {
@@ -190,6 +193,134 @@ where
     ///
     /// Returns the final state together with all effects emitted along the trace, or
     /// the first [`Violation`] carrying the exact prefix trace that failed.
+    pub fn replay(
+        &self,
+        init: &M::State,
+        trace: &[M::Event],
+    ) -> Result<StepOutcome<M>, Violation<M>> {
+        let mut runner = self.runner(init.clone())?;
+        let mut effects = Vec::new();
+        for event in trace {
+            let step = runner.step(event.clone())?;
+            effects.extend(step.effects);
+        }
+        Ok(StepOutcome {
+            state: runner.state,
+            effects,
+        })
+    }
+
+    /// Start a checked [`Runner`] from `init`, verifying initial invariants immediately.
+    pub fn runner(&self, init: M::State) -> Result<Runner<'_, M>, Violation<M>> {
+        Runner::new(init, &self.ctx, &self.rules)
+    }
+
+    /// Attach a state-abstraction projection function for BFS deduplication.
+    ///
+    /// During verification, visited states are deduplicated by `state_key(&state)`
+    /// instead of hashing the full `M::State`, while transitions, rules, liveness
+    /// checks, and counterexample shrinking still run on the full `M::State`.
+    #[must_use]
+    pub fn state_key<K, KF>(self, state_key: KF) -> KeyedModel<M, F, KF>
+    where
+        K: Eq + Hash,
+        KF: Fn(&M::State) -> K,
+    {
+        KeyedModel {
+            ctx: self.ctx,
+            events: self.events,
+            rules: self.rules,
+            state_key,
+        }
+    }
+}
+
+/// Reusable [`Model`] paired with a state-abstraction projection function `state_key`.
+///
+/// Created via [`Model::state_key`]. Deduplicates visited BFS states using `state_key(&state)`
+/// while running transitions, rules, liveness checks, and counterexample shrinking on the
+/// full `M::State`.
+pub struct KeyedModel<M: Machine, F, KF> {
+    ctx: M::Ctx,
+    events: F,
+    rules: RuleSet<M>,
+    state_key: KF,
+}
+
+impl<M, F, KF> KeyedModel<M, F, KF>
+where
+    M: Machine,
+    F: Fn(&M::State) -> Vec<M::Event>,
+{
+    /// Verify this keyed model starting from a single initial state `init`.
+    pub fn verify<K>(
+        &self,
+        init: &M::State,
+        config: VerifyConfig,
+    ) -> Result<VerifyReport<M>, Violation<M>>
+    where
+        K: Eq + Hash,
+        KF: Fn(&M::State) -> K,
+    {
+        verify_with_key(
+            init,
+            &self.ctx,
+            &self.rules,
+            &self.events,
+            config,
+            &self.state_key,
+        )
+    }
+
+    /// Verify this keyed model starting from one or more initial `seeds`.
+    pub fn verify_from_seeds<K>(
+        &self,
+        seeds: &[M::State],
+        config: VerifyConfig,
+    ) -> Result<VerifyReport<M>, Violation<M>>
+    where
+        K: Eq + Hash,
+        KF: Fn(&M::State) -> K,
+    {
+        verify_from_seeds_with_key(
+            seeds,
+            &self.ctx,
+            &self.rules,
+            &self.events,
+            config,
+            &self.state_key,
+        )
+    }
+
+    /// Run exhaustive BFS verification up to `max_states` abstract states.
+    pub fn verify_exhaustive<K>(
+        &self,
+        init: &M::State,
+        max_states: usize,
+    ) -> Result<VerifyReport<M>, Violation<M>>
+    where
+        K: Eq + Hash,
+        KF: Fn(&M::State) -> K,
+    {
+        self.verify(init, VerifyConfig::exhaustive(max_states))
+    }
+
+    /// Run deterministic coverage-guided fuzzing on this model.
+    pub fn verify_fuzz<K>(
+        &self,
+        init: &M::State,
+        iterations: usize,
+        max_steps: usize,
+        rng_seed: u64,
+    ) -> Result<VerifyReport<M>, Violation<M>>
+    where
+        K: Eq + Hash,
+        KF: Fn(&M::State) -> K,
+    {
+        self.verify(init, VerifyConfig::fuzz(iterations, max_steps, rng_seed))
+    }
+
+    /// Replay `trace` from `init`, checking initial invariants and every step's rules.
     pub fn replay(
         &self,
         init: &M::State,

@@ -15,6 +15,7 @@ use spectre::verify::{
     DEFAULT_AUTO_MAX_STATES, DEFAULT_FUZZ_ITERATIONS, DEFAULT_FUZZ_MAX_STEPS, DEFAULT_FUZZ_SEED,
     LintWarning, RuleSet, TraceStep, VerifyConfig, VerifyReport as SpectreVerifyReport, Violation,
     ViolationKind, shrink_trace, verify_from_seeds as spectre_verify_from_seeds,
+    verify_from_seeds_with_key as spectre_verify_from_seeds_with_key,
 };
 
 const JS_ERROR_MSG: &str = "js_callback_error";
@@ -198,6 +199,7 @@ struct Runtime {
     phase: JsFunction,
     describe: Option<JsFunction>,
     is_terminal: Option<JsFunction>,
+    state_key: Option<JsFunction>,
     held: Option<JsFunction>,
     requested: Option<JsFunction>,
     invariants: Vec<JsFunction>,
@@ -450,6 +452,41 @@ fn call_phase(state: &JsState) -> JsPhase {
             Err(err) => {
                 rt.error = Some(err);
                 JsPhase(0)
+            }
+        }
+    })
+}
+
+fn call_state_key(state: &JsState) -> u32 {
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return state.0;
+        };
+        if rt.error.is_some() {
+            return state.0;
+        }
+        let Some(ref sk_fn) = rt.state_key else {
+            return state.0;
+        };
+
+        let res = (|| -> Result<u32> {
+            let js_state = rt.env.create_uint32(state.0)?.into_unknown();
+            let out = sk_fn.call(None, &[js_state])?;
+            if out.get_type()? != ValueType::Number {
+                return Err(Error::new(
+                    Status::InvalidArg,
+                    "stateKey callback must return an integer id",
+                ));
+            }
+            out.coerce_to_number()?.get_uint32()
+        })();
+
+        match res {
+            Ok(id) => id,
+            Err(err) => {
+                rt.error = Some(err);
+                state.0
             }
         }
     })
@@ -950,6 +987,7 @@ pub struct JsVerifyOptions {
     pub warn_high_branching: Option<u32>,
     pub warn_dead_events: Option<bool>,
     pub lints: Option<Vec<JsRuleEntry>>,
+    pub state_key: Option<JsFunction>,
 }
 
 #[napi(object)]
@@ -1273,11 +1311,13 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         || opts.on_enter.as_ref().is_some_and(|v| !v.is_empty())
         || opts.on_exit.as_ref().is_some_and(|v| !v.is_empty())
         || opts.on_transition.as_ref().is_some_and(|v| !v.is_empty());
+    let has_state_key = opts.state_key.is_some();
     let use_rust_bfs = can_always_reach_terminal
         || has_phase_rules
         || warn_vacuous_rules
         || warn_high_branching.is_some()
-        || warn_dead_events;
+        || warn_dead_events
+        || has_state_key;
 
     let (rules, rule_cbs) = build_ruleset(
         opts.invariants,
@@ -1327,6 +1367,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         phase: opts.phase,
         describe: opts.describe,
         is_terminal: opts.is_terminal,
+        state_key: opts.state_key,
         held: None,
         requested: None,
         invariants: rule_cbs.invariants,
@@ -1353,13 +1394,24 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
             if let Some(limit) = max_depth {
                 bfs_cfg = bfs_cfg.with_max_depth(limit);
             }
-            Ok(spectre_verify_from_seeds(
-                &seeds,
-                &(),
-                &rules,
-                call_events,
-                bfs_cfg,
-            ))
+            if has_state_key {
+                Ok(spectre_verify_from_seeds_with_key(
+                    &seeds,
+                    &(),
+                    &rules,
+                    call_events,
+                    bfs_cfg,
+                    call_state_key,
+                ))
+            } else {
+                Ok(spectre_verify_from_seeds(
+                    &seeds,
+                    &(),
+                    &rules,
+                    call_events,
+                    bfs_cfg,
+                ))
+            }
         } else {
             run_batched_bfs(env, &seeds, &rules, &expand_batch, cap, max_depth)
         }
@@ -1443,6 +1495,7 @@ pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLock
         phase: opts.phase,
         describe: None,
         is_terminal: None,
+        state_key: None,
         held: Some(opts.held),
         requested: Some(opts.requested),
         invariants: Vec::new(),

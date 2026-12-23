@@ -330,6 +330,8 @@ class Model:
         warn_vacuous_rules: bool = False,
         warn_high_branching: int | None = None,
         warn_dead_events: bool = False,
+        state_key: Callable[[Any], Any] | None = None,
+        ignore: Sequence[str] | None = None,
     ) -> None: ...
 
     def in_phase(self, phase: Any, name: str, check: InvariantFn) -> Model: ...
@@ -354,6 +356,8 @@ class Model:
 
     def warn_dead_events(self) -> Model: ...
 
+    def state_key(self, fn: Callable[[Any], Any]) -> Model: ...
+
     def verify(
         self,
         init: Any = None,
@@ -372,6 +376,8 @@ class Model:
         | LintFn
         | None = None,
         can_always_reach_terminal: bool | None = None,
+        state_key: Callable[[Any], Any] | None = None,
+        ignore: Sequence[str] | None = None,
     ) -> VerifyReport: ...
 
     @property
@@ -434,6 +440,8 @@ def verify(
     | Sequence[tuple[str, LintFn] | LintFn]
     | LintFn
     | None = None,
+    state_key: Callable[[Any], Any] | None = None,
+    ignore: Sequence[str] | None = None,
 ) -> VerifyReport:
     """Verify a state machine from `init` and/or `seeds`.
 
