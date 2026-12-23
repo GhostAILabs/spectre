@@ -351,6 +351,7 @@ export class Actor<
   readonly ctx: Ctx | undefined;
   readonly driver: Driver<S, E, Fx>;
   readonly pendingEffects: Fx[];
+  readonly pendingEvents: E[];
   run(): Promise<S>;
   then<TResult1 = S, TResult2 = never>(
     onfulfilled?: ((value: S) => TResult1 | PromiseLike<TResult1>) | null,

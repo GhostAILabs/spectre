@@ -24,6 +24,7 @@ pub struct Actor<M: Machine, D = ()> {
     pub(super) ctx: M::Ctx,
     driver: D,
     pub(super) pending_effects: VecDeque<M::Effect>,
+    pub(super) pending_events: VecDeque<M::Event>,
     pub(super) max_effect_steps: usize,
 }
 
@@ -39,6 +40,7 @@ where
             .field("ctx", &self.ctx)
             .field("driver", &self.driver)
             .field("pending_effects_len", &self.pending_effects.len())
+            .field("pending_events_len", &self.pending_events.len())
             .field("max_effect_steps", &self.max_effect_steps)
             .finish()
     }
@@ -110,6 +112,18 @@ impl<M: Machine, D> Actor<M, D> {
     pub fn pending_effects(&self) -> &VecDeque<M::Effect> {
         &self.pending_effects
     }
+
+    /// Returns the queue of follow-up or uncommitted events waiting to be processed.
+    ///
+    /// Follow-up events returned by [`Driver::handle`] are pushed onto this queue
+    /// immediately, and any event whose [`Driver::on_commit`] call fails or is
+    /// cancelled stays at the front of this queue. If a subsequent effect fails,
+    /// `on_commit` fails, or [`Actor::run`] is cancelled mid-batch, all queued
+    /// events remain in `pending_events()` and are processed on the next
+    /// [`Actor::run`] (or [`Actor::run_async`]) call.
+    pub fn pending_events(&self) -> &VecDeque<M::Event> {
+        &self.pending_events
+    }
 }
 
 impl<M: Machine> Actor<M, ()> {
@@ -121,6 +135,7 @@ impl<M: Machine> Actor<M, ()> {
             ctx,
             driver: (),
             pending_effects: VecDeque::new(),
+            pending_events: VecDeque::new(),
             max_effect_steps: DEFAULT_MAX_EFFECT_STEPS,
         }
     }
@@ -205,6 +220,7 @@ impl<M: Machine> Actor<M, ()> {
             &mut self.state,
             &mut self.ctx,
             &mut self.pending_effects,
+            &mut self.pending_events,
             self.max_effect_steps,
             Some(event),
             &mut handler,
@@ -222,6 +238,7 @@ impl<M: Machine, D: Driver<M>> Actor<M, D> {
             ctx,
             driver,
             pending_effects: VecDeque::new(),
+            pending_events: VecDeque::new(),
             max_effect_steps: DEFAULT_MAX_EFFECT_STEPS,
         }
     }
@@ -231,25 +248,30 @@ impl<M: Machine, D: Driver<M>> Actor<M, D> {
     ///
     /// Takes `&mut self` so that if [`Driver::on_commit`] or [`Driver::handle`]
     /// returns an error, the future is cancelled, or `max_effect_steps` is
-    /// exceeded, the actor's state, driver, and remaining [`Self::pending_effects`]
-    /// stay intact for inspection or recovery:
+    /// exceeded, the actor's state, driver, [`Self::pending_effects`], and
+    /// [`Self::pending_events`] stay intact for inspection or recovery:
     ///
-    /// - Any unstarted effects left in [`Self::pending_effects`] from an earlier
+    /// - Any unstarted effects or follow-up/uncommitted events left in
+    ///   [`Self::pending_effects`] / [`Self::pending_events`] from an earlier
     ///   cancelled or errored `run()` are drained first before polling
     ///   [`Driver::next_event`].
     /// - For each accepted transition, [`Driver::on_commit`] is awaited **before**
-    ///   advancing `self.state` or queuing effects; if `on_commit` returns `Err`,
-    ///   `self.state` is untouched and [`DriverError::Commit`] is returned.
+    ///   advancing `self.state` or queuing effects; if `on_commit` returns `Err`
+    ///   (or is cancelled), `self.state` is untouched, the triggering event stays
+    ///   at the front of [`Self::pending_events`], and [`DriverError::Commit`] is
+    ///   returned.
     /// - Each effect is popped right before [`Driver::handle`] runs, so the
     ///   in-flight effect is owned by `driver.handle` while all subsequent
-    ///   unstarted effects remain in [`Self::pending_effects`].
+    ///   unstarted effects remain in [`Self::pending_effects`] and all
+    ///   already-received follow-up events remain in [`Self::pending_events`].
     pub async fn run(&mut self) -> Result<&M::State, DriverError<D::Error>> {
-        if !self.pending_effects.is_empty() {
+        if !self.pending_effects.is_empty() || !self.pending_events.is_empty() {
             let mut handler = DriverEffectHandler(&mut self.driver);
             drive_bounded_async::<M, _>(
                 &mut self.state,
                 &mut self.ctx,
                 &mut self.pending_effects,
+                &mut self.pending_events,
                 self.max_effect_steps,
                 None,
                 &mut handler,
@@ -267,6 +289,7 @@ impl<M: Machine, D: Driver<M>> Actor<M, D> {
                 &mut self.state,
                 &mut self.ctx,
                 &mut self.pending_effects,
+                &mut self.pending_events,
                 self.max_effect_steps,
                 Some(event),
                 &mut handler,

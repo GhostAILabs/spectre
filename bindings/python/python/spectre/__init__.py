@@ -296,6 +296,8 @@ class Actor:
         self._phase = resolved_phase
         self._is_terminal = resolved_is_terminal
         self._pending_effects: deque[Any] = deque()
+        self._pending_events: deque[Any] = deque()
+        self._running: bool = False
 
     @property
     def state(self) -> Any:
@@ -321,8 +323,13 @@ class Actor:
     def pending_effects(self) -> list[Any]:
         return list(self._pending_effects)
 
+    @property
+    def pending_events(self) -> list[Any]:
+        return list(self._pending_events)
+
     async def _drain(self, initial_event: Any = None, *, has_event: bool = False) -> None:
-        pending_events: deque[Any] = deque([initial_event]) if has_event else deque()
+        if has_event:
+            self._pending_events.append(initial_event)
         effect_steps = 0
         on_commit = getattr(self._driver, "on_commit", None)
 
@@ -340,14 +347,15 @@ class Actor:
                                 "possible runaway effect cycle"
                             )
                         effect_steps += 1
-                        pending_events.append(follow_up)
+                        self._pending_events.append(follow_up)
 
-            if not pending_events or self.is_terminal:
+            if not self._pending_events or self.is_terminal:
                 break
 
-            current_ev = pending_events.popleft()
+            current_ev = self._pending_events[0]
             res = self._transition(self._state, current_ev)
             if res is None:
+                self._pending_events.popleft()
                 continue
             next_state, effects = res
             effects_list = list(effects)
@@ -355,23 +363,30 @@ class Actor:
                 commit_res = on_commit(next_state, effects_list)
                 if inspect.isawaitable(commit_res):
                     await commit_res
+            self._pending_events.popleft()
             self._state = next_state
             self._pending_effects.extend(effects_list)
 
     async def run(self) -> Any:
-        if self._pending_effects:
-            await self._drain(has_event=False)
+        if self._running:
+            raise RuntimeError("Actor.run() is already in progress")
+        self._running = True
+        try:
+            if self._pending_effects or self._pending_events:
+                await self._drain(has_event=False)
 
-        while not self.is_terminal:
-            ev = self._driver.next_event(self._state)
-            if inspect.isawaitable(ev):
-                ev = await ev
-            if ev is None:
-                break
+            while not self.is_terminal:
+                ev = self._driver.next_event(self._state)
+                if inspect.isawaitable(ev):
+                    ev = await ev
+                if ev is None:
+                    break
 
-            await self._drain(ev, has_event=True)
+                await self._drain(ev, has_event=True)
 
-        return self._state
+            return self._state
+        finally:
+            self._running = False
 
     def __await__(self) -> Generator[Any, None, Any]:
         return self.run().__await__()

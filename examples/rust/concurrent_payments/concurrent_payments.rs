@@ -84,13 +84,16 @@ fn on_cancelling(s: &S, ev: &Ev, _: &()) -> Step {
 }
 fn on_captured(s: &S, ev: &Ev, _: &()) -> Step {
     match (*s, *ev) {
-        (S::Captured(c, r), Ev::Refund(x)) if x > 0 && r + x == c => {
-            Some((S::Refunded(c), vec![Fx::Lock(L::Audit), Fx::Refund(x)]))
-        }
-        (S::Captured(c, r), Ev::Refund(x)) if x > 0 && r + x < c => Some((
-            S::Captured(c, r + x),
-            vec![Fx::Lock(L::Audit), Fx::Refund(x)],
-        )),
+        (S::Captured(c, r), Ev::Refund(x)) if x > 0 => match r.checked_add(x) {
+            Some(total) if total == c => {
+                Some((S::Refunded(c), vec![Fx::Lock(L::Audit), Fx::Refund(x)]))
+            }
+            Some(total) if total < c => Some((
+                S::Captured(c, total),
+                vec![Fx::Lock(L::Audit), Fx::Refund(x)],
+            )),
+            _ => None,
+        },
         _ => None,
     }
 }

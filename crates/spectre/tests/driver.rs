@@ -1339,4 +1339,195 @@ mod commit_and_pending_effects_tests {
         assert!(actor.pending_effects().is_empty());
         assert_eq!(actor.driver().handled, vec![BatchEffect::Second]);
     }
+
+    #[test]
+    fn follow_up_events_survive_subsequent_effect_error_and_resume_to_paid() {
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        enum PayState {
+            Init,
+            Charging,
+            Paid,
+        }
+
+        impl HasPhase for PayState {
+            type Phase = Self;
+            fn phase(&self) -> Self {
+                self.clone()
+            }
+            fn is_terminal(&self) -> bool {
+                matches!(self, Self::Paid)
+            }
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum PayEvent {
+            Submit,
+            ChargeOk,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum PayEffect {
+            Charge,
+            Audit,
+            Email,
+        }
+
+        struct PayMachine;
+        impl Machine for PayMachine {
+            type State = PayState;
+            type Event = PayEvent;
+            type Effect = PayEffect;
+            type Ctx = ();
+
+            fn transition(
+                s: &PayState,
+                ev: &PayEvent,
+                _: &(),
+            ) -> Option<(PayState, Vec<PayEffect>)> {
+                match (s, ev) {
+                    (PayState::Init, PayEvent::Submit) => Some((
+                        PayState::Charging,
+                        vec![PayEffect::Charge, PayEffect::Audit, PayEffect::Email],
+                    )),
+                    (PayState::Charging, PayEvent::ChargeOk) => Some((PayState::Paid, Vec::new())),
+                    _ => None,
+                }
+            }
+        }
+
+        struct PayDriver {
+            events: VecDeque<PayEvent>,
+            fail_audit: bool,
+            handled: Vec<PayEffect>,
+        }
+
+        impl Driver<PayMachine> for PayDriver {
+            type Error = &'static str;
+
+            async fn next_event(&mut self, _state: &PayState) -> Option<PayEvent> {
+                self.events.pop_front()
+            }
+
+            async fn handle(&mut self, effect: PayEffect) -> Result<Vec<PayEvent>, Self::Error> {
+                if self.fail_audit && effect == PayEffect::Audit {
+                    self.fail_audit = false;
+                    return Err("audit unavailable");
+                }
+                self.handled.push(effect.clone());
+                if effect == PayEffect::Charge {
+                    return Ok(vec![PayEvent::ChargeOk]);
+                }
+                Ok(Vec::new())
+            }
+        }
+
+        let driver = PayDriver {
+            events: VecDeque::from([PayEvent::Submit]),
+            fail_audit: true,
+            handled: Vec::new(),
+        };
+        let mut actor = Actor::<PayMachine, _>::new(PayState::Init, (), driver);
+
+        let err = block_on(actor.run()).unwrap_err();
+        assert_eq!(err, DriverError::Driver("audit unavailable"));
+        assert_eq!(actor.state(), &PayState::Charging);
+        assert_eq!(actor.pending_effects(), &VecDeque::from([PayEffect::Email]));
+        assert_eq!(
+            actor.pending_events(),
+            &VecDeque::from([PayEvent::ChargeOk])
+        );
+        assert_eq!(actor.driver().handled, vec![PayEffect::Charge]);
+
+        // On resume, remaining Email runs AND ChargeOk transitions the actor to Paid.
+        let final_state = block_on(actor.run()).unwrap().clone();
+        assert_eq!(final_state, PayState::Paid);
+        assert!(actor.pending_effects().is_empty());
+        assert!(actor.pending_events().is_empty());
+        assert_eq!(
+            actor.driver().handled,
+            vec![PayEffect::Charge, PayEffect::Email]
+        );
+    }
+
+    #[test]
+    fn failed_on_commit_preserves_triggering_event_for_clean_retry() {
+        struct FlakyCommitDriver {
+            events: VecDeque<BatchEvent>,
+            fail_once: bool,
+            commits: usize,
+            handled: Vec<BatchEffect>,
+        }
+
+        impl Driver<BatchMachine> for FlakyCommitDriver {
+            type Error = &'static str;
+
+            async fn next_event(&mut self, _state: &BatchState) -> Option<BatchEvent> {
+                self.events.pop_front()
+            }
+
+            async fn on_commit(
+                &mut self,
+                _next: &BatchState,
+                _effects: &[BatchEffect],
+            ) -> Result<(), Self::Error> {
+                if self.fail_once {
+                    self.fail_once = false;
+                    return Err("transient commit failure");
+                }
+                self.commits += 1;
+                Ok(())
+            }
+
+            async fn handle(
+                &mut self,
+                effect: BatchEffect,
+            ) -> Result<Vec<BatchEvent>, Self::Error> {
+                self.handled.push(effect.clone());
+                if effect == BatchEffect::Second {
+                    return Ok(vec![BatchEvent::Finish]);
+                }
+                Ok(Vec::new())
+            }
+        }
+
+        let driver = FlakyCommitDriver {
+            events: VecDeque::from([BatchEvent::EmitTwo]),
+            fail_once: true,
+            commits: 0,
+            handled: Vec::new(),
+        };
+        let init = BatchState {
+            step: 0,
+            done: false,
+        };
+        let mut actor = Actor::<BatchMachine, _>::new(init.clone(), (), driver);
+
+        let err = block_on(actor.run()).unwrap_err();
+        assert_eq!(err, DriverError::Commit("transient commit failure"));
+        assert_eq!(actor.state(), &init);
+        assert!(actor.pending_effects().is_empty());
+        assert_eq!(
+            actor.pending_events(),
+            &VecDeque::from([BatchEvent::EmitTwo])
+        );
+        assert_eq!(actor.driver().commits, 0);
+        assert!(actor.driver().handled.is_empty());
+
+        // Retrying actor.run() commits the preserved EmitTwo event and finishes cleanly.
+        let final_state = block_on(actor.run()).unwrap().clone();
+        assert_eq!(
+            final_state,
+            BatchState {
+                step: 2,
+                done: true
+            }
+        );
+        assert!(actor.pending_effects().is_empty());
+        assert!(actor.pending_events().is_empty());
+        assert_eq!(actor.driver().commits, 2);
+        assert_eq!(
+            actor.driver().handled,
+            vec![BatchEffect::First, BatchEffect::Second]
+        );
+    }
 }

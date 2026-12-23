@@ -309,6 +309,7 @@ pub(super) async fn drive_bounded_async<M, H>(
     state: &mut M::State,
     ctx: &mut M::Ctx,
     pending_effects: &mut VecDeque<M::Effect>,
+    pending_events: &mut VecDeque<M::Event>,
     max_effect_steps: usize,
     initial_event: Option<M::Event>,
     handler: &mut H,
@@ -317,9 +318,8 @@ where
     M: Machine,
     H: AsyncEffectHandler<M>,
 {
-    let mut queue = VecDeque::new();
     if let Some(event) = initial_event {
-        queue.push_back(event);
+        pending_events.push_back(event);
     }
     let mut effect_steps = 0usize;
 
@@ -337,24 +337,26 @@ where
                         });
                     }
                     effect_steps += 1;
-                    queue.push_back(follow_up);
+                    pending_events.push_back(follow_up);
                 }
             }
         }
 
-        let Some(ev) = queue.pop_front() else {
-            break;
-        };
         if HasPhase::is_terminal(state) {
             break;
         }
-        let Some((next, effects)) = M::transition(state, &ev, ctx) else {
+        let Some(ev) = pending_events.front() else {
+            break;
+        };
+        let Some((next, effects)) = M::transition(state, ev, ctx) else {
+            let _ = pending_events.pop_front();
             continue;
         };
         handler
             .on_commit(&next, &effects)
             .await
             .map_err(DriverError::Commit)?;
+        let _ = pending_events.pop_front();
         *state = next;
         pending_effects.extend(effects);
     }

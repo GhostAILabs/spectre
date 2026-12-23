@@ -1483,6 +1483,98 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(actor2.pending_effects, [])
         self.assertEqual(cancellable.handled, ["eff2"])
 
+    async def test_pending_events_preserved_across_effect_error_and_commit_retry(self) -> None:
+        model = self._make_model()
+
+        # 1. eff1 returns follow-up "finish", eff2 fails -> "finish" survives in pending_events
+        class FollowUpFlakyDriver:
+            def __init__(self) -> None:
+                self.events = ["emit_two"]
+                self.fail_second = True
+                self.handled: list[str] = []
+
+            def next_event(self, _state: dict):
+                return self.events.pop(0) if self.events else None
+
+            def handle(self, effect: str):
+                if self.fail_second and effect == "eff2":
+                    self.fail_second = False
+                    raise RuntimeError("eff2 failed")
+                self.handled.append(effect)
+                return ["finish"] if effect == "eff1" else []
+
+        driver1 = FollowUpFlakyDriver()
+        actor1 = model.actor(driver1)
+        with self.assertRaisesRegex(RuntimeError, "eff2 failed"):
+            await actor1.run()
+        self.assertEqual(actor1.state, {"step": 1, "done": False})
+        self.assertEqual(actor1.pending_effects, [])
+        self.assertEqual(actor1.pending_events, ["finish"])
+
+        final1 = await actor1.run()
+        self.assertEqual(final1, {"step": 2, "done": True})
+        self.assertEqual(actor1.pending_events, [])
+
+        # 2. Failed on_commit preserves triggering event in pending_events for retry
+        class FlakyCommitDriver:
+            def __init__(self) -> None:
+                self.events = ["emit_two"]
+                self.fail_commit = True
+                self.handled: list[str] = []
+
+            def next_event(self, _state: dict):
+                return self.events.pop(0) if self.events else None
+
+            async def on_commit(self, _next_state: dict, _effects: list[str]) -> None:
+                if self.fail_commit:
+                    self.fail_commit = False
+                    raise RuntimeError("transient commit error")
+
+            def handle(self, effect: str):
+                self.handled.append(effect)
+                return ["finish"] if effect == "eff2" else []
+
+        driver2 = FlakyCommitDriver()
+        actor2 = model.actor(driver2)
+        with self.assertRaisesRegex(RuntimeError, "transient commit error"):
+            await actor2.run()
+        self.assertEqual(actor2.state, {"step": 0, "done": False})
+        self.assertEqual(actor2.pending_events, ["emit_two"])
+
+        final2 = await actor2.run()
+        self.assertEqual(final2, {"step": 2, "done": True})
+        self.assertEqual(actor2.pending_events, [])
+        self.assertEqual(driver2.handled, ["eff1", "eff2"])
+
+    async def test_concurrent_actor_run_raises_runtime_error(self) -> None:
+        model = self._make_model()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class BlockingDriver:
+            def __init__(self) -> None:
+                self.events = ["emit_two"]
+
+            def next_event(self, _state: dict):
+                return self.events.pop(0) if self.events else None
+
+            async def handle(self, effect: str):
+                if effect == "eff1":
+                    entered.set()
+                    await release.wait()
+                return ["finish"] if effect == "eff2" else []
+
+        actor = model.actor(BlockingDriver())
+        task = asyncio.create_task(actor.run())
+        await entered.wait()
+
+        with self.assertRaisesRegex(RuntimeError, r"Actor\.run\(\) is already in progress"):
+            await actor.run()
+
+        release.set()
+        final_state = await task
+        self.assertEqual(final_state, {"step": 2, "done": True})
+
 
 if __name__ == "__main__":
     unittest.main()

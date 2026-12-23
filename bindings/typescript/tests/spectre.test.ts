@@ -1409,4 +1409,105 @@ describe("spectre-fsm", () => {
     expect(actor3.pendingEffects).toEqual([]);
     expect(handled3).toEqual(["eff2"]);
   });
+
+  test("Actor preserves pendingEvents across errors/onCommit and guards concurrent run()", async () => {
+    interface BatchState {
+      step: number;
+      done: boolean;
+    }
+    type BatchEvent = "emit_two" | "finish";
+    type BatchEffect = "eff1" | "eff2";
+
+    const model = new Model<BatchState, BatchEvent, BatchEffect>({
+      init: { step: 0, done: false },
+      transition(s, ev) {
+        if (s.done) return null;
+        if (ev === "emit_two") {
+          return [{ step: s.step + 1, done: false }, ["eff1", "eff2"]];
+        }
+        if (ev === "finish") {
+          return [{ step: s.step + 1, done: true }, []];
+        }
+        return null;
+      },
+      terminal: (s) => s.done,
+    });
+
+    // 1. Follow-up event from eff1 survives eff2 failure in pendingEvents
+    let failSecond = true;
+    const evs1: BatchEvent[] = ["emit_two"];
+    const actor1 = model.actor({
+      nextEvent: () => evs1.shift() ?? null,
+      async handle(fx) {
+        if (failSecond && fx === "eff2") {
+          failSecond = false;
+          throw new Error("eff2 failed");
+        }
+        return fx === "eff1" ? "finish" : undefined;
+      },
+    });
+    await expect(actor1.run()).rejects.toThrow("eff2 failed");
+    expect(actor1.state).toEqual({ step: 1, done: false });
+    expect(actor1.pendingEffects).toEqual([]);
+    expect(actor1.pendingEvents).toEqual(["finish"]);
+
+    const final1 = await actor1.run();
+    expect(final1).toEqual({ step: 2, done: true });
+    expect(actor1.pendingEvents).toEqual([]);
+
+    // 2. Failed onCommit preserves triggering event in pendingEvents for retry
+    let failCommit = true;
+    const handled2: BatchEffect[] = [];
+    const evs2: BatchEvent[] = ["emit_two"];
+    const actor2 = model.actor({
+      nextEvent: () => evs2.shift() ?? null,
+      async onCommit() {
+        if (failCommit) {
+          failCommit = false;
+          throw new Error("transient commit failure");
+        }
+      },
+      handle(fx) {
+        handled2.push(fx);
+        return fx === "eff2" ? "finish" : undefined;
+      },
+    });
+    await expect(actor2.run()).rejects.toThrow("transient commit failure");
+    expect(actor2.state).toEqual({ step: 0, done: false });
+    expect(actor2.pendingEvents).toEqual(["emit_two"]);
+
+    const final2 = await actor2.run();
+    expect(final2).toEqual({ step: 2, done: true });
+    expect(actor2.pendingEvents).toEqual([]);
+    expect(handled2).toEqual(["eff1", "eff2"]);
+
+    // 3. Concurrent Actor.run() rejects with re-entrancy error
+    let releaseHandle!: () => void;
+    let notifyEntered!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      notifyEntered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      releaseHandle = resolve;
+    });
+    const evs3: BatchEvent[] = ["emit_two"];
+    const actor3 = model.actor({
+      nextEvent: () => evs3.shift() ?? null,
+      async handle(fx) {
+        if (fx === "eff1") {
+          notifyEntered();
+          await gate;
+        }
+        return fx === "eff2" ? "finish" : undefined;
+      },
+    });
+
+    const firstRun = actor3.run();
+    await entered;
+    await expect(actor3.run()).rejects.toThrow("Actor.run() is already in progress");
+
+    releaseHandle();
+    const final3 = await firstRun;
+    expect(final3).toEqual({ step: 2, done: true });
+  });
 });

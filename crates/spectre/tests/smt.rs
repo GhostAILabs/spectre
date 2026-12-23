@@ -753,3 +753,45 @@ fn deeply_nested_min_and_max_produce_linear_size_smtlib() {
         "expected let-bindings in nested min/max SMT-LIB:\n{base_smt}"
     );
 }
+
+#[test]
+fn smtlib_min_max_temps_never_collide_with_declared_variable_names() {
+    let x = SymInt::var("x");
+    let t0 = SymInt::var("_t0");
+    let spectre_tmp = SymInt::var("__spectre_tmp_0");
+
+    let proof = SmtProof::new()
+        .var("x", 0, 10)
+        .var("_t0", 0, 10)
+        .var("__spectre_tmp_0", 0, 10)
+        .init(x.eq(0).and(t0.eq(5)).and(spectre_tmp.eq(3)))
+        .invariant(
+            "max_stays_bounded",
+            SymInt::max(&x + 1, &t0)
+                .ge(0)
+                .and(SymInt::min(&spectre_tmp + 1, &t0).le(10)),
+        )
+        .transition("step", x.lt(10), [("x", SymInt::max(&x + 1, &t0))]);
+
+    let base_smt = proof.to_smtlib2_base();
+    let step_smt = proof.to_smtlib2_step(0);
+
+    for (label, script) in [("base", &base_smt), ("step", &step_smt)] {
+        assert!(
+            script.contains("(let ("),
+            "{label} SMT-LIB should contain let-bindings:\n{script}"
+        );
+        assert!(
+            !script.contains("(let ((_t0 "),
+            "{label} SMT-LIB let-binding collided with declared variable `_t0`:\n{script}"
+        );
+        assert!(
+            !script.contains("(let ((__spectre_tmp_0 "),
+            "{label} SMT-LIB let-binding collided with declared variable `__spectre_tmp_0`:\n{script}"
+        );
+        assert!(
+            script.contains("(let ((__spectre_tmp__0 "),
+            "{label} SMT-LIB should use collision-free temporary prefix `__spectre_tmp__`:\n{script}"
+        );
+    }
+}

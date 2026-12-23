@@ -19,7 +19,7 @@ use super::probe::{
 };
 use super::smtlib::{
     ExternalResult, fmt_smt_bool, fmt_smt_conjunction, fmt_smt_int, fmt_smt_int_expr,
-    quote_smt_ident, resolve_solver, run_external_solver,
+    fresh_temp_prefix, quote_smt_ident, resolve_solver, run_external_solver,
 };
 
 // ============================================================================
@@ -763,6 +763,7 @@ impl SmtProof {
 
     fn emit_init_sat_query(&self) -> String {
         let all_vars = &self.vars;
+        let temp_prefix = fresh_temp_prefix(all_vars.iter().map(|v| v.name.as_str()));
         let logic = if self.is_nonlinear() {
             "QF_NIA"
         } else {
@@ -774,7 +775,7 @@ impl SmtProof {
             let _ = writeln!(s, "(declare-const {} Int)", quote_smt_ident(&v.name));
         }
         for init in &self.inits {
-            let _ = writeln!(s, "(assert {})", fmt_smt_bool(init, None));
+            let _ = writeln!(s, "(assert {})", fmt_smt_bool(init, None, &temp_prefix));
         }
         let _ = writeln!(s, "(check-sat)");
         let _ = writeln!(s, "(get-model)");
@@ -977,6 +978,7 @@ impl SmtProof {
 
     fn emit_base_query(&self, target_invs: &[&BoolExpr]) -> String {
         let all_vars = &self.vars;
+        let temp_prefix = fresh_temp_prefix(all_vars.iter().map(|v| v.name.as_str()));
         let logic = if self.is_nonlinear() {
             "QF_NIA"
         } else {
@@ -988,10 +990,10 @@ impl SmtProof {
             let _ = writeln!(s, "(declare-const {} Int)", quote_smt_ident(&v.name));
         }
         for init in &self.inits {
-            let _ = writeln!(s, "(assert {})", fmt_smt_bool(init, None));
+            let _ = writeln!(s, "(assert {})", fmt_smt_bool(init, None, &temp_prefix));
         }
         if !target_invs.is_empty() {
-            let conj = fmt_smt_conjunction(target_invs, None);
+            let conj = fmt_smt_conjunction(target_invs, None, &temp_prefix);
             let _ = writeln!(s, "(assert (not {conj}))");
         } else {
             let _ = writeln!(s, "(assert false)");
@@ -1004,6 +1006,7 @@ impl SmtProof {
     fn emit_step_query(&self, tr: &Transition, target_invs: &[&BoolExpr]) -> String {
         let all_vars = &self.vars;
         let declared_names: BTreeSet<&str> = all_vars.iter().map(|v| v.name.as_str()).collect();
+        let temp_prefix = fresh_temp_prefix(declared_names.iter().copied());
         let logic = if self.is_nonlinear() {
             "QF_NIA"
         } else {
@@ -1036,23 +1039,31 @@ impl SmtProof {
             }
         }
         for inv in &self.invariants {
-            let _ = writeln!(s, "(assert {})", fmt_smt_bool(&inv.cond, None));
+            let _ = writeln!(
+                s,
+                "(assert {})",
+                fmt_smt_bool(&inv.cond, None, &temp_prefix)
+            );
         }
-        let _ = writeln!(s, "(assert {})", fmt_smt_bool(&tr.guard, None));
+        let _ = writeln!(
+            s,
+            "(assert {})",
+            fmt_smt_bool(&tr.guard, None, &temp_prefix)
+        );
         for v in all_vars {
             let next_name = &next_names[&v.name];
             if let Some(upd) = tr.updates.get(&v.name) {
                 let _ = writeln!(
                     s,
                     "(assert (= {next_name} {}))",
-                    fmt_smt_int_expr(upd, None)
+                    fmt_smt_int_expr(upd, None, &temp_prefix)
                 );
             } else {
                 let _ = writeln!(s, "(assert (= {next_name} {}))", quote_smt_ident(&v.name));
             }
         }
         if !target_invs.is_empty() {
-            let conj = fmt_smt_conjunction(target_invs, Some(&next_names));
+            let conj = fmt_smt_conjunction(target_invs, Some(&next_names), &temp_prefix);
             let _ = writeln!(s, "(assert (not {conj}))");
         } else {
             let _ = writeln!(s, "(assert false)");

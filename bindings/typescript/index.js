@@ -935,6 +935,8 @@ class Actor {
       typeof options.terminal === "function" ? options.terminal : undefined;
     this._ctx = options.ctx;
     this._pendingEffects = [];
+    this._pendingEvents = [];
+    this._running = false;
     const maxSteps =
       options.maxEffectSteps !== undefined
         ? options.maxEffectSteps
@@ -975,9 +977,14 @@ class Actor {
     return this._pendingEffects.slice();
   }
 
+  get pendingEvents() {
+    return this._pendingEvents.slice();
+  }
+
   async _drain(hasEvent, initialEvent) {
-    const queue = hasEvent ? [initialEvent] : [];
-    let head = 0;
+    if (hasEvent) {
+      this._pendingEvents.push(initialEvent);
+    }
     let effectSteps = 0;
     const onCommit =
       typeof this._driver.onCommit === "function"
@@ -997,18 +1004,19 @@ class Actor {
               );
             }
             effectSteps += 1;
-            queue.push(followUps[j]);
+            this._pendingEvents.push(followUps[j]);
           }
         }
       }
 
-      if (head >= queue.length || this.isTerminal) {
+      if (this._pendingEvents.length === 0 || this.isTerminal) {
         break;
       }
 
-      const ev = queue[head++];
+      const ev = this._pendingEvents[0];
       const result = this._transition(this._state, ev, this._ctx);
       if (result === null) {
+        this._pendingEvents.shift();
         continue;
       }
       if (!Array.isArray(result) || result.length !== 2) {
@@ -1021,6 +1029,7 @@ class Actor {
       if (onCommit !== null) {
         await onCommit(nextState, effectsList);
       }
+      this._pendingEvents.shift();
       this._state = nextState;
       if (effectsList.length > 0) {
         this._pendingEffects.push(...effectsList);
@@ -1029,20 +1038,28 @@ class Actor {
   }
 
   async run() {
-    if (this._pendingEffects.length > 0) {
-      await this._drain(false, undefined);
+    if (this._running) {
+      throw new Error("Actor.run() is already in progress");
     }
-
-    while (!this.isTerminal) {
-      const event = await this._driver.nextEvent(this._state);
-      if (event === null || event === undefined) {
-        break;
+    this._running = true;
+    try {
+      if (this._pendingEffects.length > 0 || this._pendingEvents.length > 0) {
+        await this._drain(false, undefined);
       }
 
-      await this._drain(true, event);
-    }
+      while (!this.isTerminal) {
+        const event = await this._driver.nextEvent(this._state);
+        if (event === null || event === undefined) {
+          break;
+        }
 
-    return this._state;
+        await this._drain(true, event);
+      }
+
+      return this._state;
+    } finally {
+      this._running = false;
+    }
   }
 
   then(onfulfilled, onrejected) {

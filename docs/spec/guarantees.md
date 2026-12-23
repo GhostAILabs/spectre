@@ -42,10 +42,10 @@ Nonlinear arithmetic and many branches can make solver runtime blow up. Set `Smt
 
 ## Runtime persistence & cancellation (`Actor`)
 
-Verification checks the pure transition function, not I/O delivery. At runtime, `Actor` supports two durability primitives across Rust, Python and TypeScript:
+Verification checks the pure transition function, not I/O delivery. At runtime, `Actor` provides two in-process coordination primitives across Rust, Python and TypeScript:
 
-- **`Driver::on_commit` / `onCommit` (transactional outbox):** runs after an accepted transition and **before** `Actor` mutates its in-memory state or queues effects. If `on_commit` fails, the actor remains in its pre-transition state with zero queued effects.
-- **`Actor::pending_effects` / `pendingEffects` (resumable draining):** once `on_commit` succeeds, emitted effects are queued and popped one at a time right before `handle` executes. If `run()` returns an error or is cancelled mid-batch, any unstarted effects remain in the queue and are drained first on the next `run()` call. The single in-flight effect being awaited at cancellation is owned by `handle` and must be idempotent or reconciled via the driver's outbox.
+- **`Driver::on_commit` / `onCommit` (pre-publication persistence hook):** runs after an accepted transition and **before** `Actor` mutates its in-memory state or queues effects. If `on_commit` fails or is cancelled, the actor remains in its pre-transition state with zero queued effects and retains the triggering event in `pending_events` for retry. Process-crash durability still requires persisting state and effects to durable storage inside `on_commit`.
+- **`Actor::pending_effects` & `Actor::pending_events` / `pendingEffects` & `pendingEvents` (in-process continuation queues):** once `on_commit` succeeds, emitted effects are queued and popped one at a time right before `handle` executes, and any follow-up events returned by `handle` are appended to `pending_events`. If `run()` returns an error or is cancelled mid-batch, any unstarted effects and already-received follow-up events remain in these in-process queues and are drained first on the next `run()` call. The single in-flight effect being awaited at cancellation is owned by `handle` and must be idempotent or reconciled via the driver's durable store.
 
 ## Lock order
 
