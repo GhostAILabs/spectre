@@ -881,10 +881,15 @@ where
                         let phase2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             local_new.clear();
                             let base_node_idx = nodes.len();
+                            // `total_visited_ref` is monotonically non-decreasing, so this shard
+                            // can never be granted more than `max_possible` new states this wave.
+                            let max_possible = config
+                                .max_states
+                                .saturating_sub(total_visited_ref.load(Ordering::Relaxed));
 
                             // Step 1: Deduplicate this shard's inbox locally against `my_visited`
-                            // so we know the exact number of unique new states before claiming
-                            // slots from the shared `total_visited_ref` budget.
+                            // (up to `max_possible`) so we know the exact number of unique new
+                            // states before claiming slots from `total_visited_ref`.
                             for (parent_shard, parent_idx, seed_idx, event, next) in
                                 incoming.drain(..)
                             {
@@ -893,13 +898,24 @@ where
                                 }
                                 match &mut my_visited {
                                     VisitedTable::Set(set) => {
-                                        if !set.insert(next.clone()) {
+                                        if set.contains(&next) {
                                             continue;
                                         }
+                                        if local_new.len() >= max_possible {
+                                            my_phases.insert(HasPhase::phase(&next));
+                                            exhaustive_ref.store(false, Ordering::Relaxed);
+                                            continue;
+                                        }
+                                        set.insert(next.clone());
                                     }
                                     VisitedTable::Map(map) => {
                                         if let Some(&dst_ref) = map.get(&next) {
                                             my_edges.push((parent_shard, parent_idx, dst_ref));
+                                            continue;
+                                        }
+                                        if local_new.len() >= max_possible {
+                                            my_phases.insert(HasPhase::phase(&next));
+                                            exhaustive_ref.store(false, Ordering::Relaxed);
                                             continue;
                                         }
                                         let dst_ref = NodeRef::Shard(
