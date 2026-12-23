@@ -1,70 +1,70 @@
 //! Verified HTTP/1.1 connection state machine (`Machine` + `Driver` = `Actor`).
 //!
-//! `HttpMachine` is pure and exhaustively verified; `HttpConn` implements `Driver<HttpMachine>`
-//! borrowing `&mut self` across reading and writing with zero `into_split()` or locks;
-//! each accepted TCP stream is spawned as `tokio::spawn(actor.into_future())`.
+//! `HttpMachine` holds only `Copy` protocol metadata and is exhaustively verified;
+//! `HttpConn` implements `Driver<HttpMachine>`, owns the TCP socket and payload bytes,
+//! and runs one `Actor` per connection via `tokio::spawn(actor.into_future())`.
 
 use std::future::IntoFuture;
 use std::io;
 
-use spectre::{Actor, Driver, HasPhase, Machine, Phase};
+use spectre::{Actor, Driver, Machine};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const MAX_BODY: usize = 1024;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Phase)]
-#[phase(name = HttpPhase)]
-enum Stage {
+// --- 1. Verified Protocol (`HttpMachine`) ---
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+enum HttpPhase {
     #[default]
     RequestLine,
     Headers,
     Body,
-    #[terminal]
     Complete,
-    #[terminal]
     Error,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct HttpState {
-    stage: Stage,
+    phase: HttpPhase,
     has_host: bool,
     content_length: Option<usize>,
     has_te: bool,
-    body: Vec<u8>,
+    body_received: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum HttpEvent {
     Line(String),
     EndHeaders,
-    BodyChunk(Vec<u8>),
+    BodyChunk(usize),
     Eof,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HttpEffect {
-    Respond(u16, Vec<u8>),
+    RespondOk,
+    RespondBadRequest(&'static str),
 }
 
 struct HttpMachine;
 
 impl HttpMachine {
-    fn fail(mut s: HttpState, msg: &str) -> (HttpState, Vec<HttpEffect>) {
-        s.stage = Stage::Error;
-        (s, vec![HttpEffect::Respond(400, msg.as_bytes().to_vec())])
+    fn fail(mut s: HttpState, msg: &'static str) -> (HttpState, Vec<HttpEffect>) {
+        s.phase = HttpPhase::Error;
+        (s, vec![HttpEffect::RespondBadRequest(msg)])
     }
 
     fn on_request_line(s: &HttpState, ev: &HttpEvent, _: &usize) -> (HttpState, Vec<HttpEffect>) {
-        let mut next = s.clone();
+        let mut next = *s;
         if let HttpEvent::Line(line) = ev {
             let mut p = line.split(' ');
             if let (Some("GET" | "POST"), Some(t), Some("HTTP/1.1"), None) =
                 (p.next(), p.next(), p.next(), p.next())
                 && t.starts_with('/')
             {
-                next.stage = Stage::Headers;
+                next.phase = HttpPhase::Headers;
                 return (next, Vec::new());
             }
             return Self::fail(next, "bad request line");
@@ -73,7 +73,7 @@ impl HttpMachine {
     }
 
     fn on_headers(s: &HttpState, ev: &HttpEvent, max_body: &usize) -> (HttpState, Vec<HttpEffect>) {
-        let mut next = s.clone();
+        let mut next = *s;
         match ev {
             HttpEvent::Line(line) => {
                 let Some((k, v)) = line.split_once(':') else {
@@ -99,10 +99,10 @@ impl HttpMachine {
             }
             HttpEvent::EndHeaders if !next.has_te && next.has_host => {
                 if next.content_length.unwrap_or(0) == 0 {
-                    next.stage = Stage::Complete;
-                    (next, vec![HttpEffect::Respond(200, b"ok".to_vec())])
+                    next.phase = HttpPhase::Complete;
+                    (next, vec![HttpEffect::RespondOk])
                 } else {
-                    next.stage = Stage::Body;
+                    next.phase = HttpPhase::Body;
                     (next, Vec::new())
                 }
             }
@@ -111,21 +111,20 @@ impl HttpMachine {
     }
 
     fn on_body(s: &HttpState, ev: &HttpEvent, _: &usize) -> (HttpState, Vec<HttpEffect>) {
-        let mut next = s.clone();
-        if let HttpEvent::BodyChunk(chunk) = ev {
-            let want = next.content_length.unwrap_or(0);
-            if next.body.len() + chunk.len() > want {
-                return Self::fail(next, "body exceeds content-length");
-            }
-            next.body.extend_from_slice(chunk);
-            if next.body.len() == want {
-                let body = next.body.clone();
-                next.stage = Stage::Complete;
-                return (next, vec![HttpEffect::Respond(200, body)]);
-            }
-            return (next, Vec::new());
+        let mut next = *s;
+        let HttpEvent::BodyChunk(n) = *ev else {
+            return Self::fail(next, "bad request");
+        };
+        let want = next.content_length.unwrap_or(0);
+        let Some(total) = next.body_received.checked_add(n).filter(|&t| t <= want) else {
+            return Self::fail(next, "body exceeds content-length");
+        };
+        next.body_received = total;
+        if total == want {
+            next.phase = HttpPhase::Complete;
+            return (next, vec![HttpEffect::RespondOk]);
         }
-        Self::fail(next, "bad request")
+        (next, Vec::new())
     }
 }
 
@@ -137,13 +136,13 @@ impl Machine for HttpMachine {
     type Phase = HttpPhase;
 
     fn phase(s: &HttpState) -> HttpPhase {
-        s.stage.phase()
+        s.phase
     }
     fn is_terminal(s: &HttpState) -> bool {
-        s.stage.is_terminal()
+        matches!(s.phase, HttpPhase::Complete | HttpPhase::Error)
     }
     fn transition(s: &HttpState, ev: &HttpEvent, max_body: &usize) -> (HttpState, Vec<HttpEffect>) {
-        spectre::phase_transitions!(Self::phase(s), s, ev, max_body; {
+        spectre::phase_transitions!(s.phase, s, ev, max_body; {
             HttpPhase::RequestLine => Self::on_request_line,
             HttpPhase::Headers     => Self::on_headers,
             HttpPhase::Body        => Self::on_body,
@@ -152,31 +151,29 @@ impl Machine for HttpMachine {
     }
 }
 
+// --- 2. TCP Connection Driver (`HttpConn`) ---
+
 struct HttpConn {
     stream: TcpStream,
     buf: Vec<u8>,
+    body: Vec<u8>,
 }
 
 impl HttpConn {
-    fn new(stream: TcpStream) -> Self {
-        Self {
-            stream,
-            buf: Vec::new(),
-        }
-    }
-
-    fn decode_event(&mut self, in_body: bool, want: usize) -> Option<HttpEvent> {
-        if in_body {
-            let take = want.min(self.buf.len());
-            return (take > 0).then(|| HttpEvent::BodyChunk(self.buf.drain(..take).collect()));
+    fn decode(&mut self, s: &HttpState) -> Option<HttpEvent> {
+        if s.phase == HttpPhase::Body {
+            let cl = s.content_length.unwrap_or(0);
+            let take = cl.saturating_sub(s.body_received).min(self.buf.len());
+            self.body.extend(self.buf.drain(..take));
+            return (take > 0).then_some(HttpEvent::BodyChunk(take));
         }
         let pos = self.buf.windows(2).position(|w| w == b"\r\n")?;
-        let line: Vec<u8> = self.buf.drain(..pos).collect();
-        self.buf.drain(..2);
+        let line = String::from_utf8_lossy(&self.buf[..pos]).into_owned();
+        self.buf.drain(..pos + 2);
         Some(if line.is_empty() {
             HttpEvent::EndHeaders
         } else {
-            HttpEvent::Line(String::from_utf8_lossy(&line).into_owned())
+            HttpEvent::Line(line)
         })
     }
 }
@@ -185,10 +182,8 @@ impl Driver<HttpMachine> for HttpConn {
     type Error = io::Error;
 
     async fn next_event(&mut self, s: &HttpState) -> Option<HttpEvent> {
-        let in_body = s.stage.phase() == HttpPhase::Body;
-        let want = s.content_length.unwrap_or(0).saturating_sub(s.body.len());
         loop {
-            if let Some(ev) = self.decode_event(in_body, want) {
+            if let Some(ev) = self.decode(s) {
                 return Some(ev);
             }
             let mut chunk = [0u8; 512];
@@ -199,31 +194,36 @@ impl Driver<HttpMachine> for HttpConn {
         }
     }
 
-    async fn handle(
-        &mut self,
-        HttpEffect::Respond(code, body): HttpEffect,
-    ) -> io::Result<Vec<HttpEvent>> {
-        let status = if code == 200 {
-            "200 OK"
+    async fn handle(&mut self, fx: HttpEffect) -> io::Result<Vec<HttpEvent>> {
+        let ok = if self.body.is_empty() {
+            &b"ok"[..]
         } else {
-            "400 Bad Request"
+            &self.body
         };
-        let head = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        );
+        let (status, payload) = match fx {
+            HttpEffect::RespondOk => ("200 OK", ok),
+            HttpEffect::RespondBadRequest(msg) => ("400 Bad Request", msg.as_bytes()),
+        };
+        let len = payload.len();
+        let head = format!("HTTP/1.1 {status}\r\nContent-Length: {len}\r\n\r\n");
         self.stream.write_all(head.as_bytes()).await?;
-        self.stream.write_all(&body).await?;
+        self.stream.write_all(payload).await?;
         self.stream.shutdown().await?;
         Ok(Vec::new())
     }
 }
 
+// --- 3. Server ---
+
 async fn serve(listener: TcpListener) -> io::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
-        let actor =
-            Actor::<HttpMachine, _>::new(HttpState::default(), MAX_BODY, HttpConn::new(stream));
+        let conn = HttpConn {
+            stream,
+            buf: Vec::new(),
+            body: Vec::new(),
+        };
+        let actor = Actor::<HttpMachine, _>::new(HttpState::default(), MAX_BODY, conn);
         tokio::spawn(actor.into_future());
     }
 }
@@ -235,6 +235,8 @@ async fn main() -> io::Result<()> {
     println!("listening on http://{}", listener.local_addr()?);
     serve(listener).await
 }
+
+// --- 4. Verification & Loopback Tests ---
 
 #[cfg(test)]
 mod tests {
@@ -258,40 +260,42 @@ mod tests {
         let max_body = 4;
         let rules = RuleSet::<HttpMachine>::new()
             .invariant("no_cl_and_te", |s| {
-                if s.content_length.is_some() && s.has_te {
-                    Err("CL and TE both accepted")
-                } else {
-                    Ok(())
-                }
+                (!(s.content_length.is_some() && s.has_te))
+                    .then_some(())
+                    .ok_or("CL and TE both accepted")
             })
             .invariant("body_bound", move |s| {
-                if s.body.len() > max_body {
-                    Err("body exceeds limit")
-                } else {
-                    Ok(())
-                }
+                (s.body_received <= s.content_length.unwrap_or(0) && s.body_received <= max_body)
+                    .then_some(())
+                    .ok_or("body exceeds content-length")
             })
             .post("respond_only_on_terminal", |_, _, next, fx| {
-                match (next.stage.phase(), fx) {
-                    (HttpPhase::Complete, [HttpEffect::Respond(200, _)]) if next.has_host => Ok(()),
-                    (HttpPhase::Error, [HttpEffect::Respond(400, _)]) | (_, []) => Ok(()),
+                match (next.phase, fx) {
+                    (HttpPhase::Complete, [HttpEffect::RespondOk])
+                        if next.has_host && !next.has_te =>
+                    {
+                        Ok(())
+                    }
+                    (HttpPhase::Error, [HttpEffect::RespondBadRequest(_)]) | (_, []) => Ok(()),
                     _ => Err("invalid response effect"),
                 }
             })
             .terminal_immutable();
 
-        let events = |s: &HttpState| match s.stage.phase() {
-            HttpPhase::RequestLine => vec![
-                HttpEvent::Line("POST /echo HTTP/1.1".into()),
-                HttpEvent::Line("BAD".into()),
-            ],
+        let line = |s: &str| HttpEvent::Line(s.into());
+        let events = |s: &HttpState| match s.phase {
+            HttpPhase::RequestLine => vec![line("POST /echo HTTP/1.1"), line("BAD")],
             HttpPhase::Headers => vec![
-                HttpEvent::Line("Host: localhost".into()),
-                HttpEvent::Line("Content-Length: 4".into()),
-                HttpEvent::Line("Transfer-Encoding: chunked".into()),
+                line("Host: localhost"),
+                line("Content-Length: 4"),
+                line("Transfer-Encoding: chunked"),
                 HttpEvent::EndHeaders,
             ],
-            HttpPhase::Body => vec![HttpEvent::BodyChunk(b"hi".into()), HttpEvent::Eof],
+            HttpPhase::Body => vec![
+                HttpEvent::BodyChunk(2),
+                HttpEvent::BodyChunk(5),
+                HttpEvent::Eof,
+            ],
             HttpPhase::Complete | HttpPhase::Error => vec![HttpEvent::Eof],
         };
 
@@ -309,6 +313,7 @@ mod tests {
                 .await
                 .unwrap();
         assert!(ok.starts_with("HTTP/1.1 200 OK\r\n") && ok.ends_with("\r\n\r\nhello"));
+
         let bad = roundtrip(
             b"POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nworld",
         )
