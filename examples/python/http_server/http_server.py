@@ -330,7 +330,7 @@ def _classify_header_buf(buf: str, max_body: int) -> tuple[Any, ...]:
         return ("other", ends_with_cr)
 
     lower = buf.lstrip().lower()
-    if any(
+    if lower and any(
         hdr.startswith(lower)
         for hdr in ("host:", "content-length:", "transfer-encoding:", "connection:")
     ):

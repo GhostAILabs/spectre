@@ -14,7 +14,7 @@ pub(crate) mod shrink;
 
 use core::hash::Hash;
 
-use crate::{Machine, MachinePhase};
+use crate::{HasPhase, Machine, MachinePhase};
 
 use super::report::build_trace_steps;
 use super::{
@@ -78,13 +78,14 @@ impl From<VerifyConfig> for VerifyPlan {
 }
 
 fn dispatch_verify_mode<M: Machine>(
-    seeds_empty: bool,
+    seeds: &[M::State],
     rules: &RuleSet<M>,
     config: VerifyConfig,
     run_bfs: impl FnOnce(BfsConfig) -> SeededRunResult<M>,
     run_fuzz: impl FnOnce(FuzzOptions) -> SeededRunResult<M>,
     shrink: impl Fn(usize, Violation<M>) -> Violation<M>,
 ) -> VerifyResult<M> {
+    let seeds_empty = seeds.is_empty();
     let (mut report, diag) = match VerifyPlan::from(config) {
         VerifyPlan::Exhaustive {
             max_states,
@@ -183,6 +184,16 @@ fn dispatch_verify_mode<M: Machine>(
     };
 
     if report.is_ok() {
+        if !seeds_empty
+            && report.transitions_checked == 0
+            && !seeds.iter().all(HasPhase::is_terminal)
+        {
+            report.lints.push(LintWarning {
+                rule: "empty_exploration".to_owned(),
+                message: "0 transitions explored — check that your events generator returns events for the initial state"
+                    .to_owned(),
+            });
+        }
         rules.run_lints(&mut report, &diag);
     }
     Ok(report)
@@ -238,7 +249,7 @@ where
     F: Fn(&M::State) -> Vec<M::Event>,
 {
     dispatch_verify_mode(
-        seeds.is_empty(),
+        seeds,
         rules,
         config,
         |bfs_cfg| verify_bfs_seeds(seeds, ctx, rules, &events, bfs_cfg),
@@ -270,7 +281,7 @@ where
     KF: Fn(&M::State) -> K,
 {
     dispatch_verify_mode(
-        seeds.is_empty(),
+        seeds,
         rules,
         config,
         |bfs_cfg| verify_bfs_seeds_with_key(seeds, ctx, rules, &events, bfs_cfg, &state_key),
@@ -303,7 +314,7 @@ where
     F: Fn(&M::State) -> Vec<M::Event> + Sync,
 {
     dispatch_verify_mode(
-        seeds.is_empty(),
+        seeds,
         rules,
         config,
         |bfs_cfg| verify_bfs_parallel_seeds(seeds, ctx, rules, &events, bfs_cfg),

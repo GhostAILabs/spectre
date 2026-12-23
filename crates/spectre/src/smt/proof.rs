@@ -10,8 +10,8 @@ use super::expr::{
     has_nonlinear_bool, has_nonlinear_int, validate_var_name,
 };
 use super::interval::{
-    Interval, IntervalEnv, TriBool, eval_bool_interval, eval_int_interval, initial_interval_env,
-    is_env_feasible, refine_all,
+    Interval, IntervalEnv, TriBool, eval_bool_interval, eval_int_interval, infeasible_reason,
+    initial_interval_env, is_env_feasible, refine_all,
 };
 use super::probe::{build_candidates, eval_bool_concrete, eval_next_concrete, generate_probes};
 use super::smtlib::{
@@ -116,6 +116,12 @@ pub enum SmtOutcome {
         /// Name of the stage/backend that found the counterexample.
         method: &'static str,
     },
+    /// Initial-state constraints (`init`) are contradictory / unsatisfiable, so the
+    /// inductive proof would hold vacuously without covering any reachable state.
+    Vacuous {
+        /// Human-readable explanation of why the initial constraints are unsatisfiable.
+        reason: String,
+    },
     /// Verification could neither prove nor refute an obligation within the configured budget.
     Unknown {
         /// `"base"` or `"step:<transition>"`.
@@ -149,9 +155,28 @@ impl SmtReport {
         matches!(self.outcome, SmtOutcome::Counterexample { .. })
     }
 
+    /// Returns `true` if the initial constraints are contradictory / unsatisfiable (vacuous proof).
+    pub fn is_vacuous(&self) -> bool {
+        matches!(self.outcome, SmtOutcome::Vacuous { .. })
+    }
+
     /// Returns `true` if verification ended inconclusively.
     pub fn is_unknown(&self) -> bool {
         matches!(self.outcome, SmtOutcome::Unknown { .. })
+    }
+
+    /// Assert that verification proved all obligations, panicking with [`Self::format_pretty`]
+    /// on any counterexample, vacuous initial constraints, or inconclusive outcome.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.outcome` is not [`SmtOutcome::Proved`].
+    #[track_caller]
+    pub fn assert_proved(self) -> Self {
+        if !self.is_proved() {
+            panic!("SMT proof failed:\n{}", self.format_pretty());
+        }
+        self
     }
 
     /// Render a `rustc`-style human-readable diagnostic for this SMT proof report.
@@ -181,6 +206,11 @@ impl SmtReport {
                     "\n  = note: {queries} queries run (step counterexamples witness failed induction)"
                 );
                 out
+            }
+            SmtOutcome::Vacuous { reason } => {
+                format!(
+                    "error[smt]: vacuous proof: initial constraints are contradictory / unsatisfiable ({reason})\n  = phase: init\n  = note: {queries} queries run"
+                )
             }
             SmtOutcome::Unknown {
                 phase,
@@ -220,6 +250,11 @@ impl SmtReport {
                 }
                 let _ = write!(out, " [method={method}]");
                 out
+            }
+            SmtOutcome::Vacuous { reason } => {
+                format!(
+                    "VACUOUS [smt] init: vacuous proof: initial constraints are contradictory / unsatisfiable ({reason})"
+                )
             }
             SmtOutcome::Unknown {
                 phase,
@@ -264,6 +299,11 @@ impl SmtReport {
                     let _ = write!(out, ":{val}");
                 }
                 let _ = write!(out, "}},\"queries_run\":{queries}}}");
+            }
+            SmtOutcome::Vacuous { reason } => {
+                out.push_str("\"status\":\"vacuous\",\"phase\":\"init\",\"reason\":");
+                write_json_str(reason, &mut out);
+                let _ = write!(out, ",\"queries_run\":{queries}}}");
             }
             SmtOutcome::Unknown {
                 phase,
@@ -412,6 +452,31 @@ impl SmtProof {
         }
 
         let all_vars = &self.vars;
+
+        // Fail fast if initial constraints are contradictory / unsatisfiable so we
+        // never return a vacuous `Proved` on `false => Inv`.
+        match self.check_init_satisfiable(all_vars, config, deadline, &mut obligations_checked) {
+            InitSatResult::Satisfiable => {}
+            InitSatResult::Vacuous(reason) => {
+                return SmtReport {
+                    outcome: SmtOutcome::Vacuous { reason },
+                    obligations_checked,
+                    elapsed_ms: elapsed_ms(start),
+                };
+            }
+            InitSatResult::Unknown(reason) => {
+                return SmtReport {
+                    outcome: SmtOutcome::Unknown {
+                        phase: "init".to_string(),
+                        invariant: String::new(),
+                        reason,
+                    },
+                    obligations_checked,
+                    elapsed_ms: elapsed_ms(start),
+                };
+            }
+        }
+
         let eff_invs = self.effective_invariants();
 
         if eff_invs.is_empty() {
@@ -638,6 +703,166 @@ impl SmtProof {
                 .transitions
                 .iter()
                 .any(|t| has_nonlinear_bool(&t.guard) || t.updates.values().any(has_nonlinear_int))
+    }
+
+    fn emit_init_sat_query(&self) -> String {
+        let all_vars = &self.vars;
+        let logic = if self.is_nonlinear() {
+            "QF_NIA"
+        } else {
+            "QF_LIA"
+        };
+        let mut s = String::new();
+        let _ = writeln!(s, "(set-logic {logic})");
+        for v in all_vars {
+            let _ = writeln!(s, "(declare-const {} Int)", quote_smt_ident(&v.name));
+        }
+        for init in &self.inits {
+            let _ = writeln!(s, "(assert {})", fmt_smt_bool(init, None));
+        }
+        let _ = writeln!(s, "(check-sat)");
+        let _ = writeln!(s, "(get-model)");
+        s
+    }
+
+    fn check_init_satisfiable(
+        &self,
+        all_vars: &[VarDecl],
+        config: &SmtConfig,
+        deadline: Instant,
+        obligations_checked: &mut usize,
+    ) -> InitSatResult {
+        if self.inits.is_empty() {
+            return InitSatResult::Satisfiable;
+        }
+        if Instant::now() >= deadline {
+            return InitSatResult::Unknown(
+                "timed out during initial-state satisfiability check".to_string(),
+            );
+        }
+
+        *obligations_checked += 1;
+
+        // 1. Interval feasibility check over unconstrained TOP intervals.
+        let mut init_env: IntervalEnv = all_vars
+            .iter()
+            .map(|v| (v.name.clone(), Interval::TOP))
+            .collect();
+        if !refine_all(&self.inits, &mut init_env, deadline) {
+            return InitSatResult::Unknown(
+                "timed out during initial-state satisfiability check".to_string(),
+            );
+        }
+        if let Some(reason) = infeasible_reason(&init_env) {
+            return InitSatResult::Vacuous(reason);
+        }
+        for cond in &self.inits {
+            if eval_bool_interval(cond, &init_env) == TriBool::False {
+                return InitSatResult::Vacuous(
+                    "an initial constraint evaluates to false under the refined init bounds"
+                        .to_string(),
+                );
+            }
+        }
+
+        // 2. Concrete witness probing guided by refined `init_env` intervals and AST constants.
+        let mut init_consts = BTreeSet::new();
+        for cond in &self.inits {
+            collect_consts_bool(cond, &mut init_consts);
+        }
+        for v in all_vars {
+            if let Some((lo, hi)) = v.bounds {
+                init_consts.insert(lo);
+                init_consts.insert(hi);
+            }
+        }
+        let per_var: Vec<Vec<i128>> = all_vars
+            .iter()
+            .map(|v| {
+                let refined = init_env.get(&v.name).copied().unwrap_or(Interval::TOP);
+                match refined.bounds() {
+                    (Some(lo), Some(hi)) if lo == hi => vec![lo],
+                    (Some(lo), Some(hi)) => build_candidates(Some((lo, hi)), &init_consts),
+                    (Some(lo), None) => {
+                        let mut cands = init_consts.clone();
+                        cands.insert(lo);
+                        if let Some(next) = lo.checked_add(1) {
+                            cands.insert(next);
+                        }
+                        let mut vals = build_candidates(None, &cands);
+                        vals.retain(|&x| x >= lo);
+                        if vals.is_empty() {
+                            vals.push(lo);
+                        }
+                        vals
+                    }
+                    (None, Some(hi)) => {
+                        let mut cands = init_consts.clone();
+                        cands.insert(hi);
+                        if let Some(prev) = hi.checked_sub(1) {
+                            cands.insert(prev);
+                        }
+                        let mut vals = build_candidates(None, &cands);
+                        vals.retain(|&x| x <= hi);
+                        if vals.is_empty() {
+                            vals.push(hi);
+                        }
+                        vals
+                    }
+                    (None, None) => build_candidates(None, &init_consts),
+                }
+            })
+            .collect();
+
+        let Some(probes) = generate_probes(
+            all_vars,
+            &per_var,
+            config.heuristic_probes,
+            config.rng_seed,
+            deadline,
+        ) else {
+            return InitSatResult::Unknown(
+                "timed out during initial-state witness probing".to_string(),
+            );
+        };
+
+        for env in &probes {
+            if Instant::now() >= deadline {
+                return InitSatResult::Unknown(
+                    "timed out during initial-state witness probing".to_string(),
+                );
+            }
+            if self
+                .inits
+                .iter()
+                .all(|cond| eval_bool_concrete(cond, env) == Some(true))
+            {
+                return InitSatResult::Satisfiable;
+            }
+        }
+
+        // 3. External SMT-LIB2 satisfiability check if an external solver is available.
+        if config.backend != SmtBackend::HeuristicOnly
+            && let Some((program, args, method)) = resolve_solver(&config.backend)
+        {
+            let declared_names: BTreeSet<String> =
+                all_vars.iter().map(|v| v.name.clone()).collect();
+            let script = self.emit_init_sat_query();
+            return match run_external_solver(&program, &args, &script, deadline, &declared_names) {
+                ExternalResult::Sat(_) => InitSatResult::Satisfiable,
+                ExternalResult::Unsat => InitSatResult::Vacuous(format!(
+                    "external solver ({method}) proved initial constraints unsatisfiable"
+                )),
+                ExternalResult::Unknown(reason) => InitSatResult::Unknown(format!(
+                    "could not confirm initial constraints are satisfiable: {reason}"
+                )),
+            };
+        }
+
+        InitSatResult::Vacuous(
+            "no concrete initial state satisfied the init constraints (likely contradictory)"
+                .to_string(),
+        )
     }
 
     fn emit_base_query(&self, target_invs: &[&BoolExpr]) -> String {
@@ -979,6 +1204,12 @@ impl SmtProof {
 
         Stage2Result::Done(unresolved)
     }
+}
+
+enum InitSatResult {
+    Satisfiable,
+    Vacuous(String),
+    Unknown(String),
 }
 
 enum Stage1Result {

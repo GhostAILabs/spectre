@@ -29,8 +29,12 @@ impl Interval {
         }
     }
 
-    fn is_empty(self) -> bool {
+    pub(super) fn is_empty(self) -> bool {
         matches!((self.lo, self.hi), (Some(l), Some(h)) if l > h)
+    }
+
+    pub(super) fn bounds(self) -> (Option<i128>, Option<i128>) {
+        (self.lo, self.hi)
     }
 
     fn intersect(self, other: Self) -> Self {
@@ -235,6 +239,23 @@ pub(super) fn initial_interval_env(vars: &[VarDecl]) -> IntervalEnv {
 
 pub(super) fn is_env_feasible(env: &IntervalEnv) -> bool {
     !env.values().any(|iv| iv.is_empty())
+}
+
+pub(super) fn infeasible_reason(env: &IntervalEnv) -> Option<String> {
+    for (name, iv) in env {
+        if iv.is_empty() {
+            if name == "__infeasible__" {
+                return Some("an initial constraint evaluated to false".to_string());
+            }
+            if let (Some(lo), Some(hi)) = (iv.lo, iv.hi) {
+                return Some(format!(
+                    "variable '{name}' has contradictory bounds ({name} >= {lo} && {name} <= {hi})"
+                ));
+            }
+            return Some(format!("variable '{name}' has an empty feasible domain"));
+        }
+    }
+    None
 }
 
 fn mark_infeasible(env: &mut IntervalEnv) {

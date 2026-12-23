@@ -334,6 +334,7 @@ function classifyHeaderBuf(buf: string, maxBody: number): unknown {
 
   const lower = buf.trimStart().toLowerCase();
   if (
+    lower.length > 0 &&
     ["host:", "content-length:", "transfer-encoding:", "connection:"].some(
       (hdr) => hdr.startsWith(lower)
     )

@@ -314,3 +314,198 @@ fn state_key_warns_when_collision_merges_phases_or_terminal_status() {
         report.lints
     );
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum TrapPhase {
+    Init,
+    Active,
+    Primed,
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrapState {
+    phase: TrapPhase,
+    armed: bool,
+    exploded: bool,
+}
+
+impl HasPhase for TrapState {
+    type Phase = TrapPhase;
+
+    fn phase(&self) -> Self::Phase {
+        self.phase
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.phase == TrapPhase::Done
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrapEvent {
+    GoSafe,
+    GoArmed,
+    Step,
+    Detonate,
+}
+
+struct DirectTrapMachine;
+
+impl Machine for DirectTrapMachine {
+    type State = TrapState;
+    type Event = TrapEvent;
+    type Effect = ();
+    type Ctx = ();
+
+    fn transition(s: &Self::State, ev: &Self::Event, _: &()) -> Option<(Self::State, Vec<()>)> {
+        match (s.phase, ev) {
+            (TrapPhase::Init, TrapEvent::GoSafe) => Some((
+                TrapState {
+                    phase: TrapPhase::Active,
+                    armed: false,
+                    exploded: false,
+                },
+                vec![],
+            )),
+            (TrapPhase::Init, TrapEvent::GoArmed) => Some((
+                TrapState {
+                    phase: TrapPhase::Active,
+                    armed: true,
+                    exploded: false,
+                },
+                vec![],
+            )),
+            (TrapPhase::Active, TrapEvent::Step) => Some((
+                TrapState {
+                    phase: TrapPhase::Done,
+                    armed: s.armed,
+                    exploded: s.armed,
+                },
+                vec![],
+            )),
+            _ => None,
+        }
+    }
+}
+
+struct TwoStepTrapMachine;
+
+impl Machine for TwoStepTrapMachine {
+    type State = TrapState;
+    type Event = TrapEvent;
+    type Effect = ();
+    type Ctx = ();
+
+    fn transition(s: &Self::State, ev: &Self::Event, _: &()) -> Option<(Self::State, Vec<()>)> {
+        match (s.phase, ev) {
+            (TrapPhase::Init, TrapEvent::GoSafe) => Some((
+                TrapState {
+                    phase: TrapPhase::Active,
+                    armed: false,
+                    exploded: false,
+                },
+                vec![],
+            )),
+            (TrapPhase::Init, TrapEvent::GoArmed) => Some((
+                TrapState {
+                    phase: TrapPhase::Active,
+                    armed: true,
+                    exploded: false,
+                },
+                vec![],
+            )),
+            (TrapPhase::Active, TrapEvent::Step) if !s.armed => Some((
+                TrapState {
+                    phase: TrapPhase::Done,
+                    armed: false,
+                    exploded: false,
+                },
+                vec![],
+            )),
+            (TrapPhase::Active, TrapEvent::Step) if s.armed => Some((
+                TrapState {
+                    phase: TrapPhase::Primed,
+                    armed: true,
+                    exploded: false,
+                },
+                vec![],
+            )),
+            (TrapPhase::Primed, TrapEvent::Detonate) => Some((
+                TrapState {
+                    phase: TrapPhase::Done,
+                    armed: true,
+                    exploded: true,
+                },
+                vec![],
+            )),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn bad_state_key_preserving_phase_and_terminal_fails_fast() {
+    let init = TrapState {
+        phase: TrapPhase::Init,
+        armed: false,
+        exploded: false,
+    };
+    let events = |s: &TrapState| match s.phase {
+        TrapPhase::Init => vec![TrapEvent::GoSafe, TrapEvent::GoArmed],
+        TrapPhase::Active => vec![TrapEvent::Step],
+        TrapPhase::Primed => vec![TrapEvent::Detonate],
+        TrapPhase::Done => vec![],
+    };
+
+    // Case A: Bad state_key `|s| s.phase` preserves phase & is_terminal, but collapses
+    // `Active { armed: false }` with `Active { armed: true }` where 1 step hits a bug.
+    // Behavioral congruence check catches the violation directly!
+    let direct_rules = RuleSet::<DirectTrapMachine>::new().never("never_explode", |s| s.exploded);
+    let err = Model::new(init.clone(), events, direct_rules)
+        .state_key(|s: &TrapState| s.phase)
+        .verify(100)
+        .expect_err("1-step congruence check must catch violation hidden behind bad state_key");
+    assert_eq!(err.kind, ViolationKind::Invariant);
+    assert_eq!(err.rule, "never_explode");
+    assert_eq!(err.trace, vec![TrapEvent::GoArmed, TrapEvent::Step]);
+
+    // Case B: Bad state_key `|s| s.phase` collapses `Active { armed: false }` (steps to Done)
+    // with `Active { armed: true }` (steps to Primed, 2 steps from bug).
+    // 1-step congruence check sees different next_key values and emits `state_key_soundness`!
+    let two_step_rules =
+        RuleSet::<TwoStepTrapMachine>::new().never("never_explode", |s| s.exploded);
+    let report = Model::new(init, events, two_step_rules)
+        .state_key(|s: &TrapState| s.phase)
+        .verify(100)
+        .expect("no 1-step violation, should emit soundness lint");
+    assert!(
+        report
+            .lints
+            .iter()
+            .any(|w| w.rule == "state_key_soundness" && w.message.contains("1-step behavior")),
+        "expected behavioral congruence state_key_soundness lint, got: {:?}",
+        report.lints
+    );
+}
+
+#[test]
+#[should_panic(expected = "state_key_soundness")]
+fn bad_state_key_behavioral_mismatch_panics_on_assert_ok() {
+    let init = TrapState {
+        phase: TrapPhase::Init,
+        armed: false,
+        exploded: false,
+    };
+    let events = |s: &TrapState| match s.phase {
+        TrapPhase::Init => vec![TrapEvent::GoSafe, TrapEvent::GoArmed],
+        TrapPhase::Active => vec![TrapEvent::Step],
+        TrapPhase::Primed => vec![TrapEvent::Detonate],
+        TrapPhase::Done => vec![],
+    };
+    let rules = RuleSet::<TwoStepTrapMachine>::new().never("never_explode", |s| s.exploded);
+    Model::new(init, events, rules)
+        .state_key(|s: &TrapState| s.phase)
+        .verify(100)
+        .assert_ok();
+}

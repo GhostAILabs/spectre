@@ -421,6 +421,82 @@ where
     Ok((report, phases, diag))
 }
 
+type StepCheckResult<M> =
+    Result<Option<(<M as Machine>::State, Vec<<M as Machine>::Effect>)>, Violation<M>>;
+
+enum CongruenceOutcome<M: Machine> {
+    Congruent,
+    Violation(M::Event, Violation<M>),
+    Mismatch(String),
+}
+
+fn check_key_behavioral_congruence<M, F, K, KF>(
+    rep: &M::State,
+    other: &M::State,
+    ctx: &M::Ctx,
+    rules: &RuleSet<M>,
+    events: &F,
+    state_key: &KF,
+) -> CongruenceOutcome<M>
+where
+    M: Machine,
+    F: Fn(&M::State) -> Vec<M::Event>,
+    K: Eq + Hash,
+    KF: Fn(&M::State) -> K,
+{
+    let compare_pair = |idx: usize,
+                        rep_res: StepCheckResult<M>,
+                        other_res: StepCheckResult<M>|
+     -> Option<String> {
+        match (rep_res, other_res) {
+            (Ok(None), Ok(None)) => None,
+            (Ok(Some(_)), Ok(None)) | (Ok(None), Ok(Some(_))) => Some(format!(
+                "state_key abstraction collided two distinct concrete states with the same key that disagree on 1-step behavior (event #{idx}: one state accepted the event while the other returned None); verification result may be unsound — refine state_key to distinguish these states"
+            )),
+            (Ok(Some((rep_next, rep_fx))), Ok(Some((other_next, other_fx)))) => {
+                if state_key(&rep_next) != state_key(&other_next) {
+                    return Some(format!(
+                        "state_key abstraction collided two distinct concrete states with the same key that disagree on 1-step behavior (event #{idx}: transitions produced different next state_key values); verification result may be unsound — refine state_key to distinguish these states"
+                    ));
+                }
+                if rep_fx.len() != other_fx.len() {
+                    return Some(format!(
+                        "state_key abstraction collided two distinct concrete states with the same key that disagree on 1-step behavior (event #{idx}: transitions emitted different effect counts, {} vs {}); verification result may be unsound — refine state_key to distinguish these states",
+                        rep_fx.len(),
+                        other_fx.len()
+                    ));
+                }
+                None
+            }
+            (Err(_), Ok(_)) | (Ok(_), Err(_)) => Some(format!(
+                "state_key abstraction collided two distinct concrete states with the same key that disagree on 1-step behavior (event #{idx}: one state triggered a rule violation while the other did not); verification result may be unsound — refine state_key to distinguish these states"
+            )),
+            (Err(_), Err(_)) => None,
+        }
+    };
+
+    for (idx, ev) in events(other).into_iter().enumerate() {
+        let other_res = rules.check_step(other, &ev, ctx);
+        if let Err(violation) = other_res {
+            return CongruenceOutcome::Violation(ev, violation);
+        }
+        let rep_res = rules.check_step(rep, &ev, ctx);
+        if let Some(msg) = compare_pair(idx, rep_res, other_res) {
+            return CongruenceOutcome::Mismatch(msg);
+        }
+    }
+
+    for (idx, ev) in events(rep).into_iter().enumerate() {
+        let rep_res = rules.check_step(rep, &ev, ctx);
+        let other_res = rules.check_step(other, &ev, ctx);
+        if let Some(msg) = compare_pair(idx, rep_res, other_res) {
+            return CongruenceOutcome::Mismatch(msg);
+        }
+    }
+
+    CongruenceOutcome::Congruent
+}
+
 /// Multi-seed bounded BFS helper deduplicating visited states by `state_key(&state)`
 /// instead of hashing the full `M::State`.
 ///
@@ -478,7 +554,8 @@ where
     let initial_cap = config.max_states.min(4096);
     let mut visited: FxHashMap<K, usize> =
         FxHashMap::with_capacity_and_hasher(initial_cap, Default::default());
-    let mut node_meta: Vec<(MachinePhase<M>, bool)> = Vec::with_capacity(initial_cap);
+    let mut node_reps: Vec<M::State> = Vec::with_capacity(initial_cap);
+    let mut congruence_checked: Vec<bool> = Vec::with_capacity(initial_cap);
     let mut phases: FxHashSet<MachinePhase<M>> = FxHashSet::default();
     let mut nodes: Vec<BfsNode<M::Event>> = Vec::with_capacity(initial_cap);
     let mut queue: VecDeque<(usize, M::State)> = VecDeque::with_capacity(initial_cap.min(1024));
@@ -496,6 +573,7 @@ where
     let mut liveness_key_mismatches = vec![false; rules.liveness_targets.len()];
     let mut phase_key_mismatch = false;
     let mut terminal_key_mismatch = false;
+    let mut behavioral_mismatch_msg: Option<String> = None;
     let mut local_maxima = vec![0u64; rules.state_maxima.len()];
     let mut exhaustive = true;
 
@@ -507,11 +585,11 @@ where
         let seed_phase = HasPhase::phase(seed);
         let seed_terminal = HasPhase::is_terminal(seed);
         if let Some(&dst_idx) = visited.get(&key) {
-            let (ref rep_phase, rep_terminal) = node_meta[dst_idx];
-            if seed_phase != *rep_phase {
+            let rep = &node_reps[dst_idx];
+            if seed_phase != HasPhase::phase(rep) {
                 phase_key_mismatch = true;
             }
-            if seed_terminal != rep_terminal {
+            if seed_terminal != HasPhase::is_terminal(rep) {
                 terminal_key_mismatch = true;
             }
             if check_liveness {
@@ -523,11 +601,28 @@ where
                     }
                 }
             }
+            if !congruence_checked[dst_idx] && seed != rep {
+                congruence_checked[dst_idx] = true;
+                match check_key_behavioral_congruence(rep, seed, ctx, rules, &events, &state_key) {
+                    CongruenceOutcome::Congruent => {}
+                    CongruenceOutcome::Violation(ev, mut violation) => {
+                        violation.trace = vec![ev];
+                        violation.seed_index = seed_idx;
+                        return Err((seed_idx, violation));
+                    }
+                    CongruenceOutcome::Mismatch(msg) => {
+                        if behavioral_mismatch_msg.is_none() {
+                            behavioral_mismatch_msg = Some(msg);
+                        }
+                    }
+                }
+            }
         } else if visited.len() < config.max_states {
             let node_idx = nodes.len();
             visited.insert(key, node_idx);
-            phases.insert(seed_phase.clone());
-            node_meta.push((seed_phase, seed_terminal));
+            phases.insert(seed_phase);
+            node_reps.push(seed.clone());
+            congruence_checked.push(false);
             nodes.push(BfsNode {
                 seed_idx,
                 depth: 0,
@@ -639,11 +734,11 @@ where
             let next_phase = HasPhase::phase(&next);
             let next_terminal = HasPhase::is_terminal(&next);
             if let Some(&dst_idx) = visited.get(&next_key) {
-                let (ref rep_phase, rep_terminal) = node_meta[dst_idx];
-                if next_phase != *rep_phase {
+                let rep = &node_reps[dst_idx];
+                if next_phase != HasPhase::phase(rep) {
                     phase_key_mismatch = true;
                 }
-                if next_terminal != rep_terminal {
+                if next_terminal != HasPhase::is_terminal(rep) {
                     terminal_key_mismatch = true;
                 }
                 if check_liveness {
@@ -658,11 +753,32 @@ where
                         rev_edges[dst_idx].push(node_idx);
                     }
                 }
+                if !congruence_checked[dst_idx] && next != *rep {
+                    congruence_checked[dst_idx] = true;
+                    match check_key_behavioral_congruence(
+                        rep, &next, ctx, rules, &events, &state_key,
+                    ) {
+                        CongruenceOutcome::Congruent => {}
+                        CongruenceOutcome::Violation(ev, mut violation) => {
+                            let mut trace = reconstruct_trace(&nodes, node_idx, event);
+                            trace.push(ev);
+                            violation.trace = trace;
+                            violation.seed_index = node_seed_idx;
+                            return Err((node_seed_idx, violation));
+                        }
+                        CongruenceOutcome::Mismatch(msg) => {
+                            if behavioral_mismatch_msg.is_none() {
+                                behavioral_mismatch_msg = Some(msg);
+                            }
+                        }
+                    }
+                }
             } else if visited.len() < config.max_states {
                 let next_idx = nodes.len();
                 visited.insert(next_key, next_idx);
-                phases.insert(next_phase.clone());
-                node_meta.push((next_phase, next_terminal));
+                phases.insert(next_phase);
+                node_reps.push(next.clone());
+                congruence_checked.push(false);
                 nodes.push(BfsNode {
                     seed_idx: node_seed_idx,
                     depth: node_depth + 1,
@@ -719,6 +835,12 @@ where
         lints.push(LintWarning {
             rule: "state_key_soundness".to_owned(),
             message: "state_key abstraction collided terminal and non-terminal states; verification result may be unsound — preserve terminal status in state_key".to_owned(),
+        });
+    }
+    if let Some(msg) = behavioral_mismatch_msg {
+        lints.push(LintWarning {
+            rule: "state_key_soundness".to_owned(),
+            message: msg,
         });
     }
     for (t_idx, (rule_name, _)) in rules.liveness_targets.iter().enumerate() {

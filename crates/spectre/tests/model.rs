@@ -684,3 +684,45 @@ fn transition_none_skips_state_key_and_invariants_but_checks_post_rules() {
     assert_eq!(err.rule, "must_handle_never_allowed");
     assert_eq!(err.trace, vec![GateEvent::NeverAllowed]);
 }
+
+#[test]
+#[should_panic(expected = "empty_exploration")]
+fn empty_events_generator_fails_assert_ok_with_empty_exploration() {
+    let init = VaultState {
+        phase: VaultPhase::Locked,
+        balance: 0,
+        failed_attempts: 0,
+    };
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: false,
+    };
+    let rules = vault_rules(&ctx);
+    Model::with_ctx(init, ctx, |_| Vec::new(), rules)
+        .verify(100)
+        .assert_ok();
+}
+
+#[test]
+fn terminal_only_initial_state_does_not_trigger_empty_exploration() {
+    let terminal_init = VaultState {
+        phase: VaultPhase::Alarm,
+        balance: 0,
+        failed_attempts: 3,
+    };
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: false,
+    };
+    let report = Model::with_ctx(
+        terminal_init,
+        ctx,
+        |_| Vec::new(),
+        RuleSet::<VaultMachine>::new(),
+    )
+    .verify(100)
+    .assert_ok();
+    assert_eq!(report.states_explored, 1);
+    assert_eq!(report.transitions_checked, 0);
+    assert!(!report.has_lints());
+}

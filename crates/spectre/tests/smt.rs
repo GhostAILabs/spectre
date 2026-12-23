@@ -633,3 +633,86 @@ fn smt_report_unified_formatters_proved_counterexample_and_unknown() {
         "{\"status\":\"unknown\",\"phase\":\"step:settle\",\"invariant\":\"balance_ok\",\"reason\":\"solver \\\"z3\\\" timed out\\nafter \\\\5000ms\",\"queries_run\":4}"
     );
 }
+
+#[test]
+fn contradictory_init_fails_fast_as_vacuous() {
+    let cfg = SmtConfig {
+        backend: SmtBackend::HeuristicOnly,
+        ..SmtConfig::default()
+    };
+
+    // 1. Contradictory range bounds: x > 5 && x < 3
+    let x = SymInt::var("x");
+    let p1 = SmtProof::new()
+        .var("x", 0, 100)
+        .init(x.gt(5).and(x.lt(3)))
+        .invariant("impossible", x.eq(999));
+    let r1 = p1.verify(&cfg);
+    assert!(
+        r1.is_vacuous(),
+        "expected Vacuous for x > 5 && x < 3, got {r1:?}"
+    );
+    assert!(!r1.is_proved());
+    assert!(
+        r1.format_pretty()
+            .contains("vacuous proof: initial constraints are contradictory / unsatisfiable")
+    );
+    assert!(r1.format_compact().starts_with("VACUOUS [smt] init: "));
+    assert!(
+        r1.format_json()
+            .starts_with("{\"status\":\"vacuous\",\"phase\":\"init\"")
+    );
+
+    // 2. Contradictory equality: a == 1 && a == 2
+    let a = SymInt::var("a");
+    let p2 = SmtProof::new()
+        .var("a", 0, 10)
+        .init(a.eq(1))
+        .init(a.eq(2))
+        .invariant("always_false", a.lt(0));
+    let r2 = p2.verify(&cfg);
+    assert!(
+        r2.is_vacuous(),
+        "expected Vacuous for a == 1 && a == 2, got {r2:?}"
+    );
+    assert!(!r2.is_proved());
+
+    // 3. Relational contradiction without single-variable interval collapse: x < y && y < x
+    let y = SymInt::var("y");
+    let p3 = SmtProof::new()
+        .unbounded_var("x")
+        .unbounded_var("y")
+        .init(x.lt(&y).and(y.lt(&x)))
+        .invariant("anything", x.eq(42));
+    let r3 = p3.verify(&cfg);
+    assert!(
+        r3.is_vacuous(),
+        "expected Vacuous for x < y && y < x, got {r3:?}"
+    );
+    assert!(!r3.is_proved());
+
+    // 4. Valid proof still passes cleanly via `.assert_proved()` in <1ms.
+    let valid = SmtProof::new()
+        .var("x", 0, 10)
+        .init(x.eq(0))
+        .invariant("in_bounds", x.ge(0).and(x.le(10)))
+        .transition("inc", x.lt(10), [("x", &x + 1)]);
+    let ok = valid.verify(&cfg).assert_proved();
+    assert!(ok.is_proved());
+    assert!(ok.elapsed_ms < 100);
+}
+
+#[test]
+#[should_panic(expected = "vacuous proof: initial constraints are contradictory / unsatisfiable")]
+fn assert_proved_panics_loudly_on_vacuous_init() {
+    let x = SymInt::var("x");
+    SmtProof::new()
+        .var("x", 0, 10)
+        .init(x.gt(5).and(x.lt(3)))
+        .invariant("vacuous", x.eq(999))
+        .verify(&SmtConfig {
+            backend: SmtBackend::HeuristicOnly,
+            ..SmtConfig::default()
+        })
+        .assert_proved();
+}

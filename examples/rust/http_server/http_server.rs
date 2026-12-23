@@ -309,7 +309,7 @@ mod tests {
         Cr,
         RequestLinePrefix(Vec<u8>),
         HeaderNamePrefix(String),
-        HostHeader { ends_with_cr: bool },
+        HostHeader { has_value: bool, ends_with_cr: bool },
         TeHeader { ends_with_cr: bool },
         ContentLengthHeader { val: String, ends_with_cr: bool },
         InvalidClHeader { ends_with_cr: bool },
@@ -349,7 +349,15 @@ mod tests {
                 .trim()
                 .to_ascii_lowercase();
             match name.as_str() {
-                "host" => PartialLine::HostHeader { ends_with_cr },
+                "host" => {
+                    let raw_val = &buf[colon + 1..];
+                    let val_no_cr = raw_val.strip_suffix(b"\r").unwrap_or(raw_val);
+                    let has_value = !String::from_utf8_lossy(val_no_cr).trim().is_empty();
+                    PartialLine::HostHeader {
+                        has_value,
+                        ends_with_cr,
+                    }
+                }
                 "transfer-encoding" => PartialLine::TeHeader { ends_with_cr },
                 "content-length" => {
                     let raw_val = &buf[colon + 1..];
@@ -370,9 +378,10 @@ mod tests {
             let lower = String::from_utf8_lossy(buf)
                 .trim_start()
                 .to_ascii_lowercase();
-            if "host:".starts_with(&lower)
-                || "content-length:".starts_with(&lower)
-                || "transfer-encoding:".starts_with(&lower)
+            if !lower.is_empty()
+                && ("host:".starts_with(&lower)
+                    || "content-length:".starts_with(&lower)
+                    || "transfer-encoding:".starts_with(&lower))
             {
                 PartialLine::HeaderNamePrefix(lower)
             } else {
