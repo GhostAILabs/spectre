@@ -1,8 +1,6 @@
-//! Verified HTTP/1.1 connection state machine (`Machine` + `Driver` = `Actor`).
-//!
-//! All HTTP/1.1 framing, header validation, and body length enforcement live inside
-//! the pure [`HttpMachine`] state machine. [`HttpConn`] is a minimal async TCP
-//! driver that only forwards raw byte chunks and writes response effects.
+//! HTTP/1.1 echo server built with `Machine` + `Driver` = `Actor`.
+//! Verifies header/body framing invariants to prevent CL+TE request smuggling,
+//! missing `Host` headers, body overflows, and stuck connections.
 
 use spectre::{Actor, Driver, HasPhase, Machine, Phase};
 use std::future::IntoFuture;
