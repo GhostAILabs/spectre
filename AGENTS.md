@@ -1,50 +1,29 @@
-# AGENTS.md — Contributor Guardrails for `spectre`
+# Contributor guardrails for Spectre
 
-## Architecture & Code Quality
-- **Keep the production core tiny:** With `--no-default-features`, `crates/spectre` must have no dependencies and expose only `Machine`, `HasPhase` and `Driver`. Gate `TokioDriver` behind `tokio` and the `verify`, `graph` and `concurrency` modules behind `verify`.
-- **Small, composable primitives:** Prefer small, orthogonal building blocks over one-off helper functions or bloated abstractions.
-- **Readable, safe code:** Keep Rust, Python, and TypeScript code idiomatic and maintainable. Avoid unnecessary or unreadable `unsafe` hacks.
-- **Bindings stay thin:** `bindings/python` (`spectre-py`) and `bindings/typescript` (`spectre-js`) should mirror `crates/spectre` cleanly without duplicating verifier logic.
+Use the [source map](CONTRIBUTING.md#where-to-work) and [PR checklist](CONTRIBUTING.md#pr-checklist).
+Never edit `README.md` or `CONTRIBUTING.md` unless the user explicitly requests it.
 
-## Cross-Language Parity & Rust-First
-- **Full parity across bindings:** Every verification feature, diagnostic formatter, and lint added to Rust (`crates/spectre`) must maintain full parity across Python (`bindings/python`) and TypeScript (`bindings/typescript`) whenever possible, verified by the shared cross-language conformance suite.
-- **Cross into Rust early:** Bindings must cross into Rust as early as possible — keep Python/JS wrappers thin and never duplicate verification, shrinking, or diagnostic formatting logic in Python or JavaScript.
+## Architecture
 
-## Protected Files
-- **Never edit `README.md` or `CONTRIBUTING.md`** unless explicitly requested by the user.
+- Keep `machine.rs` and `driver/` small. Gate Tokio integration behind `tokio`,
+  `verify/`, `graph.rs` and `concurrency.rs` behind `verify`, and `smt/` behind `smt`.
+- No `unsafe`, hidden `tokio::spawn` or overhead for disabled checks. Keep
+  `--no-default-features` dependency-free with and without `--features smt`.
+- Rust defines `Model::new(...).verify(...).assert_ok()`, `RuleSet` and `Actor` + `Driver`.
+  Mirror the API in Python and TypeScript (`.verify(...).assertOk()` in TypeScript).
+  Delegate verification, shrinking and diagnostic formatting to Rust. Test parity
+  in the shared conformance suite.
+- Build Layer 1 helpers in `crates/spectre/src/verify/rules/derived.rs` from the
+  seven Layer 0 primitives in `primitives.rs`. Add equivalence tests in
+  `crates/spectre/tests/primitive_completeness.rs`. Justify any new primitive
+  and update `docs/spec/primitives.md`.
+- Keep proof claims within the model and explored bounds. Preserve the example
+  README checks against `PhaseGraph::to_mermaid()` and the quickstart test in
+  `crates/spectre/tests/readme_quickstart.rs`.
 
-## Verification Commands (Run Before Committing)
+## Before committing
 
-### Rust Workspace
-```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test -p spectre-fsm --no-default-features
-cargo test -p spectre-fsm
-cargo test --workspace --all-features
-```
-
-### Python Bindings (`bindings/python`)
-```bash
-cargo fmt --manifest-path bindings/python/Cargo.toml -- --check
-cargo clippy --manifest-path bindings/python/Cargo.toml -- -D warnings
-cargo build --manifest-path bindings/python/Cargo.toml
-cp bindings/python/target/debug/lib_native.so bindings/python/python/spectre/_native.so
-PYTHONPATH=bindings/python/python python3 -m unittest discover -s bindings/python/tests -v
-PYTHONPATH=bindings/python/python python3 examples/python/payment_saga/payment_saga.py
-PYTHONPATH=bindings/python/python python3 examples/python/auth_rbac/auth_rbac.py
-PYTHONPATH=bindings/python/python python3 examples/python/distributed_lock/distributed_lock.py
-```
-
-### TypeScript / Bun / Node Bindings (`bindings/typescript`)
-```bash
-cargo fmt --manifest-path bindings/typescript/Cargo.toml -- --check
-cargo clippy --manifest-path bindings/typescript/Cargo.toml -- -D warnings
-cargo build --manifest-path bindings/typescript/Cargo.toml
-cp bindings/typescript/target/debug/libspectre_js.so bindings/typescript/spectre_js.node
-(cd bindings/typescript && bun test)
-bun run examples/typescript/payment_saga/payment_saga.ts
-bun run examples/typescript/auth_rbac/auth_rbac.ts
-bun run examples/typescript/distributed_lock/distributed_lock.ts
-node -e "const s = require('./bindings/typescript'); const r = s.verify({ init: 0, transition: (st, ev) => [st + ev, []], events: (st) => st < 2 ? [1] : [], phase: (st) => String(st), fuzz: false }); if (!r.ok) process.exit(1);"
-```
+Run all three [local check blocks](CONTRIBUTING.md#local-checks) from the repository
+root, including native rebuilds, examples and the Node smoke test. Report failures
+or skipped checks. For performance changes, compare `./scripts/bench.sh` before
+and after on the same machine.
