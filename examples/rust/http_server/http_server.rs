@@ -46,6 +46,97 @@ enum HttpEffect {
 
 struct HttpMachine;
 
+impl HttpMachine {
+    fn fail(mut state: HttpState, msg: &str) -> (HttpState, Vec<HttpEffect>) {
+        state.stage = Stage::Error;
+        (
+            state,
+            vec![HttpEffect::Respond(400, msg.as_bytes().to_vec())],
+        )
+    }
+
+    fn on_request_line(
+        s: &HttpState,
+        ev: &HttpEvent,
+        _max_body: &usize,
+    ) -> (HttpState, Vec<HttpEffect>) {
+        let mut next = s.clone();
+        match ev {
+            HttpEvent::Line(line) => {
+                let mut p = line.split(' ');
+                match (p.next(), p.next(), p.next(), p.next()) {
+                    (Some("GET" | "POST"), Some(t), Some("HTTP/1.1"), None)
+                        if t.starts_with('/') =>
+                    {
+                        next.stage = Stage::Headers;
+                        (next, Vec::new())
+                    }
+                    _ => Self::fail(next, "bad request line"),
+                }
+            }
+            _ => Self::fail(next, "bad request"),
+        }
+    }
+
+    fn on_headers(s: &HttpState, ev: &HttpEvent, max_body: &usize) -> (HttpState, Vec<HttpEffect>) {
+        let mut next = s.clone();
+        match ev {
+            HttpEvent::Line(line) => {
+                let Some((k, v)) = line.split_once(':') else {
+                    return Self::fail(next, "malformed header");
+                };
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "host" => next.has_host = true,
+                    "content-length" if !next.has_te && next.content_length.is_none() => {
+                        match v.trim().parse::<usize>() {
+                            Ok(n) if n <= *max_body => next.content_length = Some(n),
+                            _ => return Self::fail(next, "invalid content-length"),
+                        }
+                    }
+                    "content-length" | "transfer-encoding" => {
+                        if next.has_te || next.content_length.is_some() {
+                            return Self::fail(next, "conflicting CL and TE");
+                        }
+                        next.has_te = true;
+                    }
+                    _ => {}
+                }
+                (next, Vec::new())
+            }
+            HttpEvent::EndHeaders if !next.has_te && next.has_host => {
+                if next.content_length.unwrap_or(0) == 0 {
+                    next.stage = Stage::Complete;
+                    (next, vec![HttpEffect::Respond(200, b"ok".to_vec())])
+                } else {
+                    next.stage = Stage::Body;
+                    (next, Vec::new())
+                }
+            }
+            _ => Self::fail(next, "bad request"),
+        }
+    }
+
+    fn on_body(s: &HttpState, ev: &HttpEvent, _max_body: &usize) -> (HttpState, Vec<HttpEffect>) {
+        let mut next = s.clone();
+        match ev {
+            HttpEvent::BodyChunk(chunk) => {
+                let want = next.content_length.unwrap_or(0);
+                if next.body.len() + chunk.len() > want {
+                    return Self::fail(next, "body exceeds content-length");
+                }
+                next.body.extend_from_slice(chunk);
+                if next.body.len() == want {
+                    let body = next.body.clone();
+                    next.stage = Stage::Complete;
+                    return (next, vec![HttpEffect::Respond(200, body)]);
+                }
+                (next, Vec::new())
+            }
+            _ => Self::fail(next, "bad request"),
+        }
+    }
+}
+
 impl Machine for HttpMachine {
     type State = HttpState;
     type Event = HttpEvent;
@@ -62,73 +153,12 @@ impl Machine for HttpMachine {
     }
 
     fn transition(s: &HttpState, ev: &HttpEvent, max_body: &usize) -> (HttpState, Vec<HttpEffect>) {
-        if s.stage.is_terminal() {
-            return (s.clone(), Vec::new());
-        }
-        let mut next = s.clone();
-        let fail = |mut st: HttpState, msg: &str| {
-            st.stage = Stage::Error;
-            (st, vec![HttpEffect::Respond(400, msg.as_bytes().to_vec())])
-        };
-        match (s.stage.phase(), ev) {
-            (HttpPhase::RequestLine, HttpEvent::Line(line)) => {
-                let mut p = line.split(' ');
-                match (p.next(), p.next(), p.next(), p.next()) {
-                    (Some("GET" | "POST"), Some(t), Some("HTTP/1.1"), None)
-                        if t.starts_with('/') =>
-                    {
-                        next.stage = Stage::Headers;
-                        (next, Vec::new())
-                    }
-                    _ => fail(next, "bad request line"),
-                }
-            }
-            (HttpPhase::Headers, HttpEvent::Line(line)) => {
-                let Some((k, v)) = line.split_once(':') else {
-                    return fail(next, "malformed header");
-                };
-                match k.trim().to_ascii_lowercase().as_str() {
-                    "host" => next.has_host = true,
-                    "content-length" if !next.has_te && next.content_length.is_none() => {
-                        match v.trim().parse::<usize>() {
-                            Ok(n) if n <= *max_body => next.content_length = Some(n),
-                            _ => return fail(next, "invalid content-length"),
-                        }
-                    }
-                    "content-length" | "transfer-encoding" => {
-                        if next.has_te || next.content_length.is_some() {
-                            return fail(next, "conflicting CL and TE");
-                        }
-                        next.has_te = true;
-                    }
-                    _ => {}
-                }
-                (next, Vec::new())
-            }
-            (HttpPhase::Headers, HttpEvent::EndHeaders) if !next.has_te && next.has_host => {
-                if next.content_length.unwrap_or(0) == 0 {
-                    next.stage = Stage::Complete;
-                    (next, vec![HttpEffect::Respond(200, b"ok".to_vec())])
-                } else {
-                    next.stage = Stage::Body;
-                    (next, Vec::new())
-                }
-            }
-            (HttpPhase::Body, HttpEvent::BodyChunk(chunk)) => {
-                let want = next.content_length.unwrap_or(0);
-                if next.body.len() + chunk.len() > want {
-                    return fail(next, "body exceeds content-length");
-                }
-                next.body.extend_from_slice(chunk);
-                if next.body.len() == want {
-                    let body = next.body.clone();
-                    next.stage = Stage::Complete;
-                    return (next, vec![HttpEffect::Respond(200, body)]);
-                }
-                (next, Vec::new())
-            }
-            _ => fail(next, "bad request"),
-        }
+        spectre::phase_transitions!(Self::phase(s), s, ev, max_body; {
+            HttpPhase::RequestLine => Self::on_request_line,
+            HttpPhase::Headers     => Self::on_headers,
+            HttpPhase::Body        => Self::on_body,
+            terminal: HttpPhase::Complete | HttpPhase::Error,
+        })
     }
 }
 

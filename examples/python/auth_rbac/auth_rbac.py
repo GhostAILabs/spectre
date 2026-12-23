@@ -45,16 +45,10 @@ def is_terminal(state: dict) -> bool:
     return state["status"] in TERMINAL_PHASES
 
 
-def transition(state: dict, event: dict) -> tuple[dict, list[dict]]:
-    if is_terminal(state):
-        return state, []
-
-    nxt = dict(state)
-    fx: list[dict] = []
-    status = state["status"]
+def _apply_common(state: dict, event: dict) -> tuple[dict, list[dict]] | None:
     kind = event["type"]
-
     if kind == "FailedAuth":
+        nxt = dict(state)
         nxt["failed_attempts"] += 1
         if nxt["failed_attempts"] >= state["max_failed_attempts"]:
             nxt["status"] = "Locked"
@@ -64,49 +58,87 @@ def transition(state: dict, event: dict) -> tuple[dict, list[dict]]:
             msg = "locked after max failed attempts"
         else:
             msg = f"failed auth {nxt['failed_attempts']}/{state['max_failed_attempts']}"
-    elif kind == "Revoke":
+        return nxt, [{"type": "AuditLog", "message": msg}]
+    if kind == "Revoke":
+        nxt = dict(state)
         nxt["status"] = "Revoked"
         nxt["user"] = None
         nxt["mfa_verified"] = False
         nxt["role"] = "Guest"
-        msg = "session revoked"
-    elif status in ("Authenticated", "AdminSession") and kind == "Logout":
-        nxt["status"] = "Anonymous"
-        nxt["user"] = None
-        nxt["mfa_verified"] = False
-        nxt["role"] = "Guest"
-        nxt["failed_attempts"] = 0
-        msg = "logged out"
-    elif status == "Anonymous" and kind == "Login" and event["user"]:
+        return nxt, [{"type": "AuditLog", "message": "session revoked"}]
+    return None
+
+
+def on_anonymous(state: dict, event: dict) -> tuple[dict, list[dict]]:
+    common = _apply_common(state, event)
+    if common is not None:
+        return common
+
+    nxt = dict(state)
+    if event["type"] == "Login" and event["user"]:
         nxt["status"] = "Authenticated"
         nxt["user"] = event["user"]
         nxt["mfa_verified"] = False
         nxt["role"] = "Member"
         nxt["failed_attempts"] = 0
         msg = f"login: {event['user']}"
-    elif status == "Anonymous" and kind == "Login":
+    elif event["type"] == "Login":
         msg = "login denied: empty user"
-    elif status == "Anonymous":
+    else:
         msg = "denied: unauthenticated"
-    elif status == "Authenticated" and kind == "VerifyMfa":
+    return nxt, [{"type": "AuditLog", "message": msg}]
+
+
+def on_authenticated(state: dict, event: dict) -> tuple[dict, list[dict]]:
+    common = _apply_common(state, event)
+    if common is not None:
+        return common
+
+    nxt = dict(state)
+    kind = event["type"]
+    if kind == "Logout":
+        nxt["status"] = "Anonymous"
+        nxt["user"] = None
+        nxt["mfa_verified"] = False
+        nxt["role"] = "Guest"
+        nxt["failed_attempts"] = 0
+        msg = "logged out"
+    elif kind == "VerifyMfa":
         nxt["mfa_verified"] = True
         msg = "mfa verified"
     elif (
-        status == "Authenticated"
+        kind == "RequestAdmin"
         and state["mfa_verified"]
-        and kind == "RequestAdmin"
         and state["user"] in state["admin_allowlist"]
     ):
         nxt["status"] = "AdminSession"
         nxt["role"] = "Admin"
         msg = f"admin granted: {state['user']}"
-    elif status == "Authenticated" and kind == "RequestAdmin":
+    elif kind == "RequestAdmin":
         msg = "admin escalation denied"
-    elif status == "Authenticated" and kind == "RunAdminAction":
+    elif kind == "RunAdminAction":
         msg = "denied: not admin"
-    elif status == "Authenticated":
+    else:
         msg = "ignored: already authenticated"
-    elif status == "AdminSession" and kind == "RunAdminAction":
+    return nxt, [{"type": "AuditLog", "message": msg}]
+
+
+def on_admin_session(state: dict, event: dict) -> tuple[dict, list[dict]]:
+    common = _apply_common(state, event)
+    if common is not None:
+        return common
+
+    nxt = dict(state)
+    fx: list[dict] = []
+    kind = event["type"]
+    if kind == "Logout":
+        nxt["status"] = "Anonymous"
+        nxt["user"] = None
+        nxt["mfa_verified"] = False
+        nxt["role"] = "Guest"
+        nxt["failed_attempts"] = 0
+        msg = "logged out"
+    elif kind == "RunAdminAction":
         fx.append(
             {
                 "type": "ExecuteAdminAction",
@@ -117,9 +149,15 @@ def transition(state: dict, event: dict) -> tuple[dict, list[dict]]:
         msg = f"admin action by {state['user']}: {event['action']}"
     else:
         msg = "ignored: already admin"
-
     fx.append({"type": "AuditLog", "message": msg})
     return nxt, fx
+
+
+TRANSITIONS = {
+    "Anonymous": on_anonymous,
+    "Authenticated": on_authenticated,
+    "AdminSession": on_admin_session,
+}
 
 
 INVARIANTS = {
@@ -192,7 +230,7 @@ def main() -> None:
     # 1. Exhaustive BFS verification (fuzz=False)
     bfs = spectre.verify(
         make_auth_state(3, ["alice"]),
-        transition=transition,
+        transitions=TRANSITIONS,
         events=lambda _s: BFS_EVENTS,
         phase=phase,
         is_terminal=is_terminal,
@@ -211,7 +249,7 @@ def main() -> None:
     # 2. Hybrid BFS + coverage-guided fuzzing
     hybrid = spectre.verify(
         make_auth_state(5, ["alice", "carol"]),
-        transition=transition,
+        transitions=TRANSITIONS,
         events=lambda _s: FUZZ_EVENTS,
         phase=phase,
         is_terminal=is_terminal,
@@ -237,7 +275,7 @@ def main() -> None:
     }
     neg = spectre.verify(
         make_auth_state(5, ["alice", "carol"]),
-        transition=transition,
+        transitions=TRANSITIONS,
         events=lambda _s: FUZZ_EVENTS,
         phase=phase,
         is_terminal=is_terminal,

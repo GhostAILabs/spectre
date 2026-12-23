@@ -7,7 +7,12 @@
  */
 
 import assert from "node:assert/strict";
-import { verify, type InvariantFn, type PostConditionFn } from "../../../bindings/typescript";
+import {
+  verify,
+  type InvariantFn,
+  type PhaseTransitions,
+  type PostConditionFn,
+} from "../../../bindings/typescript";
 
 type AuthPhase = "Anonymous" | "Authenticated" | "AdminSession" | "Locked" | "Revoked";
 type Role = "Guest" | "Member" | "Admin";
@@ -51,17 +56,16 @@ const makeAuthState = (
 const isTerminal = (s: AuthState): boolean =>
   s.status === "Locked" || s.status === "Revoked";
 
-function transition(state: AuthState, event: AuthEvent): [AuthState, AuthEffect[]] {
-  if (isTerminal(state)) {
-    return [state, []];
-  }
-
-  const next: AuthState = { ...state };
-  const fx: AuthEffect[] = [];
-  let msg: string;
-
+function applyCommon(
+  state: AuthState,
+  event: AuthEvent
+): [AuthState, AuthEffect[]] | null {
   if (event.type === "FailedAuth") {
-    next.failedAttempts += 1;
+    const next: AuthState = {
+      ...state,
+      failedAttempts: state.failedAttempts + 1,
+    };
+    let msg: string;
     if (next.failedAttempts >= state.maxFailedAttempts) {
       next.status = "Locked";
       next.user = null;
@@ -71,57 +75,103 @@ function transition(state: AuthState, event: AuthEvent): [AuthState, AuthEffect[
     } else {
       msg = `failed auth ${next.failedAttempts}/${state.maxFailedAttempts}`;
     }
-  } else if (event.type === "Revoke") {
-    next.status = "Revoked";
-    next.user = null;
-    next.mfaVerified = false;
-    next.role = "Guest";
-    msg = "session revoked";
-  } else if (
-    (state.status === "Authenticated" || state.status === "AdminSession") &&
-    event.type === "Logout"
-  ) {
-    next.status = "Anonymous";
-    next.user = null;
-    next.mfaVerified = false;
-    next.role = "Guest";
-    next.failedAttempts = 0;
-    msg = "logged out";
-  } else if (state.status === "Anonymous" && event.type === "Login" && event.user) {
+    return [next, [{ type: "AuditLog", message: msg }]];
+  }
+  if (event.type === "Revoke") {
+    return [
+      {
+        ...state,
+        status: "Revoked",
+        user: null,
+        mfaVerified: false,
+        role: "Guest",
+      },
+      [{ type: "AuditLog", message: "session revoked" }],
+    ];
+  }
+  return null;
+}
+
+function onAnonymous(
+  state: AuthState,
+  event: AuthEvent
+): [AuthState, AuthEffect[]] {
+  const common = applyCommon(state, event);
+  if (common !== null) return common;
+
+  const next: AuthState = { ...state };
+  let msg: string;
+  if (event.type === "Login" && event.user) {
     next.status = "Authenticated";
     next.user = event.user;
     next.mfaVerified = false;
     next.role = "Member";
     next.failedAttempts = 0;
     msg = `login: ${event.user}`;
-  } else if (state.status === "Anonymous" && event.type === "Login") {
+  } else if (event.type === "Login") {
     msg = "login denied: empty user";
-  } else if (state.status === "Anonymous") {
+  } else {
     msg = "denied: unauthenticated";
-  } else if (state.status === "Authenticated" && event.type === "VerifyMfa") {
+  }
+  return [next, [{ type: "AuditLog", message: msg }]];
+}
+
+function onAuthenticated(
+  state: AuthState,
+  event: AuthEvent
+): [AuthState, AuthEffect[]] {
+  const common = applyCommon(state, event);
+  if (common !== null) return common;
+
+  const next: AuthState = { ...state };
+  let msg: string;
+  if (event.type === "Logout") {
+    next.status = "Anonymous";
+    next.user = null;
+    next.mfaVerified = false;
+    next.role = "Guest";
+    next.failedAttempts = 0;
+    msg = "logged out";
+  } else if (event.type === "VerifyMfa") {
     next.mfaVerified = true;
     msg = "mfa verified";
   } else if (
-    state.status === "Authenticated" &&
-    state.mfaVerified &&
     event.type === "RequestAdmin" &&
+    state.mfaVerified &&
     state.user !== null &&
     state.adminAllowlist.includes(state.user)
   ) {
     next.status = "AdminSession";
     next.role = "Admin";
     msg = `admin granted: ${state.user}`;
-  } else if (state.status === "Authenticated" && event.type === "RequestAdmin") {
+  } else if (event.type === "RequestAdmin") {
     msg = "admin escalation denied";
-  } else if (state.status === "Authenticated" && event.type === "RunAdminAction") {
+  } else if (event.type === "RunAdminAction") {
     msg = "denied: not admin";
-  } else if (state.status === "Authenticated") {
+  } else {
     msg = "ignored: already authenticated";
-  } else if (
-    state.status === "AdminSession" &&
-    event.type === "RunAdminAction" &&
-    state.user !== null
-  ) {
+  }
+  return [next, [{ type: "AuditLog", message: msg }]];
+}
+
+function onAdminSession(
+  state: AuthState,
+  event: AuthEvent
+): [AuthState, AuthEffect[]] {
+  const common = applyCommon(state, event);
+  if (common !== null) return common;
+
+  const next: AuthState = { ...state };
+  const fx: AuthEffect[] = [];
+  let msg: string;
+  if (event.type === "Logout") {
+    next.status = "Anonymous";
+    next.user = null;
+    next.mfaVerified = false;
+    next.role = "Guest";
+    next.failedAttempts = 0;
+    msg = "logged out";
+  } else if (event.type === "RunAdminAction" && state.user !== null) {
     fx.push({
       type: "ExecuteAdminAction",
       user: state.user,
@@ -131,10 +181,15 @@ function transition(state: AuthState, event: AuthEvent): [AuthState, AuthEffect[
   } else {
     msg = "ignored: already admin";
   }
-
   fx.push({ type: "AuditLog", message: msg });
   return [next, fx];
 }
+
+const TRANSITIONS: PhaseTransitions<AuthState, AuthEvent, AuthEffect, AuthPhase> = {
+  Anonymous: onAnonymous,
+  Authenticated: onAuthenticated,
+  AdminSession: onAdminSession,
+};
 
 const INVARIANTS: Record<string, InvariantFn<AuthState>> = {
   admin_session_requires_admin_role_and_mfa: (s) =>
@@ -194,9 +249,9 @@ const FUZZ_EVENTS = eventsFor(
 console.log("=== Auth / MFA / RBAC (TypeScript) ===");
 
 // 1. Exhaustive BFS verification (fuzz: false)
-const bfs = verify<AuthState, AuthEvent, AuthEffect>({
+const bfs = verify<AuthState, AuthEvent, AuthEffect, AuthPhase>({
   init: makeAuthState(3, ["alice"]),
-  transition,
+  transitions: TRANSITIONS,
   events: () => BFS_EVENTS,
   phase: (s) => s.status,
   isTerminal,
@@ -213,9 +268,9 @@ console.log(
 );
 
 // 2. Hybrid BFS + coverage-guided fuzzing
-const hybrid = verify<AuthState, AuthEvent, AuthEffect>({
+const hybrid = verify<AuthState, AuthEvent, AuthEffect, AuthPhase>({
   init: makeAuthState(5, ["alice", "carol"]),
-  transition,
+  transitions: TRANSITIONS,
   events: () => FUZZ_EVENTS,
   phase: (s) => s.status,
   isTerminal,
@@ -232,9 +287,9 @@ console.log(
 );
 
 // 3. Negative proof: deliberately broken post-condition is caught and shrunk to 4 steps
-const neg = verify<AuthState, AuthEvent, AuthEffect>({
+const neg = verify<AuthState, AuthEvent, AuthEffect, AuthPhase>({
   init: makeAuthState(5, ["alice", "carol"]),
-  transition,
+  transitions: TRANSITIONS,
   events: () => FUZZ_EVENTS,
   phase: (s) => s.status,
   isTerminal,

@@ -13,6 +13,7 @@ import {
   checkLockOrder,
   defineMachine,
   type InvariantFn,
+  type PhaseTransitions,
   type PostConditionFn,
 } from "../../../bindings/typescript";
 
@@ -59,43 +60,64 @@ function sameOwner(a: [number, number] | null, b: [number, number] | null): bool
   return a[0] === b[0] && a[1] === b[1];
 }
 
-function transition(state: LockState, event: LockEvent): [LockState, LockEffect[]] {
-  const next: LockState = { ...state };
-  const fx: LockEffect[] = [];
-
-  if (event.type === "Tick") {
-    next.now += 1;
-  } else if (event.type === "Acquire") {
-    if (state.leaseTtl > 0 && activeOwner(state) === null) {
-      next.lastToken += 1;
-      next.status = "Held";
-      next.owner = event.owner;
-      next.token = next.lastToken;
-      next.expiresAt = next.now + state.leaseTtl;
-    }
-  } else if (event.type === "Renew") {
-    if (sameOwner(activeOwner(state), [event.owner, event.token])) {
-      next.expiresAt = next.now + state.leaseTtl;
-    }
-  } else if (event.type === "Release") {
-    if (
-      state.status === "Held" &&
-      state.owner === event.owner &&
-      state.token === event.token
-    ) {
-      next.status = "Unlocked";
-      next.owner = null;
-      next.token = 0;
-      next.expiresAt = 0;
-    }
-  } else if (event.type === "Write") {
-    if (sameOwner(activeOwner(state), [event.owner, event.token])) {
-      fx.push({ type: "ApplyWrite", owner: event.owner, token: event.token });
-    }
-  }
-
-  return [next, fx];
+function grantLease(state: LockState, owner: number): LockState {
+  const lastToken = state.lastToken + 1;
+  return {
+    ...state,
+    lastToken,
+    status: "Held",
+    owner,
+    token: lastToken,
+    expiresAt: state.now + state.leaseTtl,
+  };
 }
+
+function onUnlocked(
+  state: LockState,
+  event: LockEvent
+): [LockState, LockEffect[]] {
+  if (event.type === "Tick") {
+    return [{ ...state, now: state.now + 1 }, []];
+  }
+  if (event.type === "Acquire" && state.leaseTtl > 0) {
+    return [grantLease(state, event.owner), []];
+  }
+  return [state, []];
+}
+
+function onHeld(
+  state: LockState,
+  event: LockEvent
+): [LockState, LockEffect[]] {
+  if (event.type === "Tick") {
+    return [{ ...state, now: state.now + 1 }, []];
+  }
+  if (event.type === "Acquire" && state.leaseTtl > 0 && activeOwner(state) === null) {
+    return [grantLease(state, event.owner), []];
+  }
+  if (event.type === "Renew" && sameOwner(activeOwner(state), [event.owner, event.token])) {
+    return [{ ...state, expiresAt: state.now + state.leaseTtl }, []];
+  }
+  if (
+    event.type === "Release" &&
+    state.owner === event.owner &&
+    state.token === event.token
+  ) {
+    return [
+      { ...state, status: "Unlocked", owner: null, token: 0, expiresAt: 0 },
+      [],
+    ];
+  }
+  if (event.type === "Write" && sameOwner(activeOwner(state), [event.owner, event.token])) {
+    return [state, [{ type: "ApplyWrite", owner: event.owner, token: event.token }]];
+  }
+  return [state, []];
+}
+
+const TRANSITIONS: PhaseTransitions<LockState, LockEvent, LockEffect, LockPhase> = {
+  Unlocked: onUnlocked,
+  Held: onHeld,
+};
 
 const INVARIANTS: Record<string, InvariantFn<LockState>> = {
   held_token_valid: (s) =>
@@ -236,8 +258,8 @@ function runLockOrderCheck(reverseWorker2: boolean) {
 console.log("=== Distributed Lock / Fencing Tokens (TypeScript) ===");
 
 // 1. Exhaustive BFS verification using defineMachine
-const bfsModel = defineMachine<LockState, LockEvent, LockEffect>({
-  transition,
+const bfsModel = defineMachine<LockState, LockEvent, LockEffect, LockPhase>({
+  transitions: TRANSITIONS,
   events: bfsEvents,
   phase: (s) => s.status,
   invariants: INVARIANTS,
@@ -253,8 +275,8 @@ console.log(
 );
 
 // 2. Hybrid BFS + coverage-guided fuzzing
-const fuzzModel = defineMachine<LockState, LockEvent, LockEffect>({
-  transition,
+const fuzzModel = defineMachine<LockState, LockEvent, LockEffect, LockPhase>({
+  transitions: TRANSITIONS,
   events: fuzzEvents,
   phase: (s) => s.status,
   invariants: INVARIANTS,
@@ -273,8 +295,8 @@ console.log(
 );
 
 // 3. Negative proof: deliberately broken post-condition is caught and shrunk to 2 steps
-const brokenModel = defineMachine<LockState, LockEvent, LockEffect>({
-  transition,
+const brokenModel = defineMachine<LockState, LockEvent, LockEffect, LockPhase>({
+  transitions: TRANSITIONS,
   events: fuzzEvents,
   phase: (s) => s.status,
   invariants: INVARIANTS,

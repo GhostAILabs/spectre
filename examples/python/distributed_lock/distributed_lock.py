@@ -48,44 +48,65 @@ def active_owner(state: dict) -> tuple[int, int] | None:
     return None
 
 
-def transition(state: dict, event: dict) -> tuple[dict, list[dict]]:
+def _grant_lease(state: dict, owner: int) -> dict:
     nxt = dict(state)
-    fx: list[dict] = []
+    nxt["last_token"] += 1
+    nxt["status"] = "Held"
+    nxt["owner"] = owner
+    nxt["token"] = nxt["last_token"]
+    nxt["expires_at"] = nxt["now"] + state["lease_ttl"]
+    return nxt
+
+
+def on_unlocked(state: dict, event: dict) -> tuple[dict, list[dict]]:
     kind = event["type"]
-
     if kind == "Tick":
+        nxt = dict(state)
         nxt["now"] += 1
-    elif kind == "Acquire":
-        if state["lease_ttl"] > 0 and active_owner(state) is None:
-            nxt["last_token"] += 1
-            nxt["status"] = "Held"
-            nxt["owner"] = event["owner"]
-            nxt["token"] = nxt["last_token"]
-            nxt["expires_at"] = nxt["now"] + state["lease_ttl"]
-    elif kind == "Renew":
-        if active_owner(state) == (event["owner"], event["token"]):
-            nxt["expires_at"] = nxt["now"] + state["lease_ttl"]
-    elif kind == "Release":
-        if (
-            state["status"] == "Held"
-            and state["owner"] == event["owner"]
-            and state["token"] == event["token"]
-        ):
-            nxt["status"] = "Unlocked"
-            nxt["owner"] = None
-            nxt["token"] = 0
-            nxt["expires_at"] = 0
-    elif kind == "Write":
-        if active_owner(state) == (event["owner"], event["token"]):
-            fx.append(
-                {
-                    "type": "ApplyWrite",
-                    "owner": event["owner"],
-                    "token": event["token"],
-                }
-            )
+        return nxt, []
+    if kind == "Acquire" and state["lease_ttl"] > 0:
+        return _grant_lease(state, event["owner"]), []
+    return state, []
 
-    return nxt, fx
+
+def on_held(state: dict, event: dict) -> tuple[dict, list[dict]]:
+    kind = event["type"]
+    if kind == "Tick":
+        nxt = dict(state)
+        nxt["now"] += 1
+        return nxt, []
+    if kind == "Acquire" and state["lease_ttl"] > 0 and active_owner(state) is None:
+        return _grant_lease(state, event["owner"]), []
+    if kind == "Renew" and active_owner(state) == (event["owner"], event["token"]):
+        nxt = dict(state)
+        nxt["expires_at"] = nxt["now"] + state["lease_ttl"]
+        return nxt, []
+    if (
+        kind == "Release"
+        and state["owner"] == event["owner"]
+        and state["token"] == event["token"]
+    ):
+        nxt = dict(state)
+        nxt["status"] = "Unlocked"
+        nxt["owner"] = None
+        nxt["token"] = 0
+        nxt["expires_at"] = 0
+        return nxt, []
+    if kind == "Write" and active_owner(state) == (event["owner"], event["token"]):
+        return state, [
+            {
+                "type": "ApplyWrite",
+                "owner": event["owner"],
+                "token": event["token"],
+            }
+        ]
+    return state, []
+
+
+TRANSITIONS = {
+    "Unlocked": on_unlocked,
+    "Held": on_held,
+}
 
 
 INVARIANTS = {
@@ -211,9 +232,9 @@ def main() -> None:
 
     # 1. Exhaustive BFS verification using spectre.Model
     bfs_model = spectre.Model(
-        transition,
-        bfs_events,
-        phase,
+        events=bfs_events,
+        phase=phase,
+        transitions=TRANSITIONS,
         invariants=INVARIANTS,
         post=POST_CONDITIONS,
     )
@@ -231,9 +252,9 @@ def main() -> None:
 
     # 2. Hybrid BFS + coverage-guided fuzzing
     fuzz_model = spectre.Model(
-        transition,
-        fuzz_events,
-        phase,
+        events=fuzz_events,
+        phase=phase,
+        transitions=TRANSITIONS,
         invariants=INVARIANTS,
         post=POST_CONDITIONS,
     )
@@ -251,9 +272,9 @@ def main() -> None:
 
     # 3. Negative proof: deliberately broken post-condition is caught and shrunk to 2 steps
     broken_model = spectre.Model(
-        transition,
-        fuzz_events,
-        phase,
+        events=fuzz_events,
+        phase=phase,
+        transitions=TRANSITIONS,
         invariants=INVARIANTS,
         post={
             **POST_CONDITIONS,
@@ -324,7 +345,8 @@ async def run_asyncio_driver_demo() -> None:
 
     driver = spectre.AsyncioDriver(
         make_lock_state(lease_ttl=2),
-        transition,
+        transitions=TRANSITIONS,
+        phase=phase,
     ).on_tick(0.015, lambda: {"type": "Tick"})
 
     producer_task = asyncio.create_task(producer())
