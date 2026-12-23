@@ -387,70 +387,90 @@ mod tests {
             .verify(&HttpState::default(), VerifyConfig::exhaustive(10_000))
     }
 
+    fn no_cl_te_smuggling(s: &HttpState) -> Result<(), &'static str> {
+        ensure(
+            !matches!(
+                s,
+                HttpState::Headers {
+                    content_length: Some(_),
+                    transfer_encoding: Some(_),
+                    ..
+                }
+            ),
+            "both Content-Length and Transfer-Encoding accepted",
+        )
+    }
+
+    fn bounded_body(s: &HttpState, max_body: usize) -> Result<(), &'static str> {
+        match s {
+            HttpState::Headers {
+                content_length: Some(cl),
+                ..
+            } => ensure(*cl <= max_body, "Content-Length exceeds max_body"),
+            HttpState::Body {
+                content_length,
+                body,
+            } => ensure(
+                body.len() <= *content_length && *content_length <= max_body,
+                "body length exceeds content_length or max_body",
+            ),
+            HttpState::Complete { body } => {
+                ensure(body.len() <= max_body, "completed body exceeds max_body")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn mandatory_host_and_no_te(
+        prev: &HttpState,
+        _: &HttpEvent,
+        next: &HttpState,
+        _: &[HttpEffect],
+    ) -> Result<(), &'static str> {
+        ensure(
+            matches!(next, HttpState::Error)
+                || matches!(
+                    prev,
+                    HttpState::Headers {
+                        host: Some(_),
+                        transfer_encoding: None,
+                        ..
+                    }
+                ),
+            "left Headers without Host or with Transfer-Encoding",
+        )
+    }
+
+    fn effect_matches_phase(
+        prev: &HttpState,
+        _: &HttpEvent,
+        next: &HttpState,
+        fx: &[HttpEffect],
+    ) -> Result<(), &'static str> {
+        let has_200 = fx
+            .iter()
+            .any(|e| matches!(e, HttpEffect::Respond { status: 200, .. }));
+        let entering_complete = !matches!(prev, HttpState::Complete { .. })
+            && matches!(next, HttpState::Complete { .. });
+        ensure(
+            has_200 == entering_complete,
+            "200 OK must be emitted iff entering Complete",
+        )
+    }
+
     #[test]
     fn verify_http_protocol() {
         let max_body = 4;
 
         let rules = RuleSet::<HttpMachine>::new()
-            .invariant("no_cl_te_smuggling", |s| {
-                ensure(
-                    !matches!(
-                        s,
-                        HttpState::Headers {
-                            content_length: Some(_),
-                            transfer_encoding: Some(_),
-                            ..
-                        }
-                    ),
-                    "both Content-Length and Transfer-Encoding accepted",
-                )
-            })
-            .invariant("bounded_body", move |s| match s {
-                HttpState::Headers {
-                    content_length: Some(cl),
-                    ..
-                } => ensure(*cl <= max_body, "Content-Length exceeds max_body"),
-                HttpState::Body {
-                    content_length,
-                    body,
-                } => ensure(
-                    body.len() <= *content_length && *content_length <= max_body,
-                    "body length exceeds content_length or max_body",
-                ),
-                HttpState::Complete { body } => {
-                    ensure(body.len() <= max_body, "completed body exceeds max_body")
-                }
-                _ => Ok(()),
-            })
+            .invariant("no_cl_te_smuggling", no_cl_te_smuggling)
+            .invariant("bounded_body", move |s| bounded_body(s, max_body))
             .on_exit(
                 HttpPhase::Headers,
                 "mandatory_host_and_no_te",
-                |prev, _, next, _| {
-                    ensure(
-                        matches!(next, HttpState::Error)
-                            || matches!(
-                                prev,
-                                HttpState::Headers {
-                                    host: Some(_),
-                                    transfer_encoding: None,
-                                    ..
-                                }
-                            ),
-                        "left Headers without Host or with Transfer-Encoding",
-                    )
-                },
+                mandatory_host_and_no_te,
             )
-            .post("effect_matches_phase", |prev, _, next, fx| {
-                let has_200 = fx
-                    .iter()
-                    .any(|e| matches!(e, HttpEffect::Respond { status: 200, .. }));
-                let entering_complete = !matches!(prev, HttpState::Complete { .. })
-                    && matches!(next, HttpState::Complete { .. });
-                ensure(
-                    has_200 == entering_complete,
-                    "200 OK must be emitted iff entering Complete",
-                )
-            })
+            .post("effect_matches_phase", effect_matches_phase)
             .can_always_reach_terminal()
             .terminal_immutable()
             .require_phases(HttpPhase::ALL);
