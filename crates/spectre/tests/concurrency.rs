@@ -1,8 +1,6 @@
 #![cfg(feature = "verify")]
 
-use spectre::concurrency::{
-    LockOrderGraph, LockOrderReport, check_lock_order, check_lock_order_report,
-};
+use spectre::concurrency::{LockOrderGraph, LockOrderReport, check_lock_order};
 use spectre::{HasPhase, Machine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -121,7 +119,7 @@ fn concurrency_check_lock_order_top_level() {
         max_balance: 10,
         allow_bug: false,
     };
-    let graph: LockOrderGraph<&str> = check_lock_order::<VaultMachine, _, _, _, _>(
+    let report = check_lock_order::<VaultMachine, &str, _, _, _>(
         &init_vault(),
         &ctx,
         vault_events,
@@ -134,8 +132,9 @@ fn concurrency_check_lock_order_top_level() {
             _ => vec![],
         },
         1_000,
-    )
-    .expect("vault -> ledger lock order must be acyclic");
+    );
+    assert!(report.is_ok(), "vault -> ledger lock order must be acyclic");
+    let graph = report.graph.as_ref().expect("graph should be present");
     assert_eq!(
         graph.edges().collect::<Vec<_>>(),
         vec![(&"vault", &"ledger")]
@@ -167,8 +166,8 @@ fn concurrency_check_lock_order_truncation_visibility() {
         held,
         req,
         5_000,
-    )
-    .expect("acyclic lock order should succeed");
+    );
+    assert!(full.is_ok(), "acyclic lock order should succeed");
     assert!(full.is_exhaustive());
     assert!(full.states_explored() > 2);
 
@@ -180,22 +179,25 @@ fn concurrency_check_lock_order_truncation_visibility() {
         held,
         req,
         full.states_explored(),
-    )
-    .expect("exact max_states boundary should succeed");
+    );
+    assert!(exact.is_ok(), "exact max_states boundary should succeed");
     assert!(exact.is_exhaustive());
     assert_eq!(exact.states_explored(), full.states_explored());
 
     // Truncating below total reachable states marks graph non-exhaustive
     let truncated =
-        check_lock_order::<VaultMachine, &str, _, _, _>(&init, &ctx, vault_events, held, req, 2)
-            .expect("truncated check_lock_order should still return Ok graph");
+        check_lock_order::<VaultMachine, &str, _, _, _>(&init, &ctx, vault_events, held, req, 2);
+    assert!(
+        truncated.is_ok(),
+        "truncated check_lock_order should still succeed"
+    );
     assert!(!truncated.is_exhaustive());
     assert_eq!(truncated.states_explored(), 2);
 
     // Zero budget explores 0 states and is non-exhaustive
     let empty =
-        check_lock_order::<VaultMachine, &str, _, _, _>(&init, &ctx, vault_events, held, req, 0)
-            .expect("zero max_states should return empty graph");
+        check_lock_order::<VaultMachine, &str, _, _, _>(&init, &ctx, vault_events, held, req, 0);
+    assert!(empty.is_ok(), "zero max_states should return empty graph");
     assert!(!empty.is_exhaustive());
     assert_eq!(empty.states_explored(), 0);
 }
@@ -208,8 +210,8 @@ fn concurrency_lock_order_report_unified_formatters() {
         allow_bug: false,
     };
 
-    // 1. Passing exhaustive report via `check_lock_order_report`
-    let pass_report = check_lock_order_report::<VaultMachine, &str, _, _, _>(
+    // 1. Passing exhaustive report via `check_lock_order`
+    let pass_report = check_lock_order::<VaultMachine, &str, _, _, _>(
         &init,
         &ctx,
         vault_events,
@@ -247,8 +249,8 @@ fn concurrency_lock_order_report_unified_formatters() {
         )
     );
 
-    // 2. Failing deadlock cycle report via `check_lock_order_report`
-    let fail_report = check_lock_order_report::<VaultMachine, &str, _, _, _>(
+    // 2. Failing deadlock cycle report via `check_lock_order`
+    let fail_report = check_lock_order::<VaultMachine, &str, _, _, _>(
         &init,
         &ctx,
         vault_events,
@@ -290,22 +292,10 @@ fn concurrency_lock_order_report_unified_formatters() {
     );
 
     // 3. `LockOrderReport::from_result` round-trips `Result<LockOrderGraph, Cycle>`
-    let res = check_lock_order::<VaultMachine, &str, _, _, _>(
-        &init,
-        &ctx,
-        vault_events,
-        |s, ev| match (s.phase, ev) {
-            (VaultPhase::Unlocked, VaultEvent::Deposit(_)) => vec!["vault"],
-            (VaultPhase::Unlocked, VaultEvent::Withdraw(_)) => vec!["ledger"],
-            _ => vec![],
-        },
-        |s, ev| match (s.phase, ev) {
-            (VaultPhase::Unlocked, VaultEvent::Deposit(_)) => vec!["ledger"],
-            (VaultPhase::Unlocked, VaultEvent::Withdraw(_)) => vec!["vault"],
-            _ => vec![],
-        },
-        1_000,
-    );
+    let mut cyclic = LockOrderGraph::new();
+    cyclic.add_edge("ledger", "vault");
+    cyclic.add_edge("vault", "ledger");
+    let res = cyclic.check_acyclic().map(|()| cyclic);
     let from_err = LockOrderReport::from_result(res);
     assert!(!from_err.is_ok());
     assert_eq!(

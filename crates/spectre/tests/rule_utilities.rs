@@ -1,4 +1,5 @@
 #![cfg(all(feature = "derive", feature = "verify"))]
+#![allow(clippy::result_large_err)]
 
 //! Rigorous tests for `RuleOutcome` (`bool` vs `Result<(), &'static str>` / `Result<(), String>`)
 //! and the 5 `RuleSet` utility wrappers:
@@ -8,8 +9,43 @@
 //! - `.no_effects_in`
 //! - `.forbid_effect_in`
 
-use spectre::verify::{RuleOutcome, RuleSet, VerifyConfig, ViolationKind, verify, verify_parallel};
-use spectre::{Machine, Phase};
+use spectre::verify::engine;
+use spectre::verify::rules::RuleOutcome;
+use spectre::verify::{RuleSet, VerifyConfig, VerifyResult, ViolationKind};
+use spectre::{Machine, MachinePhase, Phase};
+
+fn verify<M, F>(
+    init: &M::State,
+    ctx: &M::Ctx,
+    rules: &RuleSet<M>,
+    events: F,
+    config: VerifyConfig,
+) -> VerifyResult<M>
+where
+    M: Machine,
+    M::State: core::hash::Hash,
+    F: Fn(&M::State) -> Vec<M::Event>,
+{
+    engine::verify(core::slice::from_ref(init), ctx, rules, events, config)
+}
+
+fn verify_parallel<M, F>(
+    init: &M::State,
+    ctx: &M::Ctx,
+    rules: &RuleSet<M>,
+    events: F,
+    config: VerifyConfig,
+) -> VerifyResult<M>
+where
+    M: Machine,
+    M::State: core::hash::Hash + Send + Sync,
+    M::Event: Send + Sync,
+    M::Ctx: Sync,
+    MachinePhase<M>: Send + Sync,
+    F: Fn(&M::State) -> Vec<M::Event> + Sync,
+{
+    engine::verify_parallel(core::slice::from_ref(init), ctx, rules, events, config)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Phase)]
 #[phase(name = UtilPhase)]

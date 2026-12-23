@@ -7,7 +7,8 @@
 //! machine so core verification metrics and shrunk counterexample traces stay
 //! locked across Rust, Python, and TypeScript.
 
-use spectre::verify::{RuleSet, VerifyConfig, ViolationKind, verify};
+use spectre::verify::engine::verify;
+use spectre::verify::{RuleSet, VerifyConfig, ViolationKind};
 use spectre::{HasPhase, Machine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -113,7 +114,7 @@ fn conformance_case_a_exhaustive_pass() {
         }
     });
 
-    let report = verify(&INIT, &(), &rules, events, VerifyConfig::exhaustive(100))
+    let report = verify(&[INIT], &(), &rules, events, VerifyConfig::exhaustive(100))
         .expect("case (a) must pass exhaustively");
 
     assert!(report.exhaustive);
@@ -132,7 +133,7 @@ fn conformance_case_b_bounded_non_exhaustive_cap() {
         }
     });
 
-    let report = verify(&INIT, &(), &rules, events, VerifyConfig::exhaustive(4))
+    let report = verify(&[INIT], &(), &rules, events, VerifyConfig::exhaustive(4))
         .expect("case (b) must pass within cap without violation");
 
     assert!(!report.exhaustive);
@@ -151,7 +152,7 @@ fn conformance_case_c_invariant_violation_shrunk_counterexample() {
         }
     });
 
-    let violation = verify(&INIT, &(), &rules, events, VerifyConfig::exhaustive(100))
+    let violation = verify(&[INIT], &(), &rules, events, VerifyConfig::exhaustive(100))
         .expect_err("case (c) must detect invariant violation");
 
     assert_eq!(violation.kind, ViolationKind::Invariant);

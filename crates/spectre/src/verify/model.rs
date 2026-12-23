@@ -4,10 +4,7 @@ use core::hash::Hash;
 use crate::graph::PhaseGraph;
 use crate::{HasPhase, Machine, MachinePhase};
 
-use super::{
-    RuleSet, VerifyConfig, VerifyReport, VerifyResult, Violation, verify, verify_from_seeds,
-    verify_from_seeds_with_key, verify_with_key,
-};
+use super::{RuleSet, VerifyConfig, VerifyReport, VerifyResult, Violation, engine};
 
 /// Output of a checked transition step or trace replay.
 pub struct StepOutcome<M: Machine> {
@@ -221,15 +218,32 @@ where
     where
         M::State: Hash,
     {
-        verify(&self.init, &self.ctx, &self.rules, &self.events, config)
+        engine::verify(
+            core::slice::from_ref(&self.init),
+            &self.ctx,
+            &self.rules,
+            &self.events,
+            config,
+        )
     }
 
-    /// Verify this model starting from an alternate initial state `init`.
-    pub fn verify_from(&self, init: &M::State, config: VerifyConfig) -> VerifyResult<M>
+    /// Verify this model starting from its configured initial state using multi-threaded
+    /// exploration.
+    pub fn verify_parallel(&self, config: VerifyConfig) -> VerifyResult<M>
     where
-        M::State: Hash,
+        M::State: Hash + Send + Sync,
+        M::Event: Send + Sync,
+        M::Ctx: Sync,
+        MachinePhase<M>: Send + Sync,
+        F: Sync,
     {
-        verify(init, &self.ctx, &self.rules, &self.events, config)
+        engine::verify_parallel(
+            core::slice::from_ref(&self.init),
+            &self.ctx,
+            &self.rules,
+            &self.events,
+            config,
+        )
     }
 
     /// Verify this model starting from one or more initial `seeds`.
@@ -237,7 +251,7 @@ where
     where
         M::State: Hash,
     {
-        verify_from_seeds(seeds, &self.ctx, &self.rules, &self.events, config)
+        engine::verify(seeds, &self.ctx, &self.rules, &self.events, config)
     }
 
     /// Extract a [`PhaseGraph`] starting from this model's initial state using the default state cap.
@@ -371,24 +385,8 @@ where
         K: Eq + Hash,
         KF: Fn(&M::State) -> K,
     {
-        verify_with_key(
-            &self.init,
-            &self.ctx,
-            &self.rules,
-            &self.events,
-            config,
-            &self.state_key,
-        )
-    }
-
-    /// Verify this keyed model starting from an alternate initial state `init`.
-    pub fn verify_from<K>(&self, init: &M::State, config: VerifyConfig) -> VerifyResult<M>
-    where
-        K: Eq + Hash,
-        KF: Fn(&M::State) -> K,
-    {
-        verify_with_key(
-            init,
+        engine::verify_with_key(
+            core::slice::from_ref(&self.init),
             &self.ctx,
             &self.rules,
             &self.events,
@@ -403,7 +401,7 @@ where
         K: Eq + Hash,
         KF: Fn(&M::State) -> K,
     {
-        verify_from_seeds_with_key(
+        engine::verify_with_key(
             seeds,
             &self.ctx,
             &self.rules,
@@ -411,29 +409,6 @@ where
             config,
             &self.state_key,
         )
-    }
-
-    /// Run exhaustive BFS verification up to `max_states` abstract states.
-    pub fn verify_exhaustive<K>(&self, max_states: usize) -> VerifyResult<M>
-    where
-        K: Eq + Hash,
-        KF: Fn(&M::State) -> K,
-    {
-        self.verify(VerifyConfig::exhaustive(max_states))
-    }
-
-    /// Run deterministic random-walk fuzzing on this model.
-    pub fn verify_fuzz<K>(
-        &self,
-        iterations: usize,
-        max_steps: usize,
-        rng_seed: u64,
-    ) -> VerifyResult<M>
-    where
-        K: Eq + Hash,
-        KF: Fn(&M::State) -> K,
-    {
-        self.verify(VerifyConfig::fuzz(iterations, max_steps, rng_seed))
     }
 
     /// Extract a [`PhaseGraph`] starting from this model's initial state using the default

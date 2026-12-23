@@ -179,8 +179,7 @@ impl<L> LockOrderReport<L> {
         self.states_explored
     }
 
-    /// Convert a `Result<LockOrderGraph<L>, Cycle<L>>` (such as the return value of
-    /// [`check_lock_order`]) into a unified [`LockOrderReport`].
+    /// Convert a `Result<LockOrderGraph<L>, Cycle<L>>` into a unified [`LockOrderReport`].
     #[must_use]
     pub fn from_result(result: Result<LockOrderGraph<L>, Cycle<L>>) -> Self {
         match result {
@@ -382,32 +381,9 @@ where
 
 /// Check lock acquisition ordering by walking reachable transitions via bounded BFS
 /// (up to `max_states`), recording every `(held -> requested)` resource edge, and
-/// verifying the resulting [`LockOrderGraph`] is acyclic.
+/// returning a unified [`LockOrderReport`] preserving `states_explored`, `exhaustive`,
+/// the captured [`LockOrderGraph`], and any detected deadlock [`Cycle`].
 pub fn check_lock_order<M, R, FEvents, FHeld, FReq>(
-    init: &M::State,
-    ctx: &M::Ctx,
-    events: FEvents,
-    held: FHeld,
-    requested: FReq,
-    max_states: usize,
-) -> Result<LockOrderGraph<R>, Cycle<R>>
-where
-    M: Machine,
-    M::State: Hash,
-    R: Clone + Ord,
-    FEvents: Fn(&M::State) -> Vec<M::Event>,
-    FHeld: Fn(&M::State, &M::Event) -> Vec<R>,
-    FReq: Fn(&M::State, &M::Event) -> Vec<R>,
-{
-    let graph =
-        build_lock_order_graph::<M, R, _, _, _>(init, ctx, events, held, requested, max_states);
-    graph.check_acyclic()?;
-    Ok(graph)
-}
-
-/// Check lock acquisition ordering and return a unified [`LockOrderReport`] preserving
-/// `states_explored`, `exhaustive`, and the captured [`LockOrderGraph`] on both pass and fail.
-pub fn check_lock_order_report<M, R, FEvents, FHeld, FReq>(
     init: &M::State,
     ctx: &M::Ctx,
     events: FEvents,

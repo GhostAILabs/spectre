@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::Receiver;
 
-use crate::{Actor, Machine};
+use crate::{Actor, DriverError, Machine};
 
 type TickFactory<E> = Box<dyn FnMut() -> E + Send>;
 
@@ -25,6 +25,15 @@ impl<M: Machine> TokioDriver<M> {
     /// Returns a reference to the current machine state.
     pub fn state(&self) -> &M::State {
         self.actor.state()
+    }
+
+    /// Configures the maximum number of effect-triggered follow-up events permitted
+    /// per incoming event before returning [`DriverError::MaxEffectStepsExceeded`].
+    ///
+    /// Defaults to [`crate::driver::DEFAULT_MAX_EFFECT_STEPS`] (`1_000`).
+    pub fn with_max_effect_steps(mut self, max_effect_steps: usize) -> Self {
+        self.actor = self.actor.with_max_effect_steps(max_effect_steps);
+        self
     }
 
     /// Configures a periodic tick event emitted every `interval`.
@@ -51,7 +60,7 @@ impl<M: Machine> TokioDriver<M> {
         mut self,
         mut rx: Receiver<M::Event>,
         mut handle_effect: F,
-    ) -> Result<M::State, E>
+    ) -> Result<M::State, DriverError<E>>
     where
         F: FnMut(M::Effect) -> Fut,
         Fut: Future<Output = Result<Vec<M::Event>, E>>,

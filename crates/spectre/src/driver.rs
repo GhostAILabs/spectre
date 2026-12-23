@@ -11,8 +11,7 @@
 //!
 //! For synchronous or single-event driving without a [`Driver<M>`] implementation, use
 //! [`Actor::standalone`] (`Actor<M, ()>`), which provides [`Actor::dispatch`], [`Actor::drive`],
-//! [`Actor::try_drive`], and [`Actor::run_async`], plus [`Actor::with_driver`] to upgrade into a
-//! full `Actor<M, D>`.
+//! [`Actor::try_drive`], and [`Actor::run_async`].
 //!
 //! Additional specialized drivers live in this module:
 //! - [`ReconcileDriver`]: zero-dependency Kubernetes-style `Observe -> Verified Transition -> Act`
@@ -148,8 +147,7 @@ where
 ///   `.await` it directly or spawn it onto any async runtime (`tokio::spawn(actor.into_future())`)
 ///   with zero hidden spawning.
 /// - Use [`Actor::standalone(init, ctx)`](Actor::standalone) for synchronous or single-event
-///   driving (`dispatch`, `drive`, `try_drive`, `run_async`), and optionally upgrade it with
-///   [`Actor::with_driver`].
+///   driving (`dispatch`, `drive`, `try_drive`, `run_async`).
 pub struct Actor<M: Machine, D = ()> {
     state: M::State,
     ctx: M::Ctx,
@@ -230,17 +228,6 @@ impl<M: Machine> Actor<M, ()> {
         }
     }
 
-    /// Attaches a [`Driver<M>`] to this standalone actor, preserving its current state,
-    /// context, and `max_effect_steps`.
-    pub fn with_driver<D: Driver<M>>(self, driver: D) -> Actor<M, D> {
-        Actor {
-            state: self.state,
-            ctx: self.ctx,
-            driver,
-            max_effect_steps: self.max_effect_steps,
-        }
-    }
-
     /// Applies a single event, advances the internal state, and returns emitted effects.
     pub fn dispatch(&mut self, event: &M::Event) -> Vec<M::Effect> {
         let (next, effects) = M::transition(&self.state, event, &self.ctx);
@@ -248,79 +235,204 @@ impl<M: Machine> Actor<M, ()> {
         effects
     }
 
-    /// Infallibly drives `event` and any follow-up events returned by `handle_effect`
+    /// Drives `event` and any follow-up events returned by `handle_effect`
     /// (e.g. `Option<M::Event>`, `Vec<M::Event>`, or `[M::Event; N]`) until the queue
-    /// drains or the machine reaches a terminal state.
-    pub fn drive<I, F>(&mut self, event: M::Event, mut handle_effect: F)
+    /// drains, the machine reaches a terminal state, or `max_effect_steps` is exceeded.
+    pub fn drive<I, F>(&mut self, event: M::Event, mut handle_effect: F) -> Result<(), DriverError>
     where
         I: IntoIterator<Item = M::Event>,
         F: FnMut(M::Effect) -> I,
     {
-        let mut queue = VecDeque::new();
-        queue.push_back(event);
-
-        while let Some(ev) = queue.pop_front() {
-            if self.is_terminal() {
-                break;
-            }
-            for effect in self.dispatch(&ev) {
-                queue.extend(handle_effect(effect));
-            }
-        }
+        drive_bounded_sync::<M, _, Infallible, _>(
+            &mut self.state,
+            &self.ctx,
+            self.max_effect_steps,
+            event,
+            |effect| Ok(handle_effect(effect)),
+        )?;
+        Ok(())
     }
 
     /// Fallibly drives `event` and any follow-up events produced by `handle_effect` until
-    /// the queue drains or the machine reaches a terminal state.
-    pub fn try_drive<E, F>(&mut self, event: M::Event, mut handle_effect: F) -> Result<(), E>
+    /// the queue drains, the machine reaches a terminal state, an effect handler fails,
+    /// or `max_effect_steps` is exceeded.
+    pub fn try_drive<E, F>(
+        &mut self,
+        event: M::Event,
+        handle_effect: F,
+    ) -> Result<(), DriverError<E>>
     where
         F: FnMut(M::Effect) -> Result<Vec<M::Event>, E>,
     {
-        let mut queue = VecDeque::new();
-        queue.push_back(event);
-
-        while let Some(ev) = queue.pop_front() {
-            if self.is_terminal() {
-                break;
-            }
-            let effects = self.dispatch(&ev);
-            for effect in effects {
-                let follow_ups = handle_effect(effect)?;
-                queue.extend(follow_ups);
-            }
-        }
-
+        drive_bounded_sync::<M, _, E, _>(
+            &mut self.state,
+            &self.ctx,
+            self.max_effect_steps,
+            event,
+            handle_effect,
+        )?;
         Ok(())
     }
 
     /// Runtime-agnostic async variant of [`Self::try_drive`].
     ///
     /// Drives `event` and any follow-up events produced by awaiting `handle_effect`
-    /// until the queue drains or the machine reaches a terminal state.
+    /// until the queue drains, the machine reaches a terminal state, an effect handler
+    /// fails, or `max_effect_steps` is exceeded.
     pub async fn run_async<E, F, Fut>(
         &mut self,
         event: M::Event,
-        mut handle_effect: F,
-    ) -> Result<(), E>
+        handle_effect: F,
+    ) -> Result<(), DriverError<E>>
     where
         F: FnMut(M::Effect) -> Fut,
         Fut: Future<Output = Result<Vec<M::Event>, E>>,
     {
-        let mut queue = VecDeque::new();
-        queue.push_back(event);
+        let mut handler = ClosureEffectHandler(handle_effect);
+        drive_bounded_async::<M, _>(
+            &mut self.state,
+            &mut self.ctx,
+            self.max_effect_steps,
+            event,
+            &mut handler,
+        )
+        .await
+    }
+}
 
-        while let Some(ev) = queue.pop_front() {
-            if self.is_terminal() {
-                break;
-            }
-            let effects = self.dispatch(&ev);
-            for effect in effects {
-                let follow_ups = handle_effect(effect).await?;
-                queue.extend(follow_ups);
+fn drive_bounded_sync<M, I, E, F>(
+    state: &mut M::State,
+    ctx: &M::Ctx,
+    max_effect_steps: usize,
+    event: M::Event,
+    mut handle_effect: F,
+) -> Result<(usize, usize), DriverError<E>>
+where
+    M: Machine,
+    I: IntoIterator<Item = M::Event>,
+    F: FnMut(M::Effect) -> Result<I, E>,
+{
+    let mut queue = VecDeque::new();
+    queue.push_back(event);
+
+    let mut transitions = 0usize;
+    let mut effects_handled = 0usize;
+    let mut effect_steps = 0usize;
+
+    while let Some(ev) = queue.pop_front() {
+        if HasPhase::is_terminal(state) {
+            break;
+        }
+        let (next, effects) = M::transition(state, &ev, ctx);
+        *state = next;
+        transitions += 1;
+
+        for effect in effects {
+            effects_handled += 1;
+            let follow_ups = handle_effect(effect).map_err(DriverError::Driver)?;
+            if !HasPhase::is_terminal(state) {
+                for follow_up in follow_ups {
+                    if effect_steps >= max_effect_steps {
+                        return Err(DriverError::MaxEffectStepsExceeded {
+                            max_steps: max_effect_steps,
+                        });
+                    }
+                    effect_steps += 1;
+                    queue.push_back(follow_up);
+                }
             }
         }
-
-        Ok(())
     }
+
+    Ok((transitions, effects_handled))
+}
+
+trait AsyncEffectHandler<M: Machine> {
+    type Error;
+
+    fn handle_effect(
+        &mut self,
+        effect: M::Effect,
+    ) -> impl Future<Output = Result<Vec<M::Event>, Self::Error>>;
+}
+
+struct ClosureEffectHandler<F>(F);
+
+impl<M, E, F, Fut> AsyncEffectHandler<M> for ClosureEffectHandler<F>
+where
+    M: Machine,
+    F: FnMut(M::Effect) -> Fut,
+    Fut: Future<Output = Result<Vec<M::Event>, E>>,
+{
+    type Error = E;
+
+    fn handle_effect(
+        &mut self,
+        effect: M::Effect,
+    ) -> impl Future<Output = Result<Vec<M::Event>, Self::Error>> {
+        (self.0)(effect)
+    }
+}
+
+struct DriverEffectHandler<'a, D>(&'a mut D);
+
+impl<M, D> AsyncEffectHandler<M> for DriverEffectHandler<'_, D>
+where
+    M: Machine,
+    D: Driver<M>,
+{
+    type Error = D::Error;
+
+    fn handle_effect(
+        &mut self,
+        effect: M::Effect,
+    ) -> impl Future<Output = Result<Vec<M::Event>, Self::Error>> {
+        self.0.handle(effect)
+    }
+}
+
+async fn drive_bounded_async<M, H>(
+    state: &mut M::State,
+    ctx: &mut M::Ctx,
+    max_effect_steps: usize,
+    event: M::Event,
+    handler: &mut H,
+) -> Result<(), DriverError<H::Error>>
+where
+    M: Machine,
+    H: AsyncEffectHandler<M>,
+{
+    let mut queue = VecDeque::new();
+    queue.push_back(event);
+    let mut effect_steps = 0usize;
+
+    while let Some(ev) = queue.pop_front() {
+        if HasPhase::is_terminal(state) {
+            break;
+        }
+        let (next, effects) = M::transition(state, &ev, ctx);
+        *state = next;
+
+        for effect in effects {
+            let follow_ups = handler
+                .handle_effect(effect)
+                .await
+                .map_err(DriverError::Driver)?;
+            if !HasPhase::is_terminal(state) {
+                for follow_up in follow_ups {
+                    if effect_steps >= max_effect_steps {
+                        return Err(DriverError::MaxEffectStepsExceeded {
+                            max_steps: max_effect_steps,
+                        });
+                    }
+                    effect_steps += 1;
+                    queue.push_back(follow_up);
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 impl<M: Machine, D: Driver<M>> Actor<M, D> {
@@ -343,36 +455,15 @@ impl<M: Machine, D: Driver<M>> Actor<M, D> {
                 break;
             };
 
-            let mut queue = VecDeque::new();
-            queue.push_back(event);
-            let mut effect_steps = 0usize;
-
-            while let Some(ev) = queue.pop_front() {
-                if self.is_terminal() {
-                    break;
-                }
-                let (next, effects) = M::transition(&self.state, &ev, &self.ctx);
-                self.state = next;
-
-                for effect in effects {
-                    let follow_ups = self
-                        .driver
-                        .handle(effect)
-                        .await
-                        .map_err(DriverError::Driver)?;
-                    if !self.is_terminal() {
-                        for follow_up in follow_ups {
-                            if effect_steps >= self.max_effect_steps {
-                                return Err(DriverError::MaxEffectStepsExceeded {
-                                    max_steps: self.max_effect_steps,
-                                });
-                            }
-                            effect_steps += 1;
-                            queue.push_back(follow_up);
-                        }
-                    }
-                }
-            }
+            let mut handler = DriverEffectHandler(&mut self.driver);
+            drive_bounded_async::<M, _>(
+                &mut self.state,
+                &mut self.ctx,
+                self.max_effect_steps,
+                event,
+                &mut handler,
+            )
+            .await?;
         }
 
         Ok(self.state)
@@ -404,7 +495,6 @@ where
 /// `max_effect_steps` protection against runaway effect cycles.
 pub struct ReconcileDriver<M: Machine> {
     actor: Actor<M>,
-    max_effect_steps: usize,
 }
 
 impl<M: Machine> ReconcileDriver<M> {
@@ -414,14 +504,13 @@ impl<M: Machine> ReconcileDriver<M> {
     pub fn new(initial_state: M::State, ctx: M::Ctx) -> Self {
         Self {
             actor: Actor::standalone(initial_state, ctx),
-            max_effect_steps: DEFAULT_MAX_EFFECT_STEPS,
         }
     }
 
     /// Configures the maximum number of effect-triggered follow-up events permitted
     /// within a single reconciliation cycle.
     pub fn with_max_effect_steps(mut self, max_effect_steps: usize) -> Self {
-        self.max_effect_steps = max_effect_steps;
+        self.actor = self.actor.with_max_effect_steps(max_effect_steps);
         self
     }
 
@@ -511,35 +600,13 @@ impl<M: Machine> ReconcileDriver<M> {
         event: M::Event,
         handle_effect: &mut impl FnMut(M::Effect) -> Option<M::Event>,
     ) -> Result<ReconcileOutcome, DriverError> {
-        let mut queue = VecDeque::new();
-        queue.push_back(event);
-
-        let mut transitions = 0usize;
-        let mut effects_handled = 0usize;
-        let mut effect_steps = 0usize;
-
-        while let Some(ev) = queue.pop_front() {
-            if self.is_terminal() {
-                break;
-            }
-            let effects = self.actor.dispatch(&ev);
-            transitions += 1;
-
-            for effect in effects {
-                effects_handled += 1;
-                if let Some(follow_up) = handle_effect(effect) {
-                    if !self.is_terminal() {
-                        if effect_steps >= self.max_effect_steps {
-                            return Err(DriverError::MaxEffectStepsExceeded {
-                                max_steps: self.max_effect_steps,
-                            });
-                        }
-                        effect_steps += 1;
-                        queue.push_back(follow_up);
-                    }
-                }
-            }
-        }
+        let (transitions, effects_handled) = drive_bounded_sync::<M, _, Infallible, _>(
+            &mut self.actor.state,
+            &self.actor.ctx,
+            self.actor.max_effect_steps,
+            event,
+            |effect| Ok(handle_effect(effect)),
+        )?;
 
         Ok(ReconcileOutcome::Reconciled {
             transitions,

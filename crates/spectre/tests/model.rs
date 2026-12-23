@@ -1,6 +1,7 @@
 #![cfg(feature = "verify")]
 
-use spectre::verify::{Model, RuleSet, Runner, StepOutcome, VerifyConfig, ViolationKind, ensure};
+use spectre::verify::rules::ensure;
+use spectre::verify::{Model, RuleSet, Runner, StepOutcome, VerifyConfig, ViolationKind};
 use spectre::{HasPhase, Machine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -140,7 +141,7 @@ fn model_verify_seeds_graph_replay_and_runner() {
     let rules = vault_rules(&ctx);
     let model = Model::with_ctx(init.clone(), ctx, vault_events, rules);
 
-    // Model::check, Model::verify, Model::verify_from, and Model::verify_from_seeds
+    // Model::check, Model::verify, Model::verify_parallel, and Model::verify_from_seeds
     let checked = model.check(500);
     assert!(checked.exhaustive);
     assert_eq!(checked.phases_covered, 3);
@@ -151,13 +152,18 @@ fn model_verify_seeds_graph_replay_and_runner() {
     assert!(report.exhaustive);
     assert_eq!(report.phases_covered, 3);
 
+    let par_report = model
+        .verify_parallel(VerifyConfig::exhaustive(500))
+        .expect("valid model should verify in parallel");
+    assert_eq!(par_report, report);
+
     let alt_report = model
-        .verify_from(
-            &VaultState {
+        .verify_from_seeds(
+            &[VaultState {
                 phase: VaultPhase::Unlocked,
                 balance: 5,
                 failed_attempts: 0,
-            },
+            }],
             VerifyConfig::exhaustive(500),
         )
         .expect("alternate init should verify");

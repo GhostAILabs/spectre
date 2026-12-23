@@ -168,7 +168,8 @@ mod tests {
     use spectre::assert_verified;
     #[cfg(feature = "smt")]
     use spectre::smt::{SmtBackend, SmtConfig, SmtOutcome};
-    use spectre::verify::{RuleSet, VerifyConfig, verify, verify_parallel};
+    use spectre::verify::engine::{verify, verify_parallel};
+    use spectre::verify::{RuleSet, VerifyConfig};
 
     use crate::bfs::{
         AcyclicPipeline, Grid, LIVENESS_SIDE, Payment, PipelinePhase, fuzz_stress,
@@ -183,14 +184,12 @@ mod tests {
         let rules = payment_rules();
         let report = assert_verified!(
             verify::<Payment, _>(
-                &Payment::Pending,
+                &[Payment::Pending],
                 &(),
                 &rules,
                 payment_events,
                 VerifyConfig::exhaustive(50),
             ),
-            &Payment::Pending,
-            &(),
             exhaustive
         );
         assert_eq!(report.states_explored, 23);
@@ -227,14 +226,12 @@ mod tests {
 
         let report = assert_verified!(
             verify::<AcyclicPipeline, _>(
-                &PipelineState(0, 0),
+                &[PipelineState(0, 0)],
                 &LIVENESS_SIDE,
                 &rules,
                 |_| vec![0, 1],
                 VerifyConfig::exhaustive(10_000),
             ),
-            &PipelineState(0, 0),
-            &LIVENESS_SIDE,
             exhaustive
         );
         assert_eq!(report.states_explored, 10_000);
@@ -254,7 +251,7 @@ mod tests {
             });
         let seq = assert_verified!(
             verify::<Grid<2>, _>(
-                &GridState([0, 0]),
+                &[GridState([0, 0])],
                 &side,
                 &rules,
                 |_| vec![0, 1],
@@ -264,7 +261,7 @@ mod tests {
         );
         let par = assert_verified!(
             verify_parallel::<Grid<2>, _>(
-                &GridState([0, 0]),
+                &[GridState([0, 0])],
                 &side,
                 &rules,
                 |_| vec![0, 1],

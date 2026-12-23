@@ -197,7 +197,50 @@ fn standalone_actor_propagates_effect_error() {
             _ => Ok(Vec::new()),
         })
         .unwrap_err();
-    assert_eq!(err, "boom");
+    assert_eq!(err, DriverError::Driver("boom"));
+}
+
+#[test]
+fn standalone_actor_enforces_max_effect_steps_across_drive_try_drive_and_run_async() {
+    let mut actor = Actor::<JobMachine>::standalone(
+        JobState {
+            count: 0,
+            done: false,
+        },
+        100,
+    )
+    .with_max_effect_steps(3);
+    let err = actor
+        .drive(JobEvent::Step(1), |_| Some(JobEvent::Step(1)))
+        .unwrap_err();
+    assert_eq!(err, DriverError::MaxEffectStepsExceeded { max_steps: 3 });
+
+    let mut actor = Actor::<JobMachine>::standalone(
+        JobState {
+            count: 0,
+            done: false,
+        },
+        100,
+    )
+    .with_max_effect_steps(2);
+    let err = actor
+        .try_drive::<&str, _>(JobEvent::Step(1), |_| Ok(vec![JobEvent::Step(1)]))
+        .unwrap_err();
+    assert_eq!(err, DriverError::MaxEffectStepsExceeded { max_steps: 2 });
+
+    let mut actor = Actor::<JobMachine>::standalone(
+        JobState {
+            count: 0,
+            done: false,
+        },
+        100,
+    )
+    .with_max_effect_steps(2);
+    let err = block_on_ready(
+        actor.run_async::<&str, _, _>(JobEvent::Step(1), |_| async { Ok(vec![JobEvent::Step(1)]) }),
+    )
+    .unwrap_err();
+    assert_eq!(err, DriverError::MaxEffectStepsExceeded { max_steps: 2 });
 }
 
 #[test]
@@ -211,15 +254,17 @@ fn standalone_actor_drive_accepts_option_and_vec_followups() {
         3,
     );
     let mut opt_seen = Vec::new();
-    opt_actor.drive(JobEvent::Step(1), |effect| {
-        opt_seen.push(effect.clone());
-        match effect {
-            JobEffect::EmitFollowUp(n) => Some(JobEvent::Step(n)),
-            // Even if Some is returned after terminal, Actor::drive stops cleanly.
-            JobEffect::NotifyDone(_) => Some(JobEvent::Tick),
-            JobEffect::Fail => None,
-        }
-    });
+    opt_actor
+        .drive(JobEvent::Step(1), |effect| {
+            opt_seen.push(effect.clone());
+            match effect {
+                JobEffect::EmitFollowUp(n) => Some(JobEvent::Step(n)),
+                // Even if Some is returned after terminal, Actor::drive stops cleanly.
+                JobEffect::NotifyDone(_) => Some(JobEvent::Tick),
+                JobEffect::Fail => None,
+            }
+        })
+        .unwrap();
     assert!(opt_actor.is_terminal());
     assert_eq!(opt_actor.state().count, 3);
     assert_eq!(
@@ -240,13 +285,15 @@ fn standalone_actor_drive_accepts_option_and_vec_followups() {
         4,
     );
     let mut vec_seen = Vec::new();
-    vec_actor.drive(JobEvent::Step(1), |effect| {
-        vec_seen.push(effect.clone());
-        match effect {
-            JobEffect::EmitFollowUp(n) => vec![JobEvent::Tick, JobEvent::Step(n)],
-            JobEffect::NotifyDone(_) | JobEffect::Fail => Vec::new(),
-        }
-    });
+    vec_actor
+        .drive(JobEvent::Step(1), |effect| {
+            vec_seen.push(effect.clone());
+            match effect {
+                JobEffect::EmitFollowUp(n) => vec![JobEvent::Tick, JobEvent::Step(n)],
+                JobEffect::NotifyDone(_) | JobEffect::Fail => Vec::new(),
+            }
+        })
+        .unwrap();
     assert!(vec_actor.is_terminal());
     assert_eq!(vec_actor.state().count, 4);
     assert_eq!(
@@ -396,14 +443,14 @@ fn fn_driver_and_with_driver_work_without_external_runtime() {
         },
     );
 
-    let actor = Actor::<JobMachine>::standalone(
+    let actor = Actor::<JobMachine, _>::new(
         JobState {
             count: 0,
             done: false,
         },
         3,
-    )
-    .with_driver(driver);
+        driver,
+    );
 
     let final_state = block_on_ready(async move { actor.await }).unwrap();
     assert_eq!(
@@ -426,7 +473,7 @@ mod tokio_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use spectre::TokioDriver;
+    use spectre::driver::TokioDriver;
 
     struct ChannelDriver {
         rx: tokio::sync::mpsc::Receiver<JobEvent>,
@@ -511,6 +558,29 @@ mod tokio_tests {
     }
 
     #[tokio::test]
+    async fn tokio_driver_enforces_max_effect_steps() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(JobEvent::Step(1)).await.unwrap();
+        drop(tx);
+
+        let err = TokioDriver::<JobMachine>::new(
+            JobState {
+                count: 0,
+                done: false,
+            },
+            100,
+        )
+        .with_max_effect_steps(3)
+        .run(rx, |_effect| async {
+            Ok::<_, Infallible>(vec![JobEvent::Step(1)])
+        })
+        .await
+        .unwrap_err();
+
+        assert_eq!(err, DriverError::MaxEffectStepsExceeded { max_steps: 3 });
+    }
+
+    #[tokio::test]
     async fn tokio_driver_returns_immediately_when_already_terminal() {
         let (_tx, rx) = tokio::sync::mpsc::channel(4);
         let final_state = TokioDriver::<JobMachine>::new(
@@ -553,7 +623,7 @@ mod tokio_tests {
         })
         .await
         .unwrap_err();
-        assert_eq!(err, "tokio boom");
+        assert_eq!(err, DriverError::Driver("tokio boom"));
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 //! Verification rule primitives (Layer 0), derived utilities (Layer 1),
-//! built-in graph diagnostic lints, and concurrency lock-order checks.
+//! and built-in graph diagnostic lints.
 //!
 //! # Architecture
 //!
@@ -15,10 +15,7 @@
 //! - **Built-in lints (`lints`)**: Graph diagnostics (`require_phases`,
 //!   `warn_dead_ends`, `warn_vacuous_rules`, `warn_high_branching`,
 //!   `warn_dead_events`).
-//! - **Concurrency ([`concurrency`])**: Directed resource acquisition lock-order
-//!   verification re-exported from [`crate::concurrency`].
 
-pub mod concurrency;
 mod lints;
 mod utilities;
 
@@ -176,7 +173,7 @@ impl RunDiagnostics {
 /// stat trackers, and lint hooks for a [`Machine`].
 ///
 /// Rule closures are `Send + Sync`, so the same `RuleSet` works with both
-/// single-threaded [`super::verify`] and multi-threaded [`super::verify_parallel`].
+/// single-threaded [`super::engine::verify`] and multi-threaded [`super::engine::verify_parallel`].
 pub struct RuleSet<M: Machine> {
     pub(crate) invariants: Vec<Invariant<M>>,
     pub(crate) pre_conditions: Vec<PreCondition<M>>,

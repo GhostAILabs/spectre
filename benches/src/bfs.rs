@@ -1,4 +1,5 @@
-use spectre::verify::{RuleSet, VerifyConfig, VerifyReport, verify, verify_parallel};
+use spectre::verify::engine::{verify, verify_parallel};
+use spectre::verify::{RuleSet, VerifyConfig, VerifyReport};
 use spectre::{HasPhase, Machine};
 
 // ============================================================================
@@ -106,7 +107,7 @@ pub(crate) fn payment_rules() -> RuleSet<Payment> {
 
 pub(crate) fn small_saga() -> VerifyReport<Payment> {
     verify::<Payment, _>(
-        &Payment::Pending,
+        &[Payment::Pending],
         &(),
         &RuleSet::new(),
         payment_events,
@@ -144,7 +145,7 @@ impl<const N: usize> Machine for Grid<N> {
 
 pub(crate) fn grid<const N: usize>(side: u8, config: VerifyConfig) -> VerifyReport<Grid<N>> {
     verify::<Grid<N>, _>(
-        &GridState([0; N]),
+        &[GridState([0; N])],
         &side,
         &RuleSet::new(),
         |_| (0..N).collect(),
@@ -205,7 +206,7 @@ impl Machine for AcyclicPipeline {
 pub(crate) fn liveness_cycle_free() -> VerifyReport<AcyclicPipeline> {
     let rules = RuleSet::<AcyclicPipeline>::new().can_always_reach_terminal();
     verify::<AcyclicPipeline, _>(
-        &PipelineState(0, 0),
+        &[PipelineState(0, 0)],
         &LIVENESS_SIDE,
         &rules,
         |_| vec![0, 1],
@@ -223,7 +224,7 @@ pub(crate) fn grid_parallel<const N: usize>(
     config: VerifyConfig,
 ) -> VerifyReport<Grid<N>> {
     verify_parallel::<Grid<N>, _>(
-        &GridState([0; N]),
+        &[GridState([0; N])],
         &side,
         &RuleSet::new(),
         |_| (0..N).collect(),

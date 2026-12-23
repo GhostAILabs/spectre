@@ -180,8 +180,9 @@ impl<M: Machine> Violation<M> {
 
     /// Replay the shrunk counterexample trace from `init` and render a human-scannable
     /// step-by-step phase and effect trace.
+    #[allow(dead_code)]
     #[must_use]
-    pub fn format_trace(&self, init: &M::State, ctx: &M::Ctx) -> String
+    pub(crate) fn format_trace(&self, init: &M::State, ctx: &M::Ctx) -> String
     where
         M::Event: fmt::Debug,
         MachinePhase<M>: fmt::Debug,
@@ -521,8 +522,9 @@ impl<M: Machine> VerifyReport<M> {
 
     /// Render a rich, replayed failure report when `result` is `Err(violation)`,
     /// or `None` when verification passed.
+    #[allow(dead_code)]
     #[must_use]
-    pub fn render_failure(
+    pub(crate) fn render_failure(
         result: &Result<Self, Violation<M>>,
         init: &M::State,
         ctx: &M::Ctx,
@@ -915,10 +917,6 @@ where
 /// # Forms
 /// - `assert_verified!(result)` — panics with [`Violation`]'s `Display` output on `Err`.
 /// - `assert_verified!(result, exhaustive)` — also panics if `!report.exhaustive`.
-/// - `assert_verified!(result, init, ctx)` — panics with [`VerifyReport::render_failure`]
-///   step-by-step replay output on `Err`.
-/// - `assert_verified!(result, init, ctx, exhaustive)` — step-by-step replay on `Err`,
-///   and panics if `!report.exhaustive`.
 #[macro_export]
 macro_rules! assert_verified {
     ($result:expr $(,)?) => {
@@ -931,27 +929,6 @@ macro_rules! assert_verified {
     };
     ($result:expr, exhaustive $(,)?) => {{
         let report = $crate::assert_verified!($result);
-        if !report.exhaustive {
-            ::std::panic!(
-                "Spectre: exhaustive verification required — no violation found, but exploration stopped at limit ({report})"
-            );
-        }
-        report
-    }};
-    ($result:expr, $init:expr, $ctx:expr $(,)?) => {{
-        let res = $result;
-        if let ::core::option::Option::Some(rendered) =
-            $crate::verify::VerifyReport::render_failure(&res, $init, $ctx)
-        {
-            ::std::panic!("{rendered}");
-        }
-        match res {
-            ::core::result::Result::Ok(report) => report,
-            ::core::result::Result::Err(_) => ::core::unreachable!(),
-        }
-    }};
-    ($result:expr, $init:expr, $ctx:expr, exhaustive $(,)?) => {{
-        let report = $crate::assert_verified!($result, $init, $ctx);
         if !report.exhaustive {
             ::std::panic!(
                 "Spectre: exhaustive verification required — no violation found, but exploration stopped at limit ({report})"

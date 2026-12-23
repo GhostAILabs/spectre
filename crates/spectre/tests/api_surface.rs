@@ -9,7 +9,7 @@ use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
 use spectre::concurrency::check_lock_order;
-use spectre::verify::{Model, RuleSet, VerifyConfig, verify, verify_parallel};
+use spectre::verify::{Model, RuleSet, VerifyConfig};
 use spectre::{Actor, Machine, Phase};
 
 // Exact README `Job` machine
@@ -72,25 +72,14 @@ fn readme_job_machine_and_phase_graph_mermaid() {
 
 #[test]
 fn ruleset_works_with_verify_and_verify_parallel() {
-    let init = Job::Running(0);
-    let rules = job_rules();
+    let model = Model::new(Job::Running(0), job_events, job_rules());
 
-    let seq = verify(
-        &init,
-        &(),
-        &rules,
-        job_events,
-        VerifyConfig::exhaustive(100),
-    )
-    .expect("sequential verify must pass");
-    let par = verify_parallel(
-        &init,
-        &(),
-        &rules,
-        job_events,
-        VerifyConfig::exhaustive(100),
-    )
-    .expect("parallel verify must pass");
+    let seq = model
+        .verify(VerifyConfig::exhaustive(100))
+        .expect("sequential verify must pass");
+    let par = model
+        .verify_parallel(VerifyConfig::exhaustive(100))
+        .expect("parallel verify must pass");
 
     assert!(seq.exhaustive);
     assert_eq!(seq, par);
@@ -182,8 +171,8 @@ fn check_lock_order_reports_exhaustiveness() {
             _ => vec![],
         },
         100,
-    )
-    .expect("ordered locks must be acyclic");
+    );
+    assert!(full.is_ok(), "ordered locks must be acyclic");
     assert!(full.is_exhaustive());
 
     let capped = check_lock_order::<Job, &str, _, _, _>(
@@ -193,7 +182,7 @@ fn check_lock_order_reports_exhaustiveness() {
         |_, _| vec![],
         |_, _| vec![],
         1,
-    )
-    .expect("bounded lock check must succeed");
+    );
+    assert!(capped.is_ok(), "bounded lock check must succeed");
     assert!(!capped.is_exhaustive());
 }

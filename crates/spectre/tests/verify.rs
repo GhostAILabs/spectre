@@ -1,11 +1,44 @@
 #![cfg(feature = "verify")]
+#![allow(clippy::result_large_err)]
 
 use spectre::graph::PhaseGraph;
-use spectre::verify::{
-    Mode, RuleSet, VerifyConfig, VerifyReport, ViolationKind, ensure, shrink_trace, verify,
-    verify_from_seeds, verify_parallel,
-};
-use spectre::{HasPhase, Machine};
+use spectre::verify::engine::{self, shrink_trace, verify as verify_from_seeds};
+use spectre::verify::rules::ensure;
+use spectre::verify::{Mode, RuleSet, VerifyConfig, VerifyReport, VerifyResult, ViolationKind};
+use spectre::{HasPhase, Machine, MachinePhase};
+
+fn verify<M, F>(
+    init: &M::State,
+    ctx: &M::Ctx,
+    rules: &RuleSet<M>,
+    events: F,
+    config: VerifyConfig,
+) -> VerifyResult<M>
+where
+    M: Machine,
+    M::State: core::hash::Hash,
+    F: Fn(&M::State) -> Vec<M::Event>,
+{
+    engine::verify(core::slice::from_ref(init), ctx, rules, events, config)
+}
+
+fn verify_parallel<M, F>(
+    init: &M::State,
+    ctx: &M::Ctx,
+    rules: &RuleSet<M>,
+    events: F,
+    config: VerifyConfig,
+) -> VerifyResult<M>
+where
+    M: Machine,
+    M::State: core::hash::Hash + Send + Sync,
+    M::Event: Send + Sync,
+    M::Ctx: Sync,
+    MachinePhase<M>: Send + Sync,
+    F: Fn(&M::State) -> Vec<M::Event> + Sync,
+{
+    engine::verify_parallel(core::slice::from_ref(init), ctx, rules, events, config)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum VaultPhase {
@@ -369,7 +402,7 @@ fn verify_from_seeds_explores_multiple_initial_states_and_shrinks() {
 }
 
 #[test]
-fn report_display_format_trace_and_render_failure() {
+fn report_display_and_format_pretty() {
     let valid_ctx = VaultCtx {
         max_balance: 10,
         allow_bug: false,
@@ -381,7 +414,6 @@ fn report_display_format_trace_and_render_failure() {
         vault_events,
         VerifyConfig::default(),
     );
-    assert!(VerifyReport::render_failure(&ok_res, &init_vault(), &valid_ctx).is_none());
     let pass_text = ok_res.expect("valid vault passes").to_string();
     assert!(pass_text.starts_with("PASS (exhaustive): "));
     assert!(pass_text.contains("states,"));
@@ -392,16 +424,14 @@ fn report_display_format_trace_and_render_failure() {
         max_balance: 10,
         allow_bug: true,
     };
-    let err_res = verify(
+    let violation = verify(
         &init_vault(),
         &buggy_ctx,
         &vault_rules(&buggy_ctx),
         vault_events,
         VerifyConfig::default(),
-    );
-    let rendered = VerifyReport::render_failure(&err_res, &init_vault(), &buggy_ctx)
-        .expect("failing verification must render failure trace");
-    let violation = err_res.expect_err("buggy vault must fail");
+    )
+    .expect_err("buggy vault must fail");
 
     // Display formatting on Violation
     let display = violation.to_string();
@@ -414,33 +444,14 @@ fn report_display_format_trace_and_render_failure() {
     assert!(display.contains("2. Deposit("));
     assert!(display.contains("3. Deposit("));
 
-    // format_trace and render_failure must match identically
-    let formatted = violation.format_trace(&init_vault(), &buggy_ctx);
-    assert_eq!(rendered, formatted);
-    let lines: Vec<&str> = formatted.lines().collect();
-    assert!(
-        lines[0].starts_with("FAIL [invariant] balance_bounded: balance "),
-        "line 0: {}",
-        lines[0]
+    // Pretty formatting on Violation and VerifyReport::from_result match
+    let pretty = violation.format_pretty();
+    assert_eq!(
+        VerifyReport::from_result(Err(violation.clone())).format_pretty(),
+        pretty
     );
-    assert_eq!(lines[1], "  init: Locked");
-    assert!(
-        lines[2].starts_with("  1. Unlock  =>  Locked -> Unlocked  effects: []"),
-        "line 2: {}",
-        lines[2]
-    );
-    assert!(!lines[2].contains("<-- violated here"));
-    assert!(
-        lines[3].contains("Unlocked -> Unlocked  effects: []"),
-        "line 3: {}",
-        lines[3]
-    );
-    assert!(!lines[3].contains("<-- violated here"));
-    assert!(
-        lines[4].ends_with("effects: []  <-- violated here"),
-        "line 4: {}",
-        lines[4]
-    );
+    assert!(pretty.starts_with("FAIL [invariant] balance_bounded: balance "));
+    assert!(pretty.contains("<-- violated `balance_bounded`"));
 
     // Pre-condition failure renders blocked step without crashing
     let bad_pre_ctx = VaultCtx {
@@ -455,9 +466,10 @@ fn report_display_format_trace_and_render_failure() {
         VerifyConfig::default(),
     )
     .expect_err("zero max_balance must violate pre-condition");
-    let pre_trace = pre_err.format_trace(&init_vault(), &bad_pre_ctx);
-    assert!(pre_trace.starts_with("FAIL [pre_condition] positive_max_balance:"));
-    assert!(pre_trace.contains("Locked -> (blocked)  effects: []  <-- violated here"));
+    let pre_pretty = pre_err.format_pretty();
+    assert!(pre_pretty.starts_with("FAIL [pre_condition] positive_max_balance:"));
+    assert!(pre_pretty.contains("(blocked)"));
+    assert!(pre_pretty.contains("<-- violated `positive_max_balance`"));
 }
 
 #[test]
@@ -639,11 +651,10 @@ fn verify_from_seeds_preserves_failing_seed_index() {
             violation.to_string().contains("seed #2"),
             "Display should include seed #2, got:\n{violation}"
         );
-        let rendered = VerifyReport::render_failure(&Err(violation), &seeds[2], &buggy_ctx)
-            .expect("render_failure must return Some for Err");
+        let rendered = violation.format_pretty();
         assert!(
             rendered.contains("seed #2"),
-            "render_failure should include seed #2, got:\n{rendered}"
+            "format_pretty should include seed #2, got:\n{rendered}"
         );
     }
 
@@ -708,20 +719,6 @@ fn assert_verified_macro_passing_and_panicking_cases() {
     );
     assert_eq!(r1, r2);
 
-    let r3 = spectre::assert_verified!(
-        verify(
-            &init,
-            &valid_ctx,
-            &rules,
-            vault_events,
-            VerifyConfig::exhaustive(5_000),
-        ),
-        &init,
-        &valid_ctx,
-        exhaustive
-    );
-    assert_eq!(r1, r3);
-
     // Truncated exploration passes non-exhaustive form, panics on `exhaustive` form.
     let bounded = verify(
         &init,
@@ -777,31 +774,6 @@ fn assert_verified_macro_passing_and_panicking_cases() {
     assert!(
         basic_msg.contains("FAIL [invariant] balance_bounded:"),
         "unexpected basic panic message: {basic_msg}"
-    );
-
-    let replay_panic = std::panic::catch_unwind(|| {
-        spectre::assert_verified!(
-            verify(
-                &init,
-                &buggy_ctx,
-                &vault_rules(&buggy_ctx),
-                vault_events,
-                VerifyConfig::exhaustive(500),
-            ),
-            &init,
-            &buggy_ctx
-        );
-    })
-    .expect_err("violation with init/ctx must panic with replay trace");
-    let replay_msg = replay_panic
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .unwrap_or("");
-    assert!(
-        replay_msg.contains("FAIL [invariant] balance_bounded:")
-            && replay_msg.contains("<-- violated here")
-            && replay_msg.contains("effects:"),
-        "unexpected replay panic message: {replay_msg}"
     );
 }
 

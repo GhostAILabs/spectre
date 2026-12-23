@@ -16,12 +16,14 @@ use pyo3::types::{
     PyString, PyTuple,
 };
 use spectre::concurrency::check_lock_order as spectre_check_lock_order;
+use spectre::verify::engine::{
+    shrink_trace, verify as spectre_verify_from_seeds,
+    verify_with_key as spectre_verify_from_seeds_with_key,
+};
 use spectre::verify::{
     DEFAULT_FUZZ_ITERATIONS, DEFAULT_FUZZ_MAX_STEPS, DEFAULT_FUZZ_SEED,
     LintWarning as SpectreLintWarning, RuleSet, TraceStep as SpectreTraceStep, VerifyConfig,
     VerifyReport as SpectreVerifyReport, Violation as SpectreViolation, ViolationKind,
-    shrink_trace, verify_from_seeds as spectre_verify_from_seeds,
-    verify_from_seeds_with_key as spectre_verify_from_seeds_with_key,
 };
 use spectre::{HasPhase, Machine};
 
@@ -4748,7 +4750,7 @@ fn check_lock_order(
     };
 
     let explored = Cell::new(0usize);
-    let result = spectre_check_lock_order::<PyMachine, String, _, _, _>(
+    let report = spectre_check_lock_order::<PyMachine, String, _, _, _>(
         &init_state,
         &(),
         |state| {
@@ -4767,14 +4769,14 @@ fn check_lock_order(
         return Err(err);
     }
 
-    match result {
-        Ok(graph) => Ok(PyLockOrderReport {
+    match report.cycle {
+        None => Ok(PyLockOrderReport {
             ok: true,
             cycle: None,
-            states_explored: graph.states_explored(),
-            is_exhaustive: graph.is_exhaustive(),
+            states_explored: report.states_explored(),
+            is_exhaustive: report.is_exhaustive(),
         }),
-        Err(cycle) => Ok(PyLockOrderReport {
+        Some(cycle) => Ok(PyLockOrderReport {
             ok: false,
             cycle: Some(cycle.path),
             states_explored: explored.get(),

@@ -1,4 +1,5 @@
 #![cfg(all(feature = "derive", feature = "verify"))]
+#![allow(clippy::result_large_err)]
 
 //! Rigorous tests verifying:
 //! 1. Exact pass/fail equivalence between every Layer 1 utility rule and its Layer 0 expansion.
@@ -8,13 +9,68 @@
 //!    single-threaded and parallel BFS, `.lint(...)` visibility, and JSON/pretty formatting.
 //! 4. Clean resolution of `spectre::verify::rules::concurrency::check_lock_order_report`.
 
-use spectre::verify::rules::concurrency::{
-    Cycle, LockOrderGraph, LockOrderReport, check_lock_order, check_lock_order_report,
-};
-use spectre::verify::{
-    Mode, RuleSet, VerifyConfig, ViolationKind, ensure, verify, verify_parallel, verify_with_key,
-};
-use spectre::{HasPhase, Machine, Phase};
+use spectre::concurrency::{Cycle, LockOrderReport, check_lock_order};
+use spectre::verify::engine;
+use spectre::verify::rules::ensure;
+use spectre::verify::{Mode, RuleSet, VerifyConfig, VerifyResult, ViolationKind};
+use spectre::{HasPhase, Machine, MachinePhase, Phase};
+
+fn verify<M, F>(
+    init: &M::State,
+    ctx: &M::Ctx,
+    rules: &RuleSet<M>,
+    events: F,
+    config: VerifyConfig,
+) -> VerifyResult<M>
+where
+    M: Machine,
+    M::State: core::hash::Hash,
+    F: Fn(&M::State) -> Vec<M::Event>,
+{
+    engine::verify(core::slice::from_ref(init), ctx, rules, events, config)
+}
+
+fn verify_parallel<M, F>(
+    init: &M::State,
+    ctx: &M::Ctx,
+    rules: &RuleSet<M>,
+    events: F,
+    config: VerifyConfig,
+) -> VerifyResult<M>
+where
+    M: Machine,
+    M::State: core::hash::Hash + Send + Sync,
+    M::Event: Send + Sync,
+    M::Ctx: Sync,
+    MachinePhase<M>: Send + Sync,
+    F: Fn(&M::State) -> Vec<M::Event> + Sync,
+{
+    engine::verify_parallel(core::slice::from_ref(init), ctx, rules, events, config)
+}
+
+fn verify_with_key<M, F, K, KF>(
+    init: &M::State,
+    ctx: &M::Ctx,
+    rules: &RuleSet<M>,
+    events: F,
+    config: VerifyConfig,
+    state_key: KF,
+) -> VerifyResult<M>
+where
+    M: Machine,
+    F: Fn(&M::State) -> Vec<M::Event>,
+    K: Eq + core::hash::Hash,
+    KF: Fn(&M::State) -> K,
+{
+    engine::verify_with_key(
+        core::slice::from_ref(init),
+        ctx,
+        rules,
+        events,
+        config,
+        state_key,
+    )
+}
 
 // ============================================================================
 // 1. Layer 1 Utilities vs Layer 0 Primitives Exact Equivalence
@@ -875,20 +931,14 @@ fn rules_concurrency_reexports_resolve_and_work() {
     };
 
     // Clean order (A -> B only):
-    let graph: LockOrderGraph<LockRes> =
-        check_lock_order::<LockMachine, _, _, _, _>(&init, &false, events, held, req_clean, 100)
-            .expect("clean lock order must pass");
-    assert!(graph.is_exhaustive());
-
-    let clean_report: LockOrderReport<LockRes> = check_lock_order_report::<LockMachine, _, _, _, _>(
-        &init, &false, events, held, req_clean, 100,
-    );
+    let clean_report: LockOrderReport<LockRes> =
+        check_lock_order::<LockMachine, _, _, _, _>(&init, &false, events, held, req_clean, 100);
     assert!(clean_report.is_ok());
+    assert!(clean_report.is_exhaustive());
 
     // Cyclic order (A -> B and B -> A):
-    let cycle_report: LockOrderReport<LockRes> = check_lock_order_report::<LockMachine, _, _, _, _>(
-        &init, &true, events, held, req_cycle, 100,
-    );
+    let cycle_report: LockOrderReport<LockRes> =
+        check_lock_order::<LockMachine, _, _, _, _>(&init, &true, events, held, req_cycle, 100);
     assert!(!cycle_report.is_ok());
     let cycle: &Cycle<LockRes> = cycle_report.cycle.as_ref().expect("cycle must be detected");
     assert!(cycle.path.len() >= 3);
@@ -954,7 +1004,7 @@ fn shrinker_never_returns_impossible_counterexample_trace() {
     .expect_err("parallel verify must detect violation at state 9");
     assert_eq!(par_err.trace, vec![1, 2, 9]);
 
-    let keyed_err = spectre::verify::verify_with_key(
+    let keyed_err = verify_with_key(
         &JumpState(0),
         &(),
         &rules,
@@ -1022,7 +1072,7 @@ fn state_key_track_max_observes_colliding_keys() {
         _ => vec![],
     };
 
-    let report = spectre::verify::verify_with_key(
+    let report = verify_with_key(
         &init,
         &(),
         &rules,
@@ -1052,7 +1102,7 @@ fn state_key_can_always_reach_warns_on_key_target_mismatch() {
         _ => vec![],
     };
 
-    let report = spectre::verify::verify_with_key(
+    let report = verify_with_key(
         &init,
         &(),
         &rules,
@@ -1114,7 +1164,7 @@ fn warn_dead_ends_detected_at_max_depth_boundary() {
     assert_eq!(par.dead_end_states, 1);
     assert!(par.lints.iter().any(|w| w.rule == "warn_dead_ends"));
 
-    let keyed = spectre::verify::verify_with_key(&ChainState(0), &(), &rules, events, cfg, |&s| s)
+    let keyed = verify_with_key(&ChainState(0), &(), &rules, events, cfg, |&s| s)
         .expect("keyed BFS should pass");
     assert_eq!(keyed.dead_end_states, 1);
     assert!(keyed.lints.iter().any(|w| w.rule == "warn_dead_ends"));

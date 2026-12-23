@@ -57,9 +57,7 @@
 pub mod driver;
 mod machine;
 
-pub use driver::{
-    Actor, Driver, DriverError, FnDriver, ReconcileDriver, ReconcileOutcome, fn_driver,
-};
+pub use driver::{Actor, Driver, DriverError};
 pub use machine::{HasPhase, Machine, MachinePhase};
 
 #[cfg(feature = "derive")]
@@ -67,9 +65,6 @@ pub use spectre_macros::Phase;
 
 #[cfg(feature = "tokio")]
 mod tokio_driver;
-
-#[cfg(feature = "tokio")]
-pub use driver::TokioDriver;
 
 #[cfg(any(feature = "verify", feature = "smt"))]
 pub(crate) mod fmt_util;

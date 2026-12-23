@@ -1,4 +1,4 @@
-use spectre::concurrency::{LockOrderReport, check_lock_order_report};
+use spectre::concurrency::{LockOrderReport, check_lock_order};
 use spectre::{HasPhase, Machine};
 
 // Ordered lock pool with LOCK_COUNT locks stored as a bitmask.
@@ -47,7 +47,7 @@ fn held_locks(mask: u16) -> Vec<u8> {
 }
 
 pub(crate) fn lock_order() -> LockOrderReport<u8> {
-    check_lock_order_report::<OrderedLocks, u8, _, _, _>(
+    check_lock_order::<OrderedLocks, u8, _, _, _>(
         &LockMask(0),
         &(),
         |_| (0..LOCK_COUNT).collect(),

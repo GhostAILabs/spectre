@@ -1,8 +1,7 @@
 #![cfg(feature = "verify")]
 
-use spectre::verify::{
-    Model, RuleSet, VerifyConfig, ViolationKind, verify_from_seeds_with_key, verify_with_key,
-};
+use spectre::verify::engine::verify_with_key;
+use spectre::verify::{Model, RuleSet, VerifyConfig, ViolationKind};
 use spectre::{HasPhase, Machine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -166,9 +165,9 @@ fn state_key_terminates_exhaustively_with_unbounded_payload_and_id() {
     assert!(graph.terminals.contains(&UploadPhase::Done));
     assert!(graph.terminals.contains(&UploadPhase::Failed));
 
-    // Also test standalone verify_with_key and verify_from_seeds_with_key
+    // Also test standalone engine::verify_with_key
     let report2 = verify_with_key(
-        &upload_init(),
+        &[upload_init()],
         &max_body,
         &RuleSet::<UploadMachine>::new().can_always_reach_terminal(),
         upload_events,
@@ -178,7 +177,7 @@ fn state_key_terminates_exhaustively_with_unbounded_payload_and_id() {
     .expect("verify_with_key should succeed");
     assert!(report2.exhaustive);
 
-    let report3 = verify_from_seeds_with_key(
+    let report3 = verify_with_key(
         &[upload_init()],
         &max_body,
         &RuleSet::<UploadMachine>::new(),
@@ -186,7 +185,7 @@ fn state_key_terminates_exhaustively_with_unbounded_payload_and_id() {
         VerifyConfig::exhaustive(100),
         |s| (s.phase, s.body.len()),
     )
-    .expect("verify_from_seeds_with_key should succeed");
+    .expect("verify_with_key with seeds should succeed");
     assert!(report3.exhaustive);
 }
 
@@ -273,7 +272,7 @@ fn state_key_catches_liveness_violation() {
         rules,
     )
     .state_key(|s: &StuckState| s.phase)
-    .verify_exhaustive(100)
+    .verify(VerifyConfig::exhaustive(100))
     .expect_err("must detect livelock even with unbounded seq");
 
     assert_eq!(err.kind, ViolationKind::Liveness);

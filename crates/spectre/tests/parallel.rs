@@ -1,10 +1,43 @@
 #![cfg(feature = "verify")]
+#![allow(clippy::result_large_err)]
 
-use spectre::verify::{
-    RuleSet, VerifyConfig, ViolationKind, ensure, verify, verify_parallel,
-    verify_parallel_from_seeds,
-};
-use spectre::{HasPhase, Machine};
+use spectre::verify::engine::{self, verify_parallel as verify_parallel_from_seeds};
+use spectre::verify::rules::ensure;
+use spectre::verify::{RuleSet, VerifyConfig, VerifyResult, ViolationKind};
+use spectre::{HasPhase, Machine, MachinePhase};
+
+fn verify<M, F>(
+    init: &M::State,
+    ctx: &M::Ctx,
+    rules: &RuleSet<M>,
+    events: F,
+    config: VerifyConfig,
+) -> VerifyResult<M>
+where
+    M: Machine,
+    M::State: core::hash::Hash,
+    F: Fn(&M::State) -> Vec<M::Event>,
+{
+    engine::verify(core::slice::from_ref(init), ctx, rules, events, config)
+}
+
+fn verify_parallel<M, F>(
+    init: &M::State,
+    ctx: &M::Ctx,
+    rules: &RuleSet<M>,
+    events: F,
+    config: VerifyConfig,
+) -> VerifyResult<M>
+where
+    M: Machine,
+    M::State: core::hash::Hash + Send + Sync,
+    M::Event: Send + Sync,
+    M::Ctx: Sync,
+    MachinePhase<M>: Send + Sync,
+    F: Fn(&M::State) -> Vec<M::Event> + Sync,
+{
+    engine::verify_parallel(core::slice::from_ref(init), ctx, rules, events, config)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum VaultPhase {
@@ -478,7 +511,7 @@ fn deterministic_parallel_fuzz_matches_sequential_violation_and_trace() {
         },
     ];
     let cfg = VerifyConfig::fuzz(512, 24, 0x9999_AAAA);
-    let seq = spectre::verify::verify_from_seeds(&seeds, &buggy_ctx, &rules, vault_events, cfg)
+    let seq = engine::verify(&seeds, &buggy_ctx, &rules, vault_events, cfg)
         .expect_err("sequential multi-seed fuzz must find violation");
     let par = verify_parallel_from_seeds(&seeds, &buggy_ctx, &rules, vault_events, cfg)
         .expect_err("parallel multi-seed fuzz must find violation");

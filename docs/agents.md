@@ -32,7 +32,7 @@ For a finite model, fail the test on a broken rule **or** an incomplete search:
 
 | Language | Run | Assert |
 | --- | --- | --- |
-| Rust | `let result = model.verify(&init, VerifyConfig::exhaustive(10_000));` | `assert_verified!(result, exhaustive);` |
+| Rust | `let report = model.check(10_000);` (or `model.verify(VerifyConfig::exhaustive(10_000))`) | `assert_verified!(result, exhaustive);` |
 | Python | `report = model.verify(init, fuzz=False)` | `report.assert_ok(exhaustive=True)` |
 | TypeScript | `const report = model.verify(init, { fuzz: false });` | `assertVerified(report, { exhaustive: true });` |
 

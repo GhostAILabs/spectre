@@ -1,7 +1,9 @@
 #![cfg(feature = "verify")]
 
 use spectre::concurrency::check_lock_order;
-use spectre::verify::{RuleSet, VerifyConfig, ViolationKind, ensure, verify};
+use spectre::verify::engine::verify;
+use spectre::verify::rules::ensure;
+use spectre::verify::{RuleSet, VerifyConfig, ViolationKind};
 use spectre::{HasPhase, Machine};
 
 const NUM_WORKERS: usize = 2;
@@ -213,7 +215,7 @@ fn coordinator_safety_properties_hold_exhaustively() {
     };
 
     let report = verify(
-        &init_coordinator(),
+        &[init_coordinator()],
         &ctx,
         &coordinator_rules(),
         coordinator_events,
@@ -234,7 +236,7 @@ fn acyclic_shard_locks() {
         ignore_active_workers: false,
     };
 
-    let graph = check_lock_order::<ParallelCoordinator, ShardLock, _, _, _>(
+    let report = check_lock_order::<ParallelCoordinator, ShardLock, _, _, _>(
         &init_coordinator(),
         &ctx,
         coordinator_events,
@@ -255,8 +257,12 @@ fn acyclic_shard_locks() {
             _ => Vec::new(),
         },
         10_000,
-    )
-    .expect("strict shard lock hierarchy (Frontier -> VisitedA -> VisitedB) must be acyclic");
+    );
+    assert!(
+        report.is_ok(),
+        "strict shard lock hierarchy (Frontier -> VisitedA -> VisitedB) must be acyclic"
+    );
+    let graph = report.graph.as_ref().expect("graph should be present");
 
     let edges: Vec<(ShardLock, ShardLock)> = graph.edges().map(|(&a, &b)| (a, b)).collect();
     assert_eq!(
@@ -276,7 +282,7 @@ fn broken_termination_check_yields_shrunk_counterexample() {
     };
 
     let violation = verify(
-        &init_coordinator(),
+        &[init_coordinator()],
         &buggy_ctx,
         &coordinator_rules(),
         coordinator_events,

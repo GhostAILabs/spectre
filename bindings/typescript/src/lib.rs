@@ -10,11 +10,14 @@ use napi::{
 };
 use napi_derive::napi;
 use spectre::concurrency::check_lock_order as spectre_check_lock_order;
+use spectre::verify::engine::{
+    shrink_trace, verify as spectre_verify_from_seeds,
+    verify_with_key as spectre_verify_from_seeds_with_key,
+};
 use spectre::verify::{
     DEFAULT_AUTO_MAX_STATES, DEFAULT_FUZZ_ITERATIONS, DEFAULT_FUZZ_MAX_STEPS, DEFAULT_FUZZ_SEED,
     LintWarning, RuleSet, TraceStep, VerifyConfig, VerifyReport as SpectreVerifyReport, Violation,
-    ViolationKind, shrink_trace, verify_from_seeds as spectre_verify_from_seeds,
-    verify_from_seeds_with_key as spectre_verify_from_seeds_with_key,
+    ViolationKind,
 };
 use spectre::{HasPhase, Machine};
 
@@ -1880,7 +1883,7 @@ pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLock
     })?;
 
     let explored = Cell::new(0usize);
-    let result = spectre_check_lock_order::<JsMachine, String, _, _, _>(
+    let report = spectre_check_lock_order::<JsMachine, String, _, _, _>(
         &init,
         &(),
         |s| {
@@ -1896,21 +1899,27 @@ pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLock
         return Err(err);
     }
 
-    match result {
-        Ok(graph) => {
-            let edges = graph
-                .edges()
-                .map(|(held, req)| vec![held.clone(), req.clone()])
-                .collect();
+    match report.cycle {
+        None => {
+            let edges = report
+                .graph
+                .as_ref()
+                .map(|graph| {
+                    graph
+                        .edges()
+                        .map(|(held, req)| vec![held.clone(), req.clone()])
+                        .collect()
+                })
+                .unwrap_or_default();
             Ok(JsLockOrderResult {
                 ok: true,
                 edges: Some(edges),
                 cycle: None,
-                states_explored: graph.states_explored() as u32,
-                is_exhaustive: graph.is_exhaustive(),
+                states_explored: report.states_explored() as u32,
+                is_exhaustive: report.is_exhaustive(),
             })
         }
-        Err(cycle) => Ok(JsLockOrderResult {
+        Some(cycle) => Ok(JsLockOrderResult {
             ok: false,
             edges: None,
             cycle: Some(cycle.path),
