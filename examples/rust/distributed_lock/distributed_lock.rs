@@ -7,7 +7,6 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use spectre::verify::{RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify};
 use spectre::{Actor, HasPhase, Machine, Phase, TokioDriver};
 
 // ---------------------------------------------------------------------------
@@ -65,6 +64,7 @@ impl LockState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
 enum LockEvent {
     Acquire { owner: u8 },
     Renew { owner: u8, token: u64 },
@@ -172,119 +172,8 @@ impl Machine for LockMachine {
 }
 
 // ---------------------------------------------------------------------------
-// Proofs & Event Generators
-// ---------------------------------------------------------------------------
-
-fn rule_set() -> RuleSet<LockMachine> {
-    RuleSet::<LockMachine>::new()
-        .invariant("held_token_valid", |s| match s.status {
-            LockStatus::Unlocked => Ok(()),
-            LockStatus::Held { token, .. } => ensure(
-                token > 0 && token == s.last_token,
-                "held lease token must be positive and equal to last_token",
-            ),
-        })
-        .post("single_owner_mutual_exclusion", |old, ev, next, _fx| {
-            if let LockStatus::Held {
-                owner,
-                token,
-                expires_at,
-            } = old.status
-                && old.now < expires_at
-                && next.now < expires_at
-                && *ev != (LockEvent::Release { owner, token })
-            {
-                ensure(
-                    next.active_owner() == Some((owner, token)),
-                    "active unexpired lease was stolen or cleared",
-                )?;
-            }
-            Ok::<_, &'static str>(())
-        })
-        .post("fencing_token_strictly_monotonic", |old, _ev, next, _fx| {
-            ensure(next.last_token >= old.last_token, "fencing token decreased")?;
-            let new_grant =
-                next.active_owner().is_some() && next.active_owner() != old.active_owner();
-            ensure(
-                !new_grant || next.last_token > old.last_token,
-                "new lease grant did not strictly increment fencing token",
-            )
-        })
-        .post("no_stale_write_effect", |old, _ev, _next, fx| {
-            for LockEffect::ApplyWrite { owner, token } in fx {
-                ensure(
-                    old.active_owner() == Some((*owner, *token)) && *token == old.last_token,
-                    "ApplyWrite emitted for stale, expired, or non-owner worker",
-                )?;
-            }
-            Ok::<_, &'static str>(())
-        })
-        .post("clock_monotonic", |old, _ev, next, _fx| {
-            ensure(next.now >= old.now, "logical clock moved backwards")
-        })
-}
-
-fn events_for(s: &LockState, workers: &[u8], tick: bool, grant: bool) -> Vec<LockEvent> {
-    let mut evs = if tick {
-        vec![LockEvent::Tick]
-    } else {
-        Vec::new()
-    };
-    let stale = s.last_token.saturating_sub(1);
-    for &owner in workers {
-        if grant || s.active_owner().is_some() {
-            evs.push(LockEvent::Acquire { owner });
-        }
-        for token in [stale, s.last_token] {
-            evs.push(LockEvent::Renew { owner, token });
-            evs.push(LockEvent::Release { owner, token });
-            evs.push(LockEvent::Write { owner, token });
-        }
-    }
-    evs
-}
-
-fn bfs_events(state: &LockState) -> Vec<LockEvent> {
-    events_for(state, &[1, 2], state.now < 6, state.last_token < 3)
-}
-
-fn fuzz_events(state: &LockState) -> Vec<LockEvent> {
-    events_for(state, &[1, 2, 3], true, true)
-}
-
-#[allow(clippy::result_large_err)]
-fn verify_lock_bfs() -> Result<VerifyReport<LockMachine>, Violation<LockMachine>> {
-    let ctx = LockCtx { lease_ttl: 2 };
-    verify(
-        &LockState::new(),
-        &ctx,
-        &rule_set(),
-        bfs_events,
-        VerifyConfig::exhaustive(20_000),
-    )
-}
-
-#[allow(clippy::result_large_err)]
-fn verify_lock_hybrid(seed: u64) -> Result<VerifyReport<LockMachine>, Violation<LockMachine>> {
-    let ctx = LockCtx { lease_ttl: 3 };
-    let cfg = VerifyConfig::fuzz(500, 24, seed);
-    verify(&LockState::new(), &ctx, &rule_set(), fuzz_events, cfg)
-}
-
-// ---------------------------------------------------------------------------
 // Demo Binary
 // ---------------------------------------------------------------------------
-
-fn print_report(label: &str, res: Result<VerifyReport<LockMachine>, Violation<LockMachine>>) {
-    let r = res.unwrap_or_else(|v| {
-        eprintln!("FAIL ({label}): {v}");
-        std::process::exit(1);
-    });
-    println!(
-        "=== {label} ===\nPASS: {} states, {} transitions, {} phases, exhaustive={}",
-        r.states_explored, r.transitions_checked, r.phases_covered, r.exhaustive
-    );
-}
 
 async fn run_tokio_lease_demo() -> (LockState, Vec<LockEffect>) {
     let (tx, rx) = tokio::sync::mpsc::channel(16);
@@ -352,8 +241,6 @@ async fn main() {
         );
     }
     println!();
-    print_report("Exhaustive BFS Verification", verify_lock_bfs());
-    print_report("Hybrid Verification", verify_lock_hybrid(0x5EED_2002));
 
     let (final_state, effects) = run_tokio_lease_demo().await;
     println!(
@@ -363,13 +250,111 @@ async fn main() {
 }
 
 // ---------------------------------------------------------------------------
-// Tests
+// Verification & Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spectre::verify::ViolationKind;
+    use spectre::verify::{
+        RuleSet, VerifyConfig, VerifyReport, Violation, ViolationKind, ensure, verify,
+    };
+
+    fn rule_set() -> RuleSet<LockMachine> {
+        RuleSet::<LockMachine>::new()
+            .invariant("held_token_valid", |s| match s.status {
+                LockStatus::Unlocked => Ok(()),
+                LockStatus::Held { token, .. } => ensure(
+                    token > 0 && token == s.last_token,
+                    "held lease token must be positive and equal to last_token",
+                ),
+            })
+            .post("single_owner_mutual_exclusion", |old, ev, next, _fx| {
+                if let LockStatus::Held {
+                    owner,
+                    token,
+                    expires_at,
+                } = old.status
+                    && old.now < expires_at
+                    && next.now < expires_at
+                    && *ev != (LockEvent::Release { owner, token })
+                {
+                    ensure(
+                        next.active_owner() == Some((owner, token)),
+                        "active unexpired lease was stolen or cleared",
+                    )?;
+                }
+                Ok::<_, &'static str>(())
+            })
+            .post("fencing_token_strictly_monotonic", |old, _ev, next, _fx| {
+                ensure(next.last_token >= old.last_token, "fencing token decreased")?;
+                let new_grant =
+                    next.active_owner().is_some() && next.active_owner() != old.active_owner();
+                ensure(
+                    !new_grant || next.last_token > old.last_token,
+                    "new lease grant did not strictly increment fencing token",
+                )
+            })
+            .post("no_stale_write_effect", |old, _ev, _next, fx| {
+                for LockEffect::ApplyWrite { owner, token } in fx {
+                    ensure(
+                        old.active_owner() == Some((*owner, *token)) && *token == old.last_token,
+                        "ApplyWrite emitted for stale, expired, or non-owner worker",
+                    )?;
+                }
+                Ok::<_, &'static str>(())
+            })
+            .post("clock_monotonic", |old, _ev, next, _fx| {
+                ensure(next.now >= old.now, "logical clock moved backwards")
+            })
+    }
+
+    fn events_for(s: &LockState, workers: &[u8], tick: bool, grant: bool) -> Vec<LockEvent> {
+        let mut evs = if tick {
+            vec![LockEvent::Tick]
+        } else {
+            Vec::new()
+        };
+        let stale = s.last_token.saturating_sub(1);
+        for &owner in workers {
+            if grant || s.active_owner().is_some() {
+                evs.push(LockEvent::Acquire { owner });
+            }
+            for token in [stale, s.last_token] {
+                evs.push(LockEvent::Renew { owner, token });
+                evs.push(LockEvent::Release { owner, token });
+                evs.push(LockEvent::Write { owner, token });
+            }
+        }
+        evs
+    }
+
+    fn bfs_events(state: &LockState) -> Vec<LockEvent> {
+        events_for(state, &[1, 2], state.now < 6, state.last_token < 3)
+    }
+
+    fn fuzz_events(state: &LockState) -> Vec<LockEvent> {
+        events_for(state, &[1, 2, 3], true, true)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn verify_lock_bfs() -> Result<VerifyReport<LockMachine>, Violation<LockMachine>> {
+        let ctx = LockCtx { lease_ttl: 2 };
+        verify(
+            &LockState::new(),
+            &ctx,
+            &rule_set(),
+            bfs_events,
+            VerifyConfig::exhaustive(20_000),
+        )
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn verify_lock_hybrid(seed: u64) -> Result<VerifyReport<LockMachine>, Violation<LockMachine>> {
+        let ctx = LockCtx { lease_ttl: 3 };
+        let cfg = VerifyConfig::fuzz(500, 24, seed);
+        verify(&LockState::new(), &ctx, &rule_set(), fuzz_events, cfg)
+    }
 
     #[test]
     fn mutual_exclusion_renewal_and_stale_write_rejection() {

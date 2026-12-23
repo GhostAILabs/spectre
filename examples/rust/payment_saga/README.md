@@ -21,10 +21,14 @@ stateDiagram-v2
 - `Cancelled` and `Refunded` ignore further events and emit no effects.
 - The Rust tests reject an 80-cent refund after 40 of 100 cents have been refunded.
 
-## Run
+## Verify & Run
 
 From the repository root:
 
 ```bash
+# Verify the machine
+cargo test -p spectre-examples --bin payment-saga
+
+# Run the production actor demo
 cargo run -p spectre-examples --bin payment-saga
 ```

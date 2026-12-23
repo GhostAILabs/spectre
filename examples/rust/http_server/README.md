@@ -21,10 +21,14 @@ stateDiagram-v2
 - Both terminal phases ignore further events and emit no more responses.
 - The `Actor` + `Driver<HttpMachine>` loopback test checks a successful echo and rejection of conflicting headers.
 
-## Run
+## Verify & Run
 
 From the repository root:
 
 ```bash
+# Verify the machine
+cargo test -p spectre-examples --bin http-server
+
+# Run the HTTP server (listens on 127.0.0.1:$PORT, default 8080)
 cargo run -p spectre-examples --bin http-server
 ```

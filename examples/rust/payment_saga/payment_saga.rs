@@ -3,7 +3,6 @@
 //! Models payment submission, authorization, capture, partial/full refunds, and cancellation,
 //! and proves no double-charge, no over-refund, exact full refund, and terminal immutability.
 
-use spectre::verify::{RuleSet, VerifyConfig, VerifyReport, Violation, ensure, verify};
 use spectre::{Actor, HasPhase, Machine, Phase};
 
 // ---------------------------------------------------------------------------
@@ -48,12 +47,14 @@ impl PaymentState {
         }
     }
 
+    #[cfg(test)]
     fn phase(&self) -> PaymentPhase {
         self.status.phase()
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
 enum PaymentEvent {
     Submit,
     ChargeSucceeded,
@@ -191,142 +192,8 @@ impl Machine for PaymentMachine {
 }
 
 // ---------------------------------------------------------------------------
-// Proofs & Event Generators
-// ---------------------------------------------------------------------------
-
-const ALL_PHASES: [PaymentPhase; 6] = [
-    PaymentPhase::Draft,
-    PaymentPhase::Authorizing,
-    PaymentPhase::Captured,
-    PaymentPhase::Refunding,
-    PaymentPhase::Refunded,
-    PaymentPhase::Cancelled,
-];
-
-fn rule_set() -> RuleSet<PaymentMachine> {
-    RuleSet::<PaymentMachine>::new()
-        .invariant("charges_at_most_once", |s| {
-            ensure(s.charges_emitted <= 1, "more than one charge emitted")
-        })
-        .invariant("refund_never_exceeds_captured", |s| {
-            let pending = match s.status {
-                PaymentStatus::Refunding { pending_cents } => pending_cents,
-                _ => 0,
-            };
-            ensure(
-                s.refunded_cents.saturating_add(pending) <= s.captured_cents,
-                "refunded or pending refund exceeds captured amount",
-            )
-        })
-        .in_phase(PaymentPhase::Refunded, "refunded_is_exact", |s| {
-            ensure(
-                s.refunded_cents == s.captured_cents,
-                "Refunded phase reached without exact full refund",
-            )
-        })
-        .on_enter(
-            PaymentPhase::Authorizing,
-            "charge_emitted_once_on_authorize",
-            |old, _ev, next, fx| {
-                ensure(
-                    old.charges_emitted == 0 && next.charges_emitted == 1,
-                    "expected exactly one charge when entering Authorizing",
-                )?;
-                ensure(
-                    fx == [PaymentEffect::Charge {
-                        cents: old.amount_cents,
-                    }],
-                    "entering Authorizing must emit exact Charge effect",
-                )
-            },
-        )
-        .on_transition(
-            PaymentPhase::Captured,
-            PaymentPhase::Refunding,
-            "refund_effect_matches_pending",
-            |_old, _ev, next, fx| {
-                let PaymentStatus::Refunding { pending_cents } = next.status else {
-                    return Err("expected Refunding status");
-                };
-                ensure(
-                    fx == [PaymentEffect::Refund {
-                        cents: pending_cents,
-                    }],
-                    "Captured -> Refunding must emit matching Refund effect",
-                )
-            },
-        )
-        .post("no_double_charge", |old, _ev, next, fx| {
-            ensure(next.charges_emitted <= 1, "charges_emitted exceeded 1")?;
-            let charged = fx.iter().any(|e| matches!(e, PaymentEffect::Charge { .. }));
-            ensure(
-                !charged || (old.phase() == PaymentPhase::Draft && old.charges_emitted == 0),
-                "Charge effect emitted after payment already authorized or captured",
-            )
-        })
-        .terminal_immutable()
-        .can_always_reach_terminal()
-        .require_phases(&ALL_PHASES)
-}
-
-fn events_for(refunds: &[u64]) -> Vec<PaymentEvent> {
-    use PaymentEvent::*;
-    let mut evs = vec![
-        Submit,
-        ChargeSucceeded,
-        ChargeFailed,
-        RefundSucceeded,
-        RefundFailed,
-        Cancel,
-    ];
-    evs.extend(refunds.iter().map(|&cents| RequestRefund { cents }));
-    evs
-}
-
-fn bfs_events(_state: &PaymentState) -> Vec<PaymentEvent> {
-    events_for(&[0, 20, 40, 60, 100, 150])
-}
-
-fn fuzz_events(_state: &PaymentState) -> Vec<PaymentEvent> {
-    events_for(&[0, 1, 15, 25, 40, 50, 60, 100, 200])
-}
-
-#[allow(clippy::result_large_err)]
-fn verify_payment_bfs() -> Result<VerifyReport<PaymentMachine>, Violation<PaymentMachine>> {
-    verify(
-        &PaymentState::new(100),
-        &PaymentCtx,
-        &rule_set(),
-        bfs_events,
-        VerifyConfig::exhaustive(10_000),
-    )
-}
-
-#[allow(clippy::result_large_err)]
-fn verify_payment_fuzz(
-    seed: u64,
-) -> Result<VerifyReport<PaymentMachine>, Violation<PaymentMachine>> {
-    let cfg = VerifyConfig::fuzz(500, 24, seed);
-    verify(
-        &PaymentState::new(100),
-        &PaymentCtx,
-        &rule_set(),
-        fuzz_events,
-        cfg,
-    )
-}
-
-// ---------------------------------------------------------------------------
 // Demo Binary
 // ---------------------------------------------------------------------------
-
-fn print_report(label: &str, res: Result<VerifyReport<PaymentMachine>, Violation<PaymentMachine>>) {
-    let r = res.unwrap_or_else(|v| {
-        eprintln!("FAIL ({label}):\n{}", v.format_pretty());
-        std::process::exit(1);
-    });
-    println!("=== {label} ===\n{}", r.format_pretty());
-}
 
 fn main() {
     println!("=== Payment & Refund Saga Demo ===");
@@ -354,19 +221,140 @@ fn main() {
             s.charges_emitted
         );
     }
-    println!();
-    print_report("Exhaustive BFS Verification", verify_payment_bfs());
-    print_report("Fuzz Verification", verify_payment_fuzz(0x5EED_1001));
 }
 
 // ---------------------------------------------------------------------------
-// Tests
+// Verification & Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spectre::verify::ViolationKind;
+    use spectre::verify::{
+        RuleSet, VerifyConfig, VerifyReport, Violation, ViolationKind, ensure, verify,
+    };
+
+    const ALL_PHASES: [PaymentPhase; 6] = [
+        PaymentPhase::Draft,
+        PaymentPhase::Authorizing,
+        PaymentPhase::Captured,
+        PaymentPhase::Refunding,
+        PaymentPhase::Refunded,
+        PaymentPhase::Cancelled,
+    ];
+
+    fn rule_set() -> RuleSet<PaymentMachine> {
+        RuleSet::<PaymentMachine>::new()
+            .invariant("charges_at_most_once", |s| {
+                ensure(s.charges_emitted <= 1, "more than one charge emitted")
+            })
+            .invariant("refund_never_exceeds_captured", |s| {
+                let pending = match s.status {
+                    PaymentStatus::Refunding { pending_cents } => pending_cents,
+                    _ => 0,
+                };
+                ensure(
+                    s.refunded_cents.saturating_add(pending) <= s.captured_cents,
+                    "refunded or pending refund exceeds captured amount",
+                )
+            })
+            .in_phase(PaymentPhase::Refunded, "refunded_is_exact", |s| {
+                ensure(
+                    s.refunded_cents == s.captured_cents,
+                    "Refunded phase reached without exact full refund",
+                )
+            })
+            .on_enter(
+                PaymentPhase::Authorizing,
+                "charge_emitted_once_on_authorize",
+                |old, _ev, next, fx| {
+                    ensure(
+                        old.charges_emitted == 0 && next.charges_emitted == 1,
+                        "expected exactly one charge when entering Authorizing",
+                    )?;
+                    ensure(
+                        fx == [PaymentEffect::Charge {
+                            cents: old.amount_cents,
+                        }],
+                        "entering Authorizing must emit exact Charge effect",
+                    )
+                },
+            )
+            .on_transition(
+                PaymentPhase::Captured,
+                PaymentPhase::Refunding,
+                "refund_effect_matches_pending",
+                |_old, _ev, next, fx| {
+                    let PaymentStatus::Refunding { pending_cents } = next.status else {
+                        return Err("expected Refunding status");
+                    };
+                    ensure(
+                        fx == [PaymentEffect::Refund {
+                            cents: pending_cents,
+                        }],
+                        "Captured -> Refunding must emit matching Refund effect",
+                    )
+                },
+            )
+            .post("no_double_charge", |old, _ev, next, fx| {
+                ensure(next.charges_emitted <= 1, "charges_emitted exceeded 1")?;
+                let charged = fx.iter().any(|e| matches!(e, PaymentEffect::Charge { .. }));
+                ensure(
+                    !charged || (old.phase() == PaymentPhase::Draft && old.charges_emitted == 0),
+                    "Charge effect emitted after payment already authorized or captured",
+                )
+            })
+            .terminal_immutable()
+            .can_always_reach_terminal()
+            .require_phases(&ALL_PHASES)
+    }
+
+    fn events_for(refunds: &[u64]) -> Vec<PaymentEvent> {
+        use PaymentEvent::*;
+        let mut evs = vec![
+            Submit,
+            ChargeSucceeded,
+            ChargeFailed,
+            RefundSucceeded,
+            RefundFailed,
+            Cancel,
+        ];
+        evs.extend(refunds.iter().map(|&cents| RequestRefund { cents }));
+        evs
+    }
+
+    fn bfs_events(_state: &PaymentState) -> Vec<PaymentEvent> {
+        events_for(&[0, 20, 40, 60, 100, 150])
+    }
+
+    fn fuzz_events(_state: &PaymentState) -> Vec<PaymentEvent> {
+        events_for(&[0, 1, 15, 25, 40, 50, 60, 100, 200])
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn verify_payment_bfs() -> Result<VerifyReport<PaymentMachine>, Violation<PaymentMachine>> {
+        verify(
+            &PaymentState::new(100),
+            &PaymentCtx,
+            &rule_set(),
+            bfs_events,
+            VerifyConfig::exhaustive(10_000),
+        )
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn verify_payment_fuzz(
+        seed: u64,
+    ) -> Result<VerifyReport<PaymentMachine>, Violation<PaymentMachine>> {
+        let cfg = VerifyConfig::fuzz(500, 24, seed);
+        verify(
+            &PaymentState::new(100),
+            &PaymentCtx,
+            &rule_set(),
+            fuzz_events,
+            cfg,
+        )
+    }
 
     #[test]
     fn charge_duplicate_retries_and_partial_refunds() {

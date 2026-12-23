@@ -21,10 +21,14 @@ stateDiagram-v2
 - The failure limit ends the session. `Locked` and `Revoked` never change or emit effects.
 - The failure limit and admin allowlist stay consistent with `AuthCtx`.
 
-## Run
+## Verify & Run
 
 From the repository root:
 
 ```bash
+# Verify the machine
+cargo test -p spectre-examples --bin auth-rbac
+
+# Run the production actor demo
 cargo run -p spectre-examples --bin auth-rbac
 ```

@@ -7,11 +7,11 @@
 use std::future::IntoFuture;
 use std::io;
 
-use spectre::driver::DriverError;
-use spectre::verify::{Model, RuleSet, VerifyConfig, assert_verified};
 use spectre::{Actor, Driver, HasPhase, Machine, Phase};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+const MAX_BODY: usize = 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Phase)]
 #[phase(name = HttpPhase)]
@@ -152,60 +152,19 @@ impl Machine for HttpMachine {
     }
 }
 
-fn verify_http() {
-    let max_body = 4;
-    let rules = RuleSet::<HttpMachine>::new()
-        .invariant("no_cl_and_te", |s| {
-            if s.content_length.is_some() && s.has_te {
-                Err("CL and TE both accepted")
-            } else {
-                Ok(())
-            }
-        })
-        .invariant("body_bound", move |s| {
-            if s.body.len() > max_body {
-                Err("body exceeds limit")
-            } else {
-                Ok(())
-            }
-        })
-        .post("respond_only_on_terminal", |_, _, next, fx| {
-            match (next.stage.phase(), fx) {
-                (HttpPhase::Complete, [HttpEffect::Respond(200, _)]) if next.has_host => Ok(()),
-                (HttpPhase::Error, [HttpEffect::Respond(400, _)]) | (_, []) => Ok(()),
-                _ => Err("invalid response effect"),
-            }
-        })
-        .terminal_immutable();
-
-    let events = |s: &HttpState| match s.stage.phase() {
-        HttpPhase::RequestLine => vec![
-            HttpEvent::Line("POST /echo HTTP/1.1".into()),
-            HttpEvent::Line("BAD".into()),
-        ],
-        HttpPhase::Headers => vec![
-            HttpEvent::Line("Host: localhost".into()),
-            HttpEvent::Line("Content-Length: 4".into()),
-            HttpEvent::Line("Transfer-Encoding: chunked".into()),
-            HttpEvent::EndHeaders,
-        ],
-        HttpPhase::Body => vec![HttpEvent::BodyChunk(b"hi".into()), HttpEvent::Eof],
-        HttpPhase::Complete | HttpPhase::Error => vec![HttpEvent::Eof],
-    };
-
-    let model = Model::new(max_body, events, rules);
-    assert_verified!(
-        model.verify(&HttpState::default(), VerifyConfig::exhaustive(10_000)),
-        exhaustive
-    );
-}
-
 struct HttpConn {
     stream: TcpStream,
     buf: Vec<u8>,
 }
 
 impl HttpConn {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            buf: Vec::new(),
+        }
+    }
+
     fn decode_event(&mut self, in_body: bool, want: usize) -> Option<HttpEvent> {
         if in_body {
             let take = want.min(self.buf.len());
@@ -260,56 +219,87 @@ impl Driver<HttpMachine> for HttpConn {
     }
 }
 
-fn spawn_connection(
-    stream: TcpStream,
-    max_body: usize,
-) -> tokio::task::JoinHandle<Result<HttpState, DriverError<io::Error>>> {
-    let actor = Actor::<HttpMachine, _>::new(
-        HttpState::default(),
-        max_body,
-        HttpConn {
-            stream,
-            buf: Vec::new(),
-        },
-    );
-    tokio::spawn(actor.into_future())
-}
-
-async fn roundtrip(wire: &[u8]) -> io::Result<String> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let srv = tokio::spawn(async move {
+async fn serve(listener: TcpListener) -> io::Result<()> {
+    loop {
         let (stream, _) = listener.accept().await?;
-        spawn_connection(stream, 1024)
-            .await
-            .unwrap()
-            .map_err(io::Error::other)
-    });
-    let mut client = TcpStream::connect(addr).await?;
-    client.write_all(wire).await?;
-    let mut resp = Vec::new();
-    client.read_to_end(&mut resp).await?;
-    srv.await.unwrap()?;
-    Ok(String::from_utf8_lossy(&resp).into_owned())
+        let actor =
+            Actor::<HttpMachine, _>::new(HttpState::default(), MAX_BODY, HttpConn::new(stream));
+        tokio::spawn(actor.into_future());
+    }
 }
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    verify_http();
-    let req = b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 13\r\n\r\nhello spectre";
-    let resp = roundtrip(req).await?;
-    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n") && resp.ends_with("\r\n\r\nhello spectre"));
-    println!("verified HttpMachine (exhaustive) and completed loopback TCP roundtrip");
-    Ok(())
+    let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
+    let listener = TcpListener::bind(format!("127.0.0.1:{port}")).await?;
+    println!("listening on http://{}", listener.local_addr()?);
+    serve(listener).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spectre::verify::{Model, RuleSet, VerifyConfig, assert_verified};
+
+    async fn roundtrip(wire: &[u8]) -> io::Result<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let srv = tokio::spawn(serve(listener));
+        let mut client = TcpStream::connect(addr).await?;
+        client.write_all(wire).await?;
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await?;
+        srv.abort();
+        Ok(String::from_utf8_lossy(&resp).into_owned())
+    }
 
     #[test]
     fn verifies_http_machine() {
-        verify_http();
+        let max_body = 4;
+        let rules = RuleSet::<HttpMachine>::new()
+            .invariant("no_cl_and_te", |s| {
+                if s.content_length.is_some() && s.has_te {
+                    Err("CL and TE both accepted")
+                } else {
+                    Ok(())
+                }
+            })
+            .invariant("body_bound", move |s| {
+                if s.body.len() > max_body {
+                    Err("body exceeds limit")
+                } else {
+                    Ok(())
+                }
+            })
+            .post("respond_only_on_terminal", |_, _, next, fx| {
+                match (next.stage.phase(), fx) {
+                    (HttpPhase::Complete, [HttpEffect::Respond(200, _)]) if next.has_host => Ok(()),
+                    (HttpPhase::Error, [HttpEffect::Respond(400, _)]) | (_, []) => Ok(()),
+                    _ => Err("invalid response effect"),
+                }
+            })
+            .terminal_immutable();
+
+        let events = |s: &HttpState| match s.stage.phase() {
+            HttpPhase::RequestLine => vec![
+                HttpEvent::Line("POST /echo HTTP/1.1".into()),
+                HttpEvent::Line("BAD".into()),
+            ],
+            HttpPhase::Headers => vec![
+                HttpEvent::Line("Host: localhost".into()),
+                HttpEvent::Line("Content-Length: 4".into()),
+                HttpEvent::Line("Transfer-Encoding: chunked".into()),
+                HttpEvent::EndHeaders,
+            ],
+            HttpPhase::Body => vec![HttpEvent::BodyChunk(b"hi".into()), HttpEvent::Eof],
+            HttpPhase::Complete | HttpPhase::Error => vec![HttpEvent::Eof],
+        };
+
+        let model = Model::new(max_body, events, rules);
+        assert_verified!(
+            model.verify(&HttpState::default(), VerifyConfig::exhaustive(10_000)),
+            exhaustive
+        );
     }
 
     #[tokio::test]

@@ -17,10 +17,14 @@ stateDiagram-v2
 - Each grant increases the fencing token. Only the active owner can write with the current token.
 - `TokioDriver` uses `on_tick` to expire worker 1’s lease. Its stale write is rejected, and worker 2 writes with token 2.
 
-## Run
+## Verify & Run
 
 From the repository root:
 
 ```bash
+# Verify the machine
+cargo test -p spectre-examples --bin distributed-lock
+
+# Run the production actor demo
 cargo run -p spectre-examples --bin distributed-lock
 ```
