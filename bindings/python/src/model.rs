@@ -98,10 +98,9 @@ fn run_batched_bfs_py(
     max_depth: Option<usize>,
 ) -> PyResult<Result<SpectreVerifyReport<PyMachine>, BfsFailure>> {
     if seeds.is_empty() {
-        return Ok(Ok(SpectreVerifyReport {
-            exhaustive: true,
-            ..SpectreVerifyReport::default()
-        }));
+        let mut report = SpectreVerifyReport::default();
+        report.exhaustive = true;
+        return Ok(Ok(report));
     }
 
     // Check invariants on all seeds first (matching crates/spectre/src/verify/bfs.rs).
@@ -110,19 +109,17 @@ fn run_batched_bfs_py(
         for rule in inv_rules {
             let out = rule.callback.bind(py).call1((py_seed,))?;
             if let Err(message) = interpret_rule_result(&rule.name, &out)? {
+                let mut violation = SpectreViolation::new(
+                    ViolationKind::Invariant,
+                    rule.name.clone(),
+                    message,
+                    Vec::new(),
+                    seed,
+                );
+                violation.seed_index = seed_idx;
                 return Ok(Err(BfsFailure {
                     seed_idx,
-                    violation: SpectreViolation {
-                        kind: ViolationKind::Invariant,
-                        rule: rule.name.clone(),
-                        message,
-                        trace: Vec::new(),
-                        state: Box::new(seed),
-                        seed_index: seed_idx,
-                        steps: Vec::new(),
-                        shrunk_from: None,
-                        fuzz_repro: None,
-                    },
+                    violation,
                     states_explored: 0,
                     transitions_explored: 0,
                     phases_reached: 0,
@@ -283,19 +280,17 @@ fn run_batched_bfs_py(
                 let parent_node_idx = batch_nodes[batch_idx];
                 let seed_idx = nodes[parent_node_idx].seed_idx;
                 let trace = reconstruct_trace(&nodes, parent_node_idx, event_id);
+                let mut violation = SpectreViolation::new(
+                    parse_violation_kind_py(&kind_str),
+                    rule_name,
+                    message,
+                    trace,
+                    batch_state_ids[batch_idx],
+                );
+                violation.seed_index = seed_idx;
                 return Ok(Err(BfsFailure {
                     seed_idx,
-                    violation: SpectreViolation {
-                        kind: parse_violation_kind_py(&kind_str),
-                        rule: rule_name,
-                        message,
-                        trace,
-                        state: Box::new(batch_state_ids[batch_idx]),
-                        seed_index: seed_idx,
-                        steps: Vec::new(),
-                        shrunk_from: None,
-                        fuzz_repro: None,
-                    },
+                    violation,
                     states_explored: states_explored + batch_idx + 1,
                     transitions_explored: transitions_checked + batch_transitions,
                     phases_reached: ctx.observed_phases.len(),
@@ -404,24 +399,22 @@ fn run_batched_bfs_py(
             None => false,
         };
         if !all_terminal {
-            lints.push(spectre::verify::LintWarning {
-                rule: "empty_exploration".to_owned(),
-                message: "0 transitions explored — check that your events generator returns events for the initial state"
-                    .to_owned(),
-            });
+            lints.push(spectre::verify::LintWarning::new(
+                "empty_exploration",
+                "0 transitions explored — check that your events generator returns events for the initial state",
+            ));
         }
     }
 
-    Ok(Ok(SpectreVerifyReport {
-        states_explored,
-        transitions_checked,
-        phases_covered: ctx.observed_phases.len(),
-        exhaustive,
-        dead_end_states,
-        max_branching,
-        lints,
-        ..SpectreVerifyReport::default()
-    }))
+    let mut report = SpectreVerifyReport::default();
+    report.states_explored = states_explored;
+    report.transitions_checked = transitions_checked;
+    report.phases_covered = ctx.observed_phases.len();
+    report.exhaustive = exhaustive;
+    report.dead_end_states = dead_end_states;
+    report.max_branching = max_branching;
+    report.lints = lints;
+    Ok(Ok(report))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -583,16 +576,16 @@ fn verify_impl(
         if max_states == 0 {
             let mut report = SpectreVerifyReport::default();
             if can_always_reach_terminal {
-                report.lints.push(SpectreLintWarning {
-                    rule: "can_always_reach_terminal".to_owned(),
-                    message: "skipped because exploration was not exhaustive".to_owned(),
-                });
+                report.lints.push(SpectreLintWarning::new(
+                    "can_always_reach_terminal",
+                    "skipped because exploration was not exhaustive",
+                ));
             }
             for rule in &can_always_reach_rules {
-                report.lints.push(SpectreLintWarning {
-                    rule: rule.name.clone(),
-                    message: "skipped because exploration was not exhaustive".to_owned(),
-                });
+                report.lints.push(SpectreLintWarning::new(
+                    rule.name.clone(),
+                    "skipped because exploration was not exhaustive",
+                ));
             }
             return finalize_verify_result(
                 py,
@@ -691,19 +684,19 @@ fn verify_impl(
                             .and_modify(|cur| *cur = (*cur).max(v))
                             .or_insert(v);
                     }
-                    SpectreVerifyReport {
-                        states_explored: bfs_report.states_explored + fuzz_report.states_explored,
-                        transitions_checked: bfs_report.transitions_checked
-                            + fuzz_report.transitions_checked,
-                        phases_covered: union_phases,
-                        exhaustive: false,
-                        dead_end_states: bfs_report.dead_end_states,
-                        max_branching,
-                        counters,
-                        maxima,
-                        lints: fuzz_report.lints,
-                        ..SpectreVerifyReport::default()
-                    }
+                    let mut combined = SpectreVerifyReport::default();
+                    combined.states_explored =
+                        bfs_report.states_explored + fuzz_report.states_explored;
+                    combined.transitions_checked =
+                        bfs_report.transitions_checked + fuzz_report.transitions_checked;
+                    combined.phases_covered = union_phases;
+                    combined.exhaustive = false;
+                    combined.dead_end_states = bfs_report.dead_end_states;
+                    combined.max_branching = max_branching;
+                    combined.counters = counters;
+                    combined.maxima = maxima;
+                    combined.lints = fuzz_report.lints;
+                    combined
                 })
             }
             Err(violation) => Err(violation),
@@ -784,16 +777,17 @@ fn verify_impl(
                 .take_ctx()
                 .ok_or_else(|| PyRuntimeError::new_err("Internal spectre context missing"))?;
             let union_phases = ctx.observed_phases.len();
-            let result = fuzz_res.map(|fuzz_report| SpectreVerifyReport {
-                states_explored: bfs_report.states_explored + fuzz_report.states_explored,
-                transitions_checked: bfs_report.transitions_checked
-                    + fuzz_report.transitions_checked,
-                phases_covered: union_phases,
-                exhaustive: false,
-                dead_end_states: bfs_report.dead_end_states,
-                max_branching: bfs_report.max_branching.max(fuzz_report.max_branching),
-                lints: fuzz_report.lints,
-                ..SpectreVerifyReport::default()
+            let result = fuzz_res.map(|fuzz_report| {
+                let mut combined = SpectreVerifyReport::default();
+                combined.states_explored = bfs_report.states_explored + fuzz_report.states_explored;
+                combined.transitions_checked =
+                    bfs_report.transitions_checked + fuzz_report.transitions_checked;
+                combined.phases_covered = union_phases;
+                combined.exhaustive = false;
+                combined.dead_end_states = bfs_report.dead_end_states;
+                combined.max_branching = bfs_report.max_branching.max(fuzz_report.max_branching);
+                combined.lints = fuzz_report.lints;
+                combined
             });
             finalize_verify_result(
                 py,
@@ -815,7 +809,7 @@ fn verify_impl(
             let seed_idx = failure.seed_idx;
             let raw_violation = failure.violation;
             let shrunk_res = if raw_violation.trace.is_empty() {
-                Err(raw_violation)
+                Err(Box::new(raw_violation))
             } else {
                 let orig_len = raw_violation.trace.len();
                 let rules = build_ruleset(
@@ -852,7 +846,7 @@ fn verify_impl(
                 ctx = guard
                     .take_ctx()
                     .ok_or_else(|| PyRuntimeError::new_err("Internal spectre context missing"))?;
-                Err(shrunk)
+                Err(Box::new(shrunk))
             };
             finalize_verify_result(
                 py,
@@ -1791,7 +1785,7 @@ impl PyModel {
         let events_cb = make_events_callback(self.events.clone_ref(py));
         let raw_graph = if let Some(ref sk) = self.state_key {
             let key_cb = make_state_key_callback(sk.clone_ref(py));
-            SpectrePhaseGraph::from_machine_bounded_with_key::<PyMachine, _, InternedVal, _>(
+            SpectrePhaseGraph::from_machine_with_key::<PyMachine, _, InternedVal, _>(
                 &init_state,
                 &(),
                 &events_cb,
@@ -1799,7 +1793,7 @@ impl PyModel {
                 key_cb,
             )
         } else {
-            SpectrePhaseGraph::from_machine_bounded::<PyMachine, _>(
+            SpectrePhaseGraph::from_machine::<PyMachine, _>(
                 &init_state,
                 &(),
                 &events_cb,

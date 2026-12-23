@@ -1,5 +1,4 @@
 #![cfg(all(feature = "derive", feature = "verify"))]
-#![allow(clippy::result_large_err)]
 
 //! Rigorous tests verifying:
 //! 1. Exact pass/fail equivalence between every Layer 1 utility rule and its Layer 0 expansion.

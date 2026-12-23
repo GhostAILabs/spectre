@@ -1,5 +1,4 @@
 #![cfg(all(feature = "derive", feature = "verify"))]
-#![allow(clippy::result_large_err)]
 
 //! Tests for `TraceStep<M>`, `rustc`-style / compact / JSON formatters,
 //! `Phase::ALL`, `missing_phases`, and composable lint hooks (`lint`,
@@ -8,7 +7,8 @@
 use spectre::verify::engine;
 use spectre::verify::rules::ensure;
 use spectre::verify::{
-    LintWarning, RuleSet, TraceStep, VerifyConfig, VerifyReport, VerifyResult, ViolationKind,
+    FuzzRepro, LintWarning, RuleSet, TraceStep, VerifyConfig, VerifyReport, VerifyResult,
+    ViolationKind,
 };
 use spectre::{HasPhase, Machine, MachinePhase, Phase};
 
@@ -172,13 +172,13 @@ fn phase_all_and_missing_phases_and_lint_hooks() {
     assert!(report.lints[0].message.contains("Aborted"));
     assert_eq!(
         report.lints[1],
-        LintWarning {
-            rule: "min_states".to_owned(),
-            message: format!(
+        LintWarning::new(
+            "min_states",
+            format!(
                 "only {} states explored (expected >= 10)",
                 report.states_explored
             ),
-        }
+        )
     );
 
     // Display delegates to format_pretty() and includes warning lines
@@ -277,15 +277,22 @@ fn format_pretty_compact_and_json_on_invariant_postcondition_and_fuzz_failures()
     assert_eq!(violation.steps.len(), 3);
     assert_eq!(
         violation.steps[0],
-        TraceStep {
-            step: 1,
-            event: JobEvent::Retry,
-            prev_state: Job::Running(0),
-            next_state: Job::Running(1),
-            effects: vec![JobEffect::Log("retry")],
-        }
+        TraceStep::new(
+            1,
+            JobEvent::Retry,
+            Job::Running(0),
+            Job::Running(1),
+            vec![JobEffect::Log("retry")],
+        )
     );
-    assert_eq!(violation.fuzz_repro, Some((200, 32, 0xDEAD_BEEF)));
+    assert_eq!(
+        violation.fuzz_repro,
+        Some(FuzzRepro {
+            runs: 200,
+            max_steps: 32,
+            seed: 0xDEAD_BEEF,
+        })
+    );
 
     let fail_report = VerifyReport::from_result(fuzz_res);
     assert!(!fail_report.is_ok());
@@ -634,10 +641,10 @@ fn can_always_reach_terminal_passes_catches_livelock_and_warns_when_non_exhausti
     assert!(!bounded_report.exhaustive);
     assert_eq!(
         bounded_report.lints,
-        vec![LintWarning {
-            rule: "can_always_reach_terminal".to_owned(),
-            message: "skipped because exploration was not exhaustive".to_owned(),
-        }]
+        vec![LintWarning::new(
+            "can_always_reach_terminal",
+            "skipped because exploration was not exhaustive",
+        )]
     );
 
     let fuzz_report = verify(
@@ -651,10 +658,10 @@ fn can_always_reach_terminal_passes_catches_livelock_and_warns_when_non_exhausti
     assert!(!fuzz_report.exhaustive);
     assert_eq!(
         fuzz_report.lints,
-        vec![LintWarning {
-            rule: "can_always_reach_terminal".to_owned(),
-            message: "skipped because exploration was not exhaustive".to_owned(),
-        }]
+        vec![LintWarning::new(
+            "can_always_reach_terminal",
+            "skipped because exploration was not exhaustive",
+        )]
     );
 }
 

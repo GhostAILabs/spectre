@@ -1,9 +1,8 @@
 #![cfg(feature = "verify")]
-#![allow(clippy::result_large_err)]
 
 use spectre::verify::engine::{self, verify_parallel as verify_parallel_from_seeds};
 use spectre::verify::rules::ensure;
-use spectre::verify::{RuleSet, VerifyConfig, VerifyResult, ViolationKind};
+use spectre::verify::{FuzzRepro, RuleSet, VerifyConfig, VerifyResult, ViolationKind};
 use spectre::{HasPhase, Machine, MachinePhase};
 
 fn verify<M, F>(
@@ -492,7 +491,14 @@ fn deterministic_parallel_fuzz_matches_sequential_violation_and_trace() {
         assert_eq!(seq.state, par.state, "seed={seed:#x}");
         assert_eq!(seq.seed_index, par.seed_index, "seed={seed:#x}");
         assert_eq!(seq.shrunk_from, par.shrunk_from, "seed={seed:#x}");
-        assert_eq!(seq.fuzz_repro, Some((512, 32, seed)));
+        assert_eq!(
+            seq.fuzz_repro,
+            Some(FuzzRepro {
+                runs: 512,
+                max_steps: 32,
+                seed,
+            })
+        );
         assert_eq!(seq.fuzz_repro, par.fuzz_repro, "seed={seed:#x}");
     }
 
@@ -523,7 +529,14 @@ fn deterministic_parallel_fuzz_matches_sequential_violation_and_trace() {
     assert_eq!(seq.steps, par.steps);
     assert_eq!(seq.seed_index, par.seed_index);
     assert_eq!(seq.shrunk_from, par.shrunk_from);
-    assert_eq!(seq.fuzz_repro, Some((512, 24, 0x9999_AAAA)));
+    assert_eq!(
+        seq.fuzz_repro,
+        Some(FuzzRepro {
+            runs: 512,
+            max_steps: 24,
+            seed: 0x9999_AAAA,
+        })
+    );
     assert_eq!(seq.fuzz_repro, par.fuzz_repro);
 }
 

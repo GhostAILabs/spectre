@@ -40,6 +40,12 @@ jobs:
           cargo doc --no-deps -p spectre-fsm
           cargo doc --no-deps -p spectre-fsm --all-features
 
+      - name: Check individual features
+        run: |
+          cargo check -p spectre-fsm --no-default-features --features verify
+          cargo check -p spectre-fsm --no-default-features --features smt
+          cargo check -p spectre-fsm --no-default-features --features tokio
+
       - name: Test minimal prod core (--no-default-features)
         run: cargo test -p spectre-fsm --no-default-features
 
@@ -47,6 +53,36 @@ jobs:
         run: cargo test -p spectre-fsm
 
       - name: Test full workspace (--all-features, incl. conformance & api_surface)
+        run: cargo test --workspace --all-features
+
+  msrv:
+    name: Rust MSRV (1.85)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.85
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace with MSRV 1.85
+        run: cargo check --workspace --all-features
+
+  cross-platform:
+    name: Rust Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test workspace (--all-features)
         run: cargo test --workspace --all-features
 
   packaging:

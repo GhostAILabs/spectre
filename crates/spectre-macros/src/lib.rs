@@ -13,6 +13,27 @@ use syn::{Data, DeriveInput, Fields, Ident, Meta, parse_macro_input};
 /// - `#[phase(name = CustomPhase)]` on the enum overrides the generated phase enum name.
 /// - `#[terminal]` on one or more variants marks those variants as terminal states in
 ///   `HasPhase::is_terminal`.
+///
+/// # Example
+///
+/// ```
+/// use spectre::HasPhase;
+/// use spectre_macros::Phase;
+///
+/// #[derive(Clone, Debug, PartialEq, Eq, Hash, Phase)]
+/// enum Order {
+///     Draft { items: u32 },
+///     Submitted,
+///     #[terminal]
+///     Shipped,
+/// }
+///
+/// let order = Order::Draft { items: 2 };
+/// assert_eq!(order.phase(), OrderPhase::Draft);
+/// assert!(!order.is_terminal());
+/// assert!(Order::Shipped.is_terminal());
+/// assert_eq!(OrderPhase::ALL.len(), 3);
+/// ```
 #[proc_macro_derive(Phase, attributes(phase, terminal))]
 pub fn derive_phase(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

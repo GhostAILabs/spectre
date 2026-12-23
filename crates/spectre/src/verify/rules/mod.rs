@@ -20,6 +20,7 @@ mod derived;
 mod lints;
 mod primitives;
 
+use core::fmt;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -40,6 +41,11 @@ pub fn ensure<E>(cond: bool, msg: E) -> Result<(), E> {
 /// - `bool`: `true` passes; `false` fails using the rule name as the violation message.
 /// - `Result<(), E>` where `E: Into<String>` (including `Result<(), &'static str>` and
 ///   `Result<(), String>`): preserves custom failure messages.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a valid `RuleOutcome`",
+    label = "rule closures must return `bool` or `Result<(), E>` where `E: Into<String>`",
+    note = "return `true`/`false` or `Ok(())`/`Err(\"reason\")` from your invariant, pre-condition, or post-condition closure"
+)]
 pub trait RuleOutcome {
     /// Convert this outcome into `Result<(), String>`, falling back to `rule_name` when
     /// `self` does not carry its own error message.
@@ -175,6 +181,42 @@ impl RunDiagnostics {
 ///
 /// Rule closures are `Send + Sync`, so the same `RuleSet` works with both
 /// single-threaded [`super::engine::verify`] and multi-threaded [`super::engine::verify_parallel`].
+///
+/// # Example
+///
+/// ```
+/// use spectre::{HasPhase, Machine};
+/// use spectre::verify::RuleSet;
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// struct Balance(i32);
+///
+/// impl HasPhase for Balance {
+///     type Phase = bool;
+///     fn phase(&self) -> bool { self.0 > 0 }
+/// }
+///
+/// struct Wallet;
+/// impl Machine for Wallet {
+///     type State = Balance;
+///     type Event = i32;
+///     type Effect = ();
+///     type Ctx = ();
+///
+///     fn transition(s: &Balance, delta: &i32, _: &()) -> Option<(Balance, Vec<()>)> {
+///         Some((Balance(s.0 + *delta), vec![]))
+///     }
+/// }
+///
+/// let rules = RuleSet::<Wallet>::new()
+///     .invariant("non_negative", |s| s.0 >= 0)
+///     .post("bounded_step", |prev, _ev, next, _fx| {
+///         if (next.0 - prev.0).abs() <= 100 { Ok(()) } else { Err("step too large") }
+///     });
+///
+/// assert!(rules.check_trace(&Balance(10), &[5, -10], &()).is_ok());
+/// assert!(rules.check_trace(&Balance(10), &[-20], &()).is_err());
+/// ```
 pub struct RuleSet<M: Machine> {
     pub(crate) invariants: Vec<Invariant<M>>,
     pub(crate) pre_conditions: Vec<PreCondition<M>>,
@@ -187,6 +229,20 @@ pub struct RuleSet<M: Machine> {
     pub(crate) check_vacuous_rules: bool,
     pub(crate) check_dead_ends: bool,
     pub(crate) event_formatter: Option<EventFormatter<M>>,
+}
+
+impl<M: Machine> fmt::Debug for RuleSet<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuleSet")
+            .field("invariants", &self.invariants.len())
+            .field("pre_conditions", &self.pre_conditions.len())
+            .field("post_conditions", &self.post_conditions.len())
+            .field("liveness_targets", &self.liveness_targets.len())
+            .field("transition_counters", &self.transition_counters.len())
+            .field("state_maxima", &self.state_maxima.len())
+            .field("lints", &self.lints.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<M: Machine> Default for RuleSet<M> {
@@ -442,10 +498,10 @@ impl<M: Machine> RuleSet<M> {
     }
 
     /// Check all state invariants on `state`.
-    pub fn check_invariants(&self, state: &M::State) -> Result<(), Violation<M>> {
+    pub fn check_invariants(&self, state: &M::State) -> Result<(), Box<Violation<M>>> {
         for inv in &self.invariants {
             if let Err(message) = (inv.check)(state) {
-                return Err(Violation {
+                return Err(Box::new(Violation {
                     kind: ViolationKind::Invariant,
                     rule: inv.name.clone().into_owned(),
                     message,
@@ -455,7 +511,7 @@ impl<M: Machine> RuleSet<M> {
                     steps: Vec::new(),
                     shrunk_from: None,
                     fuzz_repro: None,
-                });
+                }));
             }
         }
         Ok(())
@@ -472,10 +528,10 @@ impl<M: Machine> RuleSet<M> {
         state: &M::State,
         event: &M::Event,
         ctx: &M::Ctx,
-    ) -> Result<Option<StepOutput<M>>, Violation<M>> {
+    ) -> Result<Option<StepOutput<M>>, Box<Violation<M>>> {
         for pre in &self.pre_conditions {
             if let Err(message) = (pre.check)(state, event) {
-                return Err(Violation {
+                return Err(Box::new(Violation {
                     kind: ViolationKind::PreCondition,
                     rule: pre.name.clone().into_owned(),
                     message,
@@ -485,7 +541,7 @@ impl<M: Machine> RuleSet<M> {
                     steps: Vec::new(),
                     shrunk_from: None,
                     fuzz_repro: None,
-                });
+                }));
             }
         }
 
@@ -497,7 +553,7 @@ impl<M: Machine> RuleSet<M> {
 
         for post in &self.post_conditions {
             if let Err(message) = (post.check)(state, event, next_ref, effects_slice) {
-                return Err(Violation {
+                return Err(Box::new(Violation {
                     kind: ViolationKind::PostCondition,
                     rule: post.name.clone().into_owned(),
                     message,
@@ -507,7 +563,7 @@ impl<M: Machine> RuleSet<M> {
                     steps: Vec::new(),
                     shrunk_from: None,
                     fuzz_repro: None,
-                });
+                }));
             }
         }
 
@@ -531,7 +587,7 @@ impl<M: Machine> RuleSet<M> {
         init: &M::State,
         trace: &[M::Event],
         ctx: &M::Ctx,
-    ) -> Result<M::State, Violation<M>> {
+    ) -> Result<M::State, Box<Violation<M>>> {
         self.check_invariants(init)?;
 
         let mut state = init.clone();

@@ -11,6 +11,7 @@ use crate::verify::engine::fxhash::FxHashSet;
 /// Directed resource acquisition cycle (e.g. `[A, B, A]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cycle<R> {
+    /// Ordered sequence of resources forming the cycle, starting and ending with the same resource.
     pub path: Vec<R>,
 }
 
@@ -386,6 +387,59 @@ where
 /// (up to `max_states`), recording every `(held -> requested)` resource edge, and
 /// returning a unified [`LockOrderReport`] preserving `states_explored`, `exhaustive`,
 /// the captured [`LockOrderGraph`], and any detected deadlock [`Cycle`].
+///
+/// # Example
+///
+/// ```
+/// use spectre::{HasPhase, Machine};
+/// use spectre::concurrency::check_lock_order;
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// enum LockState { Free, HoldA, HoldAB }
+///
+/// impl HasPhase for LockState {
+///     type Phase = Self;
+///     fn phase(&self) -> Self { *self }
+/// }
+///
+/// #[derive(Clone, Copy, Debug)]
+/// enum LockEvent { AcquireA, AcquireB, ReleaseAll }
+///
+/// struct LockMachine;
+/// impl Machine for LockMachine {
+///     type State = LockState;
+///     type Event = LockEvent;
+///     type Effect = ();
+///     type Ctx = ();
+///
+///     fn transition(s: &LockState, e: &LockEvent, _: &()) -> Option<(LockState, Vec<()>)> {
+///         match (s, e) {
+///             (LockState::Free, LockEvent::AcquireA) => Some((LockState::HoldA, vec![])),
+///             (LockState::HoldA, LockEvent::AcquireB) => Some((LockState::HoldAB, vec![])),
+///             (LockState::HoldAB, LockEvent::ReleaseAll) => Some((LockState::Free, vec![])),
+///             _ => None,
+///         }
+///     }
+/// }
+///
+/// let report = check_lock_order::<LockMachine, &str, _, _, _>(
+///     &LockState::Free,
+///     &(),
+///     |_| vec![LockEvent::AcquireA, LockEvent::AcquireB, LockEvent::ReleaseAll],
+///     |s, _| match s {
+///         LockState::HoldA => vec!["A"],
+///         LockState::HoldAB => vec!["A", "B"],
+///         LockState::Free => vec![],
+///     },
+///     |s, e| match (s, e) {
+///         (LockState::HoldA, LockEvent::AcquireB) => vec!["B"],
+///         _ => vec![],
+///     },
+///     100,
+/// );
+/// assert!(report.is_ok());
+/// assert!(report.is_exhaustive());
+/// ```
 pub fn check_lock_order<M, R, FEvents, FHeld, FReq>(
     init: &M::State,
     ctx: &M::Ctx,

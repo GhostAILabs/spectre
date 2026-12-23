@@ -10,10 +10,56 @@ use crate::{HasPhase, Machine};
 /// Maximum number of distinct event labels rendered on a single edge before summarizing.
 const MAX_EDGE_LABELS: usize = 4;
 
-/// Default maximum number of unique states explored by [`PhaseGraph::from_machine`].
+/// Default maximum number of unique states explored by [`crate::verify::Model::graph`].
 pub const DEFAULT_MAX_STATES: usize = 10_000;
 
 /// Directed graph of coarse machine phases extracted via bounded BFS.
+///
+/// Most callers construct a `PhaseGraph` via [`crate::verify::Model::graph`] or
+/// [`crate::verify::KeyedModel::graph`], or directly via [`PhaseGraph::from_machine`].
+///
+/// # Example
+///
+/// ```
+/// use spectre::{HasPhase, Machine};
+/// use spectre::graph::{DEFAULT_MAX_STATES, PhaseGraph};
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// enum Door { Locked, Open }
+///
+/// impl HasPhase for Door {
+///     type Phase = Self;
+///     fn phase(&self) -> Self { *self }
+/// }
+///
+/// #[derive(Clone, Copy, Debug)]
+/// enum Event { Unlock, Lock }
+///
+/// struct DoorMachine;
+/// impl Machine for DoorMachine {
+///     type State = Door;
+///     type Event = Event;
+///     type Effect = ();
+///     type Ctx = ();
+///
+///     fn transition(s: &Door, e: &Event, _: &()) -> Option<(Door, Vec<()>)> {
+///         match (s, e) {
+///             (Door::Locked, Event::Unlock) => Some((Door::Open, vec![])),
+///             (Door::Open, Event::Lock) => Some((Door::Locked, vec![])),
+///             _ => None,
+///         }
+///     }
+/// }
+///
+/// let graph = PhaseGraph::from_machine::<DoorMachine, _>(
+///     &Door::Locked,
+///     &(),
+///     |_| vec![Event::Unlock, Event::Lock],
+///     DEFAULT_MAX_STATES,
+/// );
+/// assert_eq!(graph.phases.len(), 2);
+/// assert!(graph.to_mermaid().contains("stateDiagram-v2"));
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhaseGraph<P> {
     /// Initial phase.
@@ -28,34 +74,12 @@ pub struct PhaseGraph<P> {
 
 impl<P> PhaseGraph<P> {
     /// Extract a [`PhaseGraph`] by exploring reachable states from `init` via bounded BFS
-    /// up to [`DEFAULT_MAX_STATES`] (`10_000`) unique states.
-    ///
-    /// Pure no-op transitions (`next == state && effects.is_empty()`) are omitted from `edges`
-    /// so diagrams stay focused on meaningful state transitions.
-    #[must_use]
-    pub fn from_machine<M, F>(init: &M::State, ctx: &M::Ctx, events: F) -> Self
-    where
-        M: Machine,
-        M::State: HasPhase<Phase = P> + Hash,
-        P: Eq + Ord + Hash + Clone + fmt::Debug,
-        M::Event: fmt::Debug,
-        F: Fn(&M::State) -> Vec<M::Event>,
-    {
-        Self::from_machine_bounded::<M, F>(init, ctx, events, DEFAULT_MAX_STATES)
-    }
-
-    /// Extract a [`PhaseGraph`] by exploring reachable states from `init` via bounded BFS
     /// up to `max_states` unique states.
     ///
     /// Pure no-op transitions (`next == state && effects.is_empty()`) are omitted from `edges`
     /// so diagrams stay focused on meaningful state transitions.
     #[must_use]
-    pub fn from_machine_bounded<M, F>(
-        init: &M::State,
-        ctx: &M::Ctx,
-        events: F,
-        max_states: usize,
-    ) -> Self
+    pub fn from_machine<M, F>(init: &M::State, ctx: &M::Ctx, events: F, max_states: usize) -> Self
     where
         M: Machine,
         M::State: HasPhase<Phase = P> + Hash,
@@ -63,7 +87,7 @@ impl<P> PhaseGraph<P> {
         M::Event: fmt::Debug,
         F: Fn(&M::State) -> Vec<M::Event>,
     {
-        Self::from_machine_bounded_with_key::<M, F, M::State, _>(
+        Self::from_machine_with_key::<M, F, M::State, _>(
             init,
             ctx,
             events,
@@ -73,42 +97,12 @@ impl<P> PhaseGraph<P> {
     }
 
     /// Extract a [`PhaseGraph`] by exploring reachable states from `init` via bounded BFS
-    /// up to [`DEFAULT_MAX_STATES`] (`10_000`) abstract states deduplicated by `state_key`.
-    ///
-    /// Pure no-op transitions (`next == state && effects.is_empty()`) are omitted from `edges`
-    /// so diagrams stay focused on meaningful state transitions.
-    #[must_use]
-    pub fn from_machine_with_key<M, F, K, KF>(
-        init: &M::State,
-        ctx: &M::Ctx,
-        events: F,
-        state_key: KF,
-    ) -> Self
-    where
-        M: Machine,
-        M::State: HasPhase<Phase = P>,
-        P: Eq + Ord + Hash + Clone + fmt::Debug,
-        M::Event: fmt::Debug,
-        F: Fn(&M::State) -> Vec<M::Event>,
-        K: Eq + Hash,
-        KF: Fn(&M::State) -> K,
-    {
-        Self::from_machine_bounded_with_key::<M, F, K, KF>(
-            init,
-            ctx,
-            events,
-            DEFAULT_MAX_STATES,
-            state_key,
-        )
-    }
-
-    /// Extract a [`PhaseGraph`] by exploring reachable states from `init` via bounded BFS
     /// up to `max_states` abstract states deduplicated by `state_key`.
     ///
     /// Pure no-op transitions (`next == state && effects.is_empty()`) are omitted from `edges`
     /// so diagrams stay focused on meaningful state transitions.
     #[must_use]
-    pub fn from_machine_bounded_with_key<M, F, K, KF>(
+    pub fn from_machine_with_key<M, F, K, KF>(
         init: &M::State,
         ctx: &M::Ctx,
         events: F,

@@ -1,6 +1,6 @@
 use crate::{HasPhase, Machine, MachinePhase};
 
-use super::super::report::{VerifyReport, Violation};
+use super::super::report::{FuzzRepro, VerifyReport, Violation};
 use super::super::rules::{RuleSet, RunDiagnostics};
 use super::super::{
     DEFAULT_FUZZ_ITERATIONS, DEFAULT_FUZZ_MAX_STEPS, DEFAULT_FUZZ_SEED, SeededRunResult,
@@ -63,6 +63,8 @@ pub(crate) fn iteration_seed(base_seed: u64, iteration: usize) -> u64 {
     z ^ (z >> 31)
 }
 
+pub(crate) type FuzzIterationResult<M> = Result<(usize, usize, usize), (usize, Box<Violation<M>>)>;
+
 /// Execute a single deterministic fuzzing iteration `iter_idx`.
 ///
 /// Returns `Ok((states_explored, transitions_checked, max_branching))` or
@@ -82,7 +84,7 @@ pub(crate) fn run_fuzz_iteration<M, F>(
     local_phase_hits: &mut [bool],
     local_counters: &mut [u64],
     local_maxima: &mut [u64],
-) -> Result<(usize, usize, usize), (usize, Violation<M>)>
+) -> FuzzIterationResult<M>
 where
     M: Machine,
     F: Fn(&M::State) -> Vec<M::Event>,
@@ -123,7 +125,11 @@ where
                 trace.push(event);
                 violation.trace = core::mem::take(trace);
                 violation.seed_index = seed_idx;
-                violation.fuzz_repro = Some((config.iterations, config.max_steps, config.rng_seed));
+                violation.fuzz_repro = Some(FuzzRepro {
+                    runs: config.iterations,
+                    max_steps: config.max_steps,
+                    seed: config.rng_seed,
+                });
                 return Err((seed_idx, violation));
             }
         };
@@ -184,7 +190,11 @@ where
     for (seed_idx, seed) in seeds.iter().enumerate() {
         if let Err(mut violation) = rules.check_invariants(seed) {
             violation.seed_index = seed_idx;
-            violation.fuzz_repro = Some((config.iterations, config.max_steps, config.rng_seed));
+            violation.fuzz_repro = Some(FuzzRepro {
+                runs: config.iterations,
+                max_steps: config.max_steps,
+                seed: config.rng_seed,
+            });
             return Err((seed_idx, violation));
         }
     }

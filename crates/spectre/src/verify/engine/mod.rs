@@ -83,7 +83,7 @@ fn dispatch_verify_mode<M: Machine>(
     config: VerifyConfig,
     run_bfs: impl FnOnce(BfsConfig) -> SeededRunResult<M>,
     run_fuzz: impl FnOnce(FuzzOptions) -> SeededRunResult<M>,
-    shrink: impl Fn(usize, Violation<M>) -> Violation<M>,
+    shrink: impl Fn(usize, Box<Violation<M>>) -> Box<Violation<M>>,
 ) -> VerifyResult<M> {
     let seeds_empty = seeds.is_empty();
     let (mut report, diag) = match VerifyPlan::from(config) {
@@ -205,8 +205,8 @@ fn finalize_violation<M, F>(
     seed_idx: usize,
     ctx: &M::Ctx,
     events: &F,
-    violation: Violation<M>,
-) -> Violation<M>
+    violation: Box<Violation<M>>,
+) -> Box<Violation<M>>
 where
     M: Machine,
     F: Fn(&M::State) -> Vec<M::Event>,
@@ -216,7 +216,9 @@ where
     let mut shrunk = if violation.kind == ViolationKind::Liveness {
         violation
     } else {
-        shrink_trace_with_events(rules, seed, &violation.trace, ctx, events).unwrap_or(violation)
+        shrink_trace_with_events(rules, seed, &violation.trace, ctx, events)
+            .map(Box::new)
+            .unwrap_or(violation)
     };
     shrunk.seed_index = seed_idx;
     shrunk.fuzz_repro = fuzz_repro;

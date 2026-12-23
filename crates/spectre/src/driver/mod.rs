@@ -41,6 +41,15 @@ pub use tokio::TokioDriver;
 pub const DEFAULT_MAX_EFFECT_STEPS: usize = 1_000;
 
 /// Errors returned by bounded driver and actor loops.
+///
+/// # Error Semantics
+///
+/// Every driver loop advances the machine's state *before* executing the emitted
+/// effects for that transition. If an effect handler returns `Err(e)`, the loop
+/// immediately halts and returns [`DriverError::Driver`] without executing any
+/// remaining effects from that transition or queued follow-up events; the machine
+/// remains in the post-transition state.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriverError<E = Infallible> {
     /// The underlying [`Driver::handle`] returned an error.
@@ -73,13 +82,75 @@ impl<E: fmt::Display> fmt::Display for DriverError<E> {
     }
 }
 
-impl<E: fmt::Debug + fmt::Display> std::error::Error for DriverError<E> {}
+impl<E: std::error::Error + 'static> std::error::Error for DriverError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Driver(err) => Some(err),
+            Self::MaxEffectStepsExceeded { .. } | Self::MaxRoundsExceeded { .. } => None,
+        }
+    }
+}
 
 /// Unverified I/O driver for a verified [`Machine`].
 ///
 /// Implement `Driver<M>` on your stateful I/O struct (for example a TCP connection,
 /// database handle, or message-queue client) so [`Self::next_event`] and [`Self::handle`]
 /// share `&mut self` without `Arc<Mutex<_>>` or stream splitting.
+///
+/// # Error Semantics
+///
+/// When [`Actor::run`] executes a transition, the machine's state advances *before*
+/// [`Driver::handle`] is called for each emitted effect. If `handle` returns `Err(e)`,
+/// remaining effects from that transition are not executed and [`Actor::run`] returns
+/// `Err(DriverError::Driver(e))` while keeping the actor's state and driver intact.
+///
+/// # Example
+///
+/// ```
+/// use std::collections::VecDeque;
+/// use spectre::{Actor, Driver, HasPhase, Machine};
+///
+/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// enum Light { Off, On }
+///
+/// impl HasPhase for Light {
+///     type Phase = Self;
+///     fn phase(&self) -> Self { self.clone() }
+///     fn is_terminal(&self) -> bool { matches!(self, Self::On) }
+/// }
+///
+/// struct LightMachine;
+/// impl Machine for LightMachine {
+///     type State = Light;
+///     type Event = ();
+///     type Effect = &'static str;
+///     type Ctx = ();
+///
+///     fn transition(s: &Light, _: &(), _: &()) -> Option<(Light, Vec<&'static str>)> {
+///         matches!(s, Light::Off).then(|| (Light::On, vec!["click"]))
+///     }
+/// }
+///
+/// struct VecDriver { events: VecDeque<()>, log: Vec<&'static str> }
+///
+/// impl Driver<LightMachine> for VecDriver {
+///     type Error = std::io::Error;
+///
+///     async fn next_event(&mut self, _state: &Light) -> Option<()> {
+///         self.events.pop_front()
+///     }
+///
+///     async fn handle(&mut self, effect: &'static str) -> Result<Vec<()>, Self::Error> {
+///         self.log.push(effect);
+///         Ok(Vec::new())
+///     }
+/// }
+///
+/// let driver = VecDriver { events: VecDeque::from([()]), log: Vec::new() };
+/// let mut actor = Actor::<LightMachine, _>::new(Light::Off, (), driver);
+/// // Drive with any async runtime (or `actor.await` via `IntoFuture`).
+/// let _ = actor.state();
+/// ```
 pub trait Driver<M: Machine> {
     /// Error type returned when executing an effect fails.
     type Error;

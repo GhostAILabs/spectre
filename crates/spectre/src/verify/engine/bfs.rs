@@ -103,13 +103,13 @@ pub(crate) fn make_liveness_violation<M: Machine>(
     seed_idx: usize,
     trace: Vec<M::Event>,
     state: M::State,
-) -> Violation<M> {
+) -> Box<Violation<M>> {
     let message = if rule == "can_always_reach_terminal" {
         "state cannot reach any terminal state (livelock or dead-end cycle)".to_owned()
     } else {
         format!("state cannot reach any `{rule}` target state (livelock or dead-end cycle)")
     };
-    Violation {
+    Box::new(Violation {
         kind: ViolationKind::Liveness,
         rule: rule.to_owned(),
         message,
@@ -119,7 +119,7 @@ pub(crate) fn make_liveness_violation<M: Machine>(
         steps: Vec::new(),
         shrunk_from: None,
         fuzz_repro: None,
-    }
+    })
 }
 
 /// Zero-overhead visited table: uses a plain `FxHashSet` unless liveness checking
@@ -422,11 +422,11 @@ where
 }
 
 type StepCheckResult<M> =
-    Result<Option<(<M as Machine>::State, Vec<<M as Machine>::Effect>)>, Violation<M>>;
+    Result<Option<(<M as Machine>::State, Vec<<M as Machine>::Effect>)>, Box<Violation<M>>>;
 
 enum CongruenceOutcome<M: Machine> {
     Congruent,
-    Violation(M::Event, Violation<M>),
+    Violation(M::Event, Box<Violation<M>>),
     Mismatch(String),
 }
 

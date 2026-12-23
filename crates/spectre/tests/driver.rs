@@ -386,37 +386,49 @@ fn struct_driver_exits_on_none_propagates_errors_and_enforces_max_effect_steps()
         }
     );
 
-    // 2. Error propagation from Driver::handle.
-    let err = block_on_ready(
-        Actor::<JobMachine, _>::new(
-            JobState {
-                count: 0,
-                done: false,
-            },
-            10,
-            ScriptedDriver::new([JobEvent::Step(99)]),
-        )
-        .run(),
-    )
-    .unwrap_err();
+    // 2. Error propagation from Driver::handle preserves actor state and driver.
+    let mut failing_actor = Actor::<JobMachine, _>::new(
+        JobState {
+            count: 0,
+            done: false,
+        },
+        10,
+        ScriptedDriver::new([JobEvent::Step(99)]),
+    );
+    let err = block_on_ready(failing_actor.run()).unwrap_err();
     assert_eq!(err, DriverError::Driver("driver boom"));
     assert!(err.to_string().contains("driver boom"));
+    // State advanced before effect execution and remains inspectable after error.
+    assert_eq!(
+        *failing_actor.state(),
+        JobState {
+            count: 99,
+            done: false,
+        }
+    );
+    assert_eq!(failing_actor.driver().seen, vec![JobEffect::Fail]);
 
     // 3. max_effect_steps guard catches runaway follow-up chains.
-    let err = block_on_ready(
-        Actor::<JobMachine, _>::new(
-            JobState {
-                count: 0,
-                done: false,
-            },
-            10,
-            ScriptedDriver::new([JobEvent::Step(1)]),
-        )
-        .with_max_effect_steps(2)
-        .run(),
+    let mut runaway_actor = Actor::<JobMachine, _>::new(
+        JobState {
+            count: 0,
+            done: false,
+        },
+        10,
+        ScriptedDriver::new([JobEvent::Step(1)]),
     )
-    .unwrap_err();
+    .with_max_effect_steps(2);
+    let err = block_on_ready(runaway_actor.run()).unwrap_err();
     assert_eq!(err, DriverError::MaxEffectStepsExceeded { max_steps: 2 });
+
+    // 4. DriverError::source() delegates to inner std::error::Error.
+    let io_err = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed");
+    let driver_err = DriverError::Driver(io_err);
+    let src = std::error::Error::source(&driver_err).expect("Driver variant must expose source()");
+    assert!(src.to_string().contains("pipe closed"));
+    let limit_err: DriverError<std::io::Error> =
+        DriverError::MaxEffectStepsExceeded { max_steps: 5 };
+    assert!(std::error::Error::source(&limit_err).is_none());
 }
 
 #[test]
@@ -700,6 +712,7 @@ mod reconcile_tests {
         ObservedReady(u32),
         PodCreated,
         PodDeleted,
+        SetDesired(u32),
         Terminate,
     }
 
@@ -768,6 +781,9 @@ mod reconcile_tests {
                     if next.ready > target {
                         fx.push(ReplicaEffect::DeletePod);
                     }
+                }
+                ReplicaEvent::SetDesired(desired) => {
+                    next.desired = desired;
                 }
                 ReplicaEvent::Terminate => {
                     next.terminated = true;
@@ -843,8 +859,10 @@ mod reconcile_tests {
             .unwrap();
         assert_eq!(idle, ReconcileOutcome::Idle);
 
-        // Mutate desired state down to 1 and terminate after scaling down.
-        driver.state_mut().desired = 1;
+        // Scale desired state down to 1 via a verified transition, then terminate.
+        let _ = driver
+            .reconcile_once(|_| Some(ReplicaEvent::SetDesired(1)), |_| None)
+            .unwrap();
         let _ = driver
             .reconcile_once(
                 |_| Some(ReplicaEvent::Terminate),
@@ -895,8 +913,10 @@ mod reconcile_tests {
         assert_eq!(rounds, 3);
         assert_eq!(cluster_pods.get(), 3);
 
-        // Now require 3 more pods but cap max_rounds at 2 -> MaxRoundsExceeded.
-        driver.state_mut().desired = 6;
+        // Now require 3 more pods via a verified transition, but cap max_rounds at 2 -> MaxRoundsExceeded.
+        let _ = driver
+            .reconcile_once(|_| Some(ReplicaEvent::SetDesired(6)), |_| None)
+            .unwrap();
         let err = driver
             .reconcile_until_idle(
                 2,

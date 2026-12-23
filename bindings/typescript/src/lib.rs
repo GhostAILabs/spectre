@@ -2,7 +2,7 @@
 #![deny(clippy::all)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use napi::{
     Env, Error, JsFunction, JsObject, JsTypedArray, JsUnknown, Result, Status, TypedArrayType,
@@ -167,23 +167,11 @@ fn build_trace_steps_js(
     for (idx, &event) in trace.iter().enumerate() {
         let is_blocked_pre = idx == last_idx && kind == ViolationKind::PreCondition;
         if is_blocked_pre {
-            steps.push(TraceStep {
-                step: idx + 1,
-                event,
-                prev_state: current,
-                next_state: current,
-                effects: Vec::new(),
-            });
+            steps.push(TraceStep::new(idx + 1, event, current, current, Vec::new()));
         } else {
             let (next, effects) =
                 call_transition(&current, &event).unwrap_or_else(|| (current, Vec::new()));
-            steps.push(TraceStep {
-                step: idx + 1,
-                event,
-                prev_state: current,
-                next_state: next,
-                effects,
-            });
+            steps.push(TraceStep::new(idx + 1, event, current, next, effects));
             current = next;
         }
     }
@@ -1050,6 +1038,7 @@ fn kind_to_string(kind: ViolationKind) -> String {
         ViolationKind::PreCondition => "pre".to_owned(),
         ViolationKind::PostCondition => "post".to_owned(),
         ViolationKind::Liveness => "liveness".to_owned(),
+        other => other.as_str().to_owned(),
     }
 }
 
@@ -1068,10 +1057,10 @@ fn apply_post_lints(
         let expected: Vec<JsPhase> = expected_ids.into_iter().map(JsPhase).collect();
         let missing = report.missing_phases(&expected);
         if !missing.is_empty() {
-            report.lints.push(LintWarning {
-                rule: "require_phases".to_owned(),
-                message: format!("phase(s) not reached: {missing:?}"),
-            });
+            report.lints.push(LintWarning::new(
+                "require_phases",
+                format!("phase(s) not reached: {missing:?}"),
+            ));
             if let Some(err) = take_runtime_error() {
                 return Err(err);
             }
@@ -1079,13 +1068,13 @@ fn apply_post_lints(
     }
 
     if warn_dead_ends == Some(true) && report.dead_end_states > 0 {
-        report.lints.push(LintWarning {
-            rule: "warn_dead_ends".to_owned(),
-            message: format!(
+        report.lints.push(LintWarning::new(
+            "warn_dead_ends",
+            format!(
                 "{} non-terminal dead-end state(s) with no progress transitions",
                 report.dead_end_states
             ),
-        });
+        ));
     }
 
     if let Some(lint_entries) = lints
@@ -1117,10 +1106,7 @@ fn apply_post_lints(
         for entry in lint_entries {
             let out = entry.check.call(None, &[&js_report])?;
             if let Some(message) = eval_rule_result(out, &entry.name)? {
-                report.lints.push(LintWarning {
-                    rule: entry.name,
-                    message,
-                });
+                report.lints.push(LintWarning::new(entry.name, message));
             }
         }
     }
@@ -1130,10 +1116,7 @@ fn apply_post_lints(
 
 fn finalize_verify_result(
     env: Env,
-    result: std::result::Result<
-        SpectreVerifyReport<JsMachine>,
-        spectre::verify::Violation<JsMachine>,
-    >,
+    result: spectre::verify::VerifyResult<JsMachine>,
     require_phases: Option<Vec<u32>>,
     warn_dead_ends: Option<bool>,
     lints: Option<Vec<JsRuleEntry>>,
@@ -1183,7 +1166,7 @@ fn finalize_verify_result(
         shrunk_from: v.shrunk_from.map(|n| n as u32),
         fuzz_repro: v
             .fuzz_repro
-            .map(|(iters, max_steps, seed)| vec![iters as f64, max_steps as f64, seed as f64]),
+            .map(|r| vec![r.runs as f64, r.max_steps as f64, r.seed as f64]),
     });
 
     let counters: HashMap<String, f64> = report
@@ -1369,12 +1352,11 @@ fn run_batched_bfs(
     expand_batch: &JsFunction,
     max_states: usize,
     max_depth: Option<usize>,
-) -> Result<std::result::Result<SpectreVerifyReport<JsMachine>, Violation<JsMachine>>> {
+) -> Result<spectre::verify::VerifyResult<JsMachine>> {
     if seeds.is_empty() {
-        return Ok(Ok(SpectreVerifyReport {
-            exhaustive: true,
-            ..SpectreVerifyReport::default()
-        }));
+        let mut report = SpectreVerifyReport::default();
+        report.exhaustive = true;
+        return Ok(Ok(report));
     }
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
@@ -1564,17 +1546,14 @@ fn run_batched_bfs(
             let seed_idx = nodes[parent_node_idx].seed_idx;
             let trace = reconstruct_trace(&nodes, parent_node_idx, event_id);
             let orig_len = trace.len();
-            let raw_violation = Violation::<JsMachine> {
-                kind: parse_violation_kind(&kind_str),
+            let mut raw_violation = Violation::<JsMachine>::new(
+                parse_violation_kind(&kind_str),
                 rule,
                 message,
-                trace: trace.clone(),
-                state: Box::new(JsState(batch_state_ids[batch_idx])),
-                seed_index: seed_idx,
-                steps: Vec::new(),
-                shrunk_from: None,
-                fuzz_repro: None,
-            };
+                trace.clone(),
+                JsState(batch_state_ids[batch_idx]),
+            );
+            raw_violation.seed_index = seed_idx;
             let mut shrunk =
                 shrink_trace(rules, &seeds[seed_idx], &trace, &()).unwrap_or(raw_violation);
             shrunk.seed_index = seed_idx;
@@ -1585,7 +1564,7 @@ fn run_batched_bfs(
             if let Some(err) = take_runtime_error() {
                 return Err(err);
             }
-            return Ok(Err(shrunk));
+            return Ok(Err(Box::new(shrunk)));
         }
     }
 
@@ -1603,28 +1582,23 @@ fn run_batched_bfs(
             }
         }
         if !all_terminal {
-            lints.push(spectre::verify::LintWarning {
-                rule: "empty_exploration".to_owned(),
-                message: "0 transitions explored — check that your events generator returns events for the initial state"
-                    .to_owned(),
-            });
+            lints.push(spectre::verify::LintWarning::new(
+                "empty_exploration",
+                "0 transitions explored — check that your events generator returns events for the initial state",
+            ));
         }
     }
 
-    Ok(Ok(SpectreVerifyReport {
-        states_explored,
-        transitions_checked,
-        phases_covered: reached_phases.len(),
-        exhaustive,
-        used_state_key: false,
-        reached_phases,
-        dead_end_states,
-        max_branching,
-        counters: BTreeMap::new(),
-        maxima: BTreeMap::new(),
-        lints,
-        violation: None,
-    }))
+    let mut report = SpectreVerifyReport::default();
+    report.states_explored = states_explored;
+    report.transitions_checked = transitions_checked;
+    report.phases_covered = reached_phases.len();
+    report.exhaustive = exhaustive;
+    report.reached_phases = reached_phases;
+    report.dead_end_states = dead_end_states;
+    report.max_branching = max_branching;
+    report.lints = lints;
+    Ok(Ok(report))
 }
 
 #[napi]
@@ -1754,23 +1728,21 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         rules = rules.no_effects_in(JsPhase(phase));
     }
 
-    let run_bfs = |cap: usize| -> Result<
-        std::result::Result<SpectreVerifyReport<JsMachine>, Violation<JsMachine>>,
-    > {
+    let run_bfs = |cap: usize| -> Result<spectre::verify::VerifyResult<JsMachine>> {
         if use_rust_bfs {
             if cap == 0 {
                 let mut report = SpectreVerifyReport::default();
                 if can_always_reach_terminal {
-                    report.lints.push(LintWarning {
-                        rule: "can_always_reach_terminal".to_owned(),
-                        message: "skipped because exploration was not exhaustive".to_owned(),
-                    });
+                    report.lints.push(LintWarning::new(
+                        "can_always_reach_terminal",
+                        "skipped because exploration was not exhaustive",
+                    ));
                 }
                 for name in &can_always_reach_names {
-                    report.lints.push(LintWarning {
-                        rule: name.clone(),
-                        message: "skipped because exploration was not exhaustive".to_owned(),
-                    });
+                    report.lints.push(LintWarning::new(
+                        name.clone(),
+                        "skipped because exploration was not exhaustive",
+                    ));
                 }
                 return Ok(Ok(report));
             }
@@ -1858,21 +1830,21 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                             .and_modify(|cur| *cur = (*cur).max(v))
                             .or_insert(v);
                     }
-                    SpectreVerifyReport {
-                        states_explored: bfs_report.states_explored + fuzz_report.states_explored,
-                        transitions_checked: bfs_report.transitions_checked
-                            + fuzz_report.transitions_checked,
-                        phases_covered: merged_phases.len(),
-                        exhaustive: false,
-                        used_state_key: bfs_report.used_state_key,
-                        reached_phases: merged_phases,
-                        dead_end_states: bfs_report.dead_end_states,
-                        max_branching,
-                        counters,
-                        maxima,
-                        lints: fuzz_report.lints,
-                        violation: None,
-                    }
+                    let mut combined = SpectreVerifyReport::default();
+                    combined.states_explored =
+                        bfs_report.states_explored + fuzz_report.states_explored;
+                    combined.transitions_checked =
+                        bfs_report.transitions_checked + fuzz_report.transitions_checked;
+                    combined.phases_covered = merged_phases.len();
+                    combined.exhaustive = false;
+                    combined.used_state_key = bfs_report.used_state_key;
+                    combined.reached_phases = merged_phases;
+                    combined.dead_end_states = bfs_report.dead_end_states;
+                    combined.max_branching = max_branching;
+                    combined.counters = counters;
+                    combined.maxima = maxima;
+                    combined.lints = fuzz_report.lints;
+                    combined
                 }),
                 Err(violation) => Err(violation),
             }
@@ -2015,7 +1987,7 @@ pub fn graph_raw(env: Env, opts: JsGraphOptions) -> Result<JsPhaseGraph> {
     })?;
 
     let graph = if has_state_key {
-        PhaseGraph::from_machine_bounded_with_key::<JsMachine, _, u32, _>(
+        PhaseGraph::from_machine_with_key::<JsMachine, _, u32, _>(
             &init,
             &(),
             call_events,
@@ -2023,7 +1995,7 @@ pub fn graph_raw(env: Env, opts: JsGraphOptions) -> Result<JsPhaseGraph> {
             call_state_key,
         )
     } else {
-        PhaseGraph::from_machine_bounded::<JsMachine, _>(&init, &(), call_events, max_states)
+        PhaseGraph::from_machine::<JsMachine, _>(&init, &(), call_events, max_states)
     };
 
     if let Some(err) = take_runtime_error() {

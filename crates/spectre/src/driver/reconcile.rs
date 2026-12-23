@@ -1,4 +1,5 @@
 use core::convert::Infallible;
+use core::fmt;
 
 use crate::{Machine, MachinePhase};
 
@@ -27,6 +28,18 @@ pub struct ReconcileDriver<M: Machine> {
     actor: Actor<M>,
 }
 
+impl<M: Machine> fmt::Debug for ReconcileDriver<M>
+where
+    M::State: fmt::Debug,
+    M::Ctx: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReconcileDriver")
+            .field("actor", &self.actor)
+            .finish()
+    }
+}
+
 impl<M: Machine> ReconcileDriver<M> {
     /// Creates a new reconciliation driver initialized at `initial_state` with context `ctx`.
     ///
@@ -47,11 +60,6 @@ impl<M: Machine> ReconcileDriver<M> {
     /// Returns a reference to the current machine state.
     pub fn state(&self) -> &M::State {
         self.actor.state()
-    }
-
-    /// Returns a mutable reference to the current machine state.
-    pub fn state_mut(&mut self) -> &mut M::State {
-        self.actor.state_mut()
     }
 
     /// Returns a reference to the machine context.
@@ -84,6 +92,10 @@ impl<M: Machine> ReconcileDriver<M> {
     /// Returns [`ReconcileOutcome::Idle`] if the machine is already terminal or
     /// `observe` returns `None`. Otherwise dispatches the observed event and drains
     /// any follow-up events produced by `handle_effect` up to `max_effect_steps`.
+    ///
+    /// State advances *before* effects execute; if `max_effect_steps` is exceeded,
+    /// remaining follow-up events are halted and `Err(DriverError::MaxEffectStepsExceeded)`
+    /// is returned with the driver in the post-transition state.
     pub fn reconcile_once(
         &mut self,
         observe: impl FnOnce(&M::State) -> Option<M::Event>,

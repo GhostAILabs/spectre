@@ -55,7 +55,9 @@ impl<M: Machine> TokioDriver<M> {
     /// Runs the machine as an `.await`-able future driven by `rx` (and optional `on_tick`).
     ///
     /// Exits cleanly with `Ok(final_state)` when the machine reaches a terminal state
-    /// or when `rx` closes.
+    /// or when `rx` closes. State advances *before* effects execute; if `handle_effect`
+    /// returns `Err(e)`, remaining effects from that transition are halted and
+    /// `Err(DriverError::Driver(e))` is returned.
     pub async fn run<E, F, Fut>(
         mut self,
         mut rx: Receiver<M::Event>,

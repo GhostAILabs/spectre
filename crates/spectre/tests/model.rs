@@ -213,8 +213,7 @@ fn model_verify_seeds_graph_replay_and_runner() {
     };
     let init_err = model
         .runner_from(bad_init.clone())
-        .err()
-        .expect("runner must reject invalid initial state");
+        .expect_err("runner must reject invalid initial state");
     assert_eq!(init_err.kind, ViolationKind::Invariant);
     assert!(init_err.trace.is_empty());
 

@@ -1,7 +1,6 @@
 #![cfg(feature = "verify")]
-#![allow(clippy::result_large_err)]
 
-use spectre::graph::PhaseGraph;
+use spectre::graph::{DEFAULT_MAX_STATES, PhaseGraph};
 use spectre::verify::engine::{self, shrink_trace, verify as verify_from_seeds};
 use spectre::verify::rules::ensure;
 use spectre::verify::{Mode, RuleSet, VerifyConfig, VerifyReport, VerifyResult, ViolationKind};
@@ -478,7 +477,12 @@ fn export_phase_graph_mermaid_dot_and_latex() {
         max_balance: 10,
         allow_bug: false,
     };
-    let graph = PhaseGraph::from_machine::<VaultMachine, _>(&init_vault(), &ctx, vault_events);
+    let graph = PhaseGraph::from_machine::<VaultMachine, _>(
+        &init_vault(),
+        &ctx,
+        vault_events,
+        DEFAULT_MAX_STATES,
+    );
 
     assert_eq!(graph.initial, VaultPhase::Locked);
     assert_eq!(graph.phases.len(), 3);
@@ -588,7 +592,7 @@ fn export_phase_graph_mermaid_dot_and_latex() {
 
     // Edge case: max_states == 0 still captures initial phase
     let empty_graph =
-        PhaseGraph::from_machine_bounded::<VaultMachine, _>(&init_vault(), &ctx, vault_events, 0);
+        PhaseGraph::from_machine::<VaultMachine, _>(&init_vault(), &ctx, vault_events, 0);
     assert_eq!(empty_graph.initial, VaultPhase::Locked);
     assert_eq!(empty_graph.phases.len(), 1);
     assert!(empty_graph.edges.is_empty());

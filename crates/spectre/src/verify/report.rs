@@ -5,11 +5,16 @@ pub(crate) use crate::fmt_util::write_json_str;
 use crate::{HasPhase, Machine, MachinePhase};
 
 /// Category of verification rule that failed.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViolationKind {
+    /// A state invariant failed to hold on a reachable state.
     Invariant,
+    /// A transition pre-condition rejected an `(state, event)` pair.
     PreCondition,
+    /// A transition post-condition failed on `(prev, event, next, effects)`.
     PostCondition,
+    /// A liveness property failed (a reachable state could not reach the target predicate).
     Liveness,
 }
 
@@ -36,6 +41,7 @@ impl fmt::Display for ViolationKind {
 ///
 /// Constructed only when verification fails — passing proofs never allocate
 /// `TraceStep` records.
+#[non_exhaustive]
 pub struct TraceStep<M: Machine> {
     /// 1-indexed step number in the counterexample trace.
     pub step: usize,
@@ -47,6 +53,26 @@ pub struct TraceStep<M: Machine> {
     pub next_state: M::State,
     /// Side effects emitted during this transition.
     pub effects: Vec<M::Effect>,
+}
+
+impl<M: Machine> TraceStep<M> {
+    /// Construct a new [`TraceStep`] record.
+    #[must_use]
+    pub fn new(
+        step: usize,
+        event: M::Event,
+        prev_state: M::State,
+        next_state: M::State,
+        effects: Vec<M::Effect>,
+    ) -> Self {
+        Self {
+            step,
+            event,
+            prev_state,
+            next_state,
+            effects,
+        }
+    }
 }
 
 impl<M: Machine> Clone for TraceStep<M> {
@@ -140,6 +166,7 @@ pub(crate) fn build_trace_steps<M: Machine>(
 }
 
 /// Advisory warning emitted by a [`super::RuleSet`] lint hook after a passing verification.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LintWarning {
     /// Name of the lint rule that emitted this warning.
@@ -148,7 +175,30 @@ pub struct LintWarning {
     pub message: String,
 }
 
+impl LintWarning {
+    /// Construct a new [`LintWarning`].
+    #[must_use]
+    pub fn new(rule: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            rule: rule.into(),
+            message: message.into(),
+        }
+    }
+}
+
+/// Deterministic fuzzing parameters that reproduce a fuzz-discovered [`Violation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FuzzRepro {
+    /// Number of fuzzing iterations configured.
+    pub runs: usize,
+    /// Maximum transition steps per iteration.
+    pub max_steps: usize,
+    /// Deterministic PRNG seed used for fuzzing.
+    pub seed: u64,
+}
+
 /// Counterexample returned when a verification rule fails.
+#[non_exhaustive]
 pub struct Violation<M: Machine> {
     /// Category of rule that failed (invariant, pre-condition, post-condition, or liveness).
     pub kind: ViolationKind,
@@ -166,11 +216,34 @@ pub struct Violation<M: Machine> {
     pub steps: Vec<TraceStep<M>>,
     /// Original trace length before shrinking, if shrinking reduced the trace length.
     pub shrunk_from: Option<usize>,
-    /// Fuzzing reproducibility parameters `(iterations, max_steps, seed)` when found by fuzzing.
-    pub fuzz_repro: Option<(usize, usize, u64)>,
+    /// Fuzzing reproducibility parameters when found by fuzzing.
+    pub fuzz_repro: Option<FuzzRepro>,
 }
 
 impl<M: Machine> Violation<M> {
+    /// Construct a new [`Violation`] with default metadata (`seed_index = 0`,
+    /// empty `steps`, `shrunk_from = None`, `fuzz_repro = None`).
+    #[must_use]
+    pub fn new(
+        kind: ViolationKind,
+        rule: impl Into<String>,
+        message: impl Into<String>,
+        trace: Vec<M::Event>,
+        state: M::State,
+    ) -> Self {
+        Self {
+            kind,
+            rule: rule.into(),
+            message: message.into(),
+            trace,
+            state: Box::new(state),
+            seed_index: 0,
+            steps: Vec::new(),
+            shrunk_from: None,
+            fuzz_repro: None,
+        }
+    }
+
     /// Initial state of this counterexample trajectory.
     #[must_use]
     pub fn initial_state(&self) -> &M::State {
@@ -290,6 +363,7 @@ where
 }
 
 /// Summary returned when verification completes.
+#[non_exhaustive]
 pub struct VerifyReport<M: Machine> {
     /// Number of unique states explored.
     pub states_explored: usize,
@@ -446,15 +520,16 @@ impl<M: Machine> VerifyReport<M> {
         missing
     }
 
-    /// Convert a `Result<VerifyReport<M>, Violation<M>>` into a unified [`VerifyReport`]
-    /// so callers can use [`Self::format_pretty`], [`Self::format_compact`], and
-    /// [`Self::format_json`] uniformly for both passing and failing runs.
+    /// Convert a [`super::VerifyResult`] (`Result<VerifyReport<M>, Box<Violation<M>>>`)
+    /// into a unified [`VerifyReport`] so callers can use [`Self::format_pretty`],
+    /// [`Self::format_compact`], and [`Self::format_json`] uniformly for both passing
+    /// and failing runs.
     #[must_use]
-    pub fn from_result(result: Result<Self, Violation<M>>) -> Self {
+    pub fn from_result(result: super::VerifyResult<M>) -> Self {
         match result {
             Ok(report) => report,
             Err(violation) => Self {
-                violation: Some(violation),
+                violation: Some(*violation),
                 ..Self::default()
             },
         }
@@ -617,8 +692,8 @@ impl<M: Machine> VerifyReport<M> {
     }
 }
 
-impl<M: Machine> From<Result<Self, Violation<M>>> for VerifyReport<M> {
-    fn from(result: Result<Self, Violation<M>>) -> Self {
+impl<M: Machine> From<super::VerifyResult<M>> for VerifyReport<M> {
+    fn from(result: super::VerifyResult<M>) -> Self {
         Self::from_result(result)
     }
 }
@@ -648,6 +723,7 @@ pub trait VerifyResultExt<M: Machine> {
     ///
     /// Panics if verification found a counterexample, stopped before exhausting the reachable
     /// state space, or emitted any advisory lint warning.
+    #[track_caller]
     fn assert_ok(self) -> VerifyReport<M>
     where
         M::State: fmt::Debug,
@@ -657,6 +733,7 @@ pub trait VerifyResultExt<M: Machine> {
 }
 
 impl<M: Machine> VerifyResultExt<M> for super::VerifyResult<M> {
+    #[track_caller]
     fn assert_ok(self) -> VerifyReport<M>
     where
         M::State: fmt::Debug,
@@ -783,10 +860,11 @@ where
         let _ = write!(out, "\n  note: {states_explored} states explored, {mode}");
     }
 
-    if let Some((iters, max_steps, seed)) = violation.fuzz_repro {
+    if let Some(repro) = violation.fuzz_repro {
         let _ = write!(
             out,
-            "\n  reproduce: VerifyConfig::fuzz({iters}, {max_steps}, {seed:#x})"
+            "\n  reproduce: VerifyConfig::fuzz({}, {}, {:#x})",
+            repro.runs, repro.max_steps, repro.seed
         );
     }
 
@@ -805,8 +883,8 @@ fn format_violation_compact<M: Machine>(violation: &Violation<M>) -> String {
     if let Some(orig) = violation.shrunk_from {
         let _ = write!(out, ", shrunk from {orig}");
     }
-    if let Some((_, _, seed)) = violation.fuzz_repro {
-        let _ = write!(out, ", seed {seed:#x}");
+    if let Some(repro) = violation.fuzz_repro {
+        let _ = write!(out, ", seed {:#x}", repro.seed);
     }
     out.push(')');
     out
@@ -845,10 +923,11 @@ where
 
     out.push_str(",\"fuzz_repro\":");
     match violation.fuzz_repro {
-        Some((iters, max_steps, seed)) => {
+        Some(repro) => {
             let _ = write!(
                 out,
-                "{{\"iterations\":{iters},\"max_steps\":{max_steps},\"seed\":\"{seed:#x}\"}}"
+                "{{\"iterations\":{},\"max_steps\":{},\"seed\":\"{:#x}\"}}",
+                repro.runs, repro.max_steps, repro.seed
             );
         }
         None => out.push_str("null"),
@@ -881,7 +960,7 @@ where
     out.push_str("]}");
 }
 
-/// Assert that a Spectre verification `Result<VerifyReport<M>, Violation<M>>` succeeded,
+/// Assert that a Spectre verification [`crate::verify::VerifyResult`] succeeded,
 /// returning the [`VerifyReport`] on success or panicking with a formatted counterexample.
 ///
 /// # Forms

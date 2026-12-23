@@ -6,7 +6,7 @@ use std::thread;
 use crate::{HasPhase, Machine, MachinePhase};
 
 use super::super::SeededRunResult;
-use super::super::report::{VerifyReport, Violation, ViolationKind};
+use super::super::report::{FuzzRepro, VerifyReport, Violation, ViolationKind};
 use super::super::rules::{RuleSet, RunDiagnostics};
 use super::bfs::{
     BfsConfig, BfsNode, VisitedTable, compute_can_reach, find_non_reaching_state,
@@ -231,7 +231,7 @@ struct RawViolation<M: Machine> {
     trace: Vec<M::Event>,
     state: Box<M::State>,
     seed_index: usize,
-    fuzz_repro: Option<(usize, usize, u64)>,
+    fuzz_repro: Option<FuzzRepro>,
 }
 
 impl<M: Machine> RawViolation<M> {
@@ -247,8 +247,8 @@ impl<M: Machine> RawViolation<M> {
         }
     }
 
-    fn into_violation(self) -> Violation<M> {
-        Violation {
+    fn into_violation(self) -> Box<Violation<M>> {
+        Box::new(Violation {
             kind: self.kind,
             rule: self.rule,
             message: self.message,
@@ -258,7 +258,7 @@ impl<M: Machine> RawViolation<M> {
             steps: Vec::new(),
             shrunk_from: None,
             fuzz_repro: self.fuzz_repro,
-        }
+        })
     }
 }
 
@@ -772,7 +772,7 @@ where
                                                 my_violation = Some((
                                                     node_idx,
                                                     event,
-                                                    RawViolation::from_violation(violation),
+                                                    RawViolation::from_violation(*violation),
                                                 ));
                                                 break;
                                             }
@@ -1263,7 +1263,11 @@ where
     for (seed_idx, seed) in seeds.iter().enumerate() {
         if let Err(mut violation) = rules.check_invariants(seed) {
             violation.seed_index = seed_idx;
-            violation.fuzz_repro = Some((config.iterations, config.max_steps, config.rng_seed));
+            violation.fuzz_repro = Some(FuzzRepro {
+                runs: config.iterations,
+                max_steps: config.max_steps,
+                seed: config.rng_seed,
+            });
             return Err((seed_idx, violation));
         }
     }
@@ -1431,7 +1435,7 @@ where
                                     *slot = Some((
                                         iter_idx,
                                         seed_idx,
-                                        RawViolation::from_violation(violation),
+                                        RawViolation::from_violation(*violation),
                                     ));
                                 }
                                 break;

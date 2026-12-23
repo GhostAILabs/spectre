@@ -1,4 +1,5 @@
 use core::convert::Infallible;
+use core::fmt;
 use core::future::{Future, IntoFuture};
 use core::pin::Pin;
 
@@ -24,15 +25,26 @@ pub struct Actor<M: Machine, D = ()> {
     pub(super) max_effect_steps: usize,
 }
 
+impl<M: Machine, D> fmt::Debug for Actor<M, D>
+where
+    M::State: fmt::Debug,
+    M::Ctx: fmt::Debug,
+    D: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Actor")
+            .field("state", &self.state)
+            .field("ctx", &self.ctx)
+            .field("driver", &self.driver)
+            .field("max_effect_steps", &self.max_effect_steps)
+            .finish()
+    }
+}
+
 impl<M: Machine, D> Actor<M, D> {
     /// Returns a reference to the current machine state.
     pub fn state(&self) -> &M::State {
         &self.state
-    }
-
-    /// Returns a mutable reference to the current machine state.
-    pub fn state_mut(&mut self) -> &mut M::State {
-        &mut self.state
     }
 
     /// Returns a reference to the machine context.
@@ -132,6 +144,10 @@ impl<M: Machine> Actor<M, ()> {
     /// Fallibly drives `event` and any follow-up events produced by `handle_effect` until
     /// the queue drains, the machine reaches a terminal state, an effect handler fails,
     /// or `max_effect_steps` is exceeded.
+    ///
+    /// State advances *before* effects execute. If `handle_effect` returns `Err(e)`,
+    /// remaining effects from that transition and any queued follow-ups are halted and
+    /// `Err(DriverError::Driver(e))` is returned with the actor in the post-transition state.
     pub fn try_drive<E, F>(
         &mut self,
         event: M::Event,
@@ -155,6 +171,10 @@ impl<M: Machine> Actor<M, ()> {
     /// Drives `event` and any follow-up events produced by awaiting `handle_effect`
     /// until the queue drains, the machine reaches a terminal state, an effect handler
     /// fails, or `max_effect_steps` is exceeded.
+    ///
+    /// State advances *before* effects execute. If `handle_effect` returns `Err(e)`,
+    /// remaining effects from that transition and any queued follow-ups are halted and
+    /// `Err(DriverError::Driver(e))` is returned with the actor in the post-transition state.
     pub async fn run_async<E, F, Fut>(
         &mut self,
         event: M::Event,
@@ -190,7 +210,12 @@ impl<M: Machine, D: Driver<M>> Actor<M, D> {
 
     /// Drives the actor loop until the machine reaches a terminal state or
     /// [`Driver::next_event`] returns `None`.
-    pub async fn run(mut self) -> Result<M::State, DriverError<D::Error>> {
+    ///
+    /// Takes `&mut self` so that if [`Driver::handle`] returns an error or
+    /// `max_effect_steps` is exceeded, the actor's state and driver remain intact for
+    /// inspection or recovery. State advances *before* effects execute, and a driver
+    /// error immediately halts any remaining effects from that transition.
+    pub async fn run(&mut self) -> Result<&M::State, DriverError<D::Error>> {
         while !self.is_terminal() {
             let Some(event) = self.driver.next_event(&self.state).await else {
                 break;
@@ -207,7 +232,7 @@ impl<M: Machine, D: Driver<M>> Actor<M, D> {
             .await?;
         }
 
-        Ok(self.state)
+        Ok(&self.state)
     }
 }
 
@@ -224,7 +249,10 @@ where
     type Output = Result<M::State, DriverError<D::Error>>;
     type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send>>;
 
-    fn into_future(self) -> Self::IntoFuture {
-        Box::pin(self.run())
+    fn into_future(mut self) -> Self::IntoFuture {
+        Box::pin(async move {
+            self.run().await?;
+            Ok(self.state)
+        })
     }
 }

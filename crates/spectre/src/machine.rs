@@ -1,6 +1,11 @@
 use core::hash::Hash;
 
 /// Projects a state value onto a coarse, hashable phase and identifies terminal states.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not implement `spectre::HasPhase`",
+    label = "machine states must project to a coarse phase",
+    note = "add `#[derive(spectre::Phase)]` to your state enum, or implement `spectre::HasPhase` manually"
+)]
 pub trait HasPhase {
     /// Coarse, hashable phase representation.
     type Phase: Clone + PartialEq + Eq + Hash;
@@ -22,6 +27,11 @@ pub type MachinePhase<M> = <<M as Machine>::State as HasPhase>::Phase;
 /// Transitions take `(&State, &Event, &Ctx)` and return `Option<(NextState, Vec<Effect>)>`:
 /// `Some((next_state, effects))` when the event is accepted, or `None` when the event is
 /// rejected / ignored in the current state (no state change and no effects).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not implement `spectre::Machine`",
+    label = "expected a type implementing `spectre::Machine`",
+    note = "define `type State`, `type Event`, `type Effect`, `type Ctx`, and `fn transition` on `{Self}`"
+)]
 pub trait Machine {
     /// Complete state representation (may carry domain data).
     ///

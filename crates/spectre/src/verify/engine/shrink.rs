@@ -13,7 +13,7 @@ pub fn shrink_trace<M: Machine>(
     trace: &[M::Event],
     ctx: &M::Ctx,
 ) -> Option<Violation<M>> {
-    let mut best = rules.check_trace(init, trace, ctx).err()?;
+    let mut best = *rules.check_trace(init, trace, ctx).err()?;
     let target_kind = best.kind;
     let target_rule = best.rule.clone();
 
@@ -33,7 +33,7 @@ pub fn shrink_trace<M: Machine>(
                     && violation.rule == target_rule
                     && violation.trace.len() < best.trace.len()
                 {
-                    best = violation;
+                    best = *violation;
                     improved = true;
                     chunk_size = chunk_size.min(best.trace.len() / 2).max(1);
                     if best.trace.len() <= 1 {
@@ -77,7 +77,7 @@ where
 {
     if let Err(violation) = rules.check_invariants(init) {
         return (violation.kind == target_kind && violation.rule == target_rule)
-            .then_some(violation);
+            .then_some(*violation);
     }
 
     let mut cur_state = init.clone();
@@ -122,7 +122,7 @@ where
                         if ev_violation.kind == target_kind && ev_violation.rule == target_rule {
                             verified_trace.push(ev);
                             ev_violation.trace = verified_trace;
-                            return Some(ev_violation);
+                            return Some(*ev_violation);
                         }
                     }
                 }
@@ -150,7 +150,7 @@ where
     M: Machine,
     F: Fn(&M::State) -> Vec<M::Event>,
 {
-    let mut best = rules.check_trace(init, trace, ctx).err()?;
+    let mut best = *rules.check_trace(init, trace, ctx).err()?;
     let target_kind = best.kind;
     let target_rule = best.rule.clone();
 

@@ -1,7 +1,7 @@
 use core::fmt;
 use core::hash::Hash;
 
-use crate::graph::PhaseGraph;
+use crate::graph::{DEFAULT_MAX_STATES, PhaseGraph};
 use crate::{HasPhase, Machine, MachinePhase};
 
 use super::{RuleSet, VerifyConfig, VerifyResult, Violation, engine};
@@ -125,6 +125,43 @@ pub const DEFAULT_RUNNER_HISTORY_LIMIT: usize = 1024;
 /// Trace history is bounded to [`DEFAULT_RUNNER_HISTORY_LIMIT`] events by default; call
 /// [`Runner::with_history_limit`] with `0` to disable history recording for long-running
 /// production daemons.
+///
+/// # Example
+///
+/// ```
+/// use spectre::{HasPhase, Machine};
+/// use spectre::verify::{Model, RuleSet};
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// struct Counter(u8);
+///
+/// impl HasPhase for Counter {
+///     type Phase = bool;
+///     fn phase(&self) -> bool { self.0 >= 3 }
+/// }
+///
+/// struct CounterMachine;
+/// impl Machine for CounterMachine {
+///     type State = Counter;
+///     type Event = ();
+///     type Effect = ();
+///     type Ctx = ();
+///
+///     fn transition(s: &Counter, _: &(), _: &()) -> Option<(Counter, Vec<()>)> {
+///         Some((Counter(s.0 + 1), vec![]))
+///     }
+/// }
+///
+/// let rules = RuleSet::<CounterMachine>::new()
+///     .invariant("under_cap", |s| s.0 <= 2);
+/// let model = Model::new(Counter(0), |_| vec![()], rules);
+///
+/// let mut runner = model.runner().expect("init valid");
+/// runner.step(()).expect("0 -> 1");
+/// runner.step(()).expect("1 -> 2");
+/// assert!(runner.step(()).is_err());
+/// assert_eq!(runner.state(), &Counter(2));
+/// ```
 pub struct Runner<'a, M: Machine> {
     state: M::State,
     ctx: &'a M::Ctx,
@@ -134,13 +171,28 @@ pub struct Runner<'a, M: Machine> {
     revision: u64,
 }
 
+impl<M: Machine> fmt::Debug for Runner<'_, M>
+where
+    M::State: fmt::Debug,
+    M::Event: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Runner")
+            .field("state", &self.state)
+            .field("trace", &self.trace)
+            .field("history_limit", &self.history_limit)
+            .field("revision", &self.revision)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a, M: Machine> Runner<'a, M> {
     /// Construct a new checked runner from `init`, verifying initial invariants immediately.
     pub fn new(
         init: M::State,
         ctx: &'a M::Ctx,
         rules: &'a RuleSet<M>,
-    ) -> Result<Self, Violation<M>> {
+    ) -> Result<Self, Box<Violation<M>>> {
         rules.check_invariants(&init)?;
         Ok(Self {
             state: init,
@@ -182,7 +234,7 @@ impl<'a, M: Machine> Runner<'a, M> {
     ///
     /// Intended for transactional I/O workflows: call `preview(&event)`, execute the
     /// returned `preview.effects`, and only call [`Runner::commit`] once I/O succeeds.
-    pub fn preview(&self, event: &M::Event) -> Result<Preview<M>, Violation<M>> {
+    pub fn preview(&self, event: &M::Event) -> Result<Preview<M>, Box<Violation<M>>> {
         match self.rules.check_step(&self.state, event, self.ctx) {
             Ok(Some((next, effects))) => Ok(Preview {
                 event: event.clone(),
@@ -235,7 +287,7 @@ impl<'a, M: Machine> Runner<'a, M> {
     }
 
     /// Validate all registered state invariants against `state`.
-    pub fn validate(&self, state: &M::State) -> Result<(), Violation<M>> {
+    pub fn validate(&self, state: &M::State) -> Result<(), Box<Violation<M>>> {
         self.rules.check_invariants(state)
     }
 
@@ -245,7 +297,7 @@ impl<'a, M: Machine> Runner<'a, M> {
     /// `history_limit`), and returns the resulting [`StepOutcome`]. On failure, leaves
     /// `self.state` and `self.trace` unchanged and returns the [`Violation`] with the
     /// retained trace including `event`.
-    pub fn step(&mut self, event: M::Event) -> Result<StepOutcome<M>, Violation<M>> {
+    pub fn step(&mut self, event: M::Event) -> Result<StepOutcome<M>, Box<Violation<M>>> {
         let outcome = match self.rules.check_step(&self.state, &event, self.ctx) {
             Ok(Some((next, effects))) => {
                 self.state = next.clone();
@@ -295,11 +347,65 @@ impl<'a, M: Machine> Runner<'a, M> {
 ///
 /// Allows running verification ([`Model::verify`]), multi-seed verification,
 /// phase-graph extraction, trace replay, and interactive [`Runner`] sessions from a single definition.
+///
+/// # Example
+///
+/// ```
+/// use spectre::{HasPhase, Machine, VerifyResultExt};
+/// use spectre::verify::{Model, RuleSet};
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// enum Door { Locked, Open }
+///
+/// impl HasPhase for Door {
+///     type Phase = Self;
+///     fn phase(&self) -> Self { *self }
+/// }
+///
+/// #[derive(Clone, Copy, Debug)]
+/// enum Event { Unlock, Lock }
+///
+/// struct DoorMachine;
+/// impl Machine for DoorMachine {
+///     type State = Door;
+///     type Event = Event;
+///     type Effect = ();
+///     type Ctx = ();
+///
+///     fn transition(s: &Door, e: &Event, _: &()) -> Option<(Door, Vec<()>)> {
+///         match (s, e) {
+///             (Door::Locked, Event::Unlock) => Some((Door::Open, vec![])),
+///             (Door::Open, Event::Lock) => Some((Door::Locked, vec![])),
+///             _ => None,
+///         }
+///     }
+/// }
+///
+/// let rules = RuleSet::<DoorMachine>::new()
+///     .can_always_reach("can_lock", |s| matches!(s, Door::Locked));
+/// let model = Model::new(Door::Locked, |_| vec![Event::Unlock, Event::Lock], rules);
+/// let report = model.verify(100).assert_ok();
+/// assert_eq!(report.states_explored, 2);
+/// ```
 pub struct Model<M: Machine, F> {
     init: M::State,
     ctx: M::Ctx,
     events: F,
     rules: RuleSet<M>,
+}
+
+impl<M: Machine, F> fmt::Debug for Model<M, F>
+where
+    M::State: fmt::Debug,
+    M::Ctx: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Model")
+            .field("init", &self.init)
+            .field("ctx", &self.ctx)
+            .field("rules", &self.rules)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<M, F> Model<M, F>
@@ -375,7 +481,7 @@ where
         MachinePhase<M>: Ord + fmt::Debug,
         M::Event: fmt::Debug,
     {
-        PhaseGraph::from_machine::<M, _>(&self.init, &self.ctx, &self.events)
+        self.graph_bounded(DEFAULT_MAX_STATES)
     }
 
     /// Extract a [`PhaseGraph`] starting from this model's initial state, exploring at most
@@ -387,7 +493,7 @@ where
         MachinePhase<M>: Ord + fmt::Debug,
         M::Event: fmt::Debug,
     {
-        PhaseGraph::from_machine_bounded::<M, _>(&self.init, &self.ctx, &self.events, max_states)
+        PhaseGraph::from_machine::<M, _>(&self.init, &self.ctx, &self.events, max_states)
     }
 
     /// Replay `trace` from this model's initial state, checking initial invariants and every
@@ -395,7 +501,7 @@ where
     ///
     /// Returns the final state together with all effects emitted along the trace, or
     /// the first [`Violation`] carrying the exact prefix trace that failed.
-    pub fn replay(&self, trace: &[M::Event]) -> Result<StepOutcome<M>, Violation<M>> {
+    pub fn replay(&self, trace: &[M::Event]) -> Result<StepOutcome<M>, Box<Violation<M>>> {
         self.replay_from(&self.init, trace)
     }
 
@@ -405,7 +511,7 @@ where
         &self,
         init: &M::State,
         trace: &[M::Event],
-    ) -> Result<StepOutcome<M>, Violation<M>> {
+    ) -> Result<StepOutcome<M>, Box<Violation<M>>> {
         let mut runner = self.runner_from(init.clone())?;
         let mut effects = Vec::new();
         for event in trace {
@@ -420,13 +526,13 @@ where
 
     /// Start a checked [`Runner`] from this model's initial state, verifying initial invariants
     /// immediately.
-    pub fn runner(&self) -> Result<Runner<'_, M>, Violation<M>> {
+    pub fn runner(&self) -> Result<Runner<'_, M>, Box<Violation<M>>> {
         Runner::new(self.init.clone(), &self.ctx, &self.rules)
     }
 
     /// Start a checked [`Runner`] from an alternate initial state `init`, verifying initial
     /// invariants immediately.
-    pub fn runner_from(&self, init: M::State) -> Result<Runner<'_, M>, Violation<M>> {
+    pub fn runner_from(&self, init: M::State) -> Result<Runner<'_, M>, Box<Violation<M>>> {
         Runner::new(init, &self.ctx, &self.rules)
     }
 
@@ -442,10 +548,7 @@ where
         KF: Fn(&M::State) -> K,
     {
         KeyedModel {
-            init: self.init,
-            ctx: self.ctx,
-            events: self.events,
-            rules: self.rules,
+            model: self,
             state_key,
         }
     }
@@ -457,11 +560,20 @@ where
 /// while running transitions, rules, liveness checks, and counterexample shrinking on the
 /// full `M::State`.
 pub struct KeyedModel<M: Machine, F, KF> {
-    init: M::State,
-    ctx: M::Ctx,
-    events: F,
-    rules: RuleSet<M>,
+    model: Model<M, F>,
     state_key: KF,
+}
+
+impl<M: Machine, F, KF> fmt::Debug for KeyedModel<M, F, KF>
+where
+    M::State: fmt::Debug,
+    M::Ctx: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyedModel")
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<M, F, KF> KeyedModel<M, F, KF>
@@ -480,10 +592,10 @@ where
         KF: Fn(&M::State) -> K,
     {
         engine::verify_with_key(
-            core::slice::from_ref(&self.init),
-            &self.ctx,
-            &self.rules,
-            &self.events,
+            core::slice::from_ref(&self.model.init),
+            &self.model.ctx,
+            &self.model.rules,
+            &self.model.events,
             config.into(),
             &self.state_key,
         )
@@ -501,9 +613,9 @@ where
     {
         engine::verify_with_key(
             seeds,
-            &self.ctx,
-            &self.rules,
-            &self.events,
+            &self.model.ctx,
+            &self.model.rules,
+            &self.model.events,
             config.into(),
             &self.state_key,
         )
@@ -519,12 +631,7 @@ where
         MachinePhase<M>: Ord + fmt::Debug,
         M::Event: fmt::Debug,
     {
-        PhaseGraph::from_machine_with_key::<M, _, K, _>(
-            &self.init,
-            &self.ctx,
-            &self.events,
-            &self.state_key,
-        )
+        self.graph_bounded(DEFAULT_MAX_STATES)
     }
 
     /// Extract a [`PhaseGraph`] starting from this model's initial state, exploring at most
@@ -537,10 +644,10 @@ where
         MachinePhase<M>: Ord + fmt::Debug,
         M::Event: fmt::Debug,
     {
-        PhaseGraph::from_machine_bounded_with_key::<M, _, K, _>(
-            &self.init,
-            &self.ctx,
-            &self.events,
+        PhaseGraph::from_machine_with_key::<M, _, K, _>(
+            &self.model.init,
+            &self.model.ctx,
+            &self.model.events,
             max_states,
             &self.state_key,
         )
@@ -548,8 +655,8 @@ where
 
     /// Replay `trace` from this model's initial state, checking initial invariants and every
     /// step's rules.
-    pub fn replay(&self, trace: &[M::Event]) -> Result<StepOutcome<M>, Violation<M>> {
-        self.replay_from(&self.init, trace)
+    pub fn replay(&self, trace: &[M::Event]) -> Result<StepOutcome<M>, Box<Violation<M>>> {
+        self.model.replay(trace)
     }
 
     /// Replay `trace` from an alternate initial state `init`, checking initial invariants and
@@ -558,28 +665,19 @@ where
         &self,
         init: &M::State,
         trace: &[M::Event],
-    ) -> Result<StepOutcome<M>, Violation<M>> {
-        let mut runner = self.runner_from(init.clone())?;
-        let mut effects = Vec::new();
-        for event in trace {
-            let step = runner.step(event.clone())?;
-            effects.extend(step.effects);
-        }
-        Ok(StepOutcome {
-            state: runner.state,
-            effects,
-        })
+    ) -> Result<StepOutcome<M>, Box<Violation<M>>> {
+        self.model.replay_from(init, trace)
     }
 
     /// Start a checked [`Runner`] from this model's initial state, verifying initial invariants
     /// immediately.
-    pub fn runner(&self) -> Result<Runner<'_, M>, Violation<M>> {
-        Runner::new(self.init.clone(), &self.ctx, &self.rules)
+    pub fn runner(&self) -> Result<Runner<'_, M>, Box<Violation<M>>> {
+        self.model.runner()
     }
 
     /// Start a checked [`Runner`] from an alternate initial state `init`, verifying initial
     /// invariants immediately.
-    pub fn runner_from(&self, init: M::State) -> Result<Runner<'_, M>, Violation<M>> {
-        Runner::new(init, &self.ctx, &self.rules)
+    pub fn runner_from(&self, init: M::State) -> Result<Runner<'_, M>, Box<Violation<M>>> {
+        self.model.runner_from(init)
     }
 }

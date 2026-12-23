@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use pyo3::exceptions::{PyAssertionError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList};
@@ -20,6 +18,7 @@ fn violation_kind_str(kind: ViolationKind) -> &'static str {
         ViolationKind::PreCondition => "pre",
         ViolationKind::PostCondition => "post",
         ViolationKind::Liveness => "liveness",
+        other => other.as_str(),
     }
 }
 
@@ -100,23 +99,23 @@ pub(crate) fn build_py_trace_steps(
     for (idx, event) in trace.iter().enumerate() {
         let is_blocked_pre = idx == last_idx && kind == ViolationKind::PreCondition;
         if is_blocked_pre {
-            steps.push(SpectreTraceStep {
-                step: idx + 1,
-                event: *event,
-                prev_state: current,
-                next_state: current,
-                effects: Vec::new(),
-            });
+            steps.push(SpectreTraceStep::new(
+                idx + 1,
+                *event,
+                current,
+                current,
+                Vec::new(),
+            ));
         } else {
             let (next, effects) = PyMachine::transition(&current, event, &())
                 .unwrap_or_else(|| (current, Vec::new()));
-            steps.push(SpectreTraceStep {
-                step: idx + 1,
-                event: *event,
-                prev_state: current,
-                next_state: next,
+            steps.push(SpectreTraceStep::new(
+                idx + 1,
+                *event,
+                current,
+                next,
                 effects,
-            });
+            ));
             current = next;
         }
     }
@@ -467,7 +466,7 @@ impl PyVerifyReport {
 pub(crate) fn finalize_verify_result(
     py: Python<'_>,
     mut ctx: PyVerifyContext,
-    result: Result<spectre::verify::VerifyReport<PyMachine>, SpectreViolation<PyMachine>>,
+    result: spectre::verify::VerifyResult<PyMachine>,
     partial_stats: Option<(usize, usize, usize)>,
     require_phases: Option<Py<PyList>>,
     warn_dead_ends: bool,
@@ -493,20 +492,16 @@ pub(crate) fn finalize_verify_result(
             for (k, v) in &report.maxima {
                 py_maxima.set_item(k, *v)?;
             }
-            let inner = SpectreVerifyReport::<PyFormattedMachine> {
-                states_explored: report.states_explored,
-                transitions_checked: report.transitions_checked,
-                phases_covered: report.phases_covered,
-                exhaustive: report.exhaustive,
-                used_state_key: report.used_state_key,
-                reached_phases: Vec::new(),
-                dead_end_states: report.dead_end_states,
-                max_branching: report.max_branching,
-                counters: report.counters,
-                maxima: report.maxima,
-                lints: Vec::new(),
-                violation: None,
-            };
+            let mut inner = SpectreVerifyReport::<PyFormattedMachine>::default();
+            inner.states_explored = report.states_explored;
+            inner.transitions_checked = report.transitions_checked;
+            inner.phases_covered = report.phases_covered;
+            inner.exhaustive = report.exhaustive;
+            inner.used_state_key = report.used_state_key;
+            inner.dead_end_states = report.dead_end_states;
+            inner.max_branching = report.max_branching;
+            inner.counters = report.counters;
+            inner.maxima = report.maxima;
             let py_report = Py::new(
                 py,
                 PyVerifyReport {
@@ -540,20 +535,20 @@ pub(crate) fn finalize_verify_result(
                 };
                 if !missing.is_empty() {
                     let missing_repr: String = missing.repr()?.extract()?;
-                    warnings.push(SpectreLintWarning {
-                        rule: "require_phases".to_owned(),
-                        message: format!("phase(s) not reached: {missing_repr}"),
-                    });
+                    warnings.push(SpectreLintWarning::new(
+                        "require_phases",
+                        format!("phase(s) not reached: {missing_repr}"),
+                    ));
                 }
             }
             if warn_dead_ends && report.dead_end_states > 0 {
-                warnings.push(SpectreLintWarning {
-                    rule: "warn_dead_ends".to_owned(),
-                    message: format!(
+                warnings.push(SpectreLintWarning::new(
+                    "warn_dead_ends",
+                    format!(
                         "{} non-terminal dead-end state(s) with no progress transitions",
                         report.dead_end_states
                     ),
-                });
+                ));
             }
             if let Some(expected_events) = expected_dead_events {
                 let mut never_generated = Vec::new();
@@ -566,23 +561,20 @@ pub(crate) fn finalize_verify_result(
                     }
                 }
                 if !never_generated.is_empty() {
-                    warnings.push(SpectreLintWarning {
-                        rule: "dead_events".to_owned(),
-                        message: format!(
+                    warnings.push(SpectreLintWarning::new(
+                        "dead_events",
+                        format!(
                             "{} expected event(s) were never generated: {}",
                             never_generated.len(),
                             never_generated.join(", ")
                         ),
-                    });
+                    ));
                 }
             }
             for rule in &lint_rules {
                 let out = rule.callback.bind(py).call1((py_report.bind(py),))?;
                 if let Err(message) = interpret_rule_result(&rule.name, &out)? {
-                    warnings.push(SpectreLintWarning {
-                        rule: rule.name.clone(),
-                        message,
-                    });
+                    warnings.push(SpectreLintWarning::new(rule.name.clone(), message));
                 }
             }
 
@@ -631,27 +623,27 @@ pub(crate) fn finalize_verify_result(
                         effects: py_effects.unbind(),
                     },
                 )?)?;
-                fmt_steps.push(SpectreTraceStep {
-                    step: s.step,
-                    event: repr_val(py, &ctx, s.event)?,
-                    prev_state: repr_state(py, &ctx, s.prev_state)?,
-                    next_state: repr_state(py, &ctx, s.next_state)?,
-                    effects: fmt_effects,
-                });
+                fmt_steps.push(SpectreTraceStep::new(
+                    s.step,
+                    repr_val(py, &ctx, s.event)?,
+                    repr_state(py, &ctx, s.prev_state)?,
+                    repr_state(py, &ctx, s.next_state)?,
+                    fmt_effects,
+                ));
             }
 
             let fmt_state = repr_state(py, &ctx, *violation.state)?;
-            let fmt_violation = SpectreViolation::<PyFormattedMachine> {
-                kind: violation.kind,
-                rule: violation.rule.clone(),
-                message: violation.message.clone(),
-                trace: fmt_trace,
-                state: Box::new(fmt_state),
-                seed_index: violation.seed_index,
-                steps: fmt_steps,
-                shrunk_from: violation.shrunk_from,
-                fuzz_repro: violation.fuzz_repro,
-            };
+            let mut fmt_violation = SpectreViolation::<PyFormattedMachine>::new(
+                violation.kind,
+                violation.rule.clone(),
+                violation.message.clone(),
+                fmt_trace,
+                fmt_state,
+            );
+            fmt_violation.seed_index = violation.seed_index;
+            fmt_violation.steps = fmt_steps;
+            fmt_violation.shrunk_from = violation.shrunk_from;
+            fmt_violation.fuzz_repro = violation.fuzz_repro;
 
             let py_violation = Py::new(
                 py,
@@ -663,26 +655,17 @@ pub(crate) fn finalize_verify_result(
                     seed_index: violation.seed_index,
                     steps: py_steps.unbind(),
                     shrunk_from: violation.shrunk_from,
-                    fuzz_repro: violation.fuzz_repro,
+                    fuzz_repro: violation.fuzz_repro.map(|r| (r.runs, r.max_steps, r.seed)),
                     inner: fmt_violation.clone(),
                 },
             )?;
             let (states_explored, transitions_explored, phases_reached) =
                 partial_stats.unwrap_or((0, 0, 0));
-            let inner = SpectreVerifyReport::<PyFormattedMachine> {
-                states_explored,
-                transitions_checked: transitions_explored,
-                phases_covered: phases_reached,
-                exhaustive: false,
-                used_state_key: false,
-                reached_phases: Vec::new(),
-                dead_end_states: 0,
-                max_branching: 0,
-                counters: BTreeMap::new(),
-                maxima: BTreeMap::new(),
-                lints: Vec::new(),
-                violation: Some(fmt_violation),
-            };
+            let mut inner = SpectreVerifyReport::<PyFormattedMachine>::default();
+            inner.states_explored = states_explored;
+            inner.transitions_checked = transitions_explored;
+            inner.phases_covered = phases_reached;
+            inner.violation = Some(fmt_violation);
             Py::new(
                 py,
                 PyVerifyReport {

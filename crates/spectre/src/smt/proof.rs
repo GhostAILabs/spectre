@@ -43,6 +43,23 @@ pub(super) struct Transition {
 }
 
 /// Inductive safety proof builder over symbolic integer variables.
+///
+/// # Example
+///
+/// ```
+/// use spectre::smt::{SmtConfig, SmtProof, SymInt};
+///
+/// let count = SymInt::var("count");
+/// let report = SmtProof::new()
+///     .var("count", 0, 1_000_000)
+///     .init(count.eq(0))
+///     .invariant("non_negative", count.ge(0))
+///     .transition("inc", count.lt(1_000_000), [("count", &count + 1)])
+///     .transition("dec", count.gt(0), [("count", &count - 1)])
+///     .verify(&SmtConfig::default())
+///     .assert_proved();
+/// assert!(report.is_proved());
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct SmtProof {
     vars: Vec<VarDecl>,
@@ -98,6 +115,7 @@ impl Default for SmtConfig {
 }
 
 /// Outcome of an inductive safety verification run.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SmtOutcome {
     /// Every base-case and inductive-step obligation was soundly proved.

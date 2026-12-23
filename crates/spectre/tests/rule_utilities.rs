@@ -1,5 +1,4 @@
 #![cfg(all(feature = "derive", feature = "verify"))]
-#![allow(clippy::result_large_err)]
 
 //! Rigorous tests for `RuleOutcome` (`bool` vs `Result<(), &'static str>` / `Result<(), String>`)
 //! and the 5 `RuleSet` utility wrappers:
