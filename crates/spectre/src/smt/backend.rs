@@ -1,14 +1,16 @@
 //! Pluggable solver backends for [`SmtProof`].
 //!
-//! Spectre ships with two built-in backends:
+//! Spectre ships with three built-in backends:
 //!
 //! - [`BuiltIn`]: pure-Rust, zero-dependency boundary refuter and interval-refinement
 //!   prover. Proves per-variable bounds and guard-protected updates in microseconds
 //!   without spawning any subprocess.
 //! - [`Z3`]: runs the fast pure-Rust stages first, then discharges remaining relational
 //!   or non-linear obligations via `z3 -in -smt2`.
+//! - [`Cvc5`]: runs the fast pure-Rust stages first, then discharges remaining relational
+//!   or non-linear obligations via `cvc5 --lang smt2 --produce-models`.
 //!
-//! Custom SMT-LIB2 solvers (such as `yices-smt2` or `cvc5`) can be integrated in a
+//! Custom SMT-LIB2 solvers (such as `yices-smt2`) can be integrated in a
 //! few lines by implementing [`SmtBackend`] and delegating to
 //! [`solve_via_smtlib_command`].
 
@@ -26,6 +28,10 @@ use super::proof::{SmtConfig, SmtProof, SmtReport};
 /// Pinned official `Z3Prover/z3` release version downloaded by
 /// [`Z3::ensure_installed`].
 const PINNED_Z3_VERSION: &str = "4.13.4";
+
+/// Pinned official `cvc5/cvc5` release version downloaded by
+/// [`Cvc5::ensure_installed`].
+const PINNED_CVC5_VERSION: &str = "1.5.0";
 
 /// Counter for unique temporary staging directories during downloads.
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -87,23 +93,8 @@ pub struct Z3 {
 
 impl Default for Z3 {
     fn default() -> Self {
-        if let Some(env_bin) = env_var_non_empty("SPECTRE_Z3_BIN") {
-            return Self { bin: env_bin };
-        }
-        if is_z3_runnable(OsStr::new("z3")) {
-            return Self {
-                bin: "z3".to_string(),
-            };
-        }
-        if let Some(cached) = Self::cached_binary_path() {
-            if cached.is_file() {
-                return Self {
-                    bin: cached.to_string_lossy().into_owned(),
-                };
-            }
-        }
         Self {
-            bin: "z3".to_string(),
+            bin: resolve_default_binary("SPECTRE_Z3_BIN", "z3", Self::cached_binary_path()),
         }
     }
 }
@@ -131,14 +122,7 @@ impl Z3 {
     ///   to `%USERPROFILE%\AppData\Local\spectre\bin\z3-4.13.4\z3.exe`)
     #[must_use]
     pub fn cached_binary_path() -> Option<PathBuf> {
-        let base = cache_base_dir()?;
-        let bin_name = if cfg!(windows) { "z3.exe" } else { "z3" };
-        Some(
-            base.join("spectre")
-                .join("bin")
-                .join(format!("z3-{PINNED_Z3_VERSION}"))
-                .join(bin_name),
-        )
+        cached_solver_path("z3", PINNED_Z3_VERSION)
     }
 
     /// Resolve a runnable `z3` binary, downloading and caching the pinned
@@ -159,80 +143,14 @@ impl Z3 {
     /// invalid, the host platform has no pinned asset, the download or archive
     /// extraction fails, or the SHA-256 checksum does not match.
     pub fn ensure_installed() -> Result<Self, String> {
-        if let Some(env_bin) = env_var_non_empty("SPECTRE_Z3_BIN") {
-            if is_z3_runnable(OsStr::new(&env_bin)) {
-                return Ok(Self::with_binary(env_bin));
-            }
-            return Err(format!(
-                "SPECTRE_Z3_BIN is set to '{env_bin}', but `{env_bin} --version` failed to run"
-            ));
-        }
-
-        if is_z3_runnable(OsStr::new("z3")) {
-            return Ok(Self::with_binary("z3"));
-        }
-
-        let cached_path = Self::cached_binary_path().ok_or_else(|| {
-            "unable to determine cache directory (set XDG_CACHE_HOME/HOME or LOCALAPPDATA, or install z3 on PATH)"
-                .to_string()
-        })?;
-
-        if cached_path.is_file() && is_z3_runnable(cached_path.as_os_str()) {
-            return Ok(Self::with_binary(
-                cached_path.to_string_lossy().into_owned(),
-            ));
-        }
-
-        let asset = pinned_asset_for_host()?;
-        let cache_dir = cached_path
-            .parent()
-            .ok_or_else(|| "invalid cached Z3 binary path".to_string())?;
-        fs::create_dir_all(cache_dir).map_err(|e| {
-            format!(
-                "failed to create Z3 cache directory '{}': {e}",
-                cache_dir.display()
-            )
-        })?;
-
-        let temp_dir = TempDirGuard::new_in(cache_dir)?;
-        let zip_path = temp_dir.path().join("z3.zip");
-
-        download_file(asset.url, &zip_path)?;
-
-        let actual_sha256 = sha256_file(&zip_path)?;
-        if actual_sha256 != asset.sha256 {
-            return Err(format!(
-                "SHA-256 mismatch for {}: expected {}, got {}",
-                asset.url, asset.sha256, actual_sha256
-            ));
-        }
-
-        let extract_dir = temp_dir.path().join("extract");
-        fs::create_dir_all(&extract_dir)
-            .map_err(|e| format!("failed to create extract directory: {e}"))?;
-
-        let staged_bin = extract_z3_binary(&zip_path, &extract_dir, asset.inner_bin, cache_dir)?;
-        set_executable_permissions(&staged_bin)?;
-
-        if let Err(rename_err) = fs::rename(&staged_bin, &cached_path) {
-            if !(cached_path.is_file() && is_z3_runnable(cached_path.as_os_str())) {
-                return Err(format!(
-                    "failed to move extracted Z3 binary into '{}': {rename_err}",
-                    cached_path.display()
-                ));
-            }
-        }
-
-        if !is_z3_runnable(cached_path.as_os_str()) {
-            return Err(format!(
-                "downloaded Z3 binary at '{}' failed `--version` smoke check",
-                cached_path.display()
-            ));
-        }
-
-        Ok(Self::with_binary(
-            cached_path.to_string_lossy().into_owned(),
-        ))
+        let bin = ensure_solver_installed(
+            "Z3",
+            "z3",
+            "SPECTRE_Z3_BIN",
+            Self::cached_binary_path(),
+            pinned_z3_asset_for_host,
+        )?;
+        Ok(Self::with_binary(bin))
     }
 }
 
@@ -243,6 +161,102 @@ impl SmtBackend for Z3 {
 
     fn solve(&self, proof: &SmtProof, config: &SmtConfig) -> SmtReport {
         solve_via_smtlib_command(self.name(), &self.bin, &["-in", "-smt2"], proof, config)
+    }
+}
+
+/// External cvc5 solver backend (`cvc5 --lang smt2 --produce-models`).
+///
+/// Runs the fast pure-Rust Stage 1 (boundary refutation) and Stage 2
+/// (interval refinement) passes first, then discharges any remaining
+/// relational or non-linear obligations via a cvc5 subprocess under
+/// [`SmtConfig::timeout_ms`].
+///
+/// [`Cvc5::default`] checks `SPECTRE_CVC5_BIN`, `cvc5` on `PATH`, and Spectre's
+/// local cache ([`Cvc5::cached_binary_path`]) without performing any network
+/// requests. Call [`Cvc5::ensure_installed`] to automatically download,
+/// SHA-256-verify, and cache the pinned official cvc5 binary when `cvc5` is not
+/// yet installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cvc5 {
+    bin: String,
+}
+
+impl Default for Cvc5 {
+    fn default() -> Self {
+        Self {
+            bin: resolve_default_binary("SPECTRE_CVC5_BIN", "cvc5", Self::cached_binary_path()),
+        }
+    }
+}
+
+impl Cvc5 {
+    /// Create a [`Cvc5`] backend targeting a custom `cvc5` executable path.
+    #[must_use]
+    pub fn with_binary(bin: impl Into<String>) -> Self {
+        Self { bin: bin.into() }
+    }
+
+    /// Return the configured `cvc5` executable name or path.
+    #[must_use]
+    pub fn binary(&self) -> &str {
+        &self.bin
+    }
+
+    /// Return the platform-appropriate cache path for Spectre's pinned cvc5
+    /// binary, or `None` if no user cache/home directory environment variable
+    /// is set.
+    ///
+    /// - Unix: `$XDG_CACHE_HOME/spectre/bin/cvc5-1.5.0/cvc5` (falling back to
+    ///   `$HOME/.cache/spectre/bin/cvc5-1.5.0/cvc5`)
+    /// - Windows: `%LOCALAPPDATA%\spectre\bin\cvc5-1.5.0\cvc5.exe` (falling back
+    ///   to `%USERPROFILE%\AppData\Local\spectre\bin\cvc5-1.5.0\cvc5.exe`)
+    #[must_use]
+    pub fn cached_binary_path() -> Option<PathBuf> {
+        cached_solver_path("cvc5", PINNED_CVC5_VERSION)
+    }
+
+    /// Resolve a runnable `cvc5` binary, downloading and caching the pinned
+    /// official `cvc5/cvc5` release if necessary.
+    ///
+    /// Resolution order:
+    /// 1. `SPECTRE_CVC5_BIN` environment variable (fails immediately if set to a
+    ///    non-runnable path).
+    /// 2. `cvc5` already available on `PATH` (zero network).
+    /// 3. Already-cached binary at [`Cvc5::cached_binary_path`] (zero network).
+    /// 4. Download the pinned official GitHub release archive for the host
+    ///    `(OS, ARCH)`, verify its exact SHA-256 digest in pure Rust, extract
+    ///    the `cvc5` executable, and atomically install it into the cache path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `Err(String)` describing the failure if `SPECTRE_CVC5_BIN` is
+    /// invalid, the host platform has no pinned asset, the download or archive
+    /// extraction fails, or the SHA-256 checksum does not match.
+    pub fn ensure_installed() -> Result<Self, String> {
+        let bin = ensure_solver_installed(
+            "cvc5",
+            "cvc5",
+            "SPECTRE_CVC5_BIN",
+            Self::cached_binary_path(),
+            pinned_cvc5_asset_for_host,
+        )?;
+        Ok(Self::with_binary(bin))
+    }
+}
+
+impl SmtBackend for Cvc5 {
+    fn name(&self) -> &'static str {
+        "cvc5"
+    }
+
+    fn solve(&self, proof: &SmtProof, config: &SmtConfig) -> SmtReport {
+        solve_via_smtlib_command(
+            self.name(),
+            &self.bin,
+            &["--lang", "smt2", "--produce-models"],
+            proof,
+            config,
+        )
     }
 }
 
@@ -280,50 +294,210 @@ pub fn solve_via_smtlib_command(
 }
 
 // ============================================================================
-// Z3 Auto-Install & Cache Helpers
+// Solver Auto-Install & Cache Helpers (Z3 & cvc5)
 // ============================================================================
 
 #[derive(Clone, Copy, Debug)]
-struct Z3ReleaseAsset {
+struct ReleaseAsset {
     url: &'static str,
     sha256: &'static str,
     inner_bin: &'static str,
 }
 
-fn pinned_asset_for_host() -> Result<Z3ReleaseAsset, String> {
+fn cached_solver_path(solver_id: &str, version: &str) -> Option<PathBuf> {
+    let base = cache_base_dir()?;
+    let bin_name = solver_bin_filename(solver_id);
+    Some(
+        base.join("spectre")
+            .join("bin")
+            .join(format!("{solver_id}-{version}"))
+            .join(bin_name),
+    )
+}
+
+fn solver_bin_filename(solver_id: &str) -> String {
+    if cfg!(windows) {
+        format!("{solver_id}.exe")
+    } else {
+        solver_id.to_string()
+    }
+}
+
+fn resolve_default_binary(env_var: &str, default_bin: &str, cached: Option<PathBuf>) -> String {
+    if let Some(env_bin) = env_var_non_empty(env_var) {
+        return env_bin;
+    }
+    if is_binary_runnable(OsStr::new(default_bin)) {
+        return default_bin.to_string();
+    }
+    if let Some(cached) = cached {
+        if cached.is_file() {
+            return cached.to_string_lossy().into_owned();
+        }
+    }
+    default_bin.to_string()
+}
+
+fn ensure_solver_installed(
+    label: &str,
+    solver_id: &str,
+    env_var: &str,
+    cached_path: Option<PathBuf>,
+    select_asset: fn() -> Result<ReleaseAsset, String>,
+) -> Result<String, String> {
+    if let Some(env_bin) = env_var_non_empty(env_var) {
+        if is_binary_runnable(OsStr::new(&env_bin)) {
+            return Ok(env_bin);
+        }
+        return Err(format!(
+            "{env_var} is set to '{env_bin}', but `{env_bin} --version` failed to run"
+        ));
+    }
+
+    if is_binary_runnable(OsStr::new(solver_id)) {
+        return Ok(solver_id.to_string());
+    }
+
+    let cached_path = cached_path.ok_or_else(|| {
+        format!(
+            "unable to determine cache directory (set XDG_CACHE_HOME/HOME or LOCALAPPDATA, or install {solver_id} on PATH)"
+        )
+    })?;
+
+    if cached_path.is_file() && is_binary_runnable(cached_path.as_os_str()) {
+        return Ok(cached_path.to_string_lossy().into_owned());
+    }
+
+    let asset = select_asset()?;
+    let cache_dir = cached_path
+        .parent()
+        .ok_or_else(|| format!("invalid cached {label} binary path"))?;
+    fs::create_dir_all(cache_dir).map_err(|e| {
+        format!(
+            "failed to create {label} cache directory '{}': {e}",
+            cache_dir.display()
+        )
+    })?;
+
+    let temp_dir = TempDirGuard::new_in(cache_dir, solver_id)?;
+    let zip_path = temp_dir.path().join(format!("{solver_id}.zip"));
+
+    download_file(label, asset.url, &zip_path)?;
+
+    let actual_sha256 = sha256_file(&zip_path)?;
+    if actual_sha256 != asset.sha256 {
+        return Err(format!(
+            "SHA-256 mismatch for {}: expected {}, got {}",
+            asset.url, asset.sha256, actual_sha256
+        ));
+    }
+
+    let extract_dir = temp_dir.path().join("extract");
+    fs::create_dir_all(&extract_dir)
+        .map_err(|e| format!("failed to create extract directory: {e}"))?;
+
+    let bin_name = solver_bin_filename(solver_id);
+    let staged_bin = extract_archive_binary(
+        label,
+        &zip_path,
+        &extract_dir,
+        asset.inner_bin,
+        &bin_name,
+        cache_dir,
+    )?;
+    set_executable_permissions(&staged_bin)?;
+
+    if let Err(rename_err) = fs::rename(&staged_bin, &cached_path) {
+        if !(cached_path.is_file() && is_binary_runnable(cached_path.as_os_str())) {
+            return Err(format!(
+                "failed to move extracted {label} binary into '{}': {rename_err}",
+                cached_path.display()
+            ));
+        }
+    }
+
+    if !is_binary_runnable(cached_path.as_os_str()) {
+        return Err(format!(
+            "downloaded {label} binary at '{}' failed `--version` smoke check",
+            cached_path.display()
+        ));
+    }
+
+    Ok(cached_path.to_string_lossy().into_owned())
+}
+
+fn pinned_z3_asset_for_host() -> Result<ReleaseAsset, String> {
     match (env::consts::OS, env::consts::ARCH) {
-        ("linux", "x86_64") => Ok(Z3ReleaseAsset {
+        ("linux", "x86_64") => Ok(ReleaseAsset {
             url: "https://github.com/Z3Prover/z3/releases/download/z3-4.13.4/z3-4.13.4-x64-glibc-2.35.zip",
             sha256: "93f91f9c6f4a00a041c19fc7a74adc1f441c8244ce70d486e19abcd89c6a014b",
             inner_bin: "z3-4.13.4-x64-glibc-2.35/bin/z3",
         }),
-        ("linux", "aarch64") => Ok(Z3ReleaseAsset {
+        ("linux", "aarch64") => Ok(ReleaseAsset {
             url: "https://github.com/Z3Prover/z3/releases/download/z3-4.13.4/z3-4.13.4-arm64-glibc-2.34.zip",
             sha256: "37533e7a06f82ac28d9dfe9c10dc143013afbca2515dc236cce35b952808b2b9",
             inner_bin: "z3-4.13.4-arm64-glibc-2.34/bin/z3",
         }),
-        ("macos", "aarch64") => Ok(Z3ReleaseAsset {
+        ("macos", "aarch64") => Ok(ReleaseAsset {
             url: "https://github.com/Z3Prover/z3/releases/download/z3-4.13.4/z3-4.13.4-arm64-osx-13.7.1.zip",
             sha256: "e23d03005558c1b5d3c1b8bd503e65b84edfe3f1ae4298bd8c4710b5b0a645eb",
             inner_bin: "z3-4.13.4-arm64-osx-13.7.1/bin/z3",
         }),
-        ("macos", "x86_64") => Ok(Z3ReleaseAsset {
+        ("macos", "x86_64") => Ok(ReleaseAsset {
             url: "https://github.com/Z3Prover/z3/releases/download/z3-4.13.4/z3-4.13.4-x64-osx-13.7.1.zip",
             sha256: "7598c2be3129429e83fb5082b92ae973f41a6a289873b4ea33180d9072067e80",
             inner_bin: "z3-4.13.4-x64-osx-13.7.1/bin/z3",
         }),
-        ("windows", "x86_64") => Ok(Z3ReleaseAsset {
+        ("windows", "x86_64") => Ok(ReleaseAsset {
             url: "https://github.com/Z3Prover/z3/releases/download/z3-4.13.4/z3-4.13.4-x64-win.zip",
             sha256: "0a36dd5654fe423d23a727c4570c9db9a315926a4301189b868b6eb9bfd5979d",
             inner_bin: "z3-4.13.4-x64-win/bin/z3.exe",
         }),
-        ("windows", "aarch64") => Ok(Z3ReleaseAsset {
+        ("windows", "aarch64") => Ok(ReleaseAsset {
             url: "https://github.com/Z3Prover/z3/releases/download/z3-4.13.4/z3-4.13.4-arm64-win.zip",
             sha256: "814a5d226d308cea85e335b50621316ad18bafe330449d3d73dac403e7de591d",
             inner_bin: "z3-4.13.4-arm64-win/bin/z3.exe",
         }),
         (os, arch) => Err(format!(
             "no pinned Z3 {PINNED_Z3_VERSION} release asset for {os}/{arch}; install z3 manually or set SPECTRE_Z3_BIN"
+        )),
+    }
+}
+
+fn pinned_cvc5_asset_for_host() -> Result<ReleaseAsset, String> {
+    match (env::consts::OS, env::consts::ARCH) {
+        ("linux", "x86_64") => Ok(ReleaseAsset {
+            url: "https://github.com/cvc5/cvc5/releases/download/cvc5-1.5.0/cvc5-Linux-x86_64-static.zip",
+            sha256: "1627d6a1debbb64d1f7ae3659233d8e14e1ac53db22c1f4e5663da8972ddd6a6",
+            inner_bin: "cvc5-Linux-x86_64-static/bin/cvc5",
+        }),
+        ("linux", "aarch64") => Ok(ReleaseAsset {
+            url: "https://github.com/cvc5/cvc5/releases/download/cvc5-1.5.0/cvc5-Linux-arm64-static.zip",
+            sha256: "c45433d352b5ca1af8ccbccd222cc2e2fa4e7b0d83a7a86372e02e2d49883f7e",
+            inner_bin: "cvc5-Linux-arm64-static/bin/cvc5",
+        }),
+        ("macos", "aarch64") => Ok(ReleaseAsset {
+            url: "https://github.com/cvc5/cvc5/releases/download/cvc5-1.5.0/cvc5-macOS-arm64-static.zip",
+            sha256: "6958a0816f2dffda05ba1fa576e4614fceeaf58651132c5e5100860f304694de",
+            inner_bin: "cvc5-macOS-arm64-static/bin/cvc5",
+        }),
+        ("macos", "x86_64") => Ok(ReleaseAsset {
+            url: "https://github.com/cvc5/cvc5/releases/download/cvc5-1.5.0/cvc5-macOS-x86_64-static.zip",
+            sha256: "5eafe31654d60024bc8c125241a21ed815acffcf996cbadb894530773e9637c1",
+            inner_bin: "cvc5-macOS-x86_64-static/bin/cvc5",
+        }),
+        ("windows", "x86_64") => Ok(ReleaseAsset {
+            url: "https://github.com/cvc5/cvc5/releases/download/cvc5-1.5.0/cvc5-Win64-x86_64-static.zip",
+            sha256: "0a7a62acbe96f09834ff1b537594a7d459ad96db0cd722eaf85456515ad80043",
+            inner_bin: "cvc5-Win64-x86_64-static/bin/cvc5.exe",
+        }),
+        ("windows", "aarch64") => Ok(ReleaseAsset {
+            url: "https://github.com/cvc5/cvc5/releases/download/cvc5-1.5.0/cvc5-Win64-arm64-static.zip",
+            sha256: "ecb6ba6cb7b7081ed19029793eb8f08e7d74874f2fbfe51ce06fa224c2551cab",
+            inner_bin: "cvc5-Win64-arm64-static/bin/cvc5.exe",
+        }),
+        (os, arch) => Err(format!(
+            "no pinned cvc5 {PINNED_CVC5_VERSION} release asset for {os}/{arch}; install cvc5 manually or set SPECTRE_CVC5_BIN"
         )),
     }
 }
@@ -350,7 +524,7 @@ fn cache_base_dir() -> Option<PathBuf> {
     }
 }
 
-fn is_z3_runnable(bin: &OsStr) -> bool {
+fn is_binary_runnable(bin: &OsStr) -> bool {
     Command::new(bin)
         .arg("--version")
         .stdin(Stdio::null())
@@ -366,10 +540,10 @@ struct TempDirGuard {
 }
 
 impl TempDirGuard {
-    fn new_in(parent: &Path) -> Result<Self, String> {
+    fn new_in(parent: &Path, prefix: &str) -> Result<Self, String> {
         let pid = std::process::id();
         let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!(".tmp-z3-{pid}-{seq}"));
+        let path = parent.join(format!(".tmp-{prefix}-{pid}-{seq}"));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path)
             .map_err(|e| format!("failed to create temp directory '{}': {e}", path.display()))?;
@@ -388,17 +562,17 @@ impl Drop for TempDirGuard {
 }
 
 #[cfg(not(windows))]
-fn download_file(url: &str, dest: &Path) -> Result<(), String> {
+fn download_file(label: &str, url: &str, dest: &Path) -> Result<(), String> {
     let output = Command::new("curl")
         .args(["-fsSL", "--retry", "2", "--connect-timeout", "15", "-o"])
         .arg(dest)
         .arg(url)
         .output()
-        .map_err(|e| format!("failed to run `curl` to download Z3 from {url}: {e}"))?;
+        .map_err(|e| format!("failed to run `curl` to download {label} from {url}: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
-            "failed to download Z3 from {url} (status {}): {}",
+            "failed to download {label} from {url} (status {}): {}",
             output.status,
             stderr.trim()
         ));
@@ -407,7 +581,7 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn download_file(url: &str, dest: &Path) -> Result<(), String> {
+fn download_file(label: &str, url: &str, dest: &Path) -> Result<(), String> {
     let dest_escaped = dest.to_string_lossy().replace('\'', "''");
     let script = format!(
         "$ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -UseBasicParsing -Uri '{url}' -OutFile '{dest_escaped}'"
@@ -415,11 +589,11 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
     let output = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
-        .map_err(|e| format!("failed to run PowerShell to download Z3 from {url}: {e}"))?;
+        .map_err(|e| format!("failed to run PowerShell to download {label} from {url}: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
-            "failed to download Z3 from {url} (status {}): {}",
+            "failed to download {label} from {url} (status {}): {}",
             output.status,
             stderr.trim()
         ));
@@ -428,10 +602,12 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn extract_z3_binary(
+fn extract_archive_binary(
+    label: &str,
     zip_path: &Path,
     extract_dir: &Path,
     inner_bin: &str,
+    bin_name: &str,
     _cache_dir: &Path,
 ) -> Result<PathBuf, String> {
     let unzip_attempt = Command::new("unzip")
@@ -444,7 +620,7 @@ fn extract_z3_binary(
 
     if let Ok(out) = unzip_attempt {
         if out.status.success() {
-            let bin = extract_dir.join("z3");
+            let bin = extract_dir.join(bin_name);
             if bin.is_file() {
                 return Ok(bin);
             }
@@ -458,12 +634,12 @@ fn extract_z3_binary(
         .arg(extract_dir)
         .arg(inner_bin)
         .output()
-        .map_err(|e| format!("failed to extract Z3 archive with `unzip` or `tar`: {e}"))?;
+        .map_err(|e| format!("failed to extract {label} archive with `unzip` or `tar`: {e}"))?;
 
     if !tar_out.status.success() {
         let stderr = String::from_utf8_lossy(&tar_out.stderr);
         return Err(format!(
-            "failed to extract '{inner_bin}' from Z3 archive (status {}): {}",
+            "failed to extract '{inner_bin}' from {label} archive (status {}): {}",
             tar_out.status,
             stderr.trim()
         ));
@@ -472,17 +648,19 @@ fn extract_z3_binary(
     let extracted = extract_dir.join(inner_bin);
     if !extracted.is_file() {
         return Err(format!(
-            "extracted Z3 archive did not contain expected binary '{inner_bin}'"
+            "extracted {label} archive did not contain expected binary '{inner_bin}'"
         ));
     }
     Ok(extracted)
 }
 
 #[cfg(windows)]
-fn extract_z3_binary(
+fn extract_archive_binary(
+    label: &str,
     zip_path: &Path,
     extract_dir: &Path,
     inner_bin: &str,
+    bin_name: &str,
     cache_dir: &Path,
 ) -> Result<PathBuf, String> {
     let bin_dir_prefix = inner_bin.rsplit_once('/').map(|(dir, _)| dir);
@@ -513,13 +691,13 @@ fn extract_z3_binary(
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .output()
             .map_err(|e| {
-                format!("failed to run PowerShell ZipFile extraction on Z3 archive: {e}")
+                format!("failed to run PowerShell ZipFile extraction on {label} archive: {e}")
             })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!(
-                "failed to extract Z3 archive (status {}): {}",
+                "failed to extract {label} archive (status {}): {}",
                 output.status,
                 stderr.trim()
             ));
@@ -528,16 +706,16 @@ fn extract_z3_binary(
 
     let extracted = if expected_path.is_file() {
         expected_path
-    } else if let Some(found) = find_file_named(extract_dir, "z3.exe") {
+    } else if let Some(found) = find_file_named(extract_dir, bin_name) {
         found
     } else {
         return Err(format!(
-            "extracted Z3 archive did not contain expected binary '{inner_bin}'"
+            "extracted {label} archive did not contain expected binary '{inner_bin}'"
         ));
     };
 
-    // Copy bundled MSVC runtime DLLs alongside `z3.exe` if present so it runs
-    // on clean Windows hosts without a separately installed VC++ redistributable.
+    // Copy bundled MSVC runtime DLLs alongside the executable if present so it
+    // runs on clean Windows hosts without a separately installed VC++ redistributable.
     if let Some(bin_dir) = extracted.parent() {
         if let Ok(entries) = fs::read_dir(bin_dir) {
             for entry in entries.flatten() {
@@ -864,7 +1042,14 @@ mod tests {
             let rendered = path.to_string_lossy();
             assert!(
                 rendered.contains(&format!("z3-{PINNED_Z3_VERSION}")),
-                "expected cached path to contain pinned version, got: {rendered}"
+                "expected cached path to contain pinned Z3 version, got: {rendered}"
+            );
+        }
+        if let Some(path) = Cvc5::cached_binary_path() {
+            let rendered = path.to_string_lossy();
+            assert!(
+                rendered.contains(&format!("cvc5-{PINNED_CVC5_VERSION}")),
+                "expected cached path to contain pinned cvc5 version, got: {rendered}"
             );
         }
     }
@@ -873,9 +1058,19 @@ mod tests {
     fn ensure_installed_resolves_runnable_z3() {
         let z3 = Z3::ensure_installed().expect("Z3::ensure_installed() should succeed");
         assert!(
-            is_z3_runnable(OsStr::new(z3.binary())),
+            is_binary_runnable(OsStr::new(z3.binary())),
             "resolved Z3 binary '{}' must be runnable",
             z3.binary()
+        );
+    }
+
+    #[test]
+    fn ensure_installed_resolves_runnable_cvc5() {
+        let cvc5 = Cvc5::ensure_installed().expect("Cvc5::ensure_installed() should succeed");
+        assert!(
+            is_binary_runnable(OsStr::new(cvc5.binary())),
+            "resolved cvc5 binary '{}' must be runnable",
+            cvc5.binary()
         );
     }
 }

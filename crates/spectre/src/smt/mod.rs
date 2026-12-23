@@ -19,9 +19,9 @@
 //!    per-variable integer intervals from `init`, `invariant`, `guard`, and
 //!    `ite` branch conditions, then evaluates next-state invariants with sound
 //!    interval arithmetic.
-//! 3. **External SMT-LIB2 subprocess** ([`backend::Z3`] or a custom
-//!    [`SmtBackend`] using [`backend::solve_via_smtlib_command`]): invoked only
-//!    when Stage 1 did not refute and Stage 2 was inconclusive, under a strict
+//! 3. **External SMT-LIB2 subprocess** ([`backend::Z3`], [`backend::Cvc5`], or a
+//!    custom [`SmtBackend`] using [`backend::solve_via_smtlib_command`]): invoked
+//!    only when Stage 1 did not refute and Stage 2 was inconclusive, under a strict
 //!    wall-clock deadline ([`SmtConfig::timeout_ms`]).
 //!
 //! # Performance Disclaimer

@@ -1,12 +1,21 @@
-# SMT Ledger & Risk Ceiling (Rust, `smt` + Z3)
+# Escrow & Fraud-Guard Ledger (BFS + Unbounded SMT with Z3 & cvc5)
 
-Demonstrates when to reach for symbolic SMT induction (`backend::Z3`) over explicit-state BFS or per-variable interval refinement. Uses `Z3::ensure_installed()` so anyone can run it in one command — if `z3` is not already on `PATH`, Spectre automatically downloads, SHA-256-verifies, and caches the pinned official Z3 binary.
+Demonstrates how a production engineering team combines **exhaustive BFS** on a real Spectre `Machine` with **unbounded relational SMT proofs** (`smt::backend::Z3` and `smt::backend::Cvc5`) over the same domain. Uses `Z3::ensure_installed()` and `Cvc5::ensure_installed()` so anyone can run it in one command — if `z3` or `cvc5` is not already on `PATH`, Spectre automatically downloads, SHA-256-verifies, and caches the pinned official binaries.
 
-## What the model checks
+## What the example checks
 
-1. **Unbounded Ledger Conservation (`available + reserved + settled == total_deposited`):** Proves conservation of money across `deposit`, `reserve`, `settle`, and `release` for balances and arbitrary transfer amounts up to `$10,000,000,000.00` (`10^12` cents — over `10^24` states, impossible for BFS and inconclusive for per-variable interval refinement, proved by Z3 in milliseconds).
-2. **Linear Risk-Score Ceiling (`3 * failed_logins + 5 * flagged_transfers <= 100`):** Proves a weighted linear risk model never breaches its safety ceiling across `record_failed_login`, `record_flagged_transfer`, and `cool_down`.
-3. **Concrete Counterexample on a Buggy Transition:** Omits the `reserved >= amount` guard on `settle_unguarded` and prints Z3's exact concrete counterexample assignment showing how the bound breaks.
+### Part A — Exhaustive BFS on `EscrowMachine`
+- Real `Machine` with phases `Open`, `HoldActive`, `Settled` (`#[terminal]`), and `Frozen` (`#[terminal]`), events `PlaceHold`, `ReleaseHold`, `SettleHold`, `RecordFailedAuth`, `RecordFlaggedTransfer`, `CoolDown`, and effects `PostLedgerEntry` and `FreezeAccount`.
+- `Model::new(...).verify(10_000).assert_ok()` proves:
+  - Conservation of funds and phase-to-balance alignment across all 4 reachable phases.
+  - `Settled` and `Frozen` are immutable terminals (`terminal_immutable()`).
+  - Every `PostLedgerEntry` matches a valid hold/release/settle balance delta, and `FreezeAccount` is emitted only when entering `Frozen`.
+  - Liveness: every reachable state can always reach a terminal (`can_always_reach_terminal()`).
+
+### Part B — Unbounded Symbolic SMT (`Z3` & `Cvc5`)
+1. **Unbounded Ledger Conservation (`available + reserved + settled == total_deposited`):** Proves conservation of money across `deposit`, `place_hold`, `settle_hold`, and `release_hold` for balances and arbitrary transfer amounts up to `$10,000,000,000.00` (`10^12` cents — over `10^24` states, impossible for BFS and inconclusive for per-variable interval refinement, proved by both Z3 and cvc5 in milliseconds).
+2. **Linear Fraud-Risk Ceiling (`3 * failed_auths + 5 * flagged_transfers <= 100`):** Proves the weighted linear risk model never breaches `RISK_CEILING` before `FreezeAccount` across `record_failed_auth`, `record_flagged_transfer`, and `cool_down`.
+3. **Concrete Counterexample on a Buggy Transition:** Omits the `reserved >= amount` guard on `settle_unguarded` and prints exact concrete counterexample assignments from both Z3 and cvc5.
 
 ## Verify & Run
 

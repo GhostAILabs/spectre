@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::process::Command;
 
-use spectre::smt::backend::{BuiltIn, Z3};
+use spectre::smt::backend::{BuiltIn, Cvc5, Z3};
 use spectre::smt::{SmtConfig, SmtOutcome, SmtProof, SymBool, SymInt};
 
 // ============================================================================
@@ -444,21 +444,24 @@ fn heuristic_prover_differential_soundness() {
 
 #[test]
 fn z3_differential_soundness() {
-    let z3_available = Command::new("z3")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-
-    if !z3_available {
-        if std::env::var("SPECTRE_REQUIRE_Z3").as_deref() == Ok("1") {
-            panic!("SPECTRE_REQUIRE_Z3=1 is set, but `z3` was not found on PATH");
+    let z3 = {
+        let default = Z3::default();
+        let runnable = Command::new(default.binary())
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if runnable {
+            default
+        } else if std::env::var("SPECTRE_REQUIRE_Z3").as_deref() == Ok("1") {
+            Z3::ensure_installed()
+                .expect("SPECTRE_REQUIRE_Z3=1 is set, but `z3` could not be located or installed")
+        } else {
+            eprintln!("skipping z3_differential_soundness: `z3` not found");
+            return;
         }
-        eprintln!("skipping z3_differential_soundness: `z3` not found on PATH");
-        return;
-    }
+    };
 
-    let z3 = Z3::default();
     let cfg = SmtConfig::default().with_timeout_ms(2_000);
 
     // Edge case 1: (2 + 1) * x constant-folded so QF_LIA succeeds in Z3 without syntax errors.
@@ -474,7 +477,7 @@ fn z3_differential_soundness() {
             .to_smtlib2_base()
             .contains("(set-logic QF_LIA)")
     );
-    let fold_report = linear_fold_proof.verify::<Z3>();
+    let fold_report = linear_fold_proof.verify_with(&z3, cfg.clone());
     assert!(
         matches!(fold_report.outcome, SmtOutcome::Proved { method: "z3" }),
         "expected Z3 to prove constant-folded (2 + 1) * x under QF_LIA, got:\n{}",
@@ -503,7 +506,7 @@ fn z3_differential_soundness() {
             t0.lt(100).and(let_v.lt(100)),
             [("_t0", &t0 + 1), ("let", &let_v + 1)],
         );
-    let adv_report = adversarial_proof.verify::<Z3>();
+    let adv_report = adversarial_proof.verify_with(&z3, cfg.clone());
     assert!(
         matches!(adv_report.outcome, SmtOutcome::Proved { method: "z3" }),
         "expected Z3 to prove adversarial variable-name formula, got:\n{}",
@@ -516,5 +519,105 @@ fn z3_differential_soundness() {
         let case = Case::generate(&mut rng);
         let report = case.to_proof().verify_with(&z3, cfg.clone());
         check_soundness(&case, &report.outcome, idx, false);
+    }
+}
+
+#[test]
+fn differential_builtin_vs_cvc5_random_formulas() {
+    let cvc5 = {
+        let default = Cvc5::default();
+        let runnable = Command::new(default.binary())
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if runnable {
+            default
+        } else if std::env::var("SPECTRE_REQUIRE_CVC5").as_deref() == Ok("1") {
+            Cvc5::ensure_installed().expect(
+                "SPECTRE_REQUIRE_CVC5=1 is set, but `cvc5` could not be located or installed",
+            )
+        } else {
+            eprintln!("skipping differential_builtin_vs_cvc5_random_formulas: `cvc5` not found");
+            return;
+        }
+    };
+
+    let cfg = SmtConfig::default().with_timeout_ms(2_000);
+
+    // Edge case 1: (2 + 1) * x constant-folded so QF_LIA succeeds in cvc5 without syntax errors.
+    let x = SymInt::var("x");
+    let coeff = SymInt::constant(2) + SymInt::constant(1);
+    let linear_fold_proof = SmtProof::new()
+        .var("x", -100, 100)
+        .init(x.eq(0))
+        .invariant("linear_fold", (&coeff * &x).eq(&x + &x + &x))
+        .transition("inc", x.lt(100), [("x", &x + 1)]);
+    assert!(
+        linear_fold_proof
+            .to_smtlib2_base()
+            .contains("(set-logic QF_LIA)")
+    );
+    let fold_report = linear_fold_proof.verify_with(&cvc5, cfg.clone());
+    assert!(
+        matches!(fold_report.outcome, SmtOutcome::Proved { method: "cvc5" }),
+        "expected cvc5 to prove constant-folded (2 + 1) * x under QF_LIA, got:\n{}",
+        fold_report.format_pretty()
+    );
+
+    // Edge case 2: adversarial variable names (`_t0`, `__spectre_tmp_0`, `let`, `foo bar`) with min/max.
+    // (SMT-LIB 2.6 forbids shadowing built-in theory/binder symbols like `and`/`forall` in strict solvers
+    // such as cvc5, while reserved symbols like `let`, whitespace names, and internal temp prefixes must be quoted.)
+    let t0 = SymInt::var("_t0");
+    let tmp0 = SymInt::var("__spectre_tmp_0");
+    let let_v = SymInt::var("let");
+    let space_v = SymInt::var("foo bar");
+    let adversarial_proof = SmtProof::new()
+        .var("_t0", -100, 100)
+        .var("__spectre_tmp_0", -100, 100)
+        .var("let", -100, 100)
+        .var("foo bar", -100, 100)
+        .init(t0.eq(0).and(tmp0.eq(0)).and(let_v.eq(0)).and(space_v.eq(0)))
+        .invariant(
+            "adversarial_min_max",
+            SymInt::min(&t0 + 1, &let_v + 1)
+                .le(SymInt::max(&t0 + 1, &let_v + 1))
+                .and((&tmp0 + &space_v).eq(&space_v + &tmp0)),
+        )
+        .transition(
+            "bump",
+            t0.lt(100).and(let_v.lt(100)),
+            [("_t0", &t0 + 1), ("let", &let_v + 1)],
+        );
+    let adv_report = adversarial_proof.verify_with(&cvc5, cfg.clone());
+    assert!(
+        matches!(adv_report.outcome, SmtOutcome::Proved { method: "cvc5" }),
+        "expected cvc5 to prove adversarial variable-name formula, got:\n{}",
+        adv_report.format_pretty()
+    );
+
+    // Edge case 3: negative integer counterexample parsing `(- 5)` from cvc5 `(get-model)`.
+    let neg_proof = SmtProof::new()
+        .var("x", -10, 10)
+        .init(x.eq(-5))
+        .invariant("must_be_non_negative", x.ge(0));
+    let neg_report = neg_proof.verify_with(&cvc5, cfg.clone());
+    match &neg_report.outcome {
+        SmtOutcome::Counterexample { phase, values, .. } => {
+            assert_eq!(phase, "base");
+            assert_eq!(values.get("x"), Some(&-5));
+        }
+        other => panic!("expected Counterexample with x=-5, got {other:?}"),
+    }
+
+    // Random differential soundness checks comparing BuiltIn and cvc5 against ground truth.
+    let mut rng = Rng::new(0xC7C5_D1FF_500D_A11Eu64);
+    for idx in 0..100 {
+        let case = Case::generate(&mut rng);
+        let proof = case.to_proof();
+        let builtin_report = proof.verify_with(&BuiltIn, cfg.clone());
+        let cvc5_report = proof.verify_with(&cvc5, cfg.clone());
+        check_soundness(&case, &builtin_report.outcome, idx, true);
+        check_soundness(&case, &cvc5_report.outcome, idx, false);
     }
 }

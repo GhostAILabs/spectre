@@ -58,12 +58,12 @@ jobs:
       - name: Test full workspace (--all-features, incl. conformance & api_surface)
         run: cargo test --workspace --all-features
 
-      - name: Install Z3 and run SMT differential soundness tests
+      - name: Install Z3 and run SMT differential soundness tests (Z3 + cvc5)
         run: |
           sudo apt-get update
           sudo apt-get install -y z3
           z3 --version
-          SPECTRE_REQUIRE_Z3=1 cargo test -p spectre-fsm --test smt_differential --features smt
+          SPECTRE_REQUIRE_Z3=1 SPECTRE_REQUIRE_CVC5=1 cargo test -p spectre-fsm --test smt_differential --features smt
 
   msrv:
     name: Rust MSRV (1.85)

@@ -231,6 +231,12 @@ pub(super) fn run_external_solver(
                         .to_string(),
                 );
             }
+            if e.kind() == std::io::ErrorKind::NotFound && program == "cvc5" {
+                return ExternalResult::Unknown(
+                    "cvc5 not found on PATH; call `Cvc5::ensure_installed()`, install cvc5 (e.g. `brew install cvc5`), or fall back to VerifyConfig::fuzz(...)"
+                        .to_string(),
+                );
+            }
             return ExternalResult::Unknown(format!("failed to spawn solver '{program}': {e}"));
         }
     };
