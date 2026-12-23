@@ -206,10 +206,22 @@ jobs:
             cargo publish -p spectre-fsm
           fi
 
-  publish-pypi:
-    name: Publish to PyPI
+  build-pypi:
+    name: Build Python wheels (${{ matrix.artifact_name }})
     needs: [preflight, verify]
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_name: linux-x64
+            manylinux: auto
+            sdist: true
+          - os: macos-latest
+            artifact_name: macos-arm64
+            manylinux: ""
+            sdist: false
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -217,15 +229,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build Linux wheel
+      - name: Build wheel (${{ matrix.artifact_name }})
         uses: PyO3/maturin-action@v1
         with:
           working-directory: bindings/python
           command: build
           args: --release --out dist
-          manylinux: auto
+          manylinux: ${{ matrix.manylinux }}
 
       - name: Build sdist
+        if: matrix.sdist
         uses: PyO3/maturin-action@v1
         with:
           working-directory: bindings/python
@@ -249,16 +262,58 @@ jobs:
           print(f"Python wheel smoke-test passed: {report.format_compact()}")
           PY
 
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Upload Python dist artifacts
+        uses: actions/upload-artifact@v4
         with:
-          packages-dir: bindings/python/dist
-          password: ${{ secrets.PYPI_API_TOKEN }}
+          name: pypi-dist-${{ matrix.artifact_name }}
+          path: bindings/python/dist/*
 
-  publish-npm:
-    name: Publish to npm
-    needs: [preflight, verify]
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [preflight, build-pypi]
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download Python dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pypi-dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify Python dist artifacts
+        run: |
+          ls -la dist
+          test -n "$(find dist -maxdepth 1 -name '*manylinux*.whl' -print -quit)"
+          test -n "$(find dist -maxdepth 1 -name '*macosx*arm64*.whl' -print -quit)"
+          test -n "$(find dist -maxdepth 1 -name '*.tar.gz' -print -quit)"
+
+      - name: Publish to PyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          python3 -m pip install --upgrade twine
+          twine check dist/*
+          twine upload --non-interactive dist/*
+
+  build-npm-native:
+    name: Build npm native addon (${{ matrix.platform_arch }})
+    needs: [preflight, verify]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform_arch: linux-x64
+            lib_name: libspectre_js.so
+          - os: macos-latest
+            platform_arch: darwin-arm64
+            lib_name: libspectre_js.dylib
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -267,22 +322,61 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          registry-url: "https://registry.npmjs.org"
 
-      - name: Build native addon
-        working-directory: bindings/typescript
-        run: npm run build:release
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/typescript -> target
 
-      - name: Smoke-test npm tarball & native addon
+      - name: Build native addon (${{ matrix.platform_arch }})
         working-directory: bindings/typescript
         run: |
+          cargo build --release
+          cp "target/release/${{ matrix.lib_name }}" "spectre_js.${{ matrix.platform_arch }}.node"
+
+      - name: Smoke-test native addon with Node
+        working-directory: bindings/typescript
+        run: |
+          node -e "const { Model } = require('./index.js'); const r = new Model({ init: 0, transition: (s, ev) => [s + ev, []], events: (s) => s < 2 ? [1] : [], phase: String, terminal: (s) => s === 2 }).invariant('bounded', (s) => s <= 2).verify(100).assertOk(); if (!r.exhaustive || r.statesExplored !== 3) process.exit(1); console.log('Node smoke-test passed:', r.statesExplored, 'states');"
+
+      - name: Upload native addon artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-native-${{ matrix.platform_arch }}
+          path: bindings/typescript/spectre_js.${{ matrix.platform_arch }}.node
+
+  publish-npm:
+    name: Publish to npm
+    needs: [preflight, build-npm-native]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download native addon artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: npm-native-*
+          path: bindings/typescript
+          merge-multiple: true
+
+      - name: Smoke-test npm package & native addons
+        working-directory: bindings/typescript
+        run: |
+          ls -la spectre_js.*.node
+          npm pack --dry-run
           TARBALL="$(npm pack --pack-destination /tmp | tail -n 1)"
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/index.js"
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/index.d.ts"
-          tar -tzf "/tmp/${TARBALL}" | grep -qx "package/spectre_js.node"
+          tar -tzf "/tmp/${TARBALL}" | grep -qx "package/spectre_js.linux-x64.node"
+          tar -tzf "/tmp/${TARBALL}" | grep -qx "package/spectre_js.darwin-arm64.node"
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/LICENSE"
+          tar -tzf "/tmp/${TARBALL}" | grep -qx "package/README.md"
           rm -f "/tmp/${TARBALL}"
-          node -e "const { Model } = require('./index.js'); const r = new Model({ init: 0, transition: (s, ev) => [s + ev, []], events: (s) => s < 2 ? [1] : [], phase: String, terminal: (s) => s === 2 }).invariant('bounded', (s) => s <= 2).verify(100); if (!r.ok || !r.exhaustive || r.statesExplored !== 3) process.exit(1);"
+          node -e "const { Model } = require('./index.js'); const r = new Model({ init: 0, transition: (s, ev) => [s + ev, []], events: (s) => s < 2 ? [1] : [], phase: String, terminal: (s) => s === 2 }).invariant('bounded', (s) => s <= 2).verify(100).assertOk(); if (!r.exhaustive || r.statesExplored !== 3) process.exit(1);"
 
       - name: Publish npm package
         working-directory: bindings/typescript

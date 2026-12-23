@@ -6,7 +6,7 @@ Spectre runs its Rust verifier in your Python process. Install `spectre-fsm` for
 pip install spectre-fsm==0.0.1a1
 ```
 
-Prebuilt alpha wheels target Linux x64 (glibc 2.34+). To build from source, install Rust and run `python -m pip install ./bindings/python` from the repository root in a virtual environment.
+Prebuilt alpha wheels target Linux x64 (glibc 2.34+) and macOS arm64 (Apple Silicon). To build from source, install Rust and run `python -m pip install ./bindings/python` from the repository root in a virtual environment.
 
 ## Quickstart
 

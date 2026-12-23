@@ -17,7 +17,7 @@ function loadNativeFromPath(nativePath, useDlopen = false) {
     const detail = err && err.message ? err.message : String(err);
     throw new Error(
       `Failed to load Spectre native verification addon at ${nativePath} on ${process.platform}-${process.arch}: ${detail}. ` +
-        `Native verification binaries currently target Linux x64 only, while pure-JS runtime APIs (Model, Runner, Actor, replay) work on all platforms. ` +
+        `Prebuilt native verification binaries target Linux x64 and macOS arm64, while pure-JS runtime APIs (Model, Runner, Actor, replay) work on all platforms. ` +
         `On other platforms, build the native addon locally with \`cargo build --manifest-path bindings/typescript/Cargo.toml --release\`.`,
       { cause: err }
     );
@@ -26,6 +26,15 @@ function loadNativeFromPath(nativePath, useDlopen = false) {
 
 function getNative() {
   if (_nativeCache !== null) {
+    return _nativeCache;
+  }
+
+  const platformNode = path.join(
+    __dirname,
+    `spectre_js.${process.platform}-${process.arch}.node`
+  );
+  if (fs.existsSync(platformNode)) {
+    _nativeCache = loadNativeFromPath(platformNode, false);
     return _nativeCache;
   }
 
@@ -55,8 +64,9 @@ function getNative() {
   }
 
   throw new Error(
-    `Spectre native verification addon is not available for ${process.platform}-${process.arch}. ` +
-      `Native verification binaries currently target Linux x64 only, while pure-JS runtime APIs (Model, Runner, Actor, replay) work on all platforms. ` +
+    `Spectre native verification addon is not available for ${process.platform}-${process.arch} ` +
+      `(expected spectre_js.${process.platform}-${process.arch}.node or spectre_js.node). ` +
+      `Prebuilt native verification binaries target Linux x64 and macOS arm64, while pure-JS runtime APIs (Model, Runner, Actor, replay) work on all platforms. ` +
       `verify(), graph(), and checkLockOrder() require a native prebuild for this platform ` +
       `(or build locally with \`cargo build --manifest-path bindings/typescript/Cargo.toml --release\`).`
   );

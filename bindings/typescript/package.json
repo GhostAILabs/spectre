@@ -14,9 +14,11 @@
   },
   "files": [
     "LICENSE",
+    "README.md",
     "index.js",
     "index.d.ts",
-    "spectre_js.node"
+    "spectre_js.node",
+    "spectre_js.*.node"
   ],
   "scripts": {
     "build": "cargo build && node -e \"const fs=require('fs'),p=process.platform;const src=p==='darwin'?'target/debug/libspectre_js.dylib':p==='win32'?'target/debug/spectre_js.dll':'target/debug/libspectre_js.so';fs.copyFileSync(src,'spectre_js.node')\"",

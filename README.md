@@ -1,5 +1,7 @@
 # Spectre
 
+[![CI](https://github.com/GhostAILabs/spectre/actions/workflows/ci.yml/badge.svg)](https://github.com/GhostAILabs/spectre/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/spectre-fsm.svg)](https://crates.io/crates/spectre-fsm) [![PyPI](https://img.shields.io/pypi/v/spectre-fsm.svg)](https://pypi.org/project/spectre-fsm/) [![npm](https://img.shields.io/npm/v/spectre-fsm.svg)](https://www.npmjs.com/package/spectre-fsm) [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 Spectre tests the same state machine you run in production. Give it a starting state, possible events and rules to check. The Rust verifier explores reachable states and shows the sequence of events that breaks a rule.
 
 [Write your first proof](docs/guide.md) · [Python](bindings/python/README.md) · [TypeScript](bindings/typescript/README.md) · [All docs](docs/README.md)
@@ -9,7 +11,7 @@ Spectre tests the same state machine you run in production. Give it a starting s
 spectre-fsm = { version = "0.0.1-alpha.1", features = ["verify"] } # MSRV 1.85; omit features for runtime-only
 ```
 
-Install **`spectre-fsm`** on crates.io, PyPI or npm. The `spectre` packages are unrelated. The alpha ships prebuilt Python wheels and Node addons for Linux x64 (glibc 2.34+). On other platforms, build the bindings from source or use the pure JavaScript runtime without native verification.
+Install **`spectre-fsm`** on crates.io, PyPI or npm. The `spectre` packages are unrelated. The alpha ships prebuilt Python wheels and Node addons for Linux x64 (glibc 2.34+) and macOS arm64 (Apple Silicon). On other platforms, build the bindings from source or use the pure JavaScript runtime without native verification.
 
 ## The job that retried three times
 
@@ -30,7 +32,7 @@ The counter records retries **already taken**. Fix the guard:
 + (Job::Running(attempts), Event::Retry) if attempts < 2 =>
 ```
 
-Here's the fixed machine and its test. Enable `verify` on `spectre-fsm` and keep the default `derive` feature.
+Save as `tests/retry.rs` and run `cargo test --test retry`:
 
 ```rust
 use spectre::{Machine, Phase};

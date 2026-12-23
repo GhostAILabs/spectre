@@ -1298,9 +1298,33 @@ describe("spectre-fsm", () => {
       expect(proc.exitCode).toBe(0);
       const msg = proc.stdout.toString();
       expect(msg).toMatch(/Linux x64/);
+      expect(msg).toMatch(/macOS arm64/);
       expect(msg).toMatch(/Runner/);
       expect(msg).toMatch(/Actor/);
       expect(msg).toMatch(/replay/);
+
+      // Platform-specific filename takes precedence over generic spectre_js.node
+      const platformFilename = `spectre_js.${process.platform}-${process.arch}.node`;
+      fs.writeFileSync(path.join(tmpDir, platformFilename), "not a valid platform binary");
+      const proc2 = Bun.spawnSync(
+        [
+          process.execPath,
+          "-e",
+          `
+            const { Model } = require("./index.js");
+            const m = new Model({ init: 0, transition: (s) => [s, []], events: ["noop"] });
+            try {
+              m.verify(10);
+              process.exit(2);
+            } catch (err) {
+              console.log(err.message);
+            }
+          `,
+        ],
+        { cwd: tmpDir }
+      );
+      expect(proc2.exitCode).toBe(0);
+      expect(proc2.stdout.toString()).toContain(platformFilename);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
