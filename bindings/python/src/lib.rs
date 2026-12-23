@@ -3415,6 +3415,127 @@ impl PyRunner {
     }
 }
 
+#[pyclass]
+struct PyNeverRule {
+    pred: Py<PyAny>,
+}
+
+#[pymethods]
+impl PyNeverRule {
+    #[pyo3(signature = (state))]
+    fn __call__(&self, py: Python<'_>, state: &Bound<'_, PyAny>) -> PyResult<bool> {
+        Ok(!self.pred.bind(py).call1((state,))?.is_truthy()?)
+    }
+}
+
+#[pyclass]
+struct PyForbidPhaseRule {
+    phase_fn: Py<PyAny>,
+    forbidden: Py<PyAny>,
+    message: String,
+}
+
+#[pymethods]
+impl PyForbidPhaseRule {
+    #[pyo3(signature = (state))]
+    fn __call__(&self, py: Python<'_>, state: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let p = self.phase_fn.bind(py).call1((state,))?;
+        if p.eq(self.forbidden.bind(py))? {
+            Ok(PyString::new(py, &self.message).into_any().unbind())
+        } else {
+            Ok(PyBool::new(py, true).to_owned().into_any().unbind())
+        }
+    }
+}
+
+#[pyclass]
+struct PyForbidTransitionRule {
+    phase_fn: Py<PyAny>,
+    from_phase: Py<PyAny>,
+    to_phase: Py<PyAny>,
+    message: String,
+}
+
+#[pymethods]
+impl PyForbidTransitionRule {
+    #[pyo3(signature = (prev, _event, next, _effects))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        prev: &Bound<'_, PyAny>,
+        _event: &Bound<'_, PyAny>,
+        next: &Bound<'_, PyAny>,
+        _effects: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let prev_p = self.phase_fn.bind(py).call1((prev,))?;
+        if prev_p.eq(self.from_phase.bind(py))? {
+            let next_p = self.phase_fn.bind(py).call1((next,))?;
+            if next_p.eq(self.to_phase.bind(py))? {
+                return Ok(PyString::new(py, &self.message).into_any().unbind());
+            }
+        }
+        Ok(PyBool::new(py, true).to_owned().into_any().unbind())
+    }
+}
+
+#[pyclass]
+struct PyNoEffectsInRule {
+    phase_fn: Py<PyAny>,
+    phase: Py<PyAny>,
+    message: String,
+}
+
+#[pymethods]
+impl PyNoEffectsInRule {
+    #[pyo3(signature = (prev, _event, _next, effects))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        prev: &Bound<'_, PyAny>,
+        _event: &Bound<'_, PyAny>,
+        _next: &Bound<'_, PyAny>,
+        effects: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let prev_p = self.phase_fn.bind(py).call1((prev,))?;
+        if prev_p.eq(self.phase.bind(py))? && effects.len()? > 0 {
+            return Ok(PyString::new(py, &self.message).into_any().unbind());
+        }
+        Ok(PyBool::new(py, true).to_owned().into_any().unbind())
+    }
+}
+
+#[pyclass]
+struct PyForbidEffectInRule {
+    phase_fn: Py<PyAny>,
+    phase: Py<PyAny>,
+    pred: Py<PyAny>,
+}
+
+#[pymethods]
+impl PyForbidEffectInRule {
+    #[pyo3(signature = (prev, _event, _next, effects))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        prev: &Bound<'_, PyAny>,
+        _event: &Bound<'_, PyAny>,
+        _next: &Bound<'_, PyAny>,
+        effects: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let prev_p = self.phase_fn.bind(py).call1((prev,))?;
+        if prev_p.eq(self.phase.bind(py))? {
+            let pred = self.pred.bind(py);
+            for item in effects.try_iter()? {
+                let fx = item?;
+                if pred.call1((fx,))?.is_truthy()? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// Reusable state machine model bundling transition, events, phase, and rules.
 #[pyclass(name = "Model")]
 pub struct PyModel {
@@ -3587,6 +3708,115 @@ impl PyModel {
             name,
             callback: check.unbind(),
         });
+        Ok(slf)
+    }
+
+    fn never<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        name: String,
+        pred: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        ensure_callable(&pred, "never")?;
+        let py = slf.py();
+        let cb = Py::new(
+            py,
+            PyNeverRule {
+                pred: pred.unbind(),
+            },
+        )?
+        .into_any();
+        slf.invariants.push(NamedRule { name, callback: cb });
+        Ok(slf)
+    }
+
+    fn forbid_phase<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        phase: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let py = slf.py();
+        let label = phase.str()?.to_string_lossy().into_owned();
+        let name = format!("forbid_phase({label})");
+        let message = format!("reached forbidden phase {label}");
+        let phase_fn = slf.phase.clone_ref(py);
+        let cb = Py::new(
+            py,
+            PyForbidPhaseRule {
+                phase_fn,
+                forbidden: phase.unbind(),
+                message,
+            },
+        )?
+        .into_any();
+        slf.invariants.push(NamedRule { name, callback: cb });
+        Ok(slf)
+    }
+
+    fn forbid_transition<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        from_phase: Bound<'py, PyAny>,
+        to_phase: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let py = slf.py();
+        let from_label = from_phase.str()?.to_string_lossy().into_owned();
+        let to_label = to_phase.str()?.to_string_lossy().into_owned();
+        let name = format!("forbid_transition({from_label} -> {to_label})");
+        let message = format!("forbidden transition {from_label} -> {to_label}");
+        let phase_fn = slf.phase.clone_ref(py);
+        let cb = Py::new(
+            py,
+            PyForbidTransitionRule {
+                phase_fn,
+                from_phase: from_phase.unbind(),
+                to_phase: to_phase.unbind(),
+                message,
+            },
+        )?
+        .into_any();
+        slf.post.push(NamedRule { name, callback: cb });
+        Ok(slf)
+    }
+
+    fn no_effects_in<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        phase: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let py = slf.py();
+        let label = phase.str()?.to_string_lossy().into_owned();
+        let name = format!("no_effects_in({label})");
+        let message = format!("emitted effect(s) while in phase {label}");
+        let phase_fn = slf.phase.clone_ref(py);
+        let cb = Py::new(
+            py,
+            PyNoEffectsInRule {
+                phase_fn,
+                phase: phase.unbind(),
+                message,
+            },
+        )?
+        .into_any();
+        slf.post.push(NamedRule { name, callback: cb });
+        Ok(slf)
+    }
+
+    fn forbid_effect_in<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        phase: Bound<'py, PyAny>,
+        name: String,
+        pred: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        ensure_callable(&pred, "forbid_effect_in")?;
+        let py = slf.py();
+        let phase_fn = slf.phase.clone_ref(py);
+        let cb = Py::new(
+            py,
+            PyForbidEffectInRule {
+                phase_fn,
+                phase: phase.unbind(),
+                pred: pred.unbind(),
+            },
+        )?
+        .into_any();
+        slf.post.push(NamedRule { name, callback: cb });
         Ok(slf)
     }
 

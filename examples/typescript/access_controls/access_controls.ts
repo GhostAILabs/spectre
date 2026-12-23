@@ -39,21 +39,11 @@ const TRANSITIONS: PhaseTransitions<SessionPhase, SessionEvent, SessionEffect, S
 };
 
 const post = {
-  "viewers never escalate to Editor or emit WriteOk": (
+  "revoked sessions never mutate": (
     o: SessionPhase,
     _e: SessionEvent,
     n: SessionPhase,
-    fx: SessionEffect[],
-  ) =>
-    o !== "Viewer" ||
-    (n !== "Editor" && !fx.includes("WriteOk")) ||
-    "viewer escalated to Editor or emitted WriteOk",
-  "revoked sessions never emit actions": (
-    o: SessionPhase,
-    _e: SessionEvent,
-    n: SessionPhase,
-    fx: SessionEffect[],
-  ) => o !== "Revoked" || (n === o && fx.length === 0) || "revoked session mutated or emitted actions",
+  ) => o !== "Revoked" || n === o || "revoked session mutated",
 };
 
 const baseConfig = {
@@ -68,8 +58,14 @@ const baseConfig = {
 const model = defineMachine<SessionPhase, SessionEvent, SessionEffect, SessionPhase>({
   ...baseConfig,
   requirePhases: ALL_PHASES,
-});
-const viewerModel = defineMachine<SessionPhase, SessionEvent, SessionEffect, SessionPhase>(baseConfig);
+})
+  .forbidTransition("Viewer", "Editor")
+  .forbidEffectIn("Viewer", "viewers never emit WriteOk", (fx) => fx === "WriteOk")
+  .noEffectsIn("Revoked");
+const viewerModel = defineMachine<SessionPhase, SessionEvent, SessionEffect, SessionPhase>(baseConfig)
+  .forbidPhase("Editor")
+  .forbidEffectIn("Viewer", "viewers never emit WriteOk", (fx) => fx === "WriteOk")
+  .noEffectsIn("Revoked");
 
 const report = assertVerified(model.verify("SignedOut", { maxStates: 100, fuzz: false }), { exhaustive: true });
 assert.equal(report.phasesReached, ALL_PHASES.length);

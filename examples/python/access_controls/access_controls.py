@@ -43,20 +43,21 @@ def on_editor(s: str, ev: str) -> tuple[str, list[str]]:
     return ("Revoked", []) if ev == "Revoke" else (s, [])
 
 
-MODEL = spectre.Model(
-    transitions={"SignedOut": on_signed_out, "Viewer": on_viewer, "Editor": on_editor},
-    events=lambda _s: EVENTS,
-    phase=lambda s: s,
-    is_terminal=lambda s: s == "Revoked",
-    post={
-        "viewers never escalate to Editor or emit WriteOk": lambda o, _e, n, fx: (
-            o != "Viewer" or (n != "Editor" and "WriteOk" not in fx)
-        ) or "viewer escalated to Editor or emitted WriteOk",
-        "revoked sessions never emit actions": lambda o, _e, n, fx: (
-            o != "Revoked" or (n == o and not fx)
-        ) or "revoked session mutated or emitted actions",
-    },
-).can_always_reach_terminal()
+MODEL = (
+    spectre.Model(
+        transitions={"SignedOut": on_signed_out, "Viewer": on_viewer, "Editor": on_editor},
+        events=lambda _s: EVENTS,
+        phase=lambda s: s,
+        is_terminal=lambda s: s == "Revoked",
+        post={
+            "revoked sessions never mutate": lambda o, _e, n, _fx: o != "Revoked" or n == o,
+        },
+    )
+    .forbid_transition("Viewer", "Editor")
+    .forbid_effect_in("Viewer", "viewers never emit WriteOk", lambda fx: fx == "WriteOk")
+    .no_effects_in("Revoked")
+    .can_always_reach_terminal()
+)
 
 
 class SessionDriver:

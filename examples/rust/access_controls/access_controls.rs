@@ -73,7 +73,7 @@ fn main() {
 mod tests {
     use super::{AccessControlMachine as M, *};
     use spectre::graph::PhaseGraph;
-    use spectre::verify::{RuleSet, VerifyConfig, assert_verified, ensure, verify};
+    use spectre::verify::{RuleSet, VerifyConfig, assert_verified, verify};
 
     fn events(_: &S) -> Vec<Ev> {
         use Ev::*;
@@ -84,18 +84,11 @@ mod tests {
     fn verify_access_controls() {
         let base = || {
             RuleSet::<M>::new()
-                .post(
-                    "viewers never escalate to Editor or emit WriteOk",
-                    |o, _, n, fx| {
-                        ensure(
-                            *o != S::Viewer || (*n != S::Editor && !fx.contains(&Fx::WriteOk)),
-                            "viewer escalated to Editor or emitted WriteOk",
-                        )
-                    },
-                )
-                .post("revoked sessions never emit actions", |o, _, _, fx| {
-                    ensure(*o != S::Revoked || fx.is_empty(), "effect after revoke")
+                .forbid_transition(SessionPhase::Viewer, SessionPhase::Editor)
+                .forbid_effect_in(SessionPhase::Viewer, "viewers never emit WriteOk", |fx| {
+                    *fx == Fx::WriteOk
                 })
+                .no_effects_in(SessionPhase::Revoked)
                 .can_always_reach_terminal()
                 .terminal_immutable()
         };

@@ -85,11 +85,6 @@ const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPh
   events: () => EVENTS,
   phase: (s) => s.status,
   isTerminal,
-  invariants: {
-    "at most one charge is ever emitted": (s) => s.chargesEmitted <= 1 || "more than one charge",
-    "refunded amount never exceeds captured amount": (s) =>
-      s.refundedCents + s.pendingCents <= s.capturedCents || "refund exceeds captured amount",
-  },
   inPhase: [{ phase: "Refunded", name: "refunded payments match the full captured amount", check: (s) => s.refundedCents === s.capturedCents }],
   onTransition: [{
     from: "Captured",
@@ -102,12 +97,19 @@ const model = defineMachine<PaymentState, PaymentEvent, PaymentEffect, PaymentPh
     "payments are never double-charged": (old, _e, next, fx) =>
       next.chargesEmitted <= 1 &&
       (!fx.some((e) => e.type === "Charge") || (old.status === "Draft" && old.chargesEmitted === 0)),
-    "terminal states never change or emit effects": (old, _e, next, fx) =>
-      !isTerminal(old) || (JSON.stringify(next) === JSON.stringify(old) && fx.length === 0),
+    "terminal states never change": (old, _e, next) =>
+      !isTerminal(old) || JSON.stringify(next) === JSON.stringify(old),
   },
   canAlwaysReachTerminal: true,
   requirePhases: ALL_PHASES,
-});
+})
+  .never("more than one charge is ever emitted", (s) => s.chargesEmitted > 1)
+  .never(
+    "refunded amount exceeds captured amount",
+    (s) => s.refundedCents + s.pendingCents > s.capturedCents,
+  )
+  .noEffectsIn("Refunded")
+  .noEffectsIn("Cancelled");
 
 const report = assertVerified(model.verify(makePayment(100), { maxStates: 10_000, fuzz: false }), {
   exhaustive: true,

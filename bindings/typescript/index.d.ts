@@ -329,6 +329,21 @@ export interface MachineModel<
     name: string,
     check: PostConditionFn<State, Event, Effect>
   ): MachineModel<State, Event, Effect, Phase>;
+  never(
+    name: string,
+    pred: (state: State) => boolean
+  ): MachineModel<State, Event, Effect, Phase>;
+  forbidPhase(phase: Phase): MachineModel<State, Event, Effect, Phase>;
+  forbidTransition(
+    fromPhase: Phase,
+    toPhase: Phase
+  ): MachineModel<State, Event, Effect, Phase>;
+  noEffectsIn(phase: Phase): MachineModel<State, Event, Effect, Phase>;
+  forbidEffectIn(
+    phase: Phase,
+    name: string,
+    pred: (effect: Effect) => boolean
+  ): MachineModel<State, Event, Effect, Phase>;
   canAlwaysReachTerminal(): MachineModel<State, Event, Effect, Phase>;
   warnVacuousRules(): MachineModel<State, Event, Effect, Phase>;
   warnHighBranching(limit: number): MachineModel<State, Event, Effect, Phase>;

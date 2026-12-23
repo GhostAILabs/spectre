@@ -883,7 +883,7 @@ fn helper_events(_state: &HelperPhase) -> Vec<HelperEvent> {
 fn ruleset_and_parallel_property_helpers() {
     let rules = RuleSet::<HelperMachine>::new()
         .terminal_immutable()
-        .forbid_phase("no_corrupted", HelperPhase::Corrupted)
+        .forbid_phase(HelperPhase::Corrupted)
         .allow_phase_transitions("monotonic", |old, next| old <= next);
 
     let cfg = VerifyConfig::exhaustive(100);
@@ -941,7 +941,7 @@ fn ruleset_and_parallel_property_helpers() {
     )
     .expect_err("forbidden phase must fail");
     assert_eq!(v_corrupt_seq.kind, ViolationKind::Invariant);
-    assert_eq!(v_corrupt_seq.rule, "no_corrupted");
+    assert_eq!(v_corrupt_seq.rule, "forbid_phase(Corrupted)");
 
     let v_corrupt_par = verify_parallel(
         &HelperPhase::Draft,
@@ -952,7 +952,7 @@ fn ruleset_and_parallel_property_helpers() {
     )
     .expect_err("parallel forbidden phase must fail");
     assert_eq!(v_corrupt_par.kind, ViolationKind::Invariant);
-    assert_eq!(v_corrupt_par.rule, "no_corrupted");
+    assert_eq!(v_corrupt_par.rule, "forbid_phase(Corrupted)");
 
     // allow_phase_transitions catches disallowed transition
     let regress_ctx = HelperCtx {

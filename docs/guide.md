@@ -140,7 +140,7 @@ Passing `&init` and `&ctx` prints a step-by-step replay on failure. Use `assert_
 Use these `RuleSet` helpers to express common rules:
 
 - `.terminal_immutable()` checks that events in terminal states change nothing and emit nothing. Keep generating events there.
-- `.forbid_phase(name, phase)` rejects a phase even in the initial state.
+- `.forbid_phase(phase)` rejects a phase even in the initial state.
 - `.allow_phase_transitions(name, allow)` checks `allow(old_phase, next_phase)` on every step, including steps that stay in the same phase.
 - `.in_phase(phase, name, check)` checks a state invariant only in that phase.
 - `.on_enter(phase, name, check)` and `.on_exit(phase, name, check)` check steps that change phase. `.on_transition(from, to, name, check)` also supports `from == to`.

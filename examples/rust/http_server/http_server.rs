@@ -311,9 +311,7 @@ async fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     use spectre::graph::PhaseGraph;
-    use spectre::verify::{
-        Model, RuleSet, VerifyConfig, VerifyReport, Violation, assert_verified, ensure,
-    };
+    use spectre::verify::{Model, RuleSet, VerifyConfig, VerifyReport, Violation, assert_verified};
 
     #[derive(PartialEq, Eq, Hash)]
     struct Key {
@@ -392,40 +390,19 @@ mod tests {
             .verify(&HttpState::default(), VerifyConfig::exhaustive(10_000))
     }
 
-    // If a proxy trusts Content-Length and the server trusts Transfer-Encoding,
-    // they can disagree on where a request ends, letting a second request slip through.
-    fn no_cl_te_smuggling(s: &HttpState) -> Result<(), &'static str> {
-        ensure(
-            !matches!(
-                s,
-                HttpState::Headers {
-                    content_length: Some(_),
-                    transfer_encoding: Some(_),
-                    ..
-                }
-            ),
-            "both Content-Length and Transfer-Encoding accepted",
-        )
-    }
-
     // Cap the declared size before allocation and catch extra bytes as the body arrives.
-    fn bounded_body(s: &HttpState, max_body: usize) -> Result<(), &'static str> {
+    fn bounded_body(s: &HttpState, max_body: usize) -> bool {
         match s {
             HttpState::Headers {
                 content_length: Some(cl),
                 ..
-            } => ensure(*cl <= max_body, "Content-Length exceeds max_body"),
+            } => *cl <= max_body,
             HttpState::Body {
                 content_length,
                 body,
-            } => ensure(
-                body.len() <= *content_length && *content_length <= max_body,
-                "body length exceeds content_length or max_body",
-            ),
-            HttpState::Complete { body } => {
-                ensure(body.len() <= max_body, "completed body exceeds max_body")
-            }
-            _ => Ok(()),
+            } => body.len() <= *content_length && *content_length <= max_body,
+            HttpState::Complete { body } => body.len() <= max_body,
+            _ => true,
         }
     }
 
@@ -436,19 +413,16 @@ mod tests {
         _: &HttpEvent,
         next: &HttpState,
         _: &[HttpEffect],
-    ) -> Result<(), &'static str> {
-        ensure(
-            matches!(next, HttpState::Error)
-                || matches!(
-                    prev,
-                    HttpState::Headers {
-                        host: Some(_),
-                        transfer_encoding: None,
-                        ..
-                    }
-                ),
-            "left Headers without Host or with Transfer-Encoding",
-        )
+    ) -> bool {
+        matches!(next, HttpState::Error)
+            || matches!(
+                prev,
+                HttpState::Headers {
+                    host: Some(_),
+                    transfer_encoding: None,
+                    ..
+                }
+            )
     }
 
     // A 200 must accompany the transition into Complete, never an earlier or later step.
@@ -457,16 +431,13 @@ mod tests {
         _: &HttpEvent,
         next: &HttpState,
         fx: &[HttpEffect],
-    ) -> Result<(), &'static str> {
+    ) -> bool {
         let has_200 = fx
             .iter()
             .any(|e| matches!(e, HttpEffect::Respond { status: 200, .. }));
         let entering_complete = !matches!(prev, HttpState::Complete { .. })
             && matches!(next, HttpState::Complete { .. });
-        ensure(
-            has_200 == entering_complete,
-            "200 OK must be emitted iff entering Complete",
-        )
+        has_200 == entering_complete
     }
 
     #[test]
@@ -474,11 +445,19 @@ mod tests {
         // The model tries both sides of the limit: 4 bytes should fit, 5 must fail.
         let max_body = 4;
 
+        // If a proxy trusts Content-Length and the server trusts Transfer-Encoding,
+        // they can disagree on where a request ends, letting a second request slip through.
         let rules = RuleSet::<HttpMachine>::new()
-            .invariant(
-                "Content-Length and Transfer-Encoding never co-occur",
-                no_cl_te_smuggling,
-            )
+            .never("Content-Length and Transfer-Encoding never co-occur", |s| {
+                matches!(
+                    s,
+                    HttpState::Headers {
+                        content_length: Some(_),
+                        transfer_encoding: Some(_),
+                        ..
+                    }
+                )
+            })
             .invariant(
                 "request body never exceeds declared or maximum length",
                 move |s| bounded_body(s, max_body),
@@ -506,12 +485,10 @@ mod tests {
     fn catches_protocol_violation_with_counterexample() {
         // Deliberately reject a valid empty body. A request line, Host and blank line suffice.
         let rule = "completed requests must have a non-empty body";
-        let rules = RuleSet::<HttpMachine>::new().invariant(rule, |s| {
-            ensure(
-                !matches!(s, HttpState::Complete { body } if body.is_empty()),
-                "completed request with empty body",
-            )
-        });
+        let rules = RuleSet::<HttpMachine>::new().never(
+            rule,
+            |s| matches!(s, HttpState::Complete { body } if body.is_empty()),
+        );
 
         let report = VerifyReport::from_result(run_verify(4, rules));
         assert!(!report.is_ok());

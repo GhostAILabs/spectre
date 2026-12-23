@@ -112,7 +112,7 @@ mod tests {
     use super::{PaymentMachine as M, *};
     use spectre::concurrency::check_lock_order_report;
     use spectre::graph::PhaseGraph;
-    use spectre::verify::{RuleSet, VerifyConfig, assert_verified, ensure, verify};
+    use spectre::verify::{RuleSet, VerifyConfig, assert_verified, verify};
     const INIT: S = S::Draft(100);
 
     fn events(_: &S) -> Vec<Ev> {
@@ -121,33 +121,23 @@ mod tests {
         v
     }
 
-    // Total refunded never exceeds the captured amount.
-    fn no_over_refund(s: &S) -> Result<(), &'static str> {
-        ensure(!matches!(*s, S::Captured(c, r) if r > c), "over-refund")
-    }
-    // Authorization attempts never exceed MAX_RETRIES.
-    fn bounded_retries(s: &S) -> Result<(), &'static str> {
-        let ok = !matches!(*s, S::Authorizing(_, n) if n > MAX_RETRIES);
-        ensure(ok, "exceeded MAX_RETRIES")
-    }
     // Charge is only emitted on Submit from Draft or a retry from Authorizing.
-    fn no_double_charge(o: &S, e: &Ev, _: &S, fx: &[Fx]) -> Result<(), &'static str> {
-        let ok = !fx.iter().any(|x| matches!(x, Fx::Charge(_)))
+    fn no_double_charge(o: &S, e: &Ev, _: &S, fx: &[Fx]) -> bool {
+        !fx.iter().any(|x| matches!(x, Fx::Charge(_)))
             || matches!(o, S::Draft(_)) && *e == Ev::Submit
-            || matches!(o, S::Authorizing(..)) && *e == Ev::AuthFail;
-        ensure(ok, "unexpected Charge")
+            || matches!(o, S::Authorizing(..)) && *e == Ev::AuthFail
     }
 
     #[test]
     fn verify_concurrent_payments() {
         let rules = RuleSet::<M>::new()
-            .invariant(
+            .never(
                 "refunded amount never exceeds captured amount",
-                no_over_refund,
+                |s| matches!(*s, S::Captured(c, r) if r > c),
             )
-            .invariant(
+            .never(
                 "authorization attempts never exceed MAX_RETRIES",
-                bounded_retries,
+                |s| matches!(*s, S::Authorizing(_, n) if n > MAX_RETRIES),
             )
             .post("payments are never double-charged", no_double_charge)
             // Every reachable state can reach Refunded/Cancelled, and terminals never change.

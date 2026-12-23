@@ -14,6 +14,36 @@ pub fn ensure<E>(cond: bool, msg: E) -> Result<(), E> {
     if cond { Ok(()) } else { Err(msg) }
 }
 
+/// Outcome returned by a [`RuleSet`] invariant, pre-condition, or post-condition closure.
+///
+/// Implemented for:
+/// - `bool`: `true` passes; `false` fails using the rule name as the violation message.
+/// - `Result<(), E>` where `E: Into<String>` (including `Result<(), &'static str>` and
+///   `Result<(), String>`): preserves custom failure messages.
+pub trait RuleOutcome {
+    /// Convert this outcome into `Result<(), String>`, falling back to `rule_name` when
+    /// `self` does not carry its own error message.
+    fn into_rule_result(self, rule_name: &str) -> Result<(), String>;
+}
+
+impl RuleOutcome for bool {
+    #[inline]
+    fn into_rule_result(self, rule_name: &str) -> Result<(), String> {
+        if self {
+            Ok(())
+        } else {
+            Err(rule_name.to_owned())
+        }
+    }
+}
+
+impl<E: Into<String>> RuleOutcome for Result<(), E> {
+    #[inline]
+    fn into_rule_result(self, _rule_name: &str) -> Result<(), String> {
+        self.map_err(Into::into)
+    }
+}
+
 /// Boxed closure type for a state invariant check.
 pub(crate) type InvariantFn<M> =
     Box<dyn Fn(&<M as Machine>::State) -> Result<(), String> + Send + Sync>;
@@ -112,46 +142,49 @@ impl<M: Machine> RuleSet<M> {
 
     /// Add a state invariant.
     #[must_use]
-    pub fn invariant<F, E>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self
+    pub fn invariant<F, R>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self
     where
-        F: Fn(&M::State) -> Result<(), E> + Send + Sync + 'static,
-        E: Into<String>,
+        F: Fn(&M::State) -> R + Send + Sync + 'static,
+        R: RuleOutcome,
     {
+        let name: Cow<'static, str> = name.into();
+        let err_name = name.clone();
         self.invariants.push(Invariant {
-            name: name.into(),
-            check: Box::new(move |state| check(state).map_err(Into::into)),
+            name,
+            check: Box::new(move |state| check(state).into_rule_result(&err_name)),
         });
         self
     }
 
     /// Add a transition pre-condition.
     #[must_use]
-    pub fn pre<F, E>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self
+    pub fn pre<F, R>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self
     where
-        F: Fn(&M::State, &M::Event) -> Result<(), E> + Send + Sync + 'static,
-        E: Into<String>,
+        F: Fn(&M::State, &M::Event) -> R + Send + Sync + 'static,
+        R: RuleOutcome,
     {
+        let name: Cow<'static, str> = name.into();
+        let err_name = name.clone();
         self.pre_conditions.push(PreCondition {
-            name: name.into(),
-            check: Box::new(move |state, event| check(state, event).map_err(Into::into)),
+            name,
+            check: Box::new(move |state, event| check(state, event).into_rule_result(&err_name)),
         });
         self
     }
 
     /// Add a transition post-condition.
     #[must_use]
-    pub fn post<F, E>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self
+    pub fn post<F, R>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self
     where
-        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), E>
-            + Send
-            + Sync
-            + 'static,
-        E: Into<String>,
+        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> R + Send + Sync + 'static,
+        R: RuleOutcome,
     {
+        let name: Cow<'static, str> = name.into();
+        let err_name = name.clone();
         self.post_conditions.push(PostCondition {
-            name: name.into(),
+            name,
             check: Box::new(move |prev, event, next, effects| {
-                check(prev, event, next, effects).map_err(Into::into)
+                check(prev, event, next, effects).into_rule_result(&err_name)
             }),
         });
         self
@@ -165,17 +198,6 @@ impl<M: Machine> RuleSet<M> {
                 !M::is_terminal(old) || (next == old && fx.is_empty()),
                 "terminal state mutated or emitted effects",
             )
-        })
-    }
-
-    /// Add a state invariant forbidding the machine from reaching `phase`.
-    #[must_use]
-    pub fn forbid_phase(self, name: impl Into<Cow<'static, str>>, phase: M::Phase) -> Self
-    where
-        M::Phase: Send + Sync + 'static,
-    {
-        self.invariant(name, move |state| {
-            ensure(M::phase(state) != phase, "reached forbidden phase")
         })
     }
 
@@ -196,7 +218,7 @@ impl<M: Machine> RuleSet<M> {
 
     /// Add a phase-scoped state invariant that runs `f(state)` whenever `M::phase(state) == phase`.
     #[must_use]
-    pub fn in_phase<F, E>(
+    pub fn in_phase<F, R>(
         mut self,
         phase: M::Phase,
         name: impl Into<Cow<'static, str>>,
@@ -204,10 +226,11 @@ impl<M: Machine> RuleSet<M> {
     ) -> Self
     where
         M::Phase: PartialEq + Send + Sync + 'static,
-        F: Fn(&M::State) -> Result<(), E> + Send + Sync + 'static,
-        E: Into<String>,
+        F: Fn(&M::State) -> R + Send + Sync + 'static,
+        R: RuleOutcome,
     {
         let name: Cow<'static, str> = name.into();
+        let err_name = name.clone();
         let hit = Arc::new(AtomicBool::new(false));
         self.phase_rule_hits.push((name.clone(), Arc::clone(&hit)));
         self.invariant(name, move |state| {
@@ -215,7 +238,7 @@ impl<M: Machine> RuleSet<M> {
                 if !hit.load(Ordering::Relaxed) {
                     hit.store(true, Ordering::Relaxed);
                 }
-                f(state).map_err(Into::into)
+                f(state).into_rule_result(&err_name)
             } else {
                 Ok(())
             }
@@ -228,7 +251,7 @@ impl<M: Machine> RuleSet<M> {
     /// Excludes same-phase self-transitions; use [`Self::on_transition`] with `from == to`
     /// to check self-transitions.
     #[must_use]
-    pub fn on_enter<F, E>(
+    pub fn on_enter<F, R>(
         mut self,
         phase: M::Phase,
         name: impl Into<Cow<'static, str>>,
@@ -236,13 +259,11 @@ impl<M: Machine> RuleSet<M> {
     ) -> Self
     where
         M::Phase: PartialEq + Send + Sync + 'static,
-        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), E>
-            + Send
-            + Sync
-            + 'static,
-        E: Into<String>,
+        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> R + Send + Sync + 'static,
+        R: RuleOutcome,
     {
         let name: Cow<'static, str> = name.into();
+        let err_name = name.clone();
         let hit = Arc::new(AtomicBool::new(false));
         self.phase_rule_hits.push((name.clone(), Arc::clone(&hit)));
         self.post(name, move |prev, ev, next, fx| {
@@ -250,7 +271,7 @@ impl<M: Machine> RuleSet<M> {
                 if !hit.load(Ordering::Relaxed) {
                     hit.store(true, Ordering::Relaxed);
                 }
-                f(prev, ev, next, fx).map_err(Into::into)
+                f(prev, ev, next, fx).into_rule_result(&err_name)
             } else {
                 Ok(())
             }
@@ -263,7 +284,7 @@ impl<M: Machine> RuleSet<M> {
     /// Excludes same-phase self-transitions; use [`Self::on_transition`] with `from == to`
     /// to check self-transitions.
     #[must_use]
-    pub fn on_exit<F, E>(
+    pub fn on_exit<F, R>(
         mut self,
         phase: M::Phase,
         name: impl Into<Cow<'static, str>>,
@@ -271,13 +292,11 @@ impl<M: Machine> RuleSet<M> {
     ) -> Self
     where
         M::Phase: PartialEq + Send + Sync + 'static,
-        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), E>
-            + Send
-            + Sync
-            + 'static,
-        E: Into<String>,
+        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> R + Send + Sync + 'static,
+        R: RuleOutcome,
     {
         let name: Cow<'static, str> = name.into();
+        let err_name = name.clone();
         let hit = Arc::new(AtomicBool::new(false));
         self.phase_rule_hits.push((name.clone(), Arc::clone(&hit)));
         self.post(name, move |prev, ev, next, fx| {
@@ -285,7 +304,7 @@ impl<M: Machine> RuleSet<M> {
                 if !hit.load(Ordering::Relaxed) {
                     hit.store(true, Ordering::Relaxed);
                 }
-                f(prev, ev, next, fx).map_err(Into::into)
+                f(prev, ev, next, fx).into_rule_result(&err_name)
             } else {
                 Ok(())
             }
@@ -297,7 +316,7 @@ impl<M: Machine> RuleSet<M> {
     ///
     /// Includes same-phase self-transitions when `from == to`.
     #[must_use]
-    pub fn on_transition<F, E>(
+    pub fn on_transition<F, R>(
         mut self,
         from: M::Phase,
         to: M::Phase,
@@ -306,13 +325,11 @@ impl<M: Machine> RuleSet<M> {
     ) -> Self
     where
         M::Phase: PartialEq + Send + Sync + 'static,
-        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> Result<(), E>
-            + Send
-            + Sync
-            + 'static,
-        E: Into<String>,
+        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> R + Send + Sync + 'static,
+        R: RuleOutcome,
     {
         let name: Cow<'static, str> = name.into();
+        let err_name = name.clone();
         let hit = Arc::new(AtomicBool::new(false));
         self.phase_rule_hits.push((name.clone(), Arc::clone(&hit)));
         self.post(name, move |prev, ev, next, fx| {
@@ -320,7 +337,7 @@ impl<M: Machine> RuleSet<M> {
                 if !hit.load(Ordering::Relaxed) {
                     hit.store(true, Ordering::Relaxed);
                 }
-                f(prev, ev, next, fx).map_err(Into::into)
+                f(prev, ev, next, fx).into_rule_result(&err_name)
             } else {
                 Ok(())
             }
@@ -634,5 +651,86 @@ impl<M: Machine> RuleSet<M> {
         }
 
         Ok(state)
+    }
+}
+
+// Utility rules (built on top of primitives)
+impl<M: Machine> RuleSet<M> {
+    /// Add a state invariant that fails whenever `pred(state)` returns `true`.
+    #[must_use]
+    pub fn never<F>(self, name: impl Into<Cow<'static, str>>, pred: F) -> Self
+    where
+        F: Fn(&M::State) -> bool + Send + Sync + 'static,
+    {
+        self.invariant(name, move |state| !pred(state))
+    }
+
+    /// Add a state invariant forbidding the machine from ever reaching `phase`
+    /// (including the initial state).
+    #[must_use]
+    pub fn forbid_phase(self, phase: M::Phase) -> Self
+    where
+        M::Phase: fmt::Debug + Send + Sync + 'static,
+    {
+        let name = format!("forbid_phase({phase:?})");
+        self.invariant(name, move |state| {
+            if M::phase(state) == phase {
+                Err(format!("reached forbidden phase {phase:?}"))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Add a post-condition forbidding any transition from `from` to `to`
+    /// (including self-loops when `from == to`).
+    #[must_use]
+    pub fn forbid_transition(self, from: M::Phase, to: M::Phase) -> Self
+    where
+        M::Phase: fmt::Debug + Send + Sync + 'static,
+    {
+        let name = format!("forbid_transition({from:?} -> {to:?})");
+        self.post(name, move |prev, _ev, next, _fx| {
+            if M::phase(prev) == from && M::phase(next) == to {
+                Err(format!("forbidden transition {from:?} -> {to:?}"))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Add a post-condition forbidding any effects from being emitted by transitions
+    /// starting in `phase`.
+    #[must_use]
+    pub fn no_effects_in(self, phase: M::Phase) -> Self
+    where
+        M::Phase: fmt::Debug + Send + Sync + 'static,
+    {
+        let name = format!("no_effects_in({phase:?})");
+        self.post(name, move |prev, _ev, _next, effects| {
+            if M::phase(prev) == phase && !effects.is_empty() {
+                Err(format!("emitted effect(s) while in phase {phase:?}"))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Add a post-condition forbidding any effect matching `pred` from being emitted
+    /// by transitions starting in `phase`.
+    #[must_use]
+    pub fn forbid_effect_in<F>(
+        self,
+        phase: M::Phase,
+        name: impl Into<Cow<'static, str>>,
+        pred: F,
+    ) -> Self
+    where
+        M::Phase: Send + Sync + 'static,
+        F: Fn(&M::Effect) -> bool + Send + Sync + 'static,
+    {
+        self.post(name, move |prev, _ev, _next, effects| {
+            !(M::phase(prev) == phase && effects.iter().any(&pred))
+        })
     }
 }

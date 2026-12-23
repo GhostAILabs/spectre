@@ -878,6 +878,8 @@ function defineMachine(spec) {
   const rawInvariants = normalizeRawRules(spec.invariants);
   const rawPre = normalizeRawRules(spec.pre);
   const rawPost = normalizeRawRules(spec.post);
+  const invariantRules = rawInvariants ? rawInvariants.slice() : [];
+  const postRules = rawPost ? rawPost.slice() : [];
   const inPhaseRules = Array.isArray(spec.inPhase) ? spec.inPhase.slice() : [];
   const onEnterRules = Array.isArray(spec.onEnter) ? spec.onEnter.slice() : [];
   const onExitRules = Array.isArray(spec.onExit) ? spec.onExit.slice() : [];
@@ -890,9 +892,9 @@ function defineMachine(spec) {
   let warnDeadEventsFlag = Boolean(spec.warnDeadEvents);
 
   const checkInvariants = (state, trace) => {
-    if (rawInvariants !== null) {
-      for (let i = 0; i < rawInvariants.length; i++) {
-        const rule = rawInvariants[i];
+    if (invariantRules.length > 0) {
+      for (let i = 0; i < invariantRules.length; i++) {
+        const rule = invariantRules[i];
         const msg = evalRuleJs(rule.check(state), rule.name);
         if (msg !== null) {
           throw new Error(formatRunnerViolation("invariant", rule.name, msg, trace));
@@ -958,9 +960,9 @@ function defineMachine(spec) {
           );
         }
 
-        if (rawPost !== null) {
-          for (let i = 0; i < rawPost.length; i++) {
-            const rule = rawPost[i];
+        if (postRules.length > 0) {
+          for (let i = 0; i < postRules.length; i++) {
+            const rule = postRules[i];
             const msg = evalRuleJs(
               rule.check(currentState, event, nextState, fxList),
               rule.name
@@ -1055,6 +1057,66 @@ function defineMachine(spec) {
       onTransitionRules.push({ from, to, name, check });
       return model;
     },
+    never(name, pred) {
+      if (typeof pred !== "function") {
+        throw new TypeError("never: predicate must be a function");
+      }
+      invariantRules.push({
+        name,
+        check: (state) => !pred(state),
+      });
+      return model;
+    },
+    forbidPhase(phase) {
+      const phaseKey = canonicalize(phase);
+      const label = String(phase);
+      invariantRules.push({
+        name: `forbidPhase(${label})`,
+        check: (state) =>
+          canonicalize(spec.phase(state)) !== phaseKey ||
+          `reached forbidden phase ${label}`,
+      });
+      return model;
+    },
+    forbidTransition(fromPhase, toPhase) {
+      const fromKey = canonicalize(fromPhase);
+      const toKey = canonicalize(toPhase);
+      const fromLabel = String(fromPhase);
+      const toLabel = String(toPhase);
+      postRules.push({
+        name: `forbidTransition(${fromLabel} -> ${toLabel})`,
+        check: (prev, _event, next) =>
+          !(
+            canonicalize(spec.phase(prev)) === fromKey &&
+            canonicalize(spec.phase(next)) === toKey
+          ) || `forbidden transition ${fromLabel} -> ${toLabel}`,
+      });
+      return model;
+    },
+    noEffectsIn(phase) {
+      const phaseKey = canonicalize(phase);
+      const label = String(phase);
+      postRules.push({
+        name: `noEffectsIn(${label})`,
+        check: (prev, _event, _next, effects) =>
+          canonicalize(spec.phase(prev)) !== phaseKey ||
+          effects.length === 0 ||
+          `emitted effect(s) while in phase ${label}`,
+      });
+      return model;
+    },
+    forbidEffectIn(phase, name, pred) {
+      if (typeof pred !== "function") {
+        throw new TypeError("forbidEffectIn: predicate must be a function");
+      }
+      const phaseKey = canonicalize(phase);
+      postRules.push({
+        name,
+        check: (prev, _event, _next, effects) =>
+          canonicalize(spec.phase(prev)) !== phaseKey || !effects.some(pred),
+      });
+      return model;
+    },
     canAlwaysReachTerminal() {
       canAlwaysReachTerminalFlag = true;
       return model;
@@ -1077,6 +1139,8 @@ function defineMachine(spec) {
         transition: transitionFn,
         transitions: undefined,
         events: eventsFn,
+        invariants: invariantRules.length > 0 ? invariantRules : undefined,
+        post: postRules.length > 0 ? postRules : undefined,
         inPhase: inPhaseRules,
         onEnter: onEnterRules,
         onExit: onExitRules,

@@ -87,31 +87,39 @@ EVENTS = [
     *({"type": "RequestRefund", "cents": c} for c in (0, 20, 40, 60, 100, 150)),
 ]
 
-MODEL = spectre.Model(
-    transitions=TRANSITIONS,
-    events=lambda _s: EVENTS,
-    phase=lambda s: s["status"],
-    is_terminal=is_terminal,
-    invariants={
-        "at most one charge is ever emitted": lambda s: s["charges_emitted"] <= 1 or "more than one charge",
-        "refunded amount never exceeds captured amount": lambda s: (
-            s["refunded_cents"] + s["pending_cents"] <= s["captured_cents"]
-        ) or "refund exceeds captured amount",
-    },
-    in_phase={"Refunded": {"refunded payments match the full captured amount": lambda s: s["refunded_cents"] == s["captured_cents"]}},
-    on_transition={
-        ("Captured", "Refunding"): {
-            "refund effect matches the pending refund amount": lambda _o, _e, n, fx: fx == [{"type": "Refund", "cents": n["pending_cents"]}]
-        }
-    },
-    post={
-        "payments are never double-charged": lambda old, _e, nxt, fx: (
-            nxt["charges_emitted"] <= 1
-            and (not any(e["type"] == "Charge" for e in fx) or (old["status"] == "Draft" and old["charges_emitted"] == 0))
-        ) or "duplicate Charge effect",
-        "terminal states never change or emit effects": lambda old, _e, nxt, fx: not is_terminal(old) or (nxt == old and not fx),
-    },
-).can_always_reach_terminal()
+MODEL = (
+    spectre.Model(
+        transitions=TRANSITIONS,
+        events=lambda _s: EVENTS,
+        phase=lambda s: s["status"],
+        is_terminal=is_terminal,
+        in_phase={
+            "Refunded": {
+                "refunded payments match the full captured amount": lambda s: s["refunded_cents"] == s["captured_cents"]
+            }
+        },
+        on_transition={
+            ("Captured", "Refunding"): {
+                "refund effect matches the pending refund amount": lambda _o, _e, n, fx: fx == [{"type": "Refund", "cents": n["pending_cents"]}]
+            }
+        },
+        post={
+            "payments are never double-charged": lambda old, _e, nxt, fx: (
+                nxt["charges_emitted"] <= 1
+                and (not any(e["type"] == "Charge" for e in fx) or (old["status"] == "Draft" and old["charges_emitted"] == 0))
+            ) or "duplicate Charge effect",
+            "terminal states never change": lambda old, _e, nxt, _fx: not is_terminal(old) or nxt == old,
+        },
+    )
+    .never("more than one charge is ever emitted", lambda s: s["charges_emitted"] > 1)
+    .never(
+        "refunded amount exceeds captured amount",
+        lambda s: s["refunded_cents"] + s["pending_cents"] > s["captured_cents"],
+    )
+    .no_effects_in("Refunded")
+    .no_effects_in("Cancelled")
+    .can_always_reach_terminal()
+)
 
 
 class PaymentDriver:
