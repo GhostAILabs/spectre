@@ -1,0 +1,107 @@
+# pyright: strict
+"""Static typecheck sample exercising Spectre's Python public API and stubs.
+
+Checked in CI with `pyright` (strict mode) alongside
+`bindings/python/python/spectre/__init__.pyi`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import Any
+
+import spectre
+from spectre import Actor, FuzzOptions, Model, Runner, VerifyReport, Violation
+
+
+class SampleDriver:
+    """Driver implementing `next_event`, `on_commit`, and `handle`."""
+
+    def __init__(self) -> None:
+        self._sent = False
+        self.committed: list[tuple[Any, list[Any]]] = []
+
+    def next_event(self, state: dict[str, Any]) -> str | None:
+        if self._sent or state["done"]:
+            return None
+        self._sent = True
+        return "finish"
+
+    async def on_commit(self, next_state: dict[str, Any], effects: list[Any]) -> None:
+        self.committed.append((next_state, list(effects)))
+
+    async def handle(self, effect: Any) -> Iterable[Any] | None:
+        _ = effect
+        return None
+
+
+def _transition(state: dict[str, Any], event: str) -> tuple[dict[str, Any], list[str]] | None:
+    if state["done"]:
+        return None
+    if event == "inc":
+        return {"count": int(state["count"]) + 1, "done": False}, ["tick"]
+    if event == "finish":
+        return {"count": int(state["count"]), "done": True}, ["done"]
+    return None
+
+
+def _events(state: dict[str, Any]) -> list[str]:
+    return [] if state["done"] else ["inc", "finish"]
+
+
+def _phase(state: dict[str, Any]) -> str:
+    return "done" if state["done"] else "active"
+
+
+def _terminal(state: dict[str, Any]) -> bool:
+    return bool(state["done"])
+
+
+def build_model() -> Model:
+    return (
+        Model(
+            {"count": 0, "done": False},
+            transition=_transition,
+            events=_events,
+            phase=_phase,
+            terminal=_terminal,
+        )
+        .invariant("non_negative", lambda s: int(s["count"]) >= 0)
+        .allow_phase_transitions([("active", "done")])
+        .terminal_immutable()
+        .can_always_reach_terminal()
+    )
+
+
+def check_verify_and_report(model: Model) -> VerifyReport:
+    fuzz_opts = FuzzOptions(iterations=10, max_steps=8, rng_seed=42)
+    report: VerifyReport = model.verify(100, max_depth=10, fuzz=fuzz_opts)
+    violation: Violation | None = report.violation
+    if violation is not None:
+        _kind: spectre.ViolationKind = violation.kind
+        _rule: str = violation.rule
+        _trace: list[Any] = violation.trace
+        _pretty: str = violation.format_pretty()
+        _, _, _, _ = _kind, _rule, _trace, _pretty
+    return report.assert_ok(exhaustive=False, allow_lints=True)
+
+
+def check_runner(model: Model) -> Runner:
+    runner: Runner = model.runner()
+    preview = runner.preview("finish")
+    runner.commit(preview)
+    _state: Any = runner.state
+    _phase_val: Any = runner.phase
+    _trace: list[Any] = runner.trace
+    _, _, _ = _state, _phase_val, _trace
+    return runner
+
+
+async def check_actor(model: Model) -> Any:
+    driver = SampleDriver()
+    actor: Actor = model.actor(driver, max_effect_steps=64)
+    _pending_fx: list[Any] = actor.pending_effects
+    _pending_ev: list[Any] = actor.pending_events
+    _is_term: bool = actor.is_terminal
+    _, _, _ = _pending_fx, _pending_ev, _is_term
+    return await actor.run()

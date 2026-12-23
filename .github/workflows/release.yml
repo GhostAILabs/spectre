@@ -231,6 +231,23 @@ jobs:
           command: sdist
           args: --out dist
 
+      - name: Smoke-test built Python wheel
+        run: |
+          python3 -m venv /tmp/spectre-wheel-smoke
+          /tmp/spectre-wheel-smoke/bin/pip install --no-deps bindings/python/dist/*.whl
+          /tmp/spectre-wheel-smoke/bin/python - <<'PY'
+          import spectre
+          report = spectre.Model(
+              0,
+              transition=lambda s, ev: (s + ev, []),
+              events=lambda s: [1] if s < 2 else [],
+              phase=str,
+              terminal=lambda s: s == 2,
+          ).invariant("bounded", lambda s: s <= 2).verify(100).assert_ok()
+          assert report.exhaustive and report.states_explored == 3
+          print(f"Python wheel smoke-test passed: {report.format_compact()}")
+          PY
+
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -254,6 +271,17 @@ jobs:
       - name: Build native addon
         working-directory: bindings/typescript
         run: npm run build:release
+
+      - name: Smoke-test npm tarball & native addon
+        working-directory: bindings/typescript
+        run: |
+          TARBALL="$(npm pack --pack-destination /tmp | tail -n 1)"
+          tar -tzf "/tmp/${TARBALL}" | grep -qx "package/index.js"
+          tar -tzf "/tmp/${TARBALL}" | grep -qx "package/index.d.ts"
+          tar -tzf "/tmp/${TARBALL}" | grep -qx "package/spectre_js.node"
+          tar -tzf "/tmp/${TARBALL}" | grep -qx "package/LICENSE"
+          rm -f "/tmp/${TARBALL}"
+          node -e "const { Model } = require('./index.js'); const r = new Model({ init: 0, transition: (s, ev) => [s + ev, []], events: (s) => s < 2 ? [1] : [], phase: String, terminal: (s) => s === 2 }).invariant('bounded', (s) => s <= 2).verify(100); if (!r.ok || !r.exhaustive || r.statesExplored !== 3) process.exit(1);"
 
       - name: Publish npm package
         working-directory: bindings/typescript

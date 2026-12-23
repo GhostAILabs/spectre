@@ -1,0 +1,234 @@
+{
+  "schema_version": 1,
+  "description": "Shared cross-language conformance test vectors verified identically by Rust, Python, and TypeScript.",
+  "cases": [
+    {
+      "id": "exhaustive_pass",
+      "description": "Exhaustive BFS verification passes with exact state count and zero dead ends.",
+      "machine": {
+        "limit": 5,
+        "allow_stuck": false,
+        "allow_ping": false,
+        "allow_reject": false,
+        "allow_corrupt_terminal": false,
+        "allow_jump_bad": false
+      },
+      "rules": {
+        "invariant_max_count": 5,
+        "allowed_phase_transitions": null,
+        "terminal_immutable": false,
+        "can_always_reach_terminal": false
+      },
+      "config": {
+        "max_states": 100,
+        "max_depth": null
+      },
+      "expected": {
+        "ok": true,
+        "exhaustive": true,
+        "states_explored": 12,
+        "dead_end_states": 0,
+        "violation_kind": null,
+        "rule": null,
+        "trace": null
+      }
+    },
+    {
+      "id": "invariant_violation_event_aware_shrink",
+      "description": "Invariant violation preserves prerequisite events during event-aware shrinking.",
+      "machine": {
+        "limit": 5,
+        "allow_stuck": false,
+        "allow_ping": false,
+        "allow_reject": false,
+        "allow_corrupt_terminal": false,
+        "allow_jump_bad": true
+      },
+      "rules": {
+        "invariant_max_count": 5,
+        "allowed_phase_transitions": null,
+        "terminal_immutable": false,
+        "can_always_reach_terminal": false
+      },
+      "config": {
+        "max_states": 100,
+        "max_depth": null
+      },
+      "expected": {
+        "ok": false,
+        "exhaustive": false,
+        "states_explored": null,
+        "dead_end_states": null,
+        "violation_kind": "invariant",
+        "rule": "max_count",
+        "trace": ["inc", "inc", "jump_bad"]
+      }
+    },
+    {
+      "id": "allow_phase_transitions_pass",
+      "description": "allow_phase_transitions permits same-phase effect-emitting steps, allowed transitions, and rejected events.",
+      "machine": {
+        "limit": 2,
+        "allow_stuck": false,
+        "allow_ping": true,
+        "allow_reject": true,
+        "allow_corrupt_terminal": false,
+        "allow_jump_bad": false
+      },
+      "rules": {
+        "invariant_max_count": null,
+        "allowed_phase_transitions": [
+          ["init", "init"],
+          ["init", "running"],
+          ["init", "done"],
+          ["running", "running"],
+          ["running", "done"]
+        ],
+        "terminal_immutable": false,
+        "can_always_reach_terminal": false
+      },
+      "config": {
+        "max_states": 100,
+        "max_depth": null
+      },
+      "expected": {
+        "ok": true,
+        "exhaustive": true,
+        "states_explored": 6,
+        "dead_end_states": 0,
+        "violation_kind": null,
+        "rule": null,
+        "trace": null
+      }
+    },
+    {
+      "id": "allow_phase_transitions_fail",
+      "description": "allow_phase_transitions rejects disallowed cross-phase transitions.",
+      "machine": {
+        "limit": 2,
+        "allow_stuck": false,
+        "allow_ping": false,
+        "allow_reject": false,
+        "allow_corrupt_terminal": false,
+        "allow_jump_bad": false
+      },
+      "rules": {
+        "invariant_max_count": null,
+        "allowed_phase_transitions": [
+          ["init", "init"],
+          ["init", "running"],
+          ["running", "running"],
+          ["running", "done"]
+        ],
+        "terminal_immutable": false,
+        "can_always_reach_terminal": false
+      },
+      "config": {
+        "max_states": 100,
+        "max_depth": null
+      },
+      "expected": {
+        "ok": false,
+        "exhaustive": false,
+        "states_explored": null,
+        "dead_end_states": null,
+        "violation_kind": "post",
+        "rule": "allow_phase_transitions",
+        "trace": ["finish"]
+      }
+    },
+    {
+      "id": "max_depth_bounded",
+      "description": "max_depth caps BFS depth, marks report non-exhaustive, and reports exact states_explored and dead_end_states.",
+      "machine": {
+        "limit": 5,
+        "allow_stuck": true,
+        "allow_ping": false,
+        "allow_reject": false,
+        "allow_corrupt_terminal": false,
+        "allow_jump_bad": false
+      },
+      "rules": {
+        "invariant_max_count": null,
+        "allowed_phase_transitions": null,
+        "terminal_immutable": false,
+        "can_always_reach_terminal": false
+      },
+      "config": {
+        "max_states": 100,
+        "max_depth": 2
+      },
+      "expected": {
+        "ok": true,
+        "exhaustive": false,
+        "states_explored": 6,
+        "dead_end_states": 1,
+        "violation_kind": null,
+        "rule": null,
+        "trace": null
+      }
+    },
+    {
+      "id": "terminal_immutable_fail",
+      "description": "terminal_immutable catches transitions that mutate a terminal state.",
+      "machine": {
+        "limit": 2,
+        "allow_stuck": false,
+        "allow_ping": false,
+        "allow_reject": false,
+        "allow_corrupt_terminal": true,
+        "allow_jump_bad": false
+      },
+      "rules": {
+        "invariant_max_count": null,
+        "allowed_phase_transitions": null,
+        "terminal_immutable": true,
+        "can_always_reach_terminal": false
+      },
+      "config": {
+        "max_states": 100,
+        "max_depth": null
+      },
+      "expected": {
+        "ok": false,
+        "exhaustive": false,
+        "states_explored": null,
+        "dead_end_states": null,
+        "violation_kind": "post",
+        "rule": "terminal_immutable",
+        "trace": ["finish", "reopen"]
+      }
+    },
+    {
+      "id": "can_always_reach_terminal_fail",
+      "description": "can_always_reach_terminal catches non-terminal dead-end states with no path to terminal.",
+      "machine": {
+        "limit": 2,
+        "allow_stuck": true,
+        "allow_ping": false,
+        "allow_reject": false,
+        "allow_corrupt_terminal": false,
+        "allow_jump_bad": false
+      },
+      "rules": {
+        "invariant_max_count": null,
+        "allowed_phase_transitions": null,
+        "terminal_immutable": false,
+        "can_always_reach_terminal": true
+      },
+      "config": {
+        "max_states": 100,
+        "max_depth": null
+      },
+      "expected": {
+        "ok": false,
+        "exhaustive": false,
+        "states_explored": null,
+        "dead_end_states": null,
+        "violation_kind": "liveness",
+        "rule": "can_always_reach_terminal",
+        "trace": ["inc", "stall"]
+      }
+    }
+  ]
+}
