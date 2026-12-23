@@ -1,24 +1,31 @@
 # Access Controls (TypeScript)
 
-A session enters through either a read-only entrypoint or a full entrypoint, and can end through logout or revocation.
+Step-up authentication with expiring grants and failure lockout. A session logs in as read-only or owner, can step up to `Elevated` for a bounded `MAX_TTL` window to reveal secrets, drops privilege on expiry or explicit drop, and transitions to `Locked` on revocation or repeated step-up failures.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Anonymous
-    Anonymous --> ReadOnly: LoginReadOnly or LoginFull
-    Anonymous --> Revoked: Revoke
-    ReadOnly --> ReadWrite: ElevateWrite (full entrypoint only)
-    ReadOnly --> Anonymous: Logout
-    ReadOnly --> Revoked: Revoke
-    ReadWrite --> Anonymous: Logout
-    ReadWrite --> Revoked: Revoke
+    [*] --> SignedOut
+    SignedOut --> ReadOnly: LoginOwner, LoginReadOnly
+    SignedOut --> Locked: Revoke
+    ReadOnly --> ReadOnly: Read
+    ReadOnly --> StepUpPending: RequestStepUp
+    ReadOnly --> Locked: Revoke
+    StepUpPending --> ReadOnly: DropPrivilege
+    StepUpPending --> StepUpPending: StepUpFail
+    StepUpPending --> Elevated: StepUpOk
+    StepUpPending --> Locked: Revoke, StepUpFail
+    Elevated --> ReadOnly: DropPrivilege, Tick
+    Elevated --> Elevated: Read, RevealSecret, Tick
+    Elevated --> Locked: Revoke
+    Locked --> [*]
 ```
 
 ## What the model checks
 
-- A read-only entrypoint can never escalate to `ReadWrite` or gain write permissions.
-- `AllowWrite` effects are only emitted from an authorized `ReadWrite` session created via a full entrypoint.
-- `Revoked` sessions never mutate state or emit actions.
+- Sensitive actions (`SecretRevealed`) require an active, non-expired `Elevated` step-up grant (`ttl > 0`).
+- Step-up TTL stays within `1..=MAX_TTL` and failed attempts stay strictly below `MAX_FAILURES` before lockout.
+- `Locked` sessions never mutate state or emit actions, and every reachable state can reach `Locked`.
+- Starting directly in `ReadOnly { canStepUp: false }` with all events can never escalate to `StepUpPending`/`Elevated` or reveal secrets.
 - Runs the verified machine end-to-end with `model.actor(init, driver)`.
 
 ## Run
