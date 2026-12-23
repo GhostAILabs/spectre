@@ -1,8 +1,16 @@
 //! Concurrent payment and refund state machine built with `Machine` + `Actor`.
-//! Verifies no double-charge, no over-refund, bounded retries, clean terminals, and lock order.
+//! Verifies no double-charge, no over-refund, bounded retries, clean terminals,
+//! and deadlock-free lock ordering (`Account -> Ledger -> Audit`).
 
 use spectre::{Actor, HasPhase, Machine, Phase};
 const MAX_RETRIES: u8 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PaymentLock {
+    Account,
+    Ledger,
+    Audit,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Phase)]
 #[phase(name = PaymentPhase)]
@@ -27,23 +35,27 @@ enum PaymentEvent {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaymentEffect {
+    Lock(PaymentLock),
     Charge(u64),
     Refund(u64),
 }
-use {PaymentEffect as Fx, PaymentEvent as Ev, PaymentState as S};
+use {PaymentEffect as Fx, PaymentEvent as Ev, PaymentLock as L, PaymentState as S};
 type Step = (S, Vec<Fx>);
 struct PaymentMachine;
 
 fn on_draft(s: &S, ev: &Ev, _: &()) -> Step {
     match (*s, *ev) {
-        (S::Draft(a), Ev::Submit) if a > 0 => (S::Authorizing(a, 1), vec![Fx::Charge(a)]),
+        (S::Draft(a), Ev::Submit) if a > 0 => (
+            S::Authorizing(a, 1),
+            vec![Fx::Lock(L::Account), Fx::Charge(a)],
+        ),
         (_, Ev::Cancel) => (S::Cancelled, vec![]),
         _ => (*s, vec![]),
     }
 }
 fn on_authorizing(s: &S, ev: &Ev, _: &()) -> Step {
     match (*s, *ev) {
-        (S::Authorizing(a, _), Ev::AuthOk) => (S::Captured(a, 0), vec![]),
+        (S::Authorizing(a, _), Ev::AuthOk) => (S::Captured(a, 0), vec![Fx::Lock(L::Ledger)]),
         (S::Authorizing(a, n), Ev::AuthFail) if n < MAX_RETRIES => {
             (S::Authorizing(a, n + 1), vec![Fx::Charge(a)])
         }
@@ -54,11 +66,12 @@ fn on_authorizing(s: &S, ev: &Ev, _: &()) -> Step {
 fn on_captured(s: &S, ev: &Ev, _: &()) -> Step {
     match (*s, *ev) {
         (S::Captured(c, r), Ev::Refund(x)) if x > 0 && r + x == c => {
-            (S::Refunded(c), vec![Fx::Refund(x)])
+            (S::Refunded(c), vec![Fx::Lock(L::Audit), Fx::Refund(x)])
         }
-        (S::Captured(c, r), Ev::Refund(x)) if x > 0 && r + x < c => {
-            (S::Captured(c, r + x), vec![Fx::Refund(x)])
-        }
+        (S::Captured(c, r), Ev::Refund(x)) if x > 0 && r + x < c => (
+            S::Captured(c, r + x),
+            vec![Fx::Lock(L::Audit), Fx::Refund(x)],
+        ),
         _ => (*s, vec![]),
     }
 }
@@ -97,7 +110,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{PaymentMachine as M, *};
-    use spectre::concurrency::check_lock_order;
+    use spectre::concurrency::check_lock_order_report;
     use spectre::graph::PhaseGraph;
     use spectre::verify::{RuleSet, VerifyConfig, assert_verified, ensure, verify};
     const INIT: S = S::Draft(100);
@@ -146,27 +159,29 @@ mod tests {
         assert!(r.lints.is_empty() && r.phases_covered == PaymentPhase::ALL.len());
     }
 
-    // Concurrent workers acquire Account < Ledger < Audit in strict order (zero deadlocks).
+    // Proves concurrent payment workers can never deadlock: every `Fx::Lock(...)`
+    // emitted by `PaymentMachine` strictly follows `Account -> Ledger -> Audit`.
     #[test]
-    fn verify_lock_order() {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-        enum PaymentLock {
-            Account,
-            Ledger,
-            Audit,
-        }
+    fn verify_no_deadlocks() {
         let held = |s: &S, _: &Ev| match s {
-            S::Authorizing(..) => vec![PaymentLock::Account],
-            S::Captured(..) => vec![PaymentLock::Account, PaymentLock::Ledger],
+            S::Authorizing(..) => vec![L::Account],
+            S::Captured(..) => vec![L::Account, L::Ledger],
             _ => vec![],
         };
-        let req = |s: &S, e: &Ev| match (s, e) {
-            (S::Authorizing(..), Ev::AuthOk) => vec![PaymentLock::Ledger],
-            (S::Captured(..), Ev::Refund(_)) => vec![PaymentLock::Audit],
-            _ => vec![],
+        let requested = |s: &S, e: &Ev| {
+            M::transition(s, e, &())
+                .1
+                .into_iter()
+                .filter_map(|fx| match fx {
+                    Fx::Lock(lock) => Some(lock),
+                    _ => None,
+                })
+                .collect()
         };
-        let g = check_lock_order::<M, _, _, _, _>(&INIT, &(), events, held, req, 10_000);
-        assert!(g.expect("deadlock cycle").is_exhaustive());
+        let report =
+            check_lock_order_report::<M, _, _, _, _>(&INIT, &(), events, held, requested, 10_000);
+        assert!(report.is_ok(), "{}", report.format_pretty());
+        assert!(report.is_exhaustive());
     }
 
     #[test]
