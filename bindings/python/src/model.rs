@@ -111,15 +111,18 @@ fn run_batched_bfs_py(
     events_fn: &Bound<'_, PyAny>,
     transition_fn: &Bound<'_, PyAny>,
     phase_fn: &Bound<'_, PyAny>,
+    assume_rules: &[NamedRule],
     inv_rules: &[NamedRule],
     pre_rules: &[NamedRule],
     post_rules: &[PostRule],
     max_states: usize,
     max_depth: Option<usize>,
 ) -> PyResult<Result<SpectreVerifyReport<PyMachine>, BfsFailure>> {
+    let assumption_names: Vec<String> = assume_rules.iter().map(|r| r.name.clone()).collect();
     if seeds.is_empty() {
         let mut report = SpectreVerifyReport::default();
         report.exhaustive = true;
+        report.assumptions = assumption_names;
         return Ok(Ok(report));
     }
 
@@ -149,11 +152,21 @@ fn run_batched_bfs_py(
     }
 
     if max_states == 0 {
-        return Ok(Ok(SpectreVerifyReport::default()));
+        let mut report = SpectreVerifyReport::default();
+        report.assumptions = assumption_names;
+        return Ok(Ok(report));
     }
 
     let helpers = get_batch_helpers(py)?;
-    let has_rules = !inv_rules.is_empty() || !pre_rules.is_empty() || !post_rules.is_empty();
+    let has_rules = !assume_rules.is_empty()
+        || !inv_rules.is_empty()
+        || !pre_rules.is_empty()
+        || !post_rules.is_empty();
+    let py_assume = if has_rules {
+        Some(make_py_rule_list(py, assume_rules)?)
+    } else {
+        None
+    };
     let py_pre = if has_rules {
         Some(make_py_rule_list(py, pre_rules)?)
     } else {
@@ -233,8 +246,18 @@ fn run_batched_bfs_py(
                 let iterable = events_fn.call1((py_state,))?;
                 let mut ev_count = 0usize;
                 for item in iterable.try_iter()? {
-                    item?;
-                    ev_count += 1;
+                    let ev = item?;
+                    let mut assumed = true;
+                    for rule in assume_rules {
+                        let out = rule.callback.bind(py).call1((py_state, &ev))?;
+                        if interpret_rule_result(&rule.name, &out)?.is_err() {
+                            assumed = false;
+                            break;
+                        }
+                    }
+                    if assumed {
+                        ev_count += 1;
+                    }
                 }
                 if ev_count > max_branching {
                     max_branching = ev_count;
@@ -302,6 +325,7 @@ fn run_batched_bfs_py(
                 events_fn,
                 transition_fn,
                 helpers.check_unmutated.bind(py),
+                py_assume.as_ref().unwrap(),
                 py_pre.as_ref().unwrap(),
                 py_post.as_ref().unwrap(),
                 py_inv.as_ref().unwrap(),
@@ -453,6 +477,7 @@ fn run_batched_bfs_py(
     report.exhaustive = exhaustive;
     report.dead_end_states = dead_end_states;
     report.max_branching = max_branching;
+    report.assumptions = assumption_names;
     report.lints = lints;
     Ok(Ok(report))
 }
@@ -466,6 +491,7 @@ fn verify_impl(
     events: Bound<'_, PyAny>,
     phase: Bound<'_, PyAny>,
     is_terminal: Option<Bound<'_, PyAny>>,
+    assume_rules: Vec<NamedRule>,
     inv_rules: Vec<NamedRule>,
     pre_rules: Vec<NamedRule>,
     post_rules: Vec<PostRule>,
@@ -562,12 +588,15 @@ fn verify_impl(
         || warn_dead_events
         || state_key.is_some();
 
+    let assumption_names: Vec<String> = assume_rules.iter().map(|r| r.name.clone()).collect();
+
     // Pure fuzz mode (max_states == 0 with fuzz enabled) skips BFS entirely.
     if let Some(f) = fuzz_opts
         && max_states == 0
     {
         let guard = ContextGuard::install(ctx)?;
         let rules = build_ruleset(
+            assume_rules,
             inv_rules,
             pre_rules,
             post_rules,
@@ -604,6 +633,7 @@ fn verify_impl(
             ctx,
             result,
             None,
+            assumption_names,
             require_phases,
             warn_dead_ends,
             expected_dead_events,
@@ -615,6 +645,7 @@ fn verify_impl(
     if use_rust_bfs {
         if max_states == 0 {
             let mut report = SpectreVerifyReport::default();
+            report.assumptions = assumption_names.clone();
             if can_always_reach_terminal {
                 report.lints.push(SpectreLintWarning::new(
                     "can_always_reach_terminal",
@@ -632,6 +663,7 @@ fn verify_impl(
                 ctx,
                 Ok(report),
                 None,
+                assumption_names,
                 require_phases,
                 warn_dead_ends,
                 expected_dead_events,
@@ -641,6 +673,7 @@ fn verify_impl(
 
         let guard = ContextGuard::install(ctx)?;
         let rules = build_ruleset(
+            assume_rules,
             inv_rules,
             pre_rules,
             post_rules,
@@ -735,6 +768,7 @@ fn verify_impl(
                     combined.max_branching = max_branching;
                     combined.counters = counters;
                     combined.maxima = maxima;
+                    combined.assumptions = bfs_report.assumptions;
                     combined.lints = fuzz_report.lints;
                     combined
                 })
@@ -762,6 +796,7 @@ fn verify_impl(
             ctx,
             result,
             None,
+            assumption_names,
             require_phases,
             warn_dead_ends,
             expected_dead_events,
@@ -776,6 +811,7 @@ fn verify_impl(
         &events,
         &transition,
         &phase,
+        &assume_rules,
         &inv_rules,
         &pre_rules,
         &post_rules,
@@ -789,6 +825,7 @@ fn verify_impl(
             ctx,
             Ok(bfs_report),
             None,
+            assumption_names,
             require_phases,
             warn_dead_ends,
             expected_dead_events,
@@ -797,6 +834,7 @@ fn verify_impl(
         Ok(bfs_report) => {
             let f = fuzz_opts.unwrap();
             let rules = build_ruleset(
+                assume_rules,
                 inv_rules,
                 pre_rules,
                 post_rules,
@@ -842,6 +880,7 @@ fn verify_impl(
                     combined.dead_end_states = bfs_report.dead_end_states;
                     combined.max_branching =
                         bfs_report.max_branching.max(fuzz_report.max_branching);
+                    combined.assumptions = bfs_report.assumptions;
                     combined.lints = fuzz_report.lints;
                     combined
                 })
@@ -863,6 +902,7 @@ fn verify_impl(
                 ctx,
                 result,
                 None,
+                assumption_names,
                 require_phases,
                 warn_dead_ends,
                 expected_dead_events,
@@ -882,6 +922,7 @@ fn verify_impl(
             } else {
                 let orig_len = raw_violation.trace.len();
                 let rules = build_ruleset(
+                    clone_named_rules(py, &assume_rules),
                     clone_named_rules(py, &inv_rules),
                     clone_named_rules(py, &pre_rules),
                     clone_post_rules(py, &post_rules),
@@ -928,6 +969,7 @@ fn verify_impl(
                 ctx,
                 shrunk_res,
                 partial_stats,
+                assumption_names,
                 require_phases,
                 warn_dead_ends,
                 expected_dead_events,
@@ -1168,6 +1210,7 @@ pub struct PyModel {
     phase: Py<PyAny>,
     allowed_phases: Option<Vec<Py<PyAny>>>,
     terminal: Option<Py<PyAny>>,
+    assumptions: Vec<NamedRule>,
     invariants: Vec<NamedRule>,
     pre: Vec<NamedRule>,
     post: Vec<PostRule>,
@@ -1319,6 +1362,7 @@ impl PyModel {
             phase: phase_bound.unbind(),
             allowed_phases,
             terminal: terminal_bound.map(Bound::unbind),
+            assumptions: Vec::new(),
             invariants: Vec::new(),
             pre: Vec::new(),
             post: Vec::new(),
@@ -1346,7 +1390,20 @@ impl PyModel {
         })
     }
 
-    // ---- Layer 0 Primitives (7) ----
+    // ---- Layer 0 Primitives (8) ----
+
+    fn assume<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        name: String,
+        pred: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        ensure_callable(&pred, "assume")?;
+        slf.assumptions.push(NamedRule {
+            name,
+            callback: pred.unbind(),
+        });
+        Ok(slf)
+    }
 
     fn invariant<'py>(
         mut slf: PyRefMut<'py, Self>,
@@ -1828,6 +1885,7 @@ impl PyModel {
             self.events.bind(py).clone(),
             self.phase.bind(py).clone(),
             self.terminal.as_ref().map(|cb| cb.bind(py).clone()),
+            clone_named_rules(py, &self.assumptions),
             clone_named_rules(py, &self.invariants),
             clone_named_rules(py, &self.pre),
             clone_post_rules(py, &self.post),

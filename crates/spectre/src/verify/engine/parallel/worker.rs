@@ -264,7 +264,11 @@ fn check_worker_max_depth<M, F>(
                     .rules
                     .record_state_vacuity(&mut local.phase_hits, state);
             }
-            let n = (shared.events)(state).len();
+            let mut state_events = (shared.events)(state);
+            if shared.rules.has_assumptions() {
+                state_events.retain(|ev| shared.rules.check_assumptions(state, ev));
+            }
+            let n = state_events.len();
             if n > local.max_branching {
                 local.max_branching = n;
             }
@@ -322,7 +326,10 @@ fn expand_worker_frontier<M, F>(
             let node_seed_idx = local.nodes[node_idx].seed_idx;
             let is_terminal = HasPhase::is_terminal(&state);
             let mut has_progress = false;
-            let state_events = (shared.events)(&state);
+            let mut state_events = (shared.events)(&state);
+            if shared.rules.has_assumptions() {
+                state_events.retain(|ev| shared.rules.check_assumptions(&state, ev));
+            }
             if state_events.len() > local.max_branching {
                 local.max_branching = state_events.len();
             }

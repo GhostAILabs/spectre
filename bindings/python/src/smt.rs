@@ -1003,6 +1003,11 @@ impl PySmtReport {
         self.inner.elapsed_ms
     }
 
+    #[getter]
+    fn assumptions(&self) -> Vec<String> {
+        self.inner.assumptions().to_vec()
+    }
+
     fn assert_ok<'py>(slf: PyRef<'py, Self>) -> PyResult<PyRef<'py, Self>> {
         if !slf.inner.is_proved() {
             return Err(PyAssertionError::new_err(format!(
@@ -1132,6 +1137,18 @@ impl PySmtProof {
     ) -> PyResult<PyRefMut<'py, Self>> {
         let (cond, depth) = extract_sym_bool(expr, "SmtProof.init")?;
         slf.inner = std::mem::take(&mut slf.inner).init(cond);
+        slf.max_expr_depth = slf.max_expr_depth.max(depth);
+        Ok(slf)
+    }
+
+    /// Add a named assumption conjoined into initial states and every transition pre-state.
+    fn assume<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        name: String,
+        expr: &Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let (cond, depth) = extract_sym_bool(expr, "SmtProof.assume")?;
+        slf.inner = std::mem::take(&mut slf.inner).assume(name, cond);
         slf.max_expr_depth = slf.max_expr_depth.max(depth);
         Ok(slf)
     }

@@ -3,7 +3,9 @@
 use spectre::graph::{DEFAULT_MAX_STATES, PhaseGraph};
 use spectre::verify::engine::{self, shrink_trace, verify as verify_from_seeds};
 use spectre::verify::rules::ensure;
-use spectre::verify::{Mode, RuleSet, VerifyConfig, VerifyReport, VerifyResult, ViolationKind};
+use spectre::verify::{
+    Mode, Proof, RuleSet, VerifyConfig, VerifyReport, VerifyResult, VerifyResultExt, ViolationKind,
+};
 use spectre::{HasPhase, Machine, MachinePhase};
 
 fn verify<M, F>(
@@ -1128,4 +1130,196 @@ fn failing_report_tracks_states_and_transitions_explored() {
     assert!(!par_report.is_ok());
     assert!(par_report.states_explored > 0);
     assert!(par_report.transitions_checked > 0);
+}
+
+#[test]
+fn assume_filters_events_records_report_and_respects_liveness_dead_ends_and_fuzzing() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    struct Meter {
+        level: i32,
+        done: bool,
+    }
+
+    impl HasPhase for Meter {
+        type Phase = &'static str;
+        fn phase(&self) -> Self::Phase {
+            if self.done { "done" } else { "open" }
+        }
+        fn is_terminal(&self) -> bool {
+            self.done
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MeterEvent {
+        Add(i32),
+        Finish,
+    }
+
+    struct MeterMachine;
+    impl Machine for MeterMachine {
+        type State = Meter;
+        type Event = MeterEvent;
+        type Effect = ();
+        type Ctx = ();
+
+        fn transition(s: &Meter, ev: &MeterEvent, _: &()) -> Option<(Meter, Vec<()>)> {
+            if s.done {
+                return None;
+            }
+            match *ev {
+                MeterEvent::Add(d) => Some((
+                    Meter {
+                        level: s.level + d,
+                        done: false,
+                    },
+                    vec![],
+                )),
+                MeterEvent::Finish => Some((
+                    Meter {
+                        level: s.level,
+                        done: true,
+                    },
+                    vec![],
+                )),
+            }
+        }
+    }
+
+    let events = |_s: &Meter| {
+        vec![
+            MeterEvent::Add(1),
+            MeterEvent::Add(100), // out-of-bounds unless assumed away
+            MeterEvent::Finish,
+        ]
+    };
+    let init = Meter {
+        level: 0,
+        done: false,
+    };
+
+    // Without `.assume(...)`, `Add(100)` violates `bounded_level`.
+    let base_rules = RuleSet::<MeterMachine>::new().invariant("bounded_level", |s| s.level <= 3);
+    assert!(Proof::new(init, events, base_rules).verify(100).is_err());
+
+    // With `.assume(...)`, out-of-bounds events are skipped (never passed to pre/post/post_accepted),
+    // `report.assumptions` records the names, and `format_pretty()` prints `Assumptions: ...`.
+    let assumed_rules = RuleSet::<MeterMachine>::new()
+        .assume(
+            "small_step",
+            |_s, ev| !matches!(ev, MeterEvent::Add(d) if *d > 1),
+        )
+        .assume("below_cap", |s, ev| {
+            !matches!(ev, MeterEvent::Add(_)) || s.level < 3
+        })
+        .pre(
+            "never_sees_assumed_out",
+            |_s, ev| !matches!(ev, MeterEvent::Add(d) if *d > 1),
+        )
+        .post(
+            "post_never_sees_assumed_out",
+            |_p, ev, _n, _fx| !matches!(ev, MeterEvent::Add(d) if *d > 1),
+        )
+        .invariant("bounded_level", |s| s.level <= 3)
+        .can_always_reach("can_finish", |s| s.done)
+        .warn_dead_ends();
+
+    let report = Proof::new(init, events, assumed_rules)
+        .verify(100)
+        .assert_ok();
+    assert_eq!(report.assumptions, vec!["small_step", "below_cap"]);
+    assert!(
+        report
+            .format_pretty()
+            .contains("Assumptions: small_step, below_cap"),
+        "expected Assumptions line in pretty output:\n{}",
+        report.format_pretty()
+    );
+    assert!(
+        report
+            .format_json()
+            .contains("\"assumptions\":[\"small_step\",\"below_cap\"]")
+    );
+
+    // Parallel BFS and fuzzing also respect `.assume(...)` and preserve `report.assumptions`.
+    let par_rules = RuleSet::<MeterMachine>::new()
+        .assume(
+            "small_step",
+            |_s, ev| !matches!(ev, MeterEvent::Add(d) if *d > 1),
+        )
+        .assume("below_cap", |s, ev| {
+            !matches!(ev, MeterEvent::Add(_)) || s.level < 3
+        })
+        .invariant("bounded_level", |s| s.level <= 3)
+        .can_always_reach("can_finish", |s| s.done);
+    let par_report = verify_parallel(
+        &init,
+        &(),
+        &par_rules,
+        events,
+        VerifyConfig::exhaustive(100),
+    )
+    .assert_ok();
+    assert_eq!(par_report.assumptions, vec!["small_step", "below_cap"]);
+
+    let fuzz_report = verify(
+        &init,
+        &(),
+        &par_rules,
+        events,
+        VerifyConfig::fuzz(64, 16, 42),
+    )
+    .expect("fuzzing under assumptions should pass");
+    assert_eq!(fuzz_report.assumptions, vec!["small_step", "below_cap"]);
+
+    // If `.assume(...)` skips the only transition to `done`, `can_always_reach` and
+    // `warn_dead_ends` must treat that transition as absent in the assumed model!
+    let blocked_finish_rules = RuleSet::<MeterMachine>::new()
+        .assume("no_finish", |_s, ev| !matches!(ev, MeterEvent::Finish))
+        .assume("below_cap", |s, ev| {
+            !matches!(ev, MeterEvent::Add(_)) || s.level < 2
+        })
+        .can_always_reach("can_finish", |s| s.done);
+    let liveness_err = Proof::new(init, events, blocked_finish_rules)
+        .verify(100)
+        .expect_err("assuming away Finish should cause can_always_reach(can_finish) to fail");
+    assert_eq!(liveness_err.kind, ViolationKind::Liveness);
+    assert_eq!(liveness_err.assumptions, vec!["no_finish", "below_cap"]);
+    let failed_report = VerifyReport::from_result(Err(liveness_err));
+    assert_eq!(failed_report.assumptions, vec!["no_finish", "below_cap"]);
+    assert!(
+        failed_report
+            .format_pretty()
+            .contains("Assumptions: no_finish, below_cap")
+    );
+
+    // `shrink_trace` must reject traces containing excluded events rather than replaying them as stutters.
+    let shrink_rules = RuleSet::<MeterMachine>::new()
+        .assume(
+            "small_step",
+            |_s, ev| !matches!(ev, MeterEvent::Add(d) if *d > 1),
+        )
+        .invariant("bounded_level", |s| s.level <= 0);
+    assert!(
+        shrink_trace(
+            &shrink_rules,
+            &init,
+            &[MeterEvent::Add(100), MeterEvent::Add(1)],
+            &()
+        )
+        .is_none(),
+        "shrink_trace must reject traces containing an excluded event"
+    );
+
+    let dead_end_rules = RuleSet::<MeterMachine>::new()
+        .assume("no_finish", |_s, ev| !matches!(ev, MeterEvent::Finish))
+        .assume("below_cap", |s, ev| {
+            !matches!(ev, MeterEvent::Add(_)) || s.level < 1
+        })
+        .warn_dead_ends();
+    let dead_end_report = Proof::new(init, events, dead_end_rules)
+        .verify(100)
+        .expect("safety holds, dead end reported as lint");
+    assert!(dead_end_report.dead_end_states > 0);
+    assert!(dead_end_report.has_lints());
 }

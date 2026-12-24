@@ -220,7 +220,7 @@ def expand_fast(batch_states, batch_keys, events_fn, transition_fn, check_unmuta
         c_app(n)
     return counts, evs, nxts
 
-def expand_rules(batch_states, batch_keys, events_fn, transition_fn, check_unmutated, pre_rules, post_rules, inv_rules):
+def expand_rules(batch_states, batch_keys, events_fn, transition_fn, check_unmutated, assume_rules, pre_rules, post_rules, inv_rules):
     counts = []
     evs = []
     nxts = []
@@ -231,6 +231,14 @@ def expand_rules(batch_states, batch_keys, events_fn, transition_fn, check_unmut
         check_key = None if type(state) in _IMMUTABLE_TYPES else batch_keys[idx]
         n = 0
         for ev in events_fn(state):
+            if assume_rules:
+                assumed = True
+                for name, cb in assume_rules:
+                    if _check_rule(name, cb(state, ev)) is not None:
+                        assumed = False
+                        break
+                if not assumed:
+                    continue
             for name, cb in pre_rules:
                 msg = _check_rule(name, cb(state, ev))
                 if msg is not None:

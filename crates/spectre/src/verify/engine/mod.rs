@@ -179,6 +179,7 @@ fn dispatch_verify_mode<M: Machine>(
                     max_branching: bfs_report.max_branching.max(fuzz_report.max_branching),
                     counters: bfs_report.counters,
                     maxima,
+                    assumptions: rules.assumption_names(),
                     lints: bfs_report.lints,
                     violation: None,
                 };
@@ -187,6 +188,7 @@ fn dispatch_verify_mode<M: Machine>(
         }
     };
 
+    report.assumptions = rules.assumption_names();
     if report.violation.is_none() {
         if !seeds_empty
             && report.transitions_checked == 0
@@ -234,6 +236,7 @@ where
     shrunk.transitions_checked = transitions_checked;
     shrunk.phases_covered = phases_covered;
     shrunk.reached_phases = reached_phases;
+    shrunk.assumptions = rules.assumption_names();
     if shrunk.trace.len() < orig_len {
         shrunk.shrunk_from = Some(orig_len);
     }

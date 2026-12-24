@@ -199,6 +199,7 @@ fn make_py_post_closure(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_ruleset(
+    assume_rules: Vec<NamedRule>,
     inv_rules: Vec<NamedRule>,
     pre_rules: Vec<NamedRule>,
     post_rules: Vec<PostRule>,
@@ -220,6 +221,42 @@ pub(crate) fn build_ruleset(
     warn_dead_events: bool,
 ) -> RuleSet<PyMachine> {
     let mut rules = RuleSet::new();
+
+    for rule in assume_rules {
+        let rule_name = rule.name.clone();
+        let cb = rule.callback;
+        rules = rules.assume(
+            rule.name,
+            move |state: &InternedVal, event: &InternedVal| {
+                if has_py_err() {
+                    return Err("__py_exception__".to_owned());
+                }
+                Python::attach(|py| {
+                    let Some((py_state, py_event)) = ACTIVE_CTX.with(|slot| {
+                        let borrow = slot.borrow();
+                        let ctx = borrow.as_ref()?;
+                        if ctx.py_err.is_some() {
+                            return None;
+                        }
+                        Some((ctx.get_py(py, *state), ctx.get_py(py, *event)))
+                    }) else {
+                        return Ok(());
+                    };
+                    let res = (|| -> PyResult<Result<(), String>> {
+                        let out = cb.bind(py).call1((py_state, py_event))?;
+                        interpret_rule_result(&rule_name, &out)
+                    })();
+                    match res {
+                        Ok(rule_res) => rule_res,
+                        Err(err) => {
+                            record_py_err(err);
+                            Err("__py_exception__".to_owned())
+                        }
+                    }
+                })
+            },
+        );
+    }
 
     for rule in inv_rules {
         let rule_name = rule.name.clone();

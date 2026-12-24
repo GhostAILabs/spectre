@@ -3,17 +3,48 @@ use crate::Machine;
 use super::super::report::{Violation, ViolationKind};
 use super::super::rules::RuleSet;
 
+/// Check whether `candidate` triggers a violation from `init` while ensuring
+/// every step in the trace satisfies all registered assumptions on `rules`.
+fn check_trace_assumed<M: Machine>(
+    rules: &RuleSet<M>,
+    init: &M::State,
+    candidate: &[M::Event],
+    ctx: &M::Ctx,
+) -> Option<Violation<M>> {
+    if let Err(violation) = rules.check_invariants(init) {
+        return Some(*violation);
+    }
+
+    let mut state = init.clone();
+    for (idx, event) in candidate.iter().enumerate() {
+        if !rules.check_assumptions(&state, event) {
+            return None;
+        }
+        match rules.check_step(&state, event, ctx) {
+            Ok(Some((next, _))) => state = next,
+            Ok(None) => {}
+            Err(mut violation) => {
+                violation.trace = candidate[..=idx].to_vec();
+                return Some(*violation);
+            }
+        }
+    }
+
+    None
+}
+
 /// Minimize a failing event sequence by removing redundant chunks and events
 /// while preserving the same rule violation.
 ///
-/// Returns `None` if `trace` does not trigger a violation from `init`.
+/// Returns `None` if `trace` does not trigger a violation from `init` (or contains
+/// any step excluded by a registered [`RuleSet::assume`] predicate).
 pub fn shrink_trace<M: Machine>(
     rules: &RuleSet<M>,
     init: &M::State,
     trace: &[M::Event],
     ctx: &M::Ctx,
 ) -> Option<Violation<M>> {
-    let mut best = *rules.check_trace(init, trace, ctx).err()?;
+    let mut best = check_trace_assumed(rules, init, trace, ctx)?;
     let target_kind = best.kind;
     let target_rule = best.rule.clone();
 
@@ -28,12 +59,12 @@ pub fn shrink_trace<M: Machine>(
             candidate.extend_from_slice(&best.trace[..idx]);
             candidate.extend_from_slice(&best.trace[end..]);
 
-            if let Err(violation) = rules.check_trace(init, &candidate, ctx) {
+            if let Some(violation) = check_trace_assumed(rules, init, &candidate, ctx) {
                 if violation.kind == target_kind
                     && violation.rule == target_rule
                     && violation.trace.len() < best.trace.len()
                 {
-                    best = *violation;
+                    best = violation;
                     improved = true;
                     chunk_size = chunk_size.min(best.trace.len() / 2).max(1);
                     if best.trace.len() <= 1 {
@@ -84,7 +115,13 @@ where
     let mut verified_trace = Vec::with_capacity(candidate.len());
 
     for cand_event in candidate {
-        let enabled = events(&cur_state);
+        if !rules.check_assumptions(&cur_state, cand_event) {
+            return None;
+        }
+        let mut enabled = events(&cur_state);
+        if rules.has_assumptions() {
+            enabled.retain(|ev| rules.check_assumptions(&cur_state, ev));
+        }
         if enabled.is_empty() {
             return None;
         }
@@ -150,7 +187,7 @@ where
     M: Machine,
     F: Fn(&M::State) -> Vec<M::Event>,
 {
-    let mut best = *rules.check_trace(init, trace, ctx).err()?;
+    let mut best = check_trace_assumed(rules, init, trace, ctx)?;
     let target_kind = best.kind;
     let target_rule = best.rule.clone();
 

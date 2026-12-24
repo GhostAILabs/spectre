@@ -75,6 +75,7 @@ where
                 max_branching: 0,
                 counters: rules.build_counters_map(&vec![0u64; rules.transition_counters.len()]),
                 maxima: rules.build_maxima_map(&seed_maxima),
+                assumptions: rules.assumption_names(),
                 lints: Vec::new(),
                 violation: None,
             },
@@ -139,6 +140,7 @@ where
             max_branching: local_max_branching,
             counters: rules.build_counters_map(&local_counters),
             maxima: rules.build_maxima_map(&local_maxima),
+            assumptions: rules.assumption_names(),
             lints: Vec::new(),
             violation: None,
         };
@@ -311,6 +313,7 @@ where
         max_branching,
         counters: rules.build_counters_map(&total_counters),
         maxima: rules.build_maxima_map(&total_maxima),
+        assumptions: rules.assumption_names(),
         lints: Vec::new(),
         violation: None,
     };
