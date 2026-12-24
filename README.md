@@ -1,27 +1,71 @@
 # Spectre
 
-[![CI](https://github.com/GhostAILabs/spectre/actions/workflows/ci.yml/badge.svg)](https://github.com/GhostAILabs/spectre/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/spectre-fsm.svg?include_prereleases)](https://crates.io/crates/spectre-fsm) [![PyPI](https://img.shields.io/pypi/v/spectre-fsm.svg?include_prereleases)](https://pypi.org/project/spectre-fsm/) [![npm](https://img.shields.io/npm/v/spectre-fsm/alpha.svg)](https://www.npmjs.com/package/spectre-fsm) [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+Spectre checks the state machine you run in production and shows the events that break a rule.
 
-Spectre tests the same state machine you run in production. Give it a starting state, possible events and rules to check. The Rust verifier explores reachable states and shows the sequence of events that breaks a rule.
+**Spectre is:**
 
-[Write your first proof](docs/guide.md) · [Python](bindings/python/README.md) · [TypeScript](bindings/typescript/README.md) · [All docs](docs/README.md)
+- A runtime that separates pure transitions (`Machine`) from I/O (`Driver`) and runs them together (`Actor`).
+- A deterministic verifier (`Proof`) with fault injection for connected machines (`System` and `Network`).
+- A symbolic prover that derives checks from the machine itself (`SmtProof::for_machine`).
+
+**Spectre is not:**
+
+- A separate modeling language that can drift from production code.
+- A distributed actor or RPC framework.
+- A replacement for integration tests of driver I/O.
+- A general-purpose theorem prover.
+
+[Write your first proof](docs/guide.md) · [All docs](docs/README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+
+## Install
+
+The package is **`spectre-fsm`** on all three registries. The `spectre` packages are unrelated.
+
+**Rust** (1.85 or later) — add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-spectre-fsm = { version = "0.0.1-alpha.3", features = ["verify"] } # MSRV 1.85; omit features for runtime-only
+spectre-fsm = { version = "0.0.1-alpha.3", features = ["verify"] }
 ```
 
-Install **`spectre-fsm`** on crates.io, PyPI or npm. The `spectre` packages are unrelated. Prebuilt Python wheels and Node addons ship for Linux (x64 & arm64, glibc & Alpine/musl), macOS (arm64), and Windows (x64). On other platforms, build the bindings from source or use the pure JavaScript runtime without native verification.
+Omit `features` for the runtime alone. Use `features = ["smt"]` for symbolic proofs and verification.
 
-## [Core primitives](docs/spec/primitives.md#core-primitives)
+**[Python](bindings/python/README.md)**
 
-- **Runtime:** `Machine` computes the next state and effects without I/O. `Driver` supplies events and handles effects. `Actor` pairs the machine with an optional driver. `System` + `Network` compose multiple named machines over a deterministic network (FIFO or unreliable, with optional drops, duplicates, reordering, crashes, and partitions). Step synchronously and inspect `StepOutcome.accepted`, or attach a driver and await the actor.
-- **Explicit-state verification:** Rust's `spectre::verify::Proof` and the bindings' `machine.verify()` check concrete states and steps.
-- **Symbolic verification:** `SmtProof::for_machine` (`SmtProof.for_machine` in Python, `SmtProof.forMachine` in TypeScript) derives inductive proofs directly from your dual-mode `Machine` (`smt::*` types) with no duplicated transition logic. The Rust `smt` feature includes `verify`.
+```sh
+python -m pip install spectre-fsm==0.0.1a3
+```
 
-## The job that retried three times
+**[TypeScript](bindings/typescript/README.md)**
 
-A worker allows two retries. The first two work, so the happy-path test passes. What happens if the queue delivers one more `Retry`? Spectre prints the sequence that breaks the rule:
+```sh
+npm install spectre-fsm@alpha
+```
+
+Prebuilt wheels and Node addons target Linux (x64 and arm64, glibc and musl), macOS (arm64), and Windows (x64). Elsewhere, build the bindings from source or use the pure JavaScript runtime without native verification.
+
+## Core primitives
+
+| Primitive | What it does |
+| --- | --- |
+| `Machine` | Computes the next state and requested effects without I/O. In Rust, use `#[derive(Machine)]` on an enum to compose different machine types in one system. |
+| `Driver` | Supplies events and performs the requested effects. |
+| `Actor` | Call `step` for one synchronous event or attach a driver and use `.await` to run asynchronously. |
+| `Proof` | Explore with BFS, parallel BFS, or deterministic fuzzing. Check invariants, postconditions, and effect rules. Check liveness with BFS: can every reachable state still reach the target (`can_always_reach`)? |
+| `SmtProof` | `SmtProof::for_machine` derives an inductive proof from transitions written with dual-mode `smt::*` types. Use `BuiltIn` for per-variable bounds or `Z3` and `Cvc5` for relations between variables. |
+| `System` + `Network` | Connect named machines. Set drop, duplicate, crash, and partition rates in `0.0..=1.0` and toggle reordering. Rust presets: `util::network::{clean, flaky, chaos}`. |
+
+In BFS, any positive fault rate enables that fault. In fuzzing, rates weight how often faults are sampled. A passing fuzz run does not establish that every reachable state is safe.
+
+See the [primitive reference](docs/spec/primitives.md#core-primitives) and [verification guarantees](docs/spec/guarantees.md).
+
+<a id="the-job-that-retried-three-times"></a>
+
+## Example
+
+### 1. The bug
+
+A worker allows two retries. A test that sends exactly two `Retry` events passes, but the guard also accepts a third. Spectre prints the sequence that breaks `retry_limit`:
 
 ```text
 FAIL [invariant] retry_limit: too many retries
@@ -31,12 +75,16 @@ FAIL [invariant] retry_limit: too many retries
   3. Retry -> Running(3) [phase: Running]  <-- violated `retry_limit`
 ```
 
-The counter records retries **already taken**. Fix the guard:
+### 2. The fix
+
+The counter records retries **already taken**. Reject `Retry` when the counter reaches two:
 
 ```diff
 - (Job::Running(attempts), Event::Retry) if attempts <= 2 =>
 + (Job::Running(attempts), Event::Retry) if attempts < 2 =>
 ```
+
+### 3. Full runnable test
 
 Save as `tests/retry.rs` and run `cargo test --test retry`:
 
@@ -79,22 +127,9 @@ fn retries_are_bounded() {
 }
 ```
 
-**Pass: 4 reachable states, 6 accepted transitions.** Spectre checks both events in every state, including `Done`. The machine rejects a third retry and never reopens a finished job. `.assert_ok()` fails on a broken rule, an incomplete search or any lint warning.
+**Pass: 4 reachable states, 6 accepted transitions.** Spectre checks both events in every state, including `Done`. The machine rejects a third retry and never reopens a finished job. `.assert_ok()` fails on a broken rule, an incomplete search, or a lint warning.
 
-In production, a `Driver` supplies events and performs effects. An `Actor` runs it with the same `Machine`. Test the driver's I/O separately: verification checks which effects the machine requests, not whether the driver delivers them.
-
-## Languages & Capabilities
-
-| Capability | Rust | Python | TypeScript |
-| --- | --- | --- | --- |
-| Exhaustive BFS & minimal counterexample shrinking | ✅ | ✅ | ✅ |
-| Multi-machine `System` + `Network` fault injection | ✅ | ✅ | ✅ |
-| Invariants, pre/postconditions, effect rules & liveness | ✅ | ✅ | ✅ |
-| Runtime `Actor` + `Driver` & lock-order verification | ✅ | ✅ | ✅ |
-| SMT inductive proofs (`BuiltIn`, `Z3`, `Cvc5`) | ✅ (`features = ["smt"]`) | ✅ | ✅ |
-| Prebuilt distribution | crates.io source | Linux (x64/arm64, glibc & musl), macOS arm64 & Windows x64 wheels | Linux (x64/arm64, glibc & musl), macOS arm64 & Windows x64 `.node` addons |
-
-## Examples
+## More Examples
 
 | Example | Rust | Python | TypeScript |
 | --- | --- | --- | --- |
@@ -104,10 +139,10 @@ In production, a `Driver` supplies events and performs effects. An `Actor` runs 
 | HTTP Server | [Rust](examples/rust/http_server/http_server.rs) | [Python](examples/python/http_server/http_server.py) | [TypeScript](examples/typescript/http_server/http_server.ts) |
 | Inventory Management | [Rust (`smt`)](examples/rust/inventory_management/inventory_management.rs) | [Python](examples/python/inventory_management/inventory_management.py) | [TypeScript](examples/typescript/inventory_management/inventory_management.ts) |
 
-**Exhaustive BFS + Symbolic SMT (Rust, Python & TypeScript):** Explicit-state BFS (`verify`) checks protocol control flow, effect contracts, terminal immutability, lock order, and liveness across concrete reachable states. When a domain involves large numeric state spaces (such as ledger balances up to $10B), derive an inductive proof directly from the same machine with `SmtProof::for_machine` (Rust `features = ["smt"]`, `SmtProof.for_machine` in Python, `SmtProof.forMachine` in TypeScript) for unbounded execution lengths: `BuiltIn` proves per-variable bounds with zero dependencies, while `Z3` and `Cvc5` prove relational invariants such as `available + reserved + settled == total_deposited` (with SHA-256-verified `ensure_installed()` / `ensureInstalled()` auto-install, or implement `SmtBackend` in Rust for another SMT-LIB2 solver).
+[Apache-2.0 license](LICENSE)
 
-`PhaseGraph::to_mermaid()` turns the Rust payments example into this diagram:
-
+<!-- Generated fixture for readme_mermaid_matches_phase_graph. Only the payments example displays the graph. -->
+<div data-phase-graph="
 ```mermaid
 stateDiagram-v2
     [*] --> Draft
@@ -125,21 +160,4 @@ stateDiagram-v2
     Refunded --> [*]
     Cancelled --> [*]
 ```
-
-## Performance
-
-[GitHub-hosted runners](.github/workflows/bench.yml), `rustc 1.100.1`, release build:
-
-| Workload | Mode | `ubuntu-latest` (2-core Xeon) | `macos-latest` (5-core M2 Pro) |
-| --- | --- | ---: | ---: |
-| `large_100k` (105k states) | Exhaustive BFS | 9.58M trans/s (44 ms) | 11.36M trans/s (37 ms) |
-| `large_100k_parallel` | Parallel BFS | 11.12M trans/s (38 ms) | 22.76M trans/s (18 ms) |
-| `fuzz_stress` | Deterministic fuzzing | 36.84M trans/s | 47.67M trans/s |
-| `fuzz_stress_parallel` | Parallel fuzzing | 39.00M trans/s | 39.22M trans/s |
-| `order_cap_1e9` (valid) | SMT proof | 4,169 proofs/s (240 µs) | 4,582 proofs/s (218 µs) |
-
-Parallel BFS speedups depend on the workload and available cores. For small searches, coordinating workers can cost more than it saves. Compare both modes on your machine.
-
-Reproduce with `cargo run --release -p spectre-bench --bin bench --features smt`.
-
-[Apache-2.0 license](LICENSE)
+"></div>
