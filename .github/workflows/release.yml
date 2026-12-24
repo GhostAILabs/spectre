@@ -216,22 +216,22 @@ jobs:
           - os: ubuntu-latest
             artifact_name: linux-x64-glibc
             manylinux: auto
-            target: ""
+            target: x86_64-unknown-linux-gnu
             sdist: true
           - os: ubuntu-latest
             artifact_name: linux-x64-musl
             manylinux: musllinux_1_2
-            target: ""
+            target: x86_64-unknown-linux-musl
             sdist: false
           - os: ubuntu-24.04-arm
             artifact_name: linux-arm64-glibc
             manylinux: auto
-            target: ""
+            target: aarch64-unknown-linux-gnu
             sdist: false
           - os: ubuntu-24.04-arm
             artifact_name: linux-arm64-musl
             manylinux: musllinux_1_2
-            target: ""
+            target: aarch64-unknown-linux-musl
             sdist: false
           - os: macos-latest
             artifact_name: macos-arm64

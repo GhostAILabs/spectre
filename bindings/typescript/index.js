@@ -18,7 +18,15 @@ function isMusl(env = {}) {
     "getReport" in env
       ? env.getReport
       : process.report && typeof process.report.getReport === "function"
-        ? () => process.report.getReport()
+        ? () => {
+            const excludeNetwork = process.report.excludeNetwork;
+            process.report.excludeNetwork = true;
+            try {
+              return process.report.getReport();
+            } finally {
+              process.report.excludeNetwork = excludeNetwork;
+            }
+          }
         : null;
 
   if (typeof getReport === "function") {
@@ -2076,13 +2084,13 @@ function checkLockOrder(opts) {
   };
 }
 
-const publicExports = {
+module.exports = {
   Model,
   Actor,
   checkLockOrder,
 };
 
-Object.defineProperty(publicExports, Symbol.for("spectre.internal.native"), {
+Object.defineProperty(module.exports, Symbol.for("spectre.internal.native"), {
   value: Object.freeze({
     isMusl,
     getNativeCandidates,
@@ -2090,5 +2098,3 @@ Object.defineProperty(publicExports, Symbol.for("spectre.internal.native"), {
   }),
   enumerable: false,
 });
-
-module.exports = publicExports;
