@@ -208,7 +208,6 @@ struct Runtime {
     can_always_reach: Vec<JsFunction>,
     count_transitions: Vec<JsFunction>,
     track_max: Vec<JsFunction>,
-    observed_phases: DenseSet,
     error: Option<Error>,
 }
 
@@ -450,10 +449,7 @@ fn call_phase(state: &JsState) -> JsPhase {
         })();
 
         match res {
-            Ok(phase) => {
-                rt.observed_phases.insert(phase.0);
-                phase
-            }
+            Ok(phase) => phase,
             Err(err) => {
                 rt.error = Some(err);
                 JsPhase(0)
@@ -1595,6 +1591,7 @@ fn run_batched_bfs(
             shrunk.states_explored = states_explored + batch_idx + 1;
             shrunk.transitions_checked = transitions_checked + batch_transitions;
             shrunk.phases_covered = reached_phases.len();
+            shrunk.reached_phases = reached_phases;
             shrunk.steps = build_trace_steps_js(&seeds[seed_idx], &shrunk.trace, shrunk.kind);
             if let Some(err) = take_runtime_error() {
                 return Err(err);
@@ -1753,7 +1750,6 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         can_always_reach: rule_cbs.can_always_reach,
         count_transitions: rule_cbs.count_transitions,
         track_max: rule_cbs.track_max,
-        observed_phases: DenseSet::with_capacity(64),
         error: None,
     })?;
 
@@ -1825,13 +1821,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
             match run_bfs(cap)? {
                 Ok(bfs_report) if bfs_report.exhaustive => Ok(bfs_report),
                 Ok(bfs_report) => {
-                    RUNTIME.with(|cell| {
-                        if let Some(rt) = cell.borrow_mut().as_mut() {
-                            for p in &bfs_report.reached_phases {
-                                rt.observed_phases.insert(p.0);
-                            }
-                        }
-                    });
+                    let bfs_phases = bfs_report.reached_phases.clone();
                     spectre_verify_from_seeds(
                         &seeds,
                         &(),
@@ -1891,15 +1881,16 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                         combined
                     })
                     .map_err(|mut violation| {
-                        let union_phases = RUNTIME.with(|cell| {
-                            cell.borrow().as_ref().map_or(
-                                violation.phases_covered.max(bfs_report.phases_covered),
-                                |rt| rt.observed_phases.len(),
-                            )
-                        });
+                        let mut merged_phases = bfs_phases;
+                        for p in &violation.reached_phases {
+                            if !merged_phases.contains(p) {
+                                merged_phases.push(*p);
+                            }
+                        }
                         violation.states_explored += bfs_report.states_explored;
                         violation.transitions_checked += bfs_report.transitions_checked;
-                        violation.phases_covered = union_phases;
+                        violation.phases_covered = merged_phases.len();
+                        violation.reached_phases = merged_phases;
                         violation
                     })
                 }
@@ -1933,7 +1924,6 @@ pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLock
         can_always_reach: Vec::new(),
         count_transitions: Vec::new(),
         track_max: Vec::new(),
-        observed_phases: DenseSet::with_capacity(16),
         error: None,
     })?;
 
@@ -2041,7 +2031,6 @@ pub fn graph_raw(env: Env, opts: JsGraphOptions) -> Result<JsPhaseGraph> {
         can_always_reach: Vec::new(),
         count_transitions: Vec::new(),
         track_max: Vec::new(),
-        observed_phases: DenseSet::with_capacity(16),
         error: None,
     })?;
 

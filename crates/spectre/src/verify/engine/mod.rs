@@ -220,6 +220,7 @@ where
     let states_explored = violation.states_explored;
     let transitions_checked = violation.transitions_checked;
     let phases_covered = violation.phases_covered;
+    let reached_phases = violation.reached_phases.clone();
     let mut shrunk = if violation.kind == ViolationKind::Liveness {
         violation
     } else {
@@ -232,6 +233,7 @@ where
     shrunk.states_explored = states_explored;
     shrunk.transitions_checked = transitions_checked;
     shrunk.phases_covered = phases_covered;
+    shrunk.reached_phases = reached_phases;
     if shrunk.trace.len() < orig_len {
         shrunk.shrunk_from = Some(orig_len);
     }

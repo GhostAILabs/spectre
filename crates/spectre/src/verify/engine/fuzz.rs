@@ -190,7 +190,8 @@ where
     for (seed_idx, seed) in seeds.iter().enumerate() {
         if let Err(mut violation) = rules.check_invariants(seed) {
             violation.seed_index = seed_idx;
-            violation.phases_covered = phases.len();
+            violation.reached_phases = phases.into_iter().collect();
+            violation.phases_covered = violation.reached_phases.len();
             violation.fuzz_repro = Some(FuzzRepro {
                 runs: config.iterations,
                 max_steps: config.max_steps,
@@ -240,7 +241,8 @@ where
             Err((seed_idx, mut violation)) => {
                 violation.states_explored += seeds.len() + local_states;
                 violation.transitions_checked += transitions_checked;
-                violation.phases_covered = phases.len();
+                violation.reached_phases = phases.into_iter().collect();
+                violation.phases_covered = violation.reached_phases.len();
                 return Err((seed_idx, violation));
             }
         };

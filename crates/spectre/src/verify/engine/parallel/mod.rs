@@ -168,6 +168,7 @@ impl<M: Machine> RawViolation<M> {
             states_explored: self.states_explored,
             transitions_checked: self.transitions_checked,
             phases_covered: self.phases_covered,
+            reached_phases: Vec::new(),
         })
     }
 }
@@ -366,7 +367,8 @@ where
                         violation.seed_index = node_seed_idx;
                         violation.states_explored = states_explored;
                         violation.transitions_checked = transitions_checked;
-                        violation.phases_covered = phases.len();
+                        violation.reached_phases = phases.into_iter().collect();
+                        violation.phases_covered = violation.reached_phases.len();
                         return Err((node_seed_idx, violation));
                     }
                 };
@@ -490,7 +492,8 @@ fn finalize_inline_prefix_bfs<M: Machine>(
                 let mut violation = make_liveness_violation(rule_name, seed_idx, trace, bad_state);
                 violation.states_explored = prefix.states_explored;
                 violation.transitions_checked = prefix.transitions_checked;
-                violation.phases_covered = prefix.phases.len();
+                violation.reached_phases = prefix.phases.into_iter().collect();
+                violation.phases_covered = violation.reached_phases.len();
                 return Err((seed_idx, violation));
             }
         }
@@ -601,7 +604,8 @@ fn select_parallel_violation<M: Machine>(
     violation.seed_index = seed_idx;
     violation.states_explored = total_states;
     violation.transitions_checked = total_transitions;
-    violation.phases_covered = phases.len();
+    violation.reached_phases = phases.into_iter().collect();
+    violation.phases_covered = violation.reached_phases.len();
     (seed_idx, violation)
 }
 
@@ -693,7 +697,8 @@ fn merge_parallel_outputs_and_finalize<M: Machine>(
         ) {
             violation.states_explored = prefix.states_explored;
             violation.transitions_checked = prefix.transitions_checked;
-            violation.phases_covered = prefix.phases.len();
+            violation.reached_phases = prefix.phases.into_iter().collect();
+            violation.phases_covered = violation.reached_phases.len();
             return Err((seed_idx, violation));
         }
     }

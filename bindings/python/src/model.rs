@@ -738,15 +738,16 @@ fn verify_impl(
                     combined
                 })
                 .map_err(|mut violation| {
-                    let union_phases = ACTIVE_CTX.with(|slot| {
-                        slot.borrow().as_ref().map_or(
-                            violation.phases_covered.max(bfs_report.phases_covered),
-                            |c| c.observed_phases.len(),
-                        )
-                    });
+                    let mut merged_phases = bfs_report.reached_phases.clone();
+                    for p in &violation.reached_phases {
+                        if !merged_phases.contains(p) {
+                            merged_phases.push(*p);
+                        }
+                    }
                     violation.states_explored += bfs_report.states_explored;
                     violation.transitions_checked += bfs_report.transitions_checked;
-                    violation.phases_covered = union_phases;
+                    violation.phases_covered = merged_phases.len();
+                    violation.reached_phases = merged_phases;
                     violation
                 })
             }
@@ -844,9 +845,16 @@ fn verify_impl(
                     combined
                 })
                 .map_err(|mut violation| {
+                    let mut merged_phases = bfs_report.reached_phases.clone();
+                    for p in &violation.reached_phases {
+                        if !merged_phases.contains(p) {
+                            merged_phases.push(*p);
+                        }
+                    }
                     violation.states_explored += bfs_report.states_explored;
                     violation.transitions_checked += bfs_report.transitions_checked;
-                    violation.phases_covered = union_phases;
+                    violation.phases_covered = merged_phases.len();
+                    violation.reached_phases = merged_phases;
                     violation
                 });
             finalize_verify_result(

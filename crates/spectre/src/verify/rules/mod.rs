@@ -515,6 +515,7 @@ impl<M: Machine> RuleSet<M> {
                     states_explored: 0,
                     transitions_checked: 0,
                     phases_covered: 0,
+                    reached_phases: Vec::new(),
                 }));
             }
         }
@@ -550,6 +551,7 @@ impl<M: Machine> RuleSet<M> {
                     states_explored: 0,
                     transitions_checked: 0,
                     phases_covered: 0,
+                    reached_phases: Vec::new(),
                 }));
             }
         }
@@ -578,6 +580,7 @@ impl<M: Machine> RuleSet<M> {
                     states_explored: 0,
                     transitions_checked: 0,
                     phases_covered: 0,
+                    reached_phases: Vec::new(),
                 }));
             }
         }
