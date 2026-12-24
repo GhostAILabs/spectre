@@ -550,15 +550,16 @@ class TestSmtExternalBackends(unittest.TestCase):
             SmtProof.for_machine(m_dict, events={"step": "step"})
         self.assertIn("Non-SMT field 'secret_tag'", str(ctx.exception))
 
-        # 2. Dataclass state: accessing opaque non-SMT attribute raises TypeError immediately
+        # 2. Dataclass state: dataclasses.replace works, while reading opaque attribute raises TypeError
         @dataclass
         class LeakyState:
             n: smt.U64
             label: str
 
         def leaky_dc_tx(s: LeakyState, _ev: str):
-            _ = s.label
-            return smt.run(smt.when(True, LeakyState(n=s.n + 1, label="ok")))
+            if s.label == "init":
+                return smt.run(smt.when(True, LeakyState(n=s.n + 1, label="ok")))
+            return smt.run(smt.Step.reject())
 
         m_dc = Machine(
             init=LeakyState(n=smt.U64(0), label="init"),
@@ -568,6 +569,20 @@ class TestSmtExternalBackends(unittest.TestCase):
         with self.assertRaises(TypeError) as ctx2:
             SmtProof.for_machine(m_dc, events={"step": "step"})
         self.assertIn("Non-SMT field 'label'", str(ctx2.exception))
+
+        from dataclasses import replace
+
+        def clean_dc_tx(s: LeakyState, _ev: str):
+            return smt.run(smt.when(s.n < 10, replace(s, n=s.n + 1)))
+
+        m_clean_dc = Machine(
+            init=LeakyState(n=smt.U64(0), label="init"),
+            transition=clean_dc_tx,
+            events=["step"],
+        )
+        SmtProof.for_machine(m_clean_dc, events={"step": "step"}).invariant(
+            "bounded", lambda s: s.n <= 10
+        ).verify(BuiltIn()).assert_ok()
 
     def test_for_machine_catches_u64_overflow(self) -> None:
         from spectre import Machine

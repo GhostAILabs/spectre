@@ -2917,6 +2917,12 @@ class SmtProof {
         return Reflect.ownKeys(target);
       },
       getOwnPropertyDescriptor(target, prop) {
+        if (typeof prop === "string" && opaqueKeys.has(prop)) {
+          throw new TypeError(
+            `Non-SMT field ${JSON.stringify(prop)} cannot be accessed during symbolic SMT extraction; ` +
+              "use an smt.* type (smt.I64, smt.U64, smt.I32, smt.U32, smt.Int, smt.Bool, smt.Enum)"
+          );
+        }
         return Reflect.getOwnPropertyDescriptor(target, prop);
       },
     });
@@ -3249,8 +3255,19 @@ class SmtIntField extends SmtValue {
   }
 
   asSym() {
+    if (this._deferredError !== null) {
+      throw this._deferredError;
+    }
     if (this._sym !== null) return this._sym;
     return SymInt.const(this._value);
+  }
+
+  _firstDeferredError(other) {
+    if (this._deferredError !== null) return this._deferredError;
+    if (other instanceof SmtIntField && other._deferredError !== null) {
+      return other._deferredError;
+    }
+    return null;
   }
 
   _smtBounds() {
@@ -3285,6 +3302,8 @@ class SmtIntField extends SmtValue {
   }
 
   add(other) {
+    const err = this._firstDeferredError(other);
+    if (err !== null) return SmtIntField._fromDeferredError(this.constructor, err);
     const { val, sym } = this._coerce(other);
     if (this._value !== null && val !== null) {
       return SmtIntField._fromRaw(this.constructor, this._value + val);
@@ -3294,6 +3313,8 @@ class SmtIntField extends SmtValue {
   }
 
   sub(other) {
+    const err = this._firstDeferredError(other);
+    if (err !== null) return SmtIntField._fromDeferredError(this.constructor, err);
     const { val, sym } = this._coerce(other);
     if (this._value !== null && val !== null) {
       return SmtIntField._fromRaw(this.constructor, this._value - val);
@@ -3303,6 +3324,8 @@ class SmtIntField extends SmtValue {
   }
 
   mul(other) {
+    const err = this._firstDeferredError(other);
+    if (err !== null) return SmtIntField._fromDeferredError(this.constructor, err);
     const { val, sym } = this._coerce(other);
     if (this._value !== null && val !== null) {
       return SmtIntField._fromRaw(this.constructor, this._value * val);
@@ -3312,11 +3335,10 @@ class SmtIntField extends SmtValue {
   }
 
   div(other) {
+    const err = this._firstDeferredError(other);
+    if (err !== null) return SmtIntField._fromDeferredError(this.constructor, err);
     const { val, sym } = this._coerce(other);
     if (this._value !== null && val !== null) {
-      if (this._deferredError !== null) {
-        return SmtIntField._fromDeferredError(this.constructor, this._deferredError);
-      }
       if (val === 0n) {
         return SmtIntField._fromDeferredError(
           this.constructor,
@@ -3336,11 +3358,10 @@ class SmtIntField extends SmtValue {
   }
 
   mod(other) {
+    const err = this._firstDeferredError(other);
+    if (err !== null) return SmtIntField._fromDeferredError(this.constructor, err);
     const { val, sym } = this._coerce(other);
     if (this._value !== null && val !== null) {
-      if (this._deferredError !== null) {
-        return SmtIntField._fromDeferredError(this.constructor, this._deferredError);
-      }
       if (val === 0n) {
         return SmtIntField._fromDeferredError(
           this.constructor,
@@ -3358,6 +3379,9 @@ class SmtIntField extends SmtValue {
   }
 
   neg() {
+    if (this._deferredError !== null) {
+      return SmtIntField._fromDeferredError(this.constructor, this._deferredError);
+    }
     if (this._value !== null) {
       return SmtIntField._fromRaw(this.constructor, -this._value);
     }
@@ -3365,6 +3389,8 @@ class SmtIntField extends SmtValue {
   }
 
   eq(other) {
+    const err = this._firstDeferredError(other);
+    if (err !== null) throw err;
     const { val, sym } = this._coerce(other);
     if (this._value !== null && val !== null) {
       return new SmtBoolClass(this._value === val);
@@ -3374,6 +3400,8 @@ class SmtIntField extends SmtValue {
   }
 
   ne(other) {
+    const err = this._firstDeferredError(other);
+    if (err !== null) throw err;
     const { val, sym } = this._coerce(other);
     if (this._value !== null && val !== null) {
       return new SmtBoolClass(this._value !== val);
@@ -3383,6 +3411,8 @@ class SmtIntField extends SmtValue {
   }
 
   lt(other) {
+    const err = this._firstDeferredError(other);
+    if (err !== null) throw err;
     const { val, sym } = this._coerce(other);
     if (this._value !== null && val !== null) {
       return new SmtBoolClass(this._value < val);
@@ -3392,6 +3422,8 @@ class SmtIntField extends SmtValue {
   }
 
   le(other) {
+    const err = this._firstDeferredError(other);
+    if (err !== null) throw err;
     const { val, sym } = this._coerce(other);
     if (this._value !== null && val !== null) {
       return new SmtBoolClass(this._value <= val);
@@ -3401,6 +3433,8 @@ class SmtIntField extends SmtValue {
   }
 
   gt(other) {
+    const err = this._firstDeferredError(other);
+    if (err !== null) throw err;
     const { val, sym } = this._coerce(other);
     if (this._value !== null && val !== null) {
       return new SmtBoolClass(this._value > val);
@@ -3410,6 +3444,8 @@ class SmtIntField extends SmtValue {
   }
 
   ge(other) {
+    const err = this._firstDeferredError(other);
+    if (err !== null) throw err;
     const { val, sym } = this._coerce(other);
     if (this._value !== null && val !== null) {
       return new SmtBoolClass(this._value >= val);
@@ -3653,6 +3689,15 @@ function buildSymbolicEvent(trName, template) {
           out[k] = convert(val[k], path ? `${path}_${k}` : k);
         }
         return out;
+      }
+      for (const k of Object.keys(val)) {
+        const v = val[k];
+        if (v instanceof SmtValue || (v !== null && v !== undefined && v[SMT_CTOR_META])) {
+          throw new TypeError(
+            `SmtProof.forMachine: non-plain event object for ${JSON.stringify(trName)} contains smt.* field ${JSON.stringify(k)}; ` +
+              "use plain objects or arrays for event templates"
+          );
+        }
       }
     }
     return val;

@@ -189,7 +189,7 @@ class Bool(_SmtValue):
 
     def __hash__(self) -> int:
         if self._value is not None:
-            return hash(("smt.Bool", self._value))
+            return hash(self._value)
         return hash(("smt.Bool.sym", repr(self._sym)))
 
     def __repr__(self) -> str:
@@ -282,10 +282,19 @@ class _IntField(_SmtValue):
         return self._value
 
     def as_sym(self) -> SymInt:
+        if self._deferred_err is not None:
+            raise self._deferred_err
         if self._sym is not None:
             return self._sym
         assert self._value is not None
         return SymInt.const(self._value)
+
+    def _first_deferred_err(self, other: Any) -> Exception | None:
+        if self._deferred_err is not None:
+            return self._deferred_err
+        if isinstance(other, _IntField) and other._deferred_err is not None:
+            return other._deferred_err
+        return None
 
     def _smt_concrete(self) -> int:
         return self.get()
@@ -305,6 +314,9 @@ class _IntField(_SmtValue):
         )
 
     def __add__(self, other: Any) -> Any:
+        err = self._first_deferred_err(other)
+        if err is not None:
+            return type(self)._from_deferred_err(err)
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
             return type(self)._from_raw_int(self._value + oval)
@@ -315,6 +327,9 @@ class _IntField(_SmtValue):
         return self.__add__(other)
 
     def __sub__(self, other: Any) -> Any:
+        err = self._first_deferred_err(other)
+        if err is not None:
+            return type(self)._from_deferred_err(err)
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
             return type(self)._from_raw_int(self._value - oval)
@@ -322,6 +337,9 @@ class _IntField(_SmtValue):
         return type(self)._from_sym(self.as_sym() - rhs)
 
     def __rsub__(self, other: Any) -> Any:
+        err = self._first_deferred_err(other)
+        if err is not None:
+            return type(self)._from_deferred_err(err)
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
             return type(self)._from_raw_int(oval - self._value)
@@ -329,6 +347,9 @@ class _IntField(_SmtValue):
         return type(self)._from_sym(lhs - self.as_sym())
 
     def __mul__(self, other: Any) -> Any:
+        err = self._first_deferred_err(other)
+        if err is not None:
+            return type(self)._from_deferred_err(err)
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
             return type(self)._from_raw_int(self._value * oval)
@@ -339,10 +360,11 @@ class _IntField(_SmtValue):
         return self.__mul__(other)
 
     def __floordiv__(self, other: Any) -> Any:
+        err = self._first_deferred_err(other)
+        if err is not None:
+            return type(self)._from_deferred_err(err)
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
-            if self._deferred_err is not None:
-                return type(self)._from_deferred_err(self._deferred_err)
             if oval == 0:
                 return type(self)._from_deferred_err(ZeroDivisionError("integer division by zero"))
             q, _ = _euclid_divmod(self._value, oval)
@@ -351,10 +373,11 @@ class _IntField(_SmtValue):
         return type(self)._from_sym(self.as_sym() // rhs)
 
     def __rfloordiv__(self, other: Any) -> Any:
+        err = self._first_deferred_err(other)
+        if err is not None:
+            return type(self)._from_deferred_err(err)
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
-            if self._deferred_err is not None:
-                return type(self)._from_deferred_err(self._deferred_err)
             if self._value == 0:
                 return type(self)._from_deferred_err(ZeroDivisionError("integer division by zero"))
             q, _ = _euclid_divmod(oval, self._value)
@@ -363,10 +386,11 @@ class _IntField(_SmtValue):
         return type(self)._from_sym(lhs // self.as_sym())
 
     def __mod__(self, other: Any) -> Any:
+        err = self._first_deferred_err(other)
+        if err is not None:
+            return type(self)._from_deferred_err(err)
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
-            if self._deferred_err is not None:
-                return type(self)._from_deferred_err(self._deferred_err)
             if oval == 0:
                 return type(self)._from_deferred_err(ZeroDivisionError("integer modulo by zero"))
             _, r = _euclid_divmod(self._value, oval)
@@ -375,10 +399,11 @@ class _IntField(_SmtValue):
         return type(self)._from_sym(self.as_sym() % rhs)
 
     def __rmod__(self, other: Any) -> Any:
+        err = self._first_deferred_err(other)
+        if err is not None:
+            return type(self)._from_deferred_err(err)
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
-            if self._deferred_err is not None:
-                return type(self)._from_deferred_err(self._deferred_err)
             if self._value == 0:
                 return type(self)._from_deferred_err(ZeroDivisionError("integer modulo by zero"))
             _, r = _euclid_divmod(oval, self._value)
@@ -396,17 +421,23 @@ class _IntField(_SmtValue):
     def ite(cls, cond: Bool | bool, then_val: Any, else_val: Any) -> Any:
         c = _as_bool(cond)
         if not c.is_symbolic:
-            return then_val if c.get() else else_val
+            chosen = then_val if c.get() else else_val
+            return chosen if isinstance(chosen, cls) else cls(chosen)
         t = then_val.as_sym() if isinstance(then_val, _IntField) else SymInt.const(then_val)
         e = else_val.as_sym() if isinstance(else_val, _IntField) else SymInt.const(else_val)
         return cls._from_sym(SymInt.ite(c.as_sym(), t, e))
 
     def __neg__(self) -> Any:
+        if self._deferred_err is not None:
+            return type(self)._from_deferred_err(self._deferred_err)
         if self._value is not None:
             return type(self)._from_raw_int(-self._value)
         return type(self)._from_sym(-self.as_sym())
 
     def eq(self, other: Any) -> Bool:
+        err = self._first_deferred_err(other)
+        if err is not None:
+            raise err
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
             return Bool(self._value == oval)
@@ -414,6 +445,9 @@ class _IntField(_SmtValue):
         return Bool._from_sym(self.as_sym().eq(rhs))
 
     def ne(self, other: Any) -> Bool:
+        err = self._first_deferred_err(other)
+        if err is not None:
+            raise err
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
             return Bool(self._value != oval)
@@ -421,6 +455,9 @@ class _IntField(_SmtValue):
         return Bool._from_sym(self.as_sym().ne(rhs))
 
     def lt(self, other: Any) -> Bool:
+        err = self._first_deferred_err(other)
+        if err is not None:
+            raise err
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
             return Bool(self._value < oval)
@@ -428,6 +465,9 @@ class _IntField(_SmtValue):
         return Bool._from_sym(self.as_sym().lt(rhs))
 
     def le(self, other: Any) -> Bool:
+        err = self._first_deferred_err(other)
+        if err is not None:
+            raise err
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
             return Bool(self._value <= oval)
@@ -435,6 +475,9 @@ class _IntField(_SmtValue):
         return Bool._from_sym(self.as_sym().le(rhs))
 
     def gt(self, other: Any) -> Bool:
+        err = self._first_deferred_err(other)
+        if err is not None:
+            raise err
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
             return Bool(self._value > oval)
@@ -442,6 +485,9 @@ class _IntField(_SmtValue):
         return Bool._from_sym(self.as_sym().gt(rhs))
 
     def ge(self, other: Any) -> Bool:
+        err = self._first_deferred_err(other)
+        if err is not None:
+            raise err
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
             return Bool(self._value >= oval)
@@ -461,6 +507,9 @@ class _IntField(_SmtValue):
         return self.ge(other)
 
     def __eq__(self, other: object) -> bool:
+        err = self._first_deferred_err(other)
+        if err is not None:
+            raise err
         if self._value is None or (isinstance(other, _IntField) and other._value is None):
             raise TypeError(
                 f"cannot use Python ==/!= on symbolic smt.{self._TYPE_NAME}; use .eq() / .ne() instead"
@@ -478,8 +527,10 @@ class _IntField(_SmtValue):
         return not eq
 
     def __hash__(self) -> int:
+        if self._deferred_err is not None:
+            raise self._deferred_err
         if self._value is not None:
-            return hash((self._TYPE_NAME, self._value))
+            return hash(self._value)
         return hash((self._TYPE_NAME, "sym", repr(self._sym)))
 
     def __repr__(self) -> str:
@@ -627,7 +678,7 @@ class Enum(_SmtValue, Generic[_T]):
 
     def __hash__(self) -> int:
         if self._sym is None:
-            return hash(("smt.Enum", self._variants, self._value))
+            return hash(self._value)
         return hash(("smt.Enum.sym", self._variants, repr(self._sym)))
 
     def __repr__(self) -> str:
@@ -866,6 +917,19 @@ def _build_symbolic_event(
                 if f.init
             }
             return type(val)(**kwargs)
+        if not isinstance(val, type) and hasattr(val, "__dict__"):
+            attrs = vars(val)
+            if any(
+                isinstance(v, _SmtValue)
+                or (isinstance(v, type) and issubclass(v, _SmtValue))
+                for v in attrs.values()
+            ):
+                cloned = object.__new__(type(val))
+                for k, v in attrs.items():
+                    object.__setattr__(
+                        cloned, k, _convert(v, f"{path}_{k}" if path else str(k))
+                    )
+                return cloned
         return val
 
     sym_event = _convert(template, "")
@@ -957,6 +1021,13 @@ class SmtProof(_NativeSmtProof):
 
         if isinstance(init, Mapping):
             sym_state: Any = _SymStateDict(smt_fields, opaque_keys)
+        elif dataclasses.is_dataclass(init) and not isinstance(init, type):
+            dc_sym = object.__new__(type(init))
+            for k, v in smt_fields.items():
+                object.__setattr__(dc_sym, k, v)
+            for k in opaque_keys:
+                object.__setattr__(dc_sym, k, _OpaqueField(k))
+            sym_state = dc_sym
         else:
             sym_state = _SymStateProxy(init, smt_fields, opaque_keys)
 

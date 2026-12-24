@@ -418,7 +418,7 @@ fn expand_derive_smt_event(input: DeriveInput) -> syn::Result<TokenStream2> {
                         .ident
                         .as_ref()
                         .expect("named field must have an identifier");
-                    let param_name = format!("{var_name}__{f_ident}");
+                    let param_name = format!("__smt_ev_{var_name}__{f_ident}");
                     let f_ty = &field.ty;
                     params.push(quote! {
                         ::spectre::smt::SmtFieldSpec {
@@ -442,7 +442,7 @@ fn expand_derive_smt_event(input: DeriveInput) -> syn::Result<TokenStream2> {
                 let mut params = Vec::with_capacity(unnamed.unnamed.len());
                 let mut field_inits = Vec::with_capacity(unnamed.unnamed.len());
                 for (idx, field) in unnamed.unnamed.iter().enumerate() {
-                    let param_name = format!("{var_name}__{idx}");
+                    let param_name = format!("__smt_ev_{var_name}__{idx}");
                     let f_ty = &field.ty;
                     params.push(quote! {
                         ::spectre::smt::SmtFieldSpec {
