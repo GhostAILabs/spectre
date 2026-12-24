@@ -35,6 +35,7 @@ from spectre import (
     ViolationKind,
     Z3,
     smt,
+    util,
 )
 
 
@@ -197,17 +198,19 @@ def check_smt() -> SmtReport:
 
 
 def check_system() -> VerifyReport[dict[str, object], tuple[object, ...], tuple[str, object]]:
-    net: Network = Network.fifo(4).with_crash(True).with_partition(True)
-    _unrel: Network = Network.unreliable(4).with_drop(True).with_duplicate(True).with_reorder(True)
+    net: Network = Network().crash(0.05).partition(0.05).max_faults(2).max_in_flight(4)
+    _flaky: Network = util.network.flaky()
+    _chaos: Network = util.network.chaos()
+    _clean: Network = util.network.clean()
     m = build_model()
-    sys_machine = System(
-        machines={"a": m, "b": m},
-        route=lambda _sender, _eff: [],
-        network=net,
-        external_events=[("a", "inc")],
-        on_crash={"a": lambda s: s},
-    ).invariant("alive_map", lambda s: "nodes" in s)
-    _ = _unrel
+    sys_machine = (
+        System(network=net)
+        .node("a", m, on_crash=lambda s: s, external_events=["inc"])
+        .node("b", m)
+        .route("a", lambda _eff: [])
+        .invariant("alive_map", lambda s: "nodes" in s)
+    )
+    _, _, _ = _flaky, _chaos, _clean
     return sys_machine.verify(max_states=64)
 
 

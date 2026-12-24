@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Machine, Network, System } from "../index";
+import { Machine, Network, System, util } from "../index";
 
 function makeOrderMachine() {
   return new Machine<string, string, string>({
@@ -77,24 +77,69 @@ function makeKvMachine() {
   });
 }
 
-describe("System + Network", () => {
-  test("Order + Payment saga passes under FIFO and fails with shrunk counterexample under unreliable", () => {
-    const route = (_sender: string, eff: string): [string, string][] => {
-      if (eff === "send_charge") return [["payment", "charge"]];
-      if (eff === "send_charge_ok") return [["order", "charge_ok"]];
-      return [];
-    };
+describe("System + Network + util.network", () => {
+  test("Network builder validation and util.network presets", () => {
+    const clean = util.network.clean();
+    expect(clean.dropRate).toBe(0);
+    expect(clean.duplicateRate).toBe(0);
+    expect(clean.reorderEnabled).toBe(false);
+    expect(clean.crashRate).toBe(0);
+    expect(clean.partitionRate).toBe(0);
+    expect(clean.inFlightLimit).toBe(8);
+    expect(clean.faultLimit).toBeUndefined();
 
+    const flaky = util.network.flaky();
+    expect(flaky.dropRate).toBe(0.05);
+    expect(flaky.duplicateRate).toBe(0.02);
+    expect(flaky.reorderEnabled).toBe(true);
+    expect(flaky.crashRate).toBe(0);
+    expect(flaky.partitionRate).toBe(0);
+
+    const chaos = util.network.chaos();
+    expect(chaos.dropRate).toBe(0.05);
+    expect(chaos.duplicateRate).toBe(0.02);
+    expect(chaos.reorderEnabled).toBe(true);
+    expect(chaos.crashRate).toBe(0.01);
+    expect(chaos.partitionRate).toBe(0.02);
+
+    const custom = new Network()
+      .drop(0.1)
+      .duplicate(0.2)
+      .reorder(true)
+      .crash(0.05)
+      .partition(0.03)
+      .maxFaults(2)
+      .maxInFlight(4);
+    expect(custom.dropRate).toBe(0.1);
+    expect(custom.duplicateRate).toBe(0.2);
+    expect(custom.reorderEnabled).toBe(true);
+    expect(custom.crashRate).toBe(0.05);
+    expect(custom.partitionRate).toBe(0.03);
+    expect(custom.faultLimit).toBe(2);
+    expect(custom.inFlightLimit).toBe(4);
+
+    // Invalid rates rejected
+    expect(() => new Network().drop(-0.1)).toThrow(RangeError);
+    expect(() => new Network().drop(1.1)).toThrow(RangeError);
+    expect(() => new Network().drop(Number.NaN)).toThrow(RangeError);
+    expect(() => new Network().duplicate(Number.POSITIVE_INFINITY)).toThrow(RangeError);
+    expect(() => new Network().crash(-1)).toThrow(RangeError);
+    expect(() => new Network().partition(2)).toThrow(RangeError);
+    expect(() => new Network().maxFaults(-1)).toThrow(RangeError);
+    expect(() => new Network().maxInFlight(-1)).toThrow(RangeError);
+    expect(() => new Network().maxInFlight(1.5)).toThrow(RangeError);
+  });
+
+  test("Heterogeneous Order + Payment saga passes under clean and fails with shrunk trace under flaky", () => {
     const buildSys = (network: Network) =>
-      System.create({
-        machines: {
-          order: makeOrderMachine(),
-          payment: makePaymentMachine(),
-        },
-        route,
-        network,
-        externalEvents: [["order", "submit"]],
-      })
+      new System(network)
+        .node("order", makeOrderMachine())
+        .node("payment", makePaymentMachine())
+        .route("order", (eff) => (eff === "send_charge" ? [["payment", "charge"]] : []))
+        .route("payment", (eff) =>
+          eff === "send_charge_ok" ? [["order", "charge_ok"]] : []
+        )
+        .external("order", ["submit"])
         .invariant(
           "no_double_charge",
           (s) =>
@@ -106,31 +151,33 @@ describe("System + Network", () => {
           (s) => s.nodes.order.state === "paid"
         );
 
-    const fifoReport = buildSys(Network.fifo(4)).verify({ maxStates: 500 }).assertOk();
-    expect(fifoReport.exhaustive).toBe(true);
-    expect(fifoReport.statesExplored).toBeGreaterThanOrEqual(4);
+    const cleanReport = buildSys(util.network.clean().maxInFlight(4))
+      .verify({ maxStates: 500 })
+      .assertOk();
+    expect(cleanReport.exhaustive).toBe(true);
+    expect(cleanReport.statesExplored).toBeGreaterThanOrEqual(4);
 
-    const unrelReport = buildSys(Network.unreliable(4)).verify({ maxStates: 2000 });
-    expect(unrelReport.ok).toBe(false);
-    expect(unrelReport.violation).not.toBeNull();
+    const flakyReport = buildSys(util.network.flaky().maxInFlight(4)).verify({
+      maxStates: 2000,
+    });
+    expect(flakyReport.ok).toBe(false);
+    expect(flakyReport.violation).not.toBeNull();
     expect(["no_double_charge", "order_reaches_paid"]).toContain(
-      unrelReport.violation!.rule
+      flakyReport.violation!.rule
     );
-    expect(unrelReport.violation!.trace.length).toBeLessThanOrEqual(5);
+    expect(flakyReport.violation!.trace.length).toBeLessThanOrEqual(5);
 
     // Duplicate-only catches `no_double_charge` directly with a 4-step minimal trace.
-    const dupSys = new System({
-      machines: {
-        order: makeOrderMachine(),
-        payment: makePaymentMachine(),
-      },
-      route,
-      network: Network.fifo(4).withDuplicate(true),
-      externalEvents: [["order", "submit"]],
-    }).invariant(
-      "no_double_charge",
-      (s) => s.nodes.payment.state.charges <= 1
-    );
+    const dupSys = new System(new Network().duplicate(0.1).maxInFlight(4))
+      .node("order", makeOrderMachine())
+      .node("payment", makePaymentMachine())
+      .route("order", (eff) => (eff === "send_charge" ? [["payment", "charge"]] : []))
+      .route("payment", (eff) =>
+        eff === "send_charge_ok" ? [["order", "charge_ok"]] : []
+      )
+      .external("order", ["submit"])
+      .invariant("no_double_charge", (s) => s.nodes.payment.state.charges <= 1);
+
     expect(dupSys).toBeInstanceOf(Machine);
     expect(dupSys).toBeInstanceOf(System);
 
@@ -140,24 +187,98 @@ describe("System + Network", () => {
     expect(dupReport.violation!.trace.length).toBe(4);
   });
 
+  test("maxFaults caps total fault transitions and tracks faultsUsed", () => {
+    const sys = new System(new Network().drop(0.5).maxFaults(1).maxInFlight(4))
+      .node("a", makeKvMachine())
+      .node("b", makeKvMachine())
+      .route("a", (version) => [["b", { type: "sync", version }]])
+      .external("a", [{ type: "write" }])
+      .invariant("faults_capped", (s) => s.faultsUsed <= 1);
+
+    const report = sys.verify({ maxStates: 1000 }).assertOk();
+    expect(report.exhaustive).toBe(true);
+
+    const actor = sys.actor();
+    expect(actor.state.faultsUsed).toBe(0);
+    expect(
+      actor.step({ type: "inject", to: "a", event: { type: "write" } }).accepted
+    ).toBe(true);
+    expect(actor.step({ type: "drop", index: 0 }).accepted).toBe(true);
+    expect(actor.state.faultsUsed).toBe(1);
+
+    expect(
+      actor.step({ type: "inject", to: "a", event: { type: "write" } }).accepted
+    ).toBe(true);
+    // Second drop must be rejected because maxFaults = 1
+    expect(actor.step({ type: "drop", index: 0 }).accepted).toBe(false);
+    expect(actor.state.faultsUsed).toBe(1);
+  });
+
+  test("Canonical sorted bag deduplicates reordered network states", () => {
+    const sender = new Machine<number, string, string>({
+      init: 0,
+      events: ["send_b", "send_a"],
+      transition: (s, ev) => {
+        if (s < 2 && (ev === "send_a" || ev === "send_b")) {
+          return [s + 1, [ev]];
+        }
+        return null;
+      },
+    });
+    const receiver = new Machine<number, string, never>({
+      init: 0,
+      events: [],
+      transition: (s, _ev) => [s + 1, []],
+    });
+
+    const sys = new System(new Network().reorder(true).maxInFlight(4))
+      .node("s", sender)
+      .node("r", receiver)
+      .route("s", (eff) => [["r", eff]])
+      .external("s", ["send_b", "send_a"]);
+
+    const actor = sys.actor();
+    expect(actor.step({ type: "inject", to: "s", event: "send_b" }).accepted).toBe(true);
+    expect(actor.step({ type: "inject", to: "s", event: "send_a" }).accepted).toBe(true);
+    // Sorted bag places "send_a" before "send_b" canonically
+    expect(actor.state.network.map((e) => e.event)).toEqual(["send_a", "send_b"]);
+  });
+
+  test("Weighted Fuzz/DST finds double-charge violation under flaky network", () => {
+    const sys = new System(util.network.flaky().maxInFlight(4))
+      .node("order", makeOrderMachine())
+      .node("payment", makePaymentMachine())
+      .route("order", (eff) => (eff === "send_charge" ? [["payment", "charge"]] : []))
+      .route("payment", (eff) =>
+        eff === "send_charge_ok" ? [["order", "charge_ok"]] : []
+      )
+      .external("order", ["submit"])
+      .invariant("no_double_charge", (s) => s.nodes.payment.state.charges <= 1);
+
+    const fuzzReport = sys.verify({
+      maxStates: 0,
+      fuzz: { iterations: 500, maxSteps: 20, rngSeed: 42 },
+    });
+    expect(fuzzReport.ok).toBe(false);
+    expect(fuzzReport.violation).not.toBeNull();
+    expect(fuzzReport.violation!.rule).toBe("no_double_charge");
+  });
+
   test("Crash + Restart preserves durable term and resets volatile role via onCrash", () => {
     const wipeVolatile = (s: RaftState): RaftState => ({
       term: s.term,
       role: "follower",
     });
 
-    const sys = System.create<RaftState, RaftEvent, number>({
-      machines: { n1: makeRaftMachine(), n2: makeRaftMachine() },
-      route: (sender, term) => [
-        [sender === "n1" ? "n2" : "n1", { type: "step_down", term }],
-      ],
-      network: Network.fifo(4).withCrash(true),
-      externalEvents: [
-        ["n1", { type: "elect" }],
-        ["n2", { type: "elect" }],
-      ],
-      onCrash: { n1: wipeVolatile, n2: wipeVolatile },
-    })
+    const sys = new System<RaftState, RaftEvent, number>(
+      new Network().crash(0.1).maxInFlight(4).maxFaults(2)
+    )
+      .node("n1", makeRaftMachine(), { onCrash: wipeVolatile })
+      .node("n2", makeRaftMachine(), { onCrash: wipeVolatile })
+      .route("n1", (term) => [["n2", { type: "step_down", term }]])
+      .route("n2", (term) => [["n1", { type: "step_down", term }]])
+      .external("n1", [{ type: "elect" }])
+      .external("n2", [{ type: "elect" }])
       .invariant("crashed_nodes_not_leaders", (s) =>
         Object.values(s.nodes).every((n) => n.alive || n.state.role !== "leader")
       )
@@ -176,22 +297,21 @@ describe("System + Network", () => {
   });
 
   test("Network partition causes split-brain and heal restores delivery", () => {
-    const sys = System.create<RaftState, RaftEvent, number>({
-      machines: { n1: makeRaftMachine(), n2: makeRaftMachine() },
-      route: (sender, term) => [
-        [sender === "n1" ? "n2" : "n1", { type: "step_down", term }],
-      ],
-      network: Network.fifo(4).withPartition(true),
-      externalEvents: [
-        ["n1", { type: "elect" }],
-        ["n2", { type: "elect" }],
-      ],
-    }).invariant("at_most_one_leader", (s) => {
-      const leaders = Object.values(s.nodes).filter(
-        (n) => n.alive && n.state.role === "leader"
-      ).length;
-      return leaders <= 1 || `split-brain: ${leaders} leaders`;
-    });
+    const sys = new System<RaftState, RaftEvent, number>(
+      new Network().partition(0.1).maxInFlight(4)
+    )
+      .node("n1", makeRaftMachine())
+      .node("n2", makeRaftMachine())
+      .route("n1", (term) => [["n2", { type: "step_down", term }]])
+      .route("n2", (term) => [["n1", { type: "step_down", term }]])
+      .external("n1", [{ type: "elect" }])
+      .external("n2", [{ type: "elect" }])
+      .invariant("at_most_one_leader", (s) => {
+        const leaders = Object.values(s.nodes).filter(
+          (n) => n.alive && n.state.role === "leader"
+        ).length;
+        return leaders <= 1 || `split-brain: ${leaders} leaders`;
+      });
 
     const report = sys.verify({ maxStates: 2000 });
     expect(report.ok).toBe(false);
@@ -212,14 +332,12 @@ describe("System + Network", () => {
   });
 
   test("Homogeneous 2-node cluster converges and exports phase graph", () => {
-    const sys = System.create<number, KvEvent, number>({
-      machines: { a: makeKvMachine(), b: makeKvMachine() },
-      route: (sender, version) => [
-        [sender === "a" ? "b" : "a", { type: "sync", version }],
-      ],
-      network: Network.fifo(4),
-      externalEvents: [["a", { type: "write" }]],
-    })
+    const sys = new System<number, KvEvent, number>(util.network.clean().maxInFlight(4))
+      .node("a", makeKvMachine())
+      .node("b", makeKvMachine())
+      .route("a", (version) => [["b", { type: "sync", version }]])
+      .route("b", (version) => [["a", { type: "sync", version }]])
+      .external("a", [{ type: "write" }])
       .invariant(
         "quiescent_converged",
         (s) => s.network.length > 0 || s.nodes.a.state === s.nodes.b.state
@@ -242,11 +360,11 @@ describe("System + Network", () => {
       terminal: (s) => s === 2,
       transition: () => null,
     });
-    const sys = System.create({
-      machines: { a: doneKv, b: doneKv },
-      route: () => [],
-      network: Network.fifo(4).withCrash(true).withPartition(true),
-    });
+    const sys = new System(
+      new Network().crash(0.1).partition(0.1).maxInFlight(4)
+    )
+      .node("a", doneKv)
+      .node("b", doneKv);
     const actor = sys.actor();
     expect(actor.isTerminal).toBe(true);
     expect(actor.phase).toBe("terminal");
@@ -265,15 +383,12 @@ describe("System + Network", () => {
     expect(actor.phase).toBe("terminal");
   });
 
-  test("FIFO network rejects transition instead of silently dropping over maxInFlight", () => {
-    const sys = System.create<number, KvEvent, number>({
-      machines: { a: makeKvMachine(), b: makeKvMachine() },
-      route: (sender, version) => [
-        [sender === "a" ? "b" : "a", { type: "sync", version }],
-      ],
-      network: Network.fifo(1),
-      externalEvents: [["a", { type: "write" }]],
-    });
+  test("Clean network rejects transition instead of silently dropping over maxInFlight", () => {
+    const sys = new System<number, KvEvent, number>(new Network().maxInFlight(1))
+      .node("a", makeKvMachine())
+      .node("b", makeKvMachine())
+      .route("a", (version) => [["b", { type: "sync", version }]])
+      .external("a", [{ type: "write" }]);
     const actor = sys.actor();
 
     expect(
@@ -298,7 +413,6 @@ describe("System + Network", () => {
   });
 
   test("Handles omitted child effects, prototype node IDs, child stateKey, and unknown IDs", () => {
-    // 1. Child returning `[nextState]` (omitted effects) + child `stateKey` + node named "toString"
     const m = new Machine<{ v: number; ignored: number }, string, never>({
       init: { v: 0, ignored: 0 },
       events: ["inc"],
@@ -311,31 +425,24 @@ describe("System + Network", () => {
             ])
           : null,
     });
-    const sys = System.create({
-      machines: { toString: m },
-      route: () => [],
-      network: Network.fifo(2).withCrash(true),
-      externalEvents: [["toString", "inc"]],
-    }).invariant("state_stays_object", (s) => typeof s.nodes.toString.state === "object");
+    const sys = new System(new Network().crash(0.1).maxInFlight(2).maxFaults(2))
+      .node("toString", m)
+      .external("toString", ["inc"])
+      .invariant("state_stays_object", (s) => typeof s.nodes.toString.state === "object");
 
     const report = sys.verify({ maxStates: 50 }).assertOk();
     expect(report.exhaustive).toBe(true);
 
-    // 2. Unknown externalEvents node throws at construction
+    // Unknown external node throws on build
     expect(() =>
-      System.create({
-        machines: { a: makeKvMachine() },
-        route: () => [],
-        externalEvents: [["typo", { type: "write" }]],
-      })
+      new System().node("a", makeKvMachine()).external("typo", [{ type: "write" }]).toMachine()
     ).toThrow(/unknown node/);
 
-    // 3. Unknown route destination throws on transition
-    const badRoute = System.create({
-      machines: { a: makeKvMachine() },
-      route: () => [["typo", { type: "sync", version: 1 }]],
-      externalEvents: [["a", { type: "write" }]],
-    });
+    // Unknown route destination throws on transition
+    const badRoute = new System()
+      .node("a", makeKvMachine())
+      .route("a", () => [["typo", { type: "sync", version: 1 }]])
+      .external("a", [{ type: "write" }]);
     expect(() =>
       badRoute.actor().step({ type: "inject", to: "a", event: { type: "write" } })
     ).toThrow(/unknown destination node/);

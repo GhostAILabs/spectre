@@ -847,69 +847,99 @@ class _SmtStep(Generic[S, Fx]):
 class Network:
     """Fault model and capacity bounds for a multi-machine `System`."""
 
-    max_in_flight: int
-    drop: bool
-    duplicate: bool
-    reorder: bool
-    crash: bool
-    partition: bool
+    drop_rate: float
+    duplicate_rate: float
+    crash_rate: float
+    partition_rate: float
+
+    @property
+    def reorder_enabled(self) -> bool: ...
+
+    @property
+    def in_flight_limit(self) -> int: ...
+
+    @property
+    def fault_limit(self) -> int | None: ...
 
     def __init__(
         self,
-        max_in_flight: int = 4,
         *,
-        drop: bool = False,
-        duplicate: bool = False,
+        drop_rate: float = 0.0,
+        duplicate_rate: float = 0.0,
         reorder: bool = False,
-        crash: bool = False,
-        partition: bool = False,
+        crash_rate: float = 0.0,
+        partition_rate: float = 0.0,
+        max_in_flight: int = 8,
+        max_faults: int | None = None,
     ) -> None: ...
 
-    @classmethod
-    def fifo(
-        cls,
-        max_in_flight: int = 4,
-        *,
-        drop: bool = False,
-        duplicate: bool = False,
-        reorder: bool = False,
-        crash: bool = False,
-        partition: bool = False,
-    ) -> Network: ...
+    def drop(self, rate: float) -> Network: ...
 
-    @classmethod
-    def unreliable(
-        cls,
-        max_in_flight: int = 4,
-        *,
-        drop: bool = True,
-        duplicate: bool = True,
-        reorder: bool = True,
-        crash: bool = False,
-        partition: bool = False,
-    ) -> Network: ...
+    def duplicate(self, rate: float) -> Network: ...
 
-    def with_drop(self, enabled: bool) -> Network: ...
+    def reorder(self, enabled: bool) -> Network: ...
 
-    def with_duplicate(self, enabled: bool) -> Network: ...
+    def crash(self, rate: float) -> Network: ...
 
-    def with_reorder(self, enabled: bool) -> Network: ...
+    def partition(self, rate: float) -> Network: ...
 
-    def with_crash(self, enabled: bool) -> Network: ...
+    def max_faults(self, limit: int) -> Network: ...
 
-    def with_partition(self, enabled: bool) -> Network: ...
+    def max_in_flight(self, cap: int) -> Network: ...
 
 
-class System:
+class _UtilNetwork:
+    """Preset `Network` configurations for common testing profiles."""
+
+    @staticmethod
+    def clean() -> Network: ...
+
+    @staticmethod
+    def flaky() -> Network: ...
+
+    @staticmethod
+    def chaos() -> Network: ...
+
+
+class util:
+    """Utility helpers and preset configurations."""
+
+    network: type[_UtilNetwork]
+
+
+class System(Machine[dict[str, Any], tuple[Any, ...], tuple[str, Any], None, str]):
     """Compose heterogeneous `Machine` instances over a deterministic `Network`."""
 
     def __new__(
         cls,
-        machines: Mapping[str, Machine[Any, Any, Any, Any, Any]],
-        route: Callable[[str, Any], Sequence[tuple[str, Any]]],
         network: Network | None = None,
-        external_events: Sequence[tuple[str, Any]] = ...,
-        on_crash: Mapping[str, Callable[[Any], Any]] | None = None,
+        *,
+        external_events: Sequence[tuple[str, Any]] | None = None,
+    ) -> System: ...
+
+    def node(
+        self,
+        node_id: str,
+        machine: Machine[Any, Any, Any, Any, Any],
+        *,
+        on_crash: Callable[[Any], Any] | None = None,
+        external_events: Sequence[Any] | Callable[[Any], Iterable[Any]] | None = None,
+    ) -> System: ...
+
+    def route(
+        self,
+        sender: str,
+        fn: Callable[[Any], Sequence[tuple[str, Any]]],
+    ) -> System: ...
+
+    def external(
+        self,
+        node_id: str,
+        events: Sequence[Any] | Callable[[Any], Iterable[Any]],
+    ) -> System: ...
+
+    def to_machine(
+        self,
     ) -> Machine[dict[str, Any], tuple[Any, ...], tuple[str, Any], None, str]: ...
 
 

@@ -1,10 +1,28 @@
-"""Tests for multi-machine composition with `System` and `Network`."""
+"""Tests for multi-machine composition with `System`, `Network`, and `util.network`."""
 
 from __future__ import annotations
 
+import math
 import unittest
 
-from spectre import Machine, Network, System
+from spectre import FuzzOptions, Machine, Network, System, util
+
+
+def _make_client_machine() -> Machine:
+    def transition(state: str, event: str):
+        if state == "idle" and event == "submit":
+            return ("waiting", ["create_order"])
+        if state == "waiting" and event == "confirmed":
+            return ("done", [])
+        return None
+
+    return Machine(
+        init="idle",
+        transition=transition,
+        events=["submit"],
+        phase=lambda s: s,
+        terminal=lambda s: s == "done",
+    )
 
 
 def _make_order_machine() -> Machine:
@@ -12,13 +30,13 @@ def _make_order_machine() -> Machine:
         if state == "idle" and event == "submit":
             return ("charging", ["send_charge"])
         if state == "charging" and event == "charge_ok":
-            return ("paid", [])
+            return ("paid", ["order_confirmed"])
         return None
 
     return Machine(
         init="idle",
         transition=transition,
-        events=["submit", "charge_ok"],
+        events=[],
         phase=lambda s: s,
         terminal=lambda s: s == "paid",
     )
@@ -34,7 +52,7 @@ def _make_payment_machine() -> Machine:
     return Machine(
         init={"charges": 0},
         transition=transition,
-        events=["charge"],
+        events=[],
         phase=lambda s: "idle" if s["charges"] == 0 else "charged",
         terminal=lambda s: s["charges"] > 0,
     )
@@ -78,62 +96,118 @@ def _make_kv_machine() -> Machine:
 
 
 class TestSystemAndNetwork(unittest.TestCase):
-    def test_order_payment_saga_fifo_passes_and_unreliable_fails(self) -> None:
-        def route(_sender: str, effect: str):
-            if effect == "send_charge":
-                return [("payment", "charge")]
-            if effect == "send_charge_ok":
-                return [("order", "charge_ok")]
-            return []
+    def test_network_builder_validation_and_util_presets(self) -> None:
+        clean = util.network.clean()
+        self.assertEqual(clean, Network())
+        self.assertEqual(clean.drop_rate, 0.0)
+        self.assertEqual(clean.duplicate_rate, 0.0)
+        self.assertFalse(clean.reorder_enabled)
+        self.assertEqual(clean.crash_rate, 0.0)
+        self.assertEqual(clean.partition_rate, 0.0)
+        self.assertEqual(clean.in_flight_limit, 8)
+        self.assertIsNone(clean.fault_limit)
 
-        def build_sys(net: Network) -> Machine:
+        flaky = util.network.flaky()
+        self.assertEqual(flaky.drop_rate, 0.05)
+        self.assertEqual(flaky.duplicate_rate, 0.02)
+        self.assertTrue(flaky.reorder_enabled)
+        self.assertEqual(flaky.crash_rate, 0.0)
+        self.assertEqual(flaky.partition_rate, 0.0)
+
+        chaos = util.network.chaos()
+        self.assertEqual(chaos.drop_rate, 0.05)
+        self.assertEqual(chaos.duplicate_rate, 0.02)
+        self.assertTrue(chaos.reorder_enabled)
+        self.assertEqual(chaos.crash_rate, 0.01)
+        self.assertEqual(chaos.partition_rate, 0.02)
+
+        custom = (
+            Network()
+            .drop(0.1)
+            .duplicate(0.2)
+            .reorder(True)
+            .crash(0.05)
+            .partition(0.05)
+            .max_faults(3)
+            .max_in_flight(12)
+        )
+        self.assertEqual(custom.fault_limit, 3)
+        self.assertEqual(custom.in_flight_limit, 12)
+
+        for bad in (-0.1, 1.1, math.nan, math.inf, -math.inf, True):
+            with self.assertRaises(ValueError):
+                Network().drop(bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                Network().duplicate(bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                Network().crash(bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                Network().partition(bad)  # type: ignore[arg-type]
+
+        with self.assertRaises(ValueError):
+            Network().max_in_flight(-1)
+        with self.assertRaises(ValueError):
+            Network().max_faults(-1)
+
+    def test_heterogeneous_three_node_saga_clean_passes_and_flaky_fails(self) -> None:
+        def build_sys(net: Network) -> System:
             return (
-                System(
-                    machines={
-                        "order": _make_order_machine(),
-                        "payment": _make_payment_machine(),
-                    },
-                    route=route,
-                    network=net,
-                    external_events=[("order", "submit")],
-                )
-                .invariant(
-                    "no_double_charge",
-                    lambda s: s["nodes"]["payment"]["state"]["charges"] <= 1
-                    or f"charged {s['nodes']['payment']['state']['charges']} times",
-                )
-                .can_always_reach(
-                    "order_reaches_paid",
-                    lambda s: s["nodes"]["order"]["state"] == "paid",
-                )
+                System(network=net)
+                .node("client", _make_client_machine())
+                .node("order", _make_order_machine())
+                .node("payment", _make_payment_machine())
+                .route("client", lambda fx: [("order", "submit")] if fx == "create_order" else [])
+                .route("order", lambda fx: [("payment", "charge")] if fx == "send_charge" else [("client", "confirmed")] if fx == "order_confirmed" else [])
+                .route("payment", lambda fx: [("order", "charge_ok")] if fx == "send_charge_ok" else [])
+                .external("client", ["submit"])
             )
 
-        fifo_report = build_sys(Network.fifo(4)).verify(max_states=500).assert_ok()
+        clean_sys = (
+            build_sys(util.network.clean().max_in_flight(4))
+            .invariant(
+                "no_double_charge",
+                lambda s: s["nodes"]["payment"]["state"]["charges"] <= 1
+                or f"charged {s['nodes']['payment']['state']['charges']} times",
+            )
+            .can_always_reach(
+                "client_reaches_done",
+                lambda s: s["nodes"]["client"]["state"] == "done",
+            )
+        )
+        fifo_report = clean_sys.verify(max_states=500).assert_ok()
         self.assertTrue(fifo_report.exhaustive)
-        self.assertGreaterEqual(fifo_report.states_explored, 4)
+        self.assertGreaterEqual(fifo_report.states_explored, 5)
 
-        unreliable_report = build_sys(Network.unreliable(4)).verify(max_states=2000)
+        flaky_sys = (
+            build_sys(util.network.flaky().max_in_flight(4))
+            .invariant(
+                "no_double_charge",
+                lambda s: s["nodes"]["payment"]["state"]["charges"] <= 1,
+            )
+            .can_always_reach(
+                "client_reaches_done",
+                lambda s: s["nodes"]["client"]["state"] == "done",
+            )
+        )
+        unreliable_report = flaky_sys.verify(max_states=2000)
         self.assertFalse(unreliable_report.ok)
-        self.assertIsNotNone(unreliable_report.violation)
         assert unreliable_report.violation is not None
         self.assertIn(
             unreliable_report.violation.rule,
-            {"no_double_charge", "order_reaches_paid"},
+            {"no_double_charge", "client_reaches_done"},
         )
-        self.assertLessEqual(len(unreliable_report.violation.trace), 5)
 
-        # Duplicate-only specifically triggers no_double_charge with a 4-step minimal trace.
-        dup_sys = System(
-            machines={
-                "order": _make_order_machine(),
-                "payment": _make_payment_machine(),
-            },
-            route=route,
-            network=Network.fifo(4).with_duplicate(True),
-            external_events=[("order", "submit")],
-        ).invariant(
-            "no_double_charge",
-            lambda s: s["nodes"]["payment"]["state"]["charges"] <= 1,
+        # Duplicate-only specifically triggers no_double_charge with a minimal counterexample.
+        dup_sys = (
+            System(network=Network().duplicate(0.1).max_in_flight(4))
+            .node("order", _make_order_machine(), external_events=["submit"])
+            .node("payment", _make_payment_machine())
+            .route("order", lambda fx: [("payment", "charge")] if fx == "send_charge" else [])
+            .route("payment", lambda fx: [("order", "charge_ok")] if fx == "send_charge_ok" else [])
+            .invariant(
+                "no_double_charge",
+                lambda s: s["nodes"]["payment"]["state"]["charges"] <= 1,
+            )
         )
         dup_report = dup_sys.verify(max_states=2000)
         self.assertFalse(dup_report.ok)
@@ -142,21 +216,15 @@ class TestSystemAndNetwork(unittest.TestCase):
         self.assertEqual(len(dup_report.violation.trace), 4)
 
     def test_crash_restart_preserves_durable_term_and_clears_volatile_role(self) -> None:
-        def route(sender: str, effect):
-            peer = "n2" if sender == "n1" else "n1"
-            return [(peer, effect)]
-
         def wipe_volatile(s: dict) -> dict:
             return {"term": s["term"], "role": "follower"}
 
         sys = (
-            System(
-                machines={"n1": _make_raft_machine(), "n2": _make_raft_machine()},
-                route=route,
-                network=Network.fifo(4).with_crash(True),
-                external_events=[("n1", "elect"), ("n2", "elect")],
-                on_crash={"n1": wipe_volatile, "n2": wipe_volatile},
-            )
+            System(network=Network().crash(0.1).max_in_flight(4).max_faults(2))
+            .node("n1", _make_raft_machine(), on_crash=wipe_volatile)
+            .node("n2", _make_raft_machine(), on_crash=wipe_volatile)
+            .route("n1", lambda fx: [("n2", fx)])
+            .route("n2", lambda fx: [("n1", fx)])
             .invariant(
                 "crashed_nodes_not_leaders",
                 lambda s: all(
@@ -182,21 +250,23 @@ class TestSystemAndNetwork(unittest.TestCase):
         self.assertIn("crashed", report.reached_phases)
 
     def test_partition_and_heal_split_brain(self) -> None:
-        def route(sender: str, effect):
-            peer = "n2" if sender == "n1" else "n1"
-            return [(peer, effect)]
-
-        sys = System(
-            machines={"n1": _make_raft_machine(), "n2": _make_raft_machine()},
-            route=route,
-            network=Network.fifo(4).with_partition(True),
-            external_events=[("n1", "elect"), ("n2", "elect")],
-        ).invariant(
-            "at_most_one_leader",
-            lambda s: sum(
-                1 for n in s["nodes"].values() if n["alive"] and n["state"]["role"] == "leader"
+        sys = (
+            System(network=Network().partition(0.1).max_in_flight(4))
+            .node("n1", _make_raft_machine())
+            .node("n2", _make_raft_machine())
+            .route("n1", lambda fx: [("n2", fx)])
+            .route("n2", lambda fx: [("n1", fx)])
+            .external("n1", ["elect"])
+            .external("n2", ["elect"])
+            .invariant(
+                "at_most_one_leader",
+                lambda s: sum(
+                    1
+                    for n in s["nodes"].values()
+                    if n["alive"] and n["state"]["role"] == "leader"
+                )
+                <= 1,
             )
-            <= 1,
         )
 
         report = sys.verify(max_states=2000)
@@ -204,10 +274,10 @@ class TestSystemAndNetwork(unittest.TestCase):
         assert report.violation is not None
         self.assertEqual(report.violation.rule, "at_most_one_leader")
 
-        # Also check explicit partition blocks delivery until heal via Actor.
         actor = sys.actor()
         self.assertTrue(actor.step(("partition", "n1", "n2")).accepted)
         self.assertEqual(actor.phase, "partitioned")
+        self.assertEqual(actor.state["faults_used"], 0)
         self.assertTrue(actor.step(("inject", "n1", "elect")).accepted)
         self.assertEqual(len(actor.state["network"]), 1)
         self.assertFalse(actor.step(("deliver", 0)).accepted)
@@ -215,18 +285,97 @@ class TestSystemAndNetwork(unittest.TestCase):
         self.assertTrue(actor.step(("deliver", 0)).accepted)
         self.assertEqual(actor.state["nodes"]["n2"]["state"]["term"], 1)
 
-    def test_homogeneous_two_node_cluster_converges_and_graphs(self) -> None:
-        def route(sender: str, effect):
-            peer = "b" if sender == "a" else "a"
-            return [(peer, effect)]
+    def test_max_faults_budget_caps_fault_steps_but_allows_recovery(self) -> None:
+        sys = (
+            System(network=Network().crash(0.2).partition(0.2).max_faults(1).max_in_flight(4))
+            .node("n1", _make_raft_machine())
+            .node("n2", _make_raft_machine())
+            .route("n1", lambda fx: [("n2", fx)])
+            .route("n2", lambda fx: [("n1", fx)])
+            .invariant("faults_within_budget", lambda s: s["faults_used"] <= 1)
+            .can_always_reach("all_alive", lambda s: all(n["alive"] for n in s["nodes"].values()))
+        )
+        report = sys.verify(max_states=5000).assert_ok()
+        self.assertTrue(report.exhaustive)
+
+        actor = sys.actor()
+        self.assertTrue(actor.step(("crash", "n1")).accepted)
+        self.assertEqual(actor.state["faults_used"], 1)
+        # Second fault exceeds max_faults=1
+        self.assertFalse(actor.step(("crash", "n2")).accepted)
+        self.assertFalse(actor.step(("partition", "n1", "n2")).accepted)
+        # Recovery (restart) is still allowed!
+        self.assertTrue(actor.step(("restart", "n1")).accepted)
+        self.assertEqual(actor.state["faults_used"], 1)
+
+    def test_reorder_canonicalizes_in_flight_bag(self) -> None:
+        def make_sender(msg: str) -> Machine:
+            return Machine(
+                init=False,
+                transition=lambda s, e: (True, [msg]) if not s and e == "send" else None,
+                events=["send"],
+                phase=lambda s: "sent" if s else "idle",
+                terminal=lambda s: s,
+            )
+
+        receiver = Machine(
+            init=[],
+            transition=lambda s, e: ([*s, e], []) if len(s) < 2 else None,
+            events=[],
+            phase=lambda s: f"got_{len(s)}",
+            terminal=lambda s: len(s) == 2,
+        )
 
         sys = (
-            System(
-                machines={"a": _make_kv_machine(), "b": _make_kv_machine()},
-                route=route,
-                network=Network.fifo(4),
-                external_events=[("a", "write")],
+            System(network=Network().reorder(True).max_in_flight(4))
+            .node("a", make_sender("msg_a"))
+            .node("b", make_sender("msg_b"))
+            .node("dst", receiver)
+            .route("a", lambda fx: [("dst", fx)])
+            .route("b", lambda fx: [("dst", fx)])
+        )
+
+        # Inject a then b vs b then a -> canonical bag must be identical!
+        a1 = sys.actor()
+        self.assertTrue(a1.step(("inject", "a", "send")).accepted)
+        self.assertTrue(a1.step(("inject", "b", "send")).accepted)
+
+        a2 = sys.actor()
+        self.assertTrue(a2.step(("inject", "b", "send")).accepted)
+        self.assertTrue(a2.step(("inject", "a", "send")).accepted)
+
+        self.assertEqual(a1.state["network"], a2.state["network"])
+        self.assertEqual(a1.state["network"][0]["from"], "a")
+        self.assertEqual(a1.state["network"][1]["from"], "b")
+
+    def test_weighted_fuzz_dst_respects_fault_rates(self) -> None:
+        # Pure fuzz mode (max_states=0) with chaos network should find the double-charge bug.
+        sys = (
+            System(network=util.network.flaky().max_in_flight(4))
+            .node("order", _make_order_machine(), external_events=["submit"])
+            .node("payment", _make_payment_machine())
+            .route("order", lambda fx: [("payment", "charge")] if fx == "send_charge" else [])
+            .route("payment", lambda fx: [("order", "charge_ok")] if fx == "send_charge_ok" else [])
+            .invariant(
+                "no_double_charge",
+                lambda s: s["nodes"]["payment"]["state"]["charges"] <= 1,
             )
+        )
+        report = sys.verify(
+            max_states=0,
+            fuzz=FuzzOptions(iterations=500, max_steps=32, rng_seed=42),
+        )
+        self.assertFalse(report.ok)
+        assert report.violation is not None
+        self.assertEqual(report.violation.rule, "no_double_charge")
+
+    def test_homogeneous_two_node_cluster_converges_and_graphs(self) -> None:
+        sys = (
+            System(network=util.network.clean().max_in_flight(4))
+            .node("a", _make_kv_machine(), external_events=["write"])
+            .node("b", _make_kv_machine())
+            .route("a", lambda fx: [("b", fx)])
+            .route("b", lambda fx: [("a", fx)])
             .invariant(
                 "quiescent_converged",
                 lambda s: bool(s["network"])
@@ -250,10 +399,10 @@ class TestSystemAndNetwork(unittest.TestCase):
             phase=lambda s: s,
             terminal=lambda s: s == 2,
         )
-        sys = System(
-            machines={"a": done_kv, "b": done_kv},
-            route=lambda _sender, _eff: [],
-            network=Network.fifo(4).with_crash(True).with_partition(True),
+        sys = (
+            System(network=Network().crash(0.1).partition(0.1).max_in_flight(4))
+            .node("a", done_kv)
+            .node("b", done_kv)
         )
         actor = sys.actor()
         self.assertTrue(actor.is_terminal)
@@ -273,27 +422,22 @@ class TestSystemAndNetwork(unittest.TestCase):
         self.assertEqual(actor.phase, "terminal")
 
     def test_fifo_rejects_transition_when_max_in_flight_exceeded(self) -> None:
-        def route(sender: str, effect):
-            peer = "b" if sender == "a" else "a"
-            return [(peer, effect)]
-
-        sys = System(
-            machines={"a": _make_kv_machine(), "b": _make_kv_machine()},
-            route=route,
-            network=Network.fifo(1),
-            external_events=[("a", "write")],
+        sys = (
+            System(network=Network().max_in_flight(1))
+            .node("a", _make_kv_machine(), external_events=["write"])
+            .node("b", _make_kv_machine())
+            .route("a", lambda fx: [("b", fx)])
+            .route("b", lambda fx: [("a", fx)])
         )
         actor = sys.actor()
         self.assertTrue(actor.step(("inject", "a", "write")).accepted)
         self.assertEqual(len(actor.state["network"]), 1)
         self.assertEqual(actor.state["nodes"]["a"]["state"], 1)
 
-        # Second write would exceed max_in_flight=1 -> must be rejected, not silently dropped!
         self.assertFalse(actor.step(("inject", "a", "write")).accepted)
         self.assertEqual(len(actor.state["network"]), 1)
         self.assertEqual(actor.state["nodes"]["a"]["state"], 1)
 
-        # Delivering frees the slot so the next write succeeds.
         self.assertTrue(actor.step(("deliver", 0)).accepted)
         self.assertTrue(actor.step(("inject", "a", "write")).accepted)
         self.assertEqual(actor.state["nodes"]["a"]["state"], 2)

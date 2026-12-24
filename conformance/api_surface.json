@@ -83,13 +83,18 @@
     "Step"
   ],
   "network_methods": [
-    "fifo",
-    "unreliable",
-    "with_drop",
-    "with_duplicate",
-    "with_reorder",
-    "with_crash",
-    "with_partition"
+    "drop",
+    "duplicate",
+    "reorder",
+    "crash",
+    "partition",
+    "max_faults",
+    "max_in_flight"
+  ],
+  "util_network_methods": [
+    "clean",
+    "flaky",
+    "chaos"
   ],
   "rule_methods": [
     "assume",

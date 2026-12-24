@@ -751,41 +751,53 @@ export declare namespace smt {
 
 /** Options configuring a `Network` fault model and capacity bound. */
 export interface NetworkOptions {
-  maxInFlight?: number;
-  drop?: boolean;
-  duplicate?: boolean;
+  dropRate?: number;
+  duplicateRate?: number;
   reorder?: boolean;
-  crash?: boolean;
-  partition?: boolean;
+  crashRate?: number;
+  partitionRate?: number;
+  maxInFlight?: number;
+  maxFaults?: number;
 }
 
-/** Fault model and capacity bounds for a multi-machine `System`. */
+/**
+ * Fault model and capacity bounds for a multi-machine `System`.
+ *
+ * Fault rates are values in `0.0..=1.0`:
+ * - In exhaustive BFS mode, any rate `> 0.0` enables the corresponding fault transition.
+ * - In Fuzz/DST mode, fault rates control category-weighted event sampling.
+ */
 export declare class Network {
-  readonly maxInFlight: number;
-  readonly drop: boolean;
-  readonly duplicate: boolean;
-  readonly reorder: boolean;
-  readonly crash: boolean;
-  readonly partition: boolean;
+  readonly dropRate: number;
+  readonly duplicateRate: number;
+  readonly reorderEnabled: boolean;
+  readonly crashRate: number;
+  readonly partitionRate: number;
+  readonly inFlightLimit: number;
+  readonly faultLimit: number | undefined;
 
   constructor(options?: NetworkOptions);
 
-  static fifo(
-    maxInFlight?: number,
-    options?: Omit<NetworkOptions, "maxInFlight">
-  ): Network;
-
-  static unreliable(
-    maxInFlight?: number,
-    options?: Omit<NetworkOptions, "maxInFlight">
-  ): Network;
-
-  withDrop(enabled: boolean): Network;
-  withDuplicate(enabled: boolean): Network;
-  withReorder(enabled: boolean): Network;
-  withCrash(enabled: boolean): Network;
-  withPartition(enabled: boolean): Network;
+  drop(rate: number): Network;
+  duplicate(rate: number): Network;
+  reorder(enabled: boolean): Network;
+  crash(rate: number): Network;
+  partition(rate: number): Network;
+  maxFaults(limit: number): Network;
+  maxInFlight(cap: number): Network;
 }
+
+/** Preset `Network` configurations for common testing profiles. */
+export interface UtilNetwork {
+  clean(): Network;
+  flaky(): Network;
+  chaos(): Network;
+}
+
+/** Utility helpers and preset configurations. */
+export declare const util: {
+  readonly network: UtilNetwork;
+};
 
 /** Per-node snapshot inside a `SystemState`. */
 export interface SystemNodeState<S = any> {
@@ -805,6 +817,7 @@ export interface SystemState<S = any, E = any> {
   nodes: Record<string, SystemNodeState<S>>;
   network: SystemEnvelope<E>[];
   partitioned: [string, string][];
+  faultsUsed: number;
 }
 
 /** Events applied to a multi-machine `System`. */
@@ -818,16 +831,13 @@ export type SystemEvent<E = any> =
   | { type: "partition"; a: string; b: string }
   | { type: "heal"; a: string; b: string };
 
-/** Specification for composing heterogeneous `Machine`s into a `System`. */
-export interface SystemSpec<S = any, E = any, Fx = any> {
-  machines: Record<string, Machine<any, any, any, any, any>>;
-  route: (sender: string, effect: Fx) => readonly (readonly [string, E])[];
-  network?: Network;
-  externalEvents?: readonly (readonly [string, E])[];
-  onCrash?: Record<string, (state: S) => S>;
+/** Options for registering a node on a `System`. */
+export interface SystemNodeOptions<S = any, E = any> {
+  onCrash?: (state: S) => S;
+  externalEvents?: readonly E[] | ((state: S) => readonly E[]);
 }
 
-/** Pure, deterministic multi-machine composer extending `Machine`. */
+/** Pure, deterministic heterogeneous multi-machine composer extending `Machine`. */
 export declare class System<
   S = any,
   E = any,
@@ -839,8 +849,25 @@ export declare class System<
   undefined,
   string
 > {
-  constructor(spec: SystemSpec<S, E, Fx>);
-  static create<S = any, E = any, Fx = any>(
-    spec: SystemSpec<S, E, Fx>
-  ): System<S, E, Fx>;
+  constructor(network?: Network);
+  node<NS = any, NE = any, NFx = any, NCtx = any, NPhase = any>(
+    id: string,
+    machine: Machine<NS, NE, NFx, NCtx, NPhase>,
+    opts?: SystemNodeOptions<NS, NE>
+  ): this;
+  route(
+    from: string,
+    fn: (effect: any) => readonly (readonly [string, any])[]
+  ): this;
+  external<NE = any>(
+    id: string,
+    events: readonly NE[] | ((state: any) => readonly NE[])
+  ): this;
+  toMachine(): Machine<
+    SystemState<S, E>,
+    SystemEvent<E>,
+    [string, Fx],
+    undefined,
+    string
+  >;
 }

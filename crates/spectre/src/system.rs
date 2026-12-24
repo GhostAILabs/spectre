@@ -1,22 +1,34 @@
 //! Pure, deterministic multi-machine composition over a configurable [`Network`].
 //!
 //! [`System`] composes a collection of named nodes running a [`Machine`] over an
-//! explicit in-flight message queue ([`Envelope`]) with optional network faults:
-//! message drop, duplication, reordering, node crash/restart (with optional
-//! durable-state recovery via [`SystemContext::on_crash`]), and link partitions.
+//! explicit in-flight message queue ([`Envelope`]) with tunable network fault rates:
+//! message drop, duplication, out-of-order delivery (canonicalized as a sorted bag
+//! when `reorder` is enabled), node crash/restart (with optional durable-state recovery
+//! via [`SystemContext::with_on_crash`]), symmetric link partitions, and an optional
+//! `max_faults` budget.
 //!
-//! Because `System<M>` implements [`Machine`], it plugs directly into [`crate::Actor`],
-//! `verify::Proof`, `verify::RuleSet`, and `graph::PhaseGraph` (when the `verify` feature is enabled).
+//! For heterogeneous multi-machine systems (nodes running different [`Machine`] types
+//! with zero manual wrapper boilerplate), derive `#[derive(Machine)]` on an enum whose
+//! variants wrap each node's [`Machine`] type, then compose arbitrary topologies with
+//! `System<Service>`.
+//!
+//! `System<M>` implements [`Machine`], so it plugs directly into [`crate::Actor`],
+//! `verify::Proof` (BFS + category-weighted Fuzz/DST), `verify::RuleSet`, and
+//! `graph::PhaseGraph` (when the `verify` feature is enabled).
 
 use core::fmt;
 use core::marker::PhantomData;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::{HasPhase, Machine};
 
 #[cfg(feature = "verify")]
 use crate::verify::{Proof, RuleSet};
+
+/// Default maximum number of in-flight network envelopes.
+pub const DEFAULT_MAX_IN_FLIGHT: usize = 8;
 
 /// Routing callback mapping `(sender_node_id, emitted_effect)` to zero or more
 /// `(destination_node_id, event)` network messages.
@@ -28,85 +40,314 @@ pub type RouteFn<M> = Arc<
 /// (for example, resetting volatile memory while preserving durable storage).
 pub type OnCrashFn<M> = Arc<dyn Fn(&<M as Machine>::State) -> <M as Machine>::State + Send + Sync>;
 
+/// Validate that a fault rate is finite and in `0.0..=1.0`.
+#[inline]
+fn validate_rate(name: &str, rate: f64) -> f64 {
+    assert!(
+        rate.is_finite() && (0.0..=1.0).contains(&rate),
+        "Network::{name} rate must be finite and in 0.0..=1.0, got {rate}"
+    );
+    rate
+}
+
 /// Fault model and capacity bounds for a [`System`] network.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///
+/// Fault rates are values in `0.0..=1.0`:
+/// - In exhaustive BFS mode, any rate `> 0.0` enables the corresponding fault transition.
+/// - In Fuzz/DST mode, fault rates control category-weighted event sampling so fuzzing
+///   does not spend the majority of steps crashing or partitioning nodes.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Network {
-    /// Maximum number of envelopes allowed in flight simultaneously.
-    pub max_in_flight: usize,
-    /// Whether in-flight envelopes may be dropped.
-    pub drop: bool,
-    /// Whether in-flight envelopes may be duplicated (up to `max_in_flight`).
-    pub duplicate: bool,
+    /// Probability weight in `0.0..=1.0` for dropping an in-flight envelope.
+    pub drop_rate: f64,
+    /// Probability weight in `0.0..=1.0` for duplicating an in-flight envelope.
+    pub duplicate_rate: f64,
     /// Whether envelopes may be delivered out of per-`(from, to)` FIFO order.
+    ///
+    /// When `true`, in-flight envelopes are canonicalized into a sorted bag so
+    /// `[msgA, msgB]` and `[msgB, msgA]` deduplicate to the same BFS state.
     pub reorder: bool,
-    /// Whether nodes may crash and restart.
-    pub crash: bool,
-    /// Whether links between node pairs may partition and heal.
-    pub partition: bool,
+    /// Probability weight in `0.0..=1.0` for crashing an alive node.
+    pub crash_rate: f64,
+    /// Probability weight in `0.0..=1.0` for symmetrically partitioning a link.
+    pub partition_rate: f64,
+    /// Maximum number of envelopes allowed in flight simultaneously (default: `8`).
+    pub max_in_flight: usize,
+    /// Optional fault budget limiting total `Drop`, `Duplicate`, `Crash`, and `Partition`
+    /// steps along any execution trace.
+    pub max_faults: Option<usize>,
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Network {
-    /// Reliable per-link FIFO network with no drops, duplicates, reordering, crashes, or partitions.
+    /// Reliable per-link FIFO network with all fault rates set to `0.0`,
+    /// `reorder = false`, `max_in_flight = 8`, and `max_faults = None`.
     #[must_use]
-    pub const fn fifo(max_in_flight: usize) -> Self {
+    pub const fn new() -> Self {
         Self {
-            max_in_flight,
-            drop: false,
-            duplicate: false,
+            drop_rate: 0.0,
+            duplicate_rate: 0.0,
             reorder: false,
-            crash: false,
-            partition: false,
+            crash_rate: 0.0,
+            partition_rate: 0.0,
+            max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+            max_faults: None,
         }
     }
 
-    /// Unreliable asynchronous network with drops, duplicates, and reordering enabled
-    /// (crashes and partitions disabled by default; enable with [`Self::with_crash`] / [`Self::with_partition`]).
+    /// Set the message drop rate (`0.0..=1.0`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rate` is NaN, infinite, `< 0.0`, or `> 1.0`.
     #[must_use]
-    pub const fn unreliable(max_in_flight: usize) -> Self {
-        Self {
-            max_in_flight,
-            drop: true,
-            duplicate: true,
-            reorder: true,
-            crash: false,
-            partition: false,
-        }
-    }
-
-    /// Toggle whether in-flight messages may be dropped.
-    #[must_use]
-    pub const fn with_drop(mut self, enabled: bool) -> Self {
-        self.drop = enabled;
+    pub fn drop(mut self, rate: f64) -> Self {
+        self.drop_rate = validate_rate("drop", rate);
         self
     }
 
-    /// Toggle whether in-flight messages may be duplicated.
+    /// Set the message duplication rate (`0.0..=1.0`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rate` is NaN, infinite, `< 0.0`, or `> 1.0`.
     #[must_use]
-    pub const fn with_duplicate(mut self, enabled: bool) -> Self {
-        self.duplicate = enabled;
+    pub fn duplicate(mut self, rate: f64) -> Self {
+        self.duplicate_rate = validate_rate("duplicate", rate);
         self
     }
 
     /// Toggle whether in-flight messages may be delivered out of per-link FIFO order.
+    ///
+    /// When `true`, in-flight envelopes are canonicalized into a sorted bag for
+    /// BFS state deduplication.
     #[must_use]
-    pub const fn with_reorder(mut self, enabled: bool) -> Self {
+    pub const fn reorder(mut self, enabled: bool) -> Self {
         self.reorder = enabled;
         self
     }
 
-    /// Toggle whether nodes may crash and restart.
+    /// Set the node crash rate (`0.0..=1.0`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rate` is NaN, infinite, `< 0.0`, or `> 1.0`.
     #[must_use]
-    pub const fn with_crash(mut self, enabled: bool) -> Self {
-        self.crash = enabled;
+    pub fn crash(mut self, rate: f64) -> Self {
+        self.crash_rate = validate_rate("crash", rate);
         self
     }
 
-    /// Toggle whether links between node pairs may partition and heal.
+    /// Set the symmetric link partition rate (`0.0..=1.0`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rate` is NaN, infinite, `< 0.0`, or `> 1.0`.
     #[must_use]
-    pub const fn with_partition(mut self, enabled: bool) -> Self {
-        self.partition = enabled;
+    pub fn partition(mut self, rate: f64) -> Self {
+        self.partition_rate = validate_rate("partition", rate);
         self
     }
+
+    /// Cap the total number of fault steps (`Drop`, `Duplicate`, `Crash`, `Partition`)
+    /// permitted along any trace.
+    #[must_use]
+    pub const fn max_faults(mut self, limit: usize) -> Self {
+        self.max_faults = Some(limit);
+        self
+    }
+
+    /// Set the maximum number of envelopes allowed in flight simultaneously.
+    #[must_use]
+    pub const fn max_in_flight(mut self, cap: usize) -> Self {
+        self.max_in_flight = cap;
+        self
+    }
+
+    /// Returns `true` if message drops are enabled (`drop_rate > 0.0`).
+    #[must_use]
+    #[inline]
+    pub fn allows_drop(&self) -> bool {
+        self.drop_rate > 0.0
+    }
+
+    /// Returns `true` if message duplication is enabled (`duplicate_rate > 0.0`).
+    #[must_use]
+    #[inline]
+    pub fn allows_duplicate(&self) -> bool {
+        self.duplicate_rate > 0.0
+    }
+
+    /// Returns `true` if node crashes and restarts are enabled (`crash_rate > 0.0`).
+    #[must_use]
+    #[inline]
+    pub fn allows_crash(&self) -> bool {
+        self.crash_rate > 0.0
+    }
+
+    /// Returns `true` if link partitions and heals are enabled (`partition_rate > 0.0`).
+    #[must_use]
+    #[inline]
+    pub fn allows_partition(&self) -> bool {
+        self.partition_rate > 0.0
+    }
+
+    /// Returns `true` if another fault step may be injected given `faults_used` so far.
+    #[must_use]
+    #[inline]
+    pub fn can_inject_fault(&self, faults_used: usize) -> bool {
+        self.max_faults.is_none_or(|limit| faults_used < limit)
+    }
+
+    /// Next `faults_used` counter value after injecting a fault.
+    ///
+    /// When `max_faults` is `None` (no fault budget), this remains `0` so unbounded
+    /// fault cycles (`crash`/`restart`, `partition`/`heal`, `duplicate`/`drop`) do
+    /// not turn finite models into infinite state spaces during exhaustive BFS.
+    #[must_use]
+    #[inline]
+    pub const fn next_faults_used(&self, faults_used: usize) -> usize {
+        if self.max_faults.is_some() {
+            faults_used + 1
+        } else {
+            0
+        }
+    }
+}
+
+/// Event category used by [`select_weighted_event`] during Fuzz/DST sampling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemEventKind {
+    /// Normal progress or recovery event (`Inject`, `Deliver`, `Restart`, `Heal`).
+    Normal,
+    /// Message drop fault.
+    Drop,
+    /// Message duplication fault.
+    Duplicate,
+    /// Node crash fault.
+    Crash,
+    /// Link partition fault.
+    Partition,
+}
+
+#[inline]
+fn mix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Select an index into `candidates` using category-weighted sampling according to
+/// `network`'s fault rates and a deterministic random `u64`.
+///
+/// Each enabled fault category (`Drop`, `Duplicate`, `Crash`, `Partition`) receives
+/// probability weight equal to its configured rate (when at least one candidate of that
+/// category exists), and the remaining probability `(1.0 - sum_of_active_fault_rates).max(0.0)`
+/// goes to `Normal` events (`Inject`, `Deliver`, `Restart`, `Heal`).
+#[must_use]
+pub fn select_weighted_event<T>(
+    network: &Network,
+    candidates: &[T],
+    classify: impl Fn(&T) -> SystemEventKind,
+    rand: u64,
+) -> usize {
+    if candidates.len() <= 1 {
+        return 0;
+    }
+
+    let mut counts = [0usize; 5]; // [Normal, Drop, Duplicate, Crash, Partition]
+    for ev in candidates {
+        let slot = match classify(ev) {
+            SystemEventKind::Normal => 0,
+            SystemEventKind::Drop => 1,
+            SystemEventKind::Duplicate => 2,
+            SystemEventKind::Crash => 3,
+            SystemEventKind::Partition => 4,
+        };
+        counts[slot] += 1;
+    }
+
+    let w_drop = if counts[1] > 0 {
+        network.drop_rate
+    } else {
+        0.0
+    };
+    let w_dup = if counts[2] > 0 {
+        network.duplicate_rate
+    } else {
+        0.0
+    };
+    let w_crash = if counts[3] > 0 {
+        network.crash_rate
+    } else {
+        0.0
+    };
+    let w_part = if counts[4] > 0 {
+        network.partition_rate
+    } else {
+        0.0
+    };
+    let fault_sum = w_drop + w_dup + w_crash + w_part;
+    let w_normal = if counts[0] > 0 {
+        // Keep a small positive floor so high fault rates (sum >= 1.0) never completely
+        // starve normal protocol progress (Inject, Deliver, Restart, Heal).
+        (1.0 - fault_sum).max(0.01)
+    } else {
+        0.0
+    };
+    let total = w_normal + fault_sum;
+
+    if total <= 0.0 {
+        return (rand as usize) % candidates.len();
+    }
+
+    let u = ((rand >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+    let threshold = u * total;
+
+    let weights = [
+        (SystemEventKind::Drop, 1usize, w_drop),
+        (SystemEventKind::Duplicate, 2usize, w_dup),
+        (SystemEventKind::Crash, 3usize, w_crash),
+        (SystemEventKind::Partition, 4usize, w_part),
+        (SystemEventKind::Normal, 0usize, w_normal),
+    ];
+
+    let mut acc = 0.0;
+    let mut chosen = None;
+    let mut last_nonzero = None;
+    for &(kind, slot, w) in &weights {
+        if w > 0.0 && counts[slot] > 0 {
+            last_nonzero = Some((kind, counts[slot]));
+            acc += w;
+            if threshold < acc {
+                chosen = Some((kind, counts[slot]));
+                break;
+            }
+        }
+    }
+
+    let Some((chosen_kind, chosen_count)) = chosen.or(last_nonzero) else {
+        return (rand as usize) % candidates.len();
+    };
+
+    let target_nth = (mix64(rand) as usize) % chosen_count;
+    let mut seen = 0usize;
+    for (idx, ev) in candidates.iter().enumerate() {
+        if classify(ev) == chosen_kind {
+            if seen == target_nth {
+                return idx;
+            }
+            seen += 1;
+        }
+    }
+
+    0
 }
 
 /// An in-flight network message from node `from` to node `to`.
@@ -120,6 +361,47 @@ pub struct Envelope<E> {
     pub event: E,
 }
 
+/// Canonicalize an in-flight envelope slice into deterministic sorted-bag order.
+///
+/// Called automatically when [`Network::reorder`] is `true` so `[msgA, msgB]` and
+/// `[msgB, msgA]` hash to the exact same BFS state. Uses a deterministic `Hash`
+/// component alongside `(from, to, Debug)` so equal payloads always sort identically
+/// and distinct payloads sharing a `Debug` representation are still separated.
+pub fn canonicalize_network<E: fmt::Debug + Hash>(network: &mut [Envelope<E>]) {
+    if network.len() > 1 {
+        network.sort_by_cached_key(|env| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            env.event.hash(&mut hasher);
+            (
+                env.from.clone(),
+                env.to.clone(),
+                hasher.finish(),
+                format!("{:?}", env.event),
+            )
+        });
+    }
+}
+
+/// Return a canonical ordered node-ID pair `(min, max)` for symmetric link partitions.
+#[must_use]
+pub fn canonical_pair(a: &str, b: &str) -> (String, String) {
+    if a <= b {
+        (a.to_string(), b.to_string())
+    } else {
+        (b.to_string(), a.to_string())
+    }
+}
+
+/// Returns `true` if the symmetric link between `a` and `b` is currently partitioned.
+#[must_use]
+pub fn is_partitioned_pair(partitioned: &BTreeSet<(String, String)>, a: &str, b: &str) -> bool {
+    if a == b || partitioned.is_empty() {
+        return false;
+    }
+    let pair = canonical_pair(a, b);
+    partitioned.contains(&pair)
+}
+
 /// Local state and liveness flag of a single node in a [`System`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NodeState<S> {
@@ -129,15 +411,17 @@ pub struct NodeState<S> {
     pub alive: bool,
 }
 
-/// Global snapshot of a multi-machine [`System`].
+/// Global snapshot of a homogeneous multi-machine [`System`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SystemState<S, E> {
     /// Deterministic map from node ID to its [`NodeState`].
     pub nodes: BTreeMap<String, NodeState<S>>,
-    /// In-flight network envelopes.
+    /// In-flight network envelopes (sorted bag when `network.reorder == true`).
     pub network: Vec<Envelope<E>>,
     /// Currently partitioned node pairs, stored canonically with `a < b`.
     pub partitioned: BTreeSet<(String, String)>,
+    /// Number of fault steps (`Drop`, `Duplicate`, `Crash`, `Partition`) executed so far.
+    pub faults_used: usize,
 }
 
 impl<S, E> SystemState<S, E> {
@@ -159,10 +443,22 @@ impl<S, E> SystemState<S, E> {
         self.nodes.get(id).is_some_and(|n| n.alive)
     }
 
+    /// Returns the number of envelopes currently in flight.
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.network.len()
+    }
+
     /// Returns `true` if the link between `a` and `b` is currently partitioned.
     #[must_use]
     pub fn is_partitioned(&self, a: &str, b: &str) -> bool {
         is_partitioned_pair(&self.partitioned, a, b)
+    }
+
+    /// Returns the number of fault steps executed along the current trace.
+    #[must_use]
+    pub fn faults_used(&self) -> usize {
+        self.faults_used
     }
 }
 
@@ -203,11 +499,11 @@ pub enum SystemEvent<E> {
         /// Event to apply to the destination node.
         event: E,
     },
-    /// Deliver the in-flight envelope at the given index in [`SystemState::network`].
+    /// Deliver the in-flight envelope at the given index in `network`.
     Deliver(usize),
-    /// Drop the in-flight envelope at the given index in [`SystemState::network`].
+    /// Drop the in-flight envelope at the given index in `network`.
     Drop(usize),
-    /// Duplicate the in-flight envelope at the given index in [`SystemState::network`].
+    /// Duplicate the in-flight envelope at the given index in `network`.
     Duplicate(usize),
     /// Crash the node with the given identifier.
     Crash(String),
@@ -217,6 +513,22 @@ pub enum SystemEvent<E> {
     Partition(String, String),
     /// Heal a previously partitioned link between two distinct nodes.
     Heal(String, String),
+}
+
+impl<E> SystemEvent<E> {
+    /// Classify this event into its [`SystemEventKind`] for weighted Fuzz/DST sampling.
+    #[must_use]
+    pub const fn kind(&self) -> SystemEventKind {
+        match self {
+            Self::Inject { .. } | Self::Deliver(_) | Self::Restart(_) | Self::Heal(_, _) => {
+                SystemEventKind::Normal
+            }
+            Self::Drop(_) => SystemEventKind::Drop,
+            Self::Duplicate(_) => SystemEventKind::Duplicate,
+            Self::Crash(_) => SystemEventKind::Crash,
+            Self::Partition(_, _) => SystemEventKind::Partition,
+        }
+    }
 }
 
 /// Static configuration and routing context for [`System<M>`].
@@ -286,11 +598,15 @@ impl<M: Machine> SystemContext<M> {
 }
 
 /// Pure, deterministic multi-machine composer implementing [`Machine`].
+///
+/// For heterogeneous multi-machine systems (nodes running different [`Machine`] types,
+/// including multiple instances per role), derive `#[derive(Machine)]` on an enum whose
+/// variants wrap each [`Machine`] type and pass that enum as `M`.
 pub struct System<M: Machine>(PhantomData<fn() -> M>);
 
 impl<M: Machine> System<M> {
     /// Build an initial [`SystemState`] with all provided nodes alive, an empty network,
-    /// and no active partitions.
+    /// no active partitions, and zero faults used.
     #[must_use]
     pub fn init_state(
         nodes: impl IntoIterator<Item = (impl Into<String>, M::State)>,
@@ -303,6 +619,7 @@ impl<M: Machine> System<M> {
             nodes: map,
             network: Vec::new(),
             partitioned: BTreeSet::new(),
+            faults_used: 0,
         }
     }
 
@@ -312,7 +629,10 @@ impl<M: Machine> System<M> {
         state: &SystemState<M::State, M::Event>,
         ctx: &SystemContext<M>,
         external: &[(String, M::Event)],
-    ) -> Vec<SystemEvent<M::Event>> {
+    ) -> Vec<SystemEvent<M::Event>>
+    where
+        M::Event: PartialEq,
+    {
         Self::events_for_network(state, ctx.network, external)
     }
 
@@ -322,8 +642,12 @@ impl<M: Machine> System<M> {
         state: &SystemState<M::State, M::Event>,
         network: Network,
         external: &[(String, M::Event)],
-    ) -> Vec<SystemEvent<M::Event>> {
+    ) -> Vec<SystemEvent<M::Event>>
+    where
+        M::Event: PartialEq,
+    {
         let mut events = Vec::new();
+        let can_fault = network.can_inject_fault(state.faults_used);
 
         // 1. External injections into alive nodes
         for (to, ev) in external {
@@ -335,9 +659,12 @@ impl<M: Machine> System<M> {
             }
         }
 
-        // 2. Network deliveries (all indices when reorder=true, per-link head only when FIFO)
+        // 2. Network deliveries (canonical sorted bag when reorder=true, per-link head when FIFO)
         if network.reorder {
             for (idx, env) in state.network.iter().enumerate() {
+                if idx > 0 && state.network[idx] == state.network[idx - 1] {
+                    continue;
+                }
                 if !is_partitioned_pair(&state.partitioned, &env.from, &env.to)
                     && state.nodes.get(&env.to).is_some_and(|n| n.alive)
                 {
@@ -356,40 +683,48 @@ impl<M: Machine> System<M> {
             }
         }
 
-        // 3. Message drops
-        if network.drop {
+        // 3. Message drops (gated by drop_rate > 0 and max_faults)
+        if can_fault && network.allows_drop() {
             for idx in 0..state.network.len() {
+                if network.reorder && idx > 0 && state.network[idx] == state.network[idx - 1] {
+                    continue;
+                }
                 events.push(SystemEvent::Drop(idx));
             }
         }
 
-        // 4. Message duplications (respecting max_in_flight)
-        if network.duplicate && state.network.len() < network.max_in_flight {
+        // 4. Message duplications (gated by duplicate_rate > 0, max_in_flight, and max_faults)
+        if can_fault && network.allows_duplicate() && state.network.len() < network.max_in_flight {
             for idx in 0..state.network.len() {
+                if network.reorder && idx > 0 && state.network[idx] == state.network[idx - 1] {
+                    continue;
+                }
                 events.push(SystemEvent::Duplicate(idx));
             }
         }
 
-        // 5. Node crashes and restarts
-        if network.crash {
+        // 5. Node crashes (gated by max_faults) and restarts (always allowed when crash_rate > 0)
+        if network.allows_crash() {
             for (id, node) in &state.nodes {
                 if node.alive {
-                    events.push(SystemEvent::Crash(id.clone()));
+                    if can_fault {
+                        events.push(SystemEvent::Crash(id.clone()));
+                    }
                 } else {
                     events.push(SystemEvent::Restart(id.clone()));
                 }
             }
         }
 
-        // 6. Link partitions and heals
-        if network.partition {
+        // 6. Link partitions (gated by max_faults) and heals (always allowed when partition_rate > 0)
+        if network.allows_partition() {
             let ids: Vec<&String> = state.nodes.keys().collect();
             for i in 0..ids.len() {
                 for j in (i + 1)..ids.len() {
                     let pair = (ids[i].clone(), ids[j].clone());
                     if state.partitioned.contains(&pair) {
                         events.push(SystemEvent::Heal(pair.0, pair.1));
-                    } else {
+                    } else if can_fault {
                         events.push(SystemEvent::Partition(pair.0, pair.1));
                     }
                 }
@@ -415,7 +750,7 @@ impl<M: Machine> System<M> {
         rules: RuleSet<Self>,
     ) -> Proof<Self, impl Fn(&SystemState<M::State, M::Event>) -> Vec<SystemEvent<M::Event>>>
     where
-        M::Event: Eq,
+        M::Event: Eq + Hash + fmt::Debug,
     {
         let network = ctx.network;
         let external: Vec<(String, M::Event)> = external_events
@@ -440,7 +775,7 @@ impl<M: Machine> System<M> {
 
 impl<M: Machine> Machine for System<M>
 where
-    M::Event: Eq,
+    M::Event: Eq + Hash + fmt::Debug,
 {
     type State = SystemState<M::State, M::Event>;
     type Event = SystemEvent<M::Event>;
@@ -466,6 +801,9 @@ where
                 let mut next = state.clone();
                 next.nodes.get_mut(to).expect("node verified present").state = next_node_state;
                 next.network.extend(routed);
+                if ctx.network.reorder {
+                    canonicalize_network(&mut next.network);
+                }
                 let tagged = effects.into_iter().map(|e| (to.clone(), e)).collect();
                 Some((next, tagged))
             }
@@ -500,6 +838,9 @@ where
                         .expect("destination node verified present")
                         .state = next_node_state;
                     next.network.extend(routed);
+                    if ctx.network.reorder {
+                        canonicalize_network(&mut next.network);
+                    }
                     let tagged = effects
                         .into_iter()
                         .map(|e| (delivered.to.clone(), e))
@@ -513,15 +854,20 @@ where
                 }
             }
             SystemEvent::Drop(idx) => {
-                if !ctx.network.drop || *idx >= state.network.len() {
+                if !ctx.network.allows_drop()
+                    || !ctx.network.can_inject_fault(state.faults_used)
+                    || *idx >= state.network.len()
+                {
                     return None;
                 }
                 let mut next = state.clone();
                 next.network.remove(*idx);
+                next.faults_used = ctx.network.next_faults_used(state.faults_used);
                 Some((next, Vec::new()))
             }
             SystemEvent::Duplicate(idx) => {
-                if !ctx.network.duplicate
+                if !ctx.network.allows_duplicate()
+                    || !ctx.network.can_inject_fault(state.faults_used)
                     || *idx >= state.network.len()
                     || state.network.len() >= ctx.network.max_in_flight
                 {
@@ -530,10 +876,14 @@ where
                 let mut next = state.clone();
                 let dup = next.network[*idx].clone();
                 next.network.insert(*idx + 1, dup);
+                if ctx.network.reorder {
+                    canonicalize_network(&mut next.network);
+                }
+                next.faults_used = ctx.network.next_faults_used(state.faults_used);
                 Some((next, Vec::new()))
             }
             SystemEvent::Crash(id) => {
-                if !ctx.network.crash {
+                if !ctx.network.allows_crash() || !ctx.network.can_inject_fault(state.faults_used) {
                     return None;
                 }
                 let node = state.nodes.get(id)?;
@@ -546,10 +896,11 @@ where
                 if let Some(on_crash) = &ctx.on_crash {
                     target.state = on_crash(&node.state);
                 }
+                next.faults_used = ctx.network.next_faults_used(state.faults_used);
                 Some((next, Vec::new()))
             }
             SystemEvent::Restart(id) => {
-                if !ctx.network.crash {
+                if !ctx.network.allows_crash() {
                     return None;
                 }
                 let node = state.nodes.get(id)?;
@@ -561,7 +912,8 @@ where
                 Some((next, Vec::new()))
             }
             SystemEvent::Partition(a, b) => {
-                if !ctx.network.partition
+                if !ctx.network.allows_partition()
+                    || !ctx.network.can_inject_fault(state.faults_used)
                     || a == b
                     || !state.nodes.contains_key(a)
                     || !state.nodes.contains_key(b)
@@ -574,10 +926,11 @@ where
                 }
                 let mut next = state.clone();
                 next.partitioned.insert(pair);
+                next.faults_used = ctx.network.next_faults_used(state.faults_used);
                 Some((next, Vec::new()))
             }
             SystemEvent::Heal(a, b) => {
-                if !ctx.network.partition || a == b {
+                if !ctx.network.allows_partition() || a == b {
                     return None;
                 }
                 let pair = canonical_pair(a, b);
@@ -589,6 +942,15 @@ where
                 Some((next, Vec::new()))
             }
         }
+    }
+
+    fn select_fuzz_event(
+        _state: &Self::State,
+        ctx: &Self::Ctx,
+        candidates: &[Self::Event],
+        rand: u64,
+    ) -> usize {
+        select_weighted_event(&ctx.network, candidates, SystemEvent::kind, rand)
     }
 }
 
@@ -613,20 +975,4 @@ fn collect_routed<M: Machine>(
         }
     }
     routed
-}
-
-fn canonical_pair(a: &str, b: &str) -> (String, String) {
-    if a <= b {
-        (a.to_string(), b.to_string())
-    } else {
-        (b.to_string(), a.to_string())
-    }
-}
-
-fn is_partitioned_pair(partitioned: &BTreeSet<(String, String)>, a: &str, b: &str) -> bool {
-    if a == b || partitioned.is_empty() {
-        return false;
-    }
-    let pair = canonical_pair(a, b);
-    partitioned.contains(&pair)
 }
