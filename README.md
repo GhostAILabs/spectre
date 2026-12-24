@@ -1,19 +1,17 @@
 # Spectre
 
-Spectre checks the state machine you run in production and shows the events that break a rule.
+Spectre is a state-machine library for writing production services and testing them with techniques inspired by formal verification.
 
 **Spectre is:**
 
-- A runtime that separates pure transitions (`Machine`) from I/O (`Driver`) and runs them together (`Actor`).
-- A deterministic verifier (`Proof`) with fault injection for connected machines (`System` and `Network`).
-- A symbolic prover that derives checks from the machine itself (`SmtProof::for_machine`).
+- A way to write one state machine and run it in both production and tests.
+- A tool for exploring event sequences and showing exactly which steps break a rule, even when messages get lost or machines crash.
+- A way to prove that a rule holds for that same machine, such as “the balance never goes negative.”
 
 **Spectre is not:**
 
-- A separate modeling language that can drift from production code.
-- A distributed actor or RPC framework.
-- A replacement for integration tests of driver I/O.
 - A general-purpose theorem prover.
+- A replacement for unit, integration, or end-to-end tests.
 
 [Write your first proof](docs/guide.md) · [All docs](docs/README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
