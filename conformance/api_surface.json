@@ -4,6 +4,7 @@
       "Machine",
       "Driver",
       "Actor",
+      "StepOutcome",
       "System",
       "Network",
       "VerifyReport",
@@ -31,9 +32,7 @@
     "rust_and_python": [
       "LockOrderReport"
     ],
-    "bindings_only": [
-      "StepOutcome"
-    ]
+    "bindings_only": []
   },
   "violation_kinds": [
     "invariant",
@@ -96,6 +95,7 @@
   ],
   "conformance_report_methods": [
     "assert_ok",
+    "assert_ok_bounded",
     "format_pretty"
   ],
   "network_methods": [

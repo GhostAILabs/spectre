@@ -528,7 +528,7 @@ describe("SMT external backends (Z3 & cvc5)", () => {
     expect(guardRep.mismatch?.transition).toBe("deposit");
     expect(guardRep.mismatch?.reason).toContain("SMT guard is false");
 
-    // 5. Vacuous 0-transition conformance fails closed on assertOk()
+    // 5. Vacuous 0-transition conformance fails closed on both assertOk() and assertOkBounded()
     const vacuousMachine = new Machine({
       init,
       ctx: 1,
@@ -539,5 +539,17 @@ describe("SMT external backends (Z3 & cvc5)", () => {
     expect(vacuousRep.ok).toBe(true);
     expect(vacuousRep.transitionsChecked).toBe(0);
     expect(() => vacuousRep.assertOk()).toThrow(/vacuous conformance/);
+    expect(() => vacuousRep.assertOkBounded()).toThrow(/vacuous conformance/);
+
+    // 6. Truncated (!exhaustive) conformance fails closed on assertOk() but passes assertOkBounded()
+    const truncatedRep = proof.checkConformance(goodMachine, { extract, mapEvent, maxStates: 2 });
+    expect(truncatedRep.ok).toBe(true);
+    expect(truncatedRep.exhaustive).toBe(false);
+    expect(truncatedRep.transitionsChecked).toBeGreaterThan(0);
+    expect(() => truncatedRep.assertOk()).toThrow(/did not exhaust state space/);
+    expect(truncatedRep.assertOkBounded()).toBe(truncatedRep);
+
+    // assertOkBounded() still throws on an actual mismatch
+    expect(() => feeRep.assertOkBounded()).toThrow(/SMT conformance check failed/);
   });
 });

@@ -23,9 +23,10 @@ For each `post`, let `a = P(prev)` and `b = P(next)`. A guarded `f` receives `(p
 | `forbid_transition(from, to)` | `post`: `!(a == from && b == to)` |
 | `no_effects_in(p)` | `post`: if `a == p`, require `effects.is_empty()`. |
 | `forbid_effect_in(p, name, pred)` | `post`: if `a == p`, require `!effects.iter().any(pred)`. |
+| `effect_requires(name, is_effect, allowed_when)` | `post`: if `effects.iter().any(is_effect)`, require `allowed_when(prev, event, next)` to pass. |
 | `terminal_immutable()` | `post`: if `T(prev)`, require `next == prev && effects.is_empty()`. |
 
-`on_enter` and `on_exit` ignore changes within a phase. Use `on_transition(p, p, name, f)` to check those steps. Both effect helpers look at the **source** phase: `no_effects_in(Refunding)` does not block a refund emitted while entering `Refunding` from `Captured`.
+`on_enter` and `on_exit` ignore changes within a phase. Use `on_transition(p, p, name, f)` to check those steps. Both phase-scoped effect helpers (`no_effects_in` and `forbid_effect_in`) look at the **source** phase: `no_effects_in(Refunding)` does not block a refund emitted while entering `Refunding` from `Captured`.
 
 `terminal_immutable()` checks only events you generate. To test late replies, include them in `events(terminal_state)`.
 

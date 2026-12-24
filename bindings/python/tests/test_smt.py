@@ -520,7 +520,7 @@ class TestSmtExternalBackends(unittest.TestCase):
         self.assertEqual(guard_rep.mismatch.transition, "deposit")
         self.assertIn("SMT guard is false", guard_rep.mismatch.reason)
 
-        # 5. Vacuous 0-transition conformance fails assert_ok()
+        # 5. Vacuous 0-transition conformance fails both assert_ok() and assert_ok_bounded()
         vacuous_machine = Machine(init=init_state, transition=good_tx, events=[("noop", 0)], ctx=1)
         vacuous_rep = proof.check_conformance(
             vacuous_machine, extract=extract, map_event=map_event
@@ -529,6 +529,23 @@ class TestSmtExternalBackends(unittest.TestCase):
         self.assertEqual(vacuous_rep.transitions_checked, 0)
         with self.assertRaises(AssertionError):
             vacuous_rep.assert_ok()
+        with self.assertRaises(AssertionError):
+            vacuous_rep.assert_ok_bounded()
+
+        # 6. Truncated (!exhaustive) conformance fails assert_ok() but passes assert_ok_bounded()
+        truncated_rep = proof.check_conformance(
+            good_machine, extract=extract, map_event=map_event, max_states=2
+        )
+        self.assertTrue(truncated_rep.ok)
+        self.assertFalse(truncated_rep.exhaustive)
+        self.assertGreater(truncated_rep.transitions_checked, 0)
+        with self.assertRaises(AssertionError):
+            truncated_rep.assert_ok()
+        truncated_rep.assert_ok_bounded()
+
+        # assert_ok_bounded() still fails on mismatch
+        with self.assertRaises(AssertionError):
+            fee_rep.assert_ok_bounded()
 
 
 if __name__ == "__main__":

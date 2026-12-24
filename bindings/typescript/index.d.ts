@@ -717,6 +717,7 @@ export declare class ConformanceReport {
   readonly mismatch: ConformanceMismatch | null;
 
   assertOk(): this;
+  assertOkBounded(): this;
   formatPretty(): string;
   toString(): string;
 }

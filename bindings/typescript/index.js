@@ -2635,6 +2635,18 @@ class ConformanceReport {
     if (!this.ok || this.transitionsChecked === 0) {
       throw new Error(`SMT conformance check failed:\n${this._pretty}`);
     }
+    if (!this.exhaustive) {
+      throw new Error(
+        `SMT conformance check did not exhaust state space (increase maxStates or use assertOkBounded):\n${this._pretty}`
+      );
+    }
+    return this;
+  }
+
+  assertOkBounded() {
+    if (!this.ok || this.transitionsChecked === 0) {
+      throw new Error(`SMT conformance check failed:\n${this._pretty}`);
+    }
     return this;
   }
 

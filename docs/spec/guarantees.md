@@ -29,7 +29,7 @@ Before merging two states, ask: **could any future input distinguish them in a w
 
 `can_always_reach` asks whether **some** finite path to the target exists from each reachable state. It assumes no fairness and cannot force a scheduler to take an exit. Incomplete BFS and fuzzing skip the check with an advisory warning. On exhaustive failure, replay gets you to the trapped state; the [reverse search](primitives.md#why-reachability-runs-backward) establishes why it is trapped.
 
-## Symbolic integer proofs (Rust, `smt` feature)
+## Symbolic integer proofs (Rust, Python & TypeScript)
 
 Use `spectre::smt::SmtProof` for huge or unbounded integer domains with `smt::backend::BuiltIn` (zero-dependency pure Rust), `smt::backend::Z3` or `smt::backend::Cvc5`. Write `I` for the declared bounds and invariants together. `SmtProof::verify::<B>()` checks two obligations without enumerating the reachable graph:
 
@@ -38,7 +38,7 @@ Use `spectre::smt::SmtProof` for huge or unbounded integer domains with `smt::ba
 
 The first establishes the starting point; the second lets you repeat the argument for any number of steps. The invariant must be **inductive**: the step check starts from *any* assignment satisfying `I`, even one your machine cannot reach. A step counterexample can mean you need a stronger invariant, not that you have a replayable bug. Check the assignment against the concrete model.
 
-To close the gap between the symbolic model and your concrete `Machine`, run `SmtProof::check_conformance` (Python: `SmtProof.check_conformance`, TypeScript: `smtProof.checkConformance`). It explores reachable concrete states via BFS up to `max_states` and checks that the initial state satisfies bounds/`init`/`assume`/`invariant` and that every mapped accepted concrete transition satisfies parameter bounds, the SMT guard, every symbolic update, the frame condition on unmentioned state variables, and post-state bounds. `ConformanceReport::assert_ok()` fails closed on any mismatch or when zero transitions were checked. Passing conformance establishes concrete refinement over the explored finite state space (`exhaustive: true` when BFS finishes below `max_states`).
+To close the gap between the symbolic model and your concrete `Machine`, run `SmtProof::check_conformance` (Python: `SmtProof.check_conformance`, TypeScript: `smtProof.checkConformance`). It explores reachable concrete states via BFS up to `max_states` and checks that the initial state satisfies bounds/`init`/`assume`/`invariant` and that every mapped accepted concrete transition satisfies parameter bounds, the SMT guard, every symbolic update, the frame condition on unmentioned state variables, and post-state bounds. `ConformanceReport::assert_ok()` fails closed on any mismatch, zero checked transitions, or non-exhaustive truncation (use `assert_ok_bounded()` when intentionally checking a bounded prefix). Passing conformance establishes concrete refinement over the explored finite state space (`exhaustive: true` when BFS finishes below `max_states`).
 
 Nonlinear arithmetic and many branches can make solver runtime blow up. Set `SmtConfig::timeout_ms` for the external solver. Treat `SmtOutcome::Unknown` as unresolved. Try `VerifyConfig::fuzz(iterations, max_steps, rng_seed)` on the concrete machine to look for a bug, not to finish the proof.
 
