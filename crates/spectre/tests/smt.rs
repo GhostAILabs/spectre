@@ -1713,9 +1713,9 @@ fn check_conformance_passes_and_catches_concrete_bugs() {
         gm.reason
     );
 
-    // 5. Vacuous 0-transition conformance fails closed on assert_ok().
+    // 5. Vacuous 0-transition conformance fails closed on both assert_ok() and assert_ok_bounded().
     let vacuous = proof.check_conformance::<GoodLedger, _, _>(
-        init,
+        init.clone(),
         1,
         &[LedgerEvent::Noop],
         extract,
@@ -1730,5 +1730,36 @@ fn check_conformance_passes_and_catches_concrete_bugs() {
     assert!(
         panic_res.is_err(),
         "expected assert_ok() to panic on vacuous 0-transition conformance"
+    );
+    let bounded_vacuous_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        vacuous.assert_ok_bounded();
+    }));
+    assert!(
+        bounded_vacuous_res.is_err(),
+        "expected assert_ok_bounded() to panic on vacuous 0-transition conformance"
+    );
+
+    // 6. Truncated (!exhaustive) conformance fails closed on assert_ok() but passes assert_ok_bounded().
+    let truncated =
+        proof.check_conformance::<GoodLedger, _, _>(init, 1, &events, extract, map_event, 2);
+    assert!(truncated.ok);
+    assert!(!truncated.exhaustive);
+    assert!(truncated.transitions_checked > 0);
+    let truncated_strict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        truncated.assert_ok();
+    }));
+    assert!(
+        truncated_strict.is_err(),
+        "expected assert_ok() to panic when conformance BFS is truncated (!exhaustive)"
+    );
+    truncated.assert_ok_bounded();
+
+    // assert_ok_bounded() still panics on an actual mismatch.
+    let bounded_mismatch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fee_bug.assert_ok_bounded();
+    }));
+    assert!(
+        bounded_mismatch.is_err(),
+        "expected assert_ok_bounded() to panic on conformance mismatch"
     );
 }

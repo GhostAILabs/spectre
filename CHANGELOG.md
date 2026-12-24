@@ -2,11 +2,24 @@
 
 Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.0.1-alpha.3] - Unreleased
+## [Unreleased]
 
 ### Changed
 
-- Use `Machine`, `Driver` and `Actor` for execution. Check concrete steps with Rust's `Verifier` or `machine.verify()` in the bindings. `post_accepted` (`postAccepted` in TypeScript) skips rejected steps.
+- **Unified verification naming** (#14, #15): standardize around `Proof` / `SmtProof` / `assert_ok()` (and `assert_ok_bounded()`), removing `verify::Runner` and standalone `Actor::drive` / `try_drive` / `run_async`.
+
+### Added
+
+- **Proof assumptions** (#16): add `.assume(name, ...)` and `report.assumptions` across explicit-state BFS and SMT proofs.
+- **Cross-language API parity & PEP 484 generics** (#17): add full generic typing in Python (`__init__.pyi`), lock cross-language API surface parity in `conformance/api_surface.json`, and enforce it in CI via `scripts/check_api_parity.py`.
+- **Concrete-to-symbolic conformance** (#18): add `SmtProof::check_conformance` (`ConformanceReport::assert_ok` / `assert_ok_bounded`) across Rust, Python, and TypeScript.
+- **Multi-machine composition** (#19): add `System` and `Network` with deterministic fault injection (`fifo`, `unreliable`, `drop`, `duplicate`, `reorder`, `crash`/`restart`, `partition`/`heal`) across Rust, Python, and TypeScript.
+
+## [0.0.1-alpha.3] - 2026-12-24
+
+### Changed
+
+- Use `Machine`, `Driver` and `Actor` for execution. Check concrete steps with Rust's explicit-state verifier or `machine.verify()` in the bindings. `post_accepted` (`postAccepted` in TypeScript) skips rejected steps.
 
 ### Added
 

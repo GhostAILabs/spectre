@@ -535,12 +535,14 @@ void (null as unknown as _CompatReport);
       maxStates: 100,
     });
   const confOk: boolean = confReport.ok;
+  const confBounded: ConformanceReport = confReport.assertOkBounded();
   const confStates: number = confReport.statesChecked;
   const confTxs: number = confReport.transitionsChecked;
   const confExh: boolean = confReport.exhaustive;
   const confMm: ConformanceMismatch | null = confReport.mismatch;
   const confPretty: string = confReport.formatPretty();
   void confOk;
+  void confBounded;
   void confStates;
   void confTxs;
   void confExh;

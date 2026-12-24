@@ -276,7 +276,7 @@ An inductive `SmtProof` proves properties of the symbolic model; to check that y
 
 - Verifies the concrete initial state satisfies declared bounds, `init`, `assume`, and `invariant` constraints.
 - Explores reachable concrete states via BFS up to `max_states` and, for every accepted transition mapped by `map_event(event) -> Some((tx_name, params))`, verifies parameter bounds, the SMT guard, every symbolic update, the frame condition (unmentioned state variables remain unchanged), and post-state bounds.
-- Call `.assert_ok()` / `.assertOk()` on the returned `ConformanceReport` — it fails closed on any mismatch **or** vacuous 0-transition conformance.
+- Call `.assert_ok()` / `.assertOk()` on the returned `ConformanceReport` — it fails closed on any mismatch, vacuous 0-transition conformance, or non-exhaustive truncation (use `.assert_ok_bounded()` / `.assertOkBounded()` for bounded prefixes).
 
 `report.is_inductive_step()` in Rust, `report.is_inductive_step` in Python and `report.isInductiveStep` in TypeScript identify a counterexample to the induction step. A failed induction step can start in an unreachable state. Check reachability before treating it as a production bug. `SmtOutcome::Vacuous` (`report.is_vacuous()` in Rust) is not a proof. Check for contradictory initial constraints or a missing invariant. `report.is_unknown()` means the prover couldn't decide.
 

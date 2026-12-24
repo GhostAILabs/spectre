@@ -1159,6 +1159,22 @@ impl PyConformanceReport {
                 slf.inner.format_pretty()
             )));
         }
+        if !slf.inner.exhaustive {
+            return Err(PyAssertionError::new_err(format!(
+                "SMT conformance check did not exhaust state space (increase max_states or use assert_ok_bounded):\n{}",
+                slf.inner.format_pretty()
+            )));
+        }
+        Ok(slf)
+    }
+
+    fn assert_ok_bounded<'py>(slf: PyRef<'py, Self>) -> PyResult<PyRef<'py, Self>> {
+        if !slf.inner.ok || slf.inner.transitions_checked == 0 {
+            return Err(PyAssertionError::new_err(format!(
+                "SMT conformance check failed:\n{}",
+                slf.inner.format_pretty()
+            )));
+        }
         Ok(slf)
     }
 

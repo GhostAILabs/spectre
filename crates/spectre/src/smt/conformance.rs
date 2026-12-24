@@ -37,16 +37,41 @@ pub struct ConformanceReport {
 }
 
 impl ConformanceReport {
-    /// Assert that conformance succeeded and checked at least one mapped transition.
+    /// Assert that conformance succeeded, checked at least one mapped transition, and exhausted
+    /// the reachable concrete state space.
     ///
-    /// Fails closed against vacuous conformance: panics with [`Self::format_pretty`]
-    /// if `!self.ok` **or** `self.transitions_checked == 0`.
+    /// Fails closed against mismatches, vacuous conformance (`transitions_checked == 0`), and
+    /// non-exhaustive truncation (`!exhaustive`), matching [`crate::verify::VerifyResultExt::assert_ok`].
+    /// Use [`Self::assert_ok_bounded`] when intentionally checking a bounded prefix.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `!self.ok`, `self.transitions_checked == 0`, or `!self.exhaustive`.
+    #[track_caller]
+    pub fn assert_ok(&self) -> &Self {
+        if !self.ok || self.transitions_checked == 0 {
+            panic!("SMT conformance check failed:\n{}", self.format_pretty());
+        }
+        if !self.exhaustive {
+            panic!(
+                "SMT conformance check did not exhaust state space (increase max_states or use assert_ok_bounded):\n{}",
+                self.format_pretty()
+            );
+        }
+        self
+    }
+
+    /// Assert that bounded conformance succeeded and checked at least one mapped transition,
+    /// while permitting `!self.exhaustive` truncation.
+    ///
+    /// Fails closed against mismatches and vacuous conformance (`transitions_checked == 0`).
+    /// For exhaustive refinement checks, prefer [`Self::assert_ok`].
     ///
     /// # Panics
     ///
     /// Panics if `!self.ok` or `self.transitions_checked == 0`.
     #[track_caller]
-    pub fn assert_ok(&self) -> &Self {
+    pub fn assert_ok_bounded(&self) -> &Self {
         if !self.ok || self.transitions_checked == 0 {
             panic!("SMT conformance check failed:\n{}", self.format_pretty());
         }
@@ -429,7 +454,8 @@ impl SmtProof {
     ///   satisfies all declared variable bounds.
     ///
     /// Call [`ConformanceReport::assert_ok`] on the returned report to fail closed if any mismatch
-    /// occurred or if zero transitions were checked.
+    /// occurred, zero transitions were checked, or BFS did not exhaust the reachable state space
+    /// (or call [`ConformanceReport::assert_ok_bounded`] to permit bounded truncation).
     #[cfg(feature = "verify")]
     pub fn check_conformance<M, FExtract, FEvent>(
         &self,
