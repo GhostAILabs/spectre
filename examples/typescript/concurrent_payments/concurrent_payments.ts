@@ -17,7 +17,6 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import fs from "node:fs";
 import {
   BuiltIn,
   Cvc5,
@@ -292,12 +291,9 @@ function buggyPaymentSettleProof(): SmtProof {
     );
 }
 
-function hasLocalSolver(envVar: string, exeName: string, cachedPath: string | null): boolean {
-  if (process.env[envVar]) return true;
-  const probe = spawnSync(exeName, ["--version"], { stdio: "ignore" });
-  if (!probe.error && probe.status === 0) return true;
-  if (cachedPath !== null && fs.existsSync(cachedPath)) return true;
-  return false;
+function isRunnable(binary: string): boolean {
+  const probe = spawnSync(binary, ["--version"], { stdio: "ignore", timeout: 5_000 });
+  return !probe.error && probe.status === 0;
 }
 
 function verifyRelationalBackend(backend: Z3 | Cvc5, expectedMethod: "z3" | "cvc5"): void {
@@ -330,18 +326,20 @@ const buggyBuiltin = buggyPaymentSettleProof().verify(new BuiltIn());
 assert.equal(buggyBuiltin.isUnknown, true);
 console.log(`INFO [SMT BuiltIn relational boundary]: ${relationalBuiltin.formatCompact()}`);
 
-if (process.env.SPECTRE_REQUIRE_Z3 === "1") {
+const defaultZ3 = new Z3();
+if (isRunnable(defaultZ3.binary)) {
+  verifyRelationalBackend(defaultZ3, "z3");
+} else if (process.env.SPECTRE_REQUIRE_Z3 === "1") {
   verifyRelationalBackend(Z3.ensureInstalled(), "z3");
-} else if (hasLocalSolver("SPECTRE_Z3_BIN", "z3", Z3.cachedBinaryPath())) {
-  verifyRelationalBackend(new Z3(), "z3");
 } else {
   console.log("SKIP [SMT z3]: `z3` not found (set SPECTRE_REQUIRE_Z3=1 to auto-install)");
 }
 
-if (process.env.SPECTRE_REQUIRE_CVC5 === "1") {
+const defaultCvc5 = new Cvc5();
+if (isRunnable(defaultCvc5.binary)) {
+  verifyRelationalBackend(defaultCvc5, "cvc5");
+} else if (process.env.SPECTRE_REQUIRE_CVC5 === "1") {
   verifyRelationalBackend(Cvc5.ensureInstalled(), "cvc5");
-} else if (hasLocalSolver("SPECTRE_CVC5_BIN", "cvc5", Cvc5.cachedBinaryPath())) {
-  verifyRelationalBackend(new Cvc5(), "cvc5");
 } else {
   console.log("SKIP [SMT cvc5]: `cvc5` not found (set SPECTRE_REQUIRE_CVC5=1 to auto-install)");
 }

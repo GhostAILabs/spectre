@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import os
 import pathlib
-import shutil
+import subprocess
 import sys
 
 try:
@@ -289,14 +289,12 @@ def buggy_payment_settle_proof() -> spectre.SmtProof:
     )
 
 
-def _has_local_solver(env_var: str, exe_name: str, cached_path: str | None) -> bool:
-    if os.environ.get(env_var):
-        return True
-    if shutil.which(exe_name) is not None:
-        return True
-    if cached_path is not None and pathlib.Path(cached_path).is_file():
-        return True
-    return False
+def _is_runnable(binary: str) -> bool:
+    try:
+        res = subprocess.run([binary, "--version"], capture_output=True, check=False, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.returncode == 0
 
 
 def _verify_relational_backend(
@@ -326,17 +324,19 @@ def verify_smt() -> None:
     assert buggy_builtin.is_unknown
     print(f"INFO [SMT BuiltIn relational boundary]: {relational_builtin.format_compact()}")
 
-    if os.environ.get("SPECTRE_REQUIRE_Z3") == "1":
+    default_z3 = spectre.Z3()
+    if _is_runnable(default_z3.binary):
+        _verify_relational_backend(default_z3, "z3")
+    elif os.environ.get("SPECTRE_REQUIRE_Z3") == "1":
         _verify_relational_backend(spectre.Z3.ensure_installed(), "z3")
-    elif _has_local_solver("SPECTRE_Z3_BIN", "z3", spectre.Z3.cached_binary_path()):
-        _verify_relational_backend(spectre.Z3(), "z3")
     else:
         print("SKIP [SMT z3]: `z3` not found (set SPECTRE_REQUIRE_Z3=1 to auto-install)")
 
-    if os.environ.get("SPECTRE_REQUIRE_CVC5") == "1":
+    default_cvc5 = spectre.Cvc5()
+    if _is_runnable(default_cvc5.binary):
+        _verify_relational_backend(default_cvc5, "cvc5")
+    elif os.environ.get("SPECTRE_REQUIRE_CVC5") == "1":
         _verify_relational_backend(spectre.Cvc5.ensure_installed(), "cvc5")
-    elif _has_local_solver("SPECTRE_CVC5_BIN", "cvc5", spectre.Cvc5.cached_binary_path()):
-        _verify_relational_backend(spectre.Cvc5(), "cvc5")
     else:
         print("SKIP [SMT cvc5]: `cvc5` not found (set SPECTRE_REQUIRE_CVC5=1 to auto-install)")
 
