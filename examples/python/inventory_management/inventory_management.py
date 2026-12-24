@@ -63,9 +63,9 @@ def transition(state: dict, ev: str, *, allow_overflow: bool = False) -> tuple[d
     return None
 
 
-def make_model(*, allow_overflow: bool = False) -> spectre.Model:
+def make_model(*, allow_overflow: bool = False) -> spectre.Machine:
     return (
-        spectre.Model(
+        spectre.Machine(
             make_warehouse(0),
             transition=lambda s, ev: transition(s, ev, allow_overflow=allow_overflow),
             events=lambda _s: EVENTS,

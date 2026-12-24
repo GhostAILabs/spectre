@@ -19,7 +19,7 @@
  */
 
 import assert from "node:assert/strict";
-import { Model, type Driver, type TransitionResult } from "../../../bindings/typescript";
+import { Machine, type Driver, type TransitionResult } from "../../../bindings/typescript";
 
 type ServiceId = "A" | "B";
 type WorldPhase = "Idle" | "Leased" | "SplitBrainRisk" | "Committed" | "Converged";
@@ -328,7 +328,7 @@ const transition = (
 };
 
 const makeModel = (enforceFencing: boolean) =>
-  new Model<WorldState, WorldEvent, WorldEffect, undefined, WorldPhase>({
+  new Machine<WorldState, WorldEvent, WorldEffect, undefined, WorldPhase>({
     init: makeWorld(),
     transition: (s, ev) => transition(s, ev, enforceFencing),
     events: () => [...EVENTS],

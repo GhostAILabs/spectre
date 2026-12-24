@@ -12,13 +12,13 @@ from ._native import (
     FuzzOptions,
     LintWarning,
     LockOrderReport,
-    Model,
+    Machine,
     PhaseGraph,
     Preview,
-    Runner,
     SmtConfig,
     SmtProof,
     SmtReport,
+    StepOutcome,
     SymBool,
     SymInt,
     TraceStep,
@@ -243,67 +243,97 @@ class AsyncioDriver:
 
 
 class Actor:
-    """Pairs a verified state machine (or `Model`) with a `Driver` object.
+    """Pairs a verified `Machine` with an optional `Driver` object.
 
-    A driver is any object with `next_event(state)` and `handle(effect)` methods
-    (either synchronous or `async`). `Actor` implements `__await__`, so you can
-    run it with either `await actor.run()` or `await actor`.
+    - **Synchronous by default:** `actor = machine.actor()` lets you drive transitions
+      one event at a time via `outcome = actor.step(event)` (returning a `StepOutcome`
+      with `.accepted`, `.state`, and `.effects`), or transactionally with
+      `preview()` / `commit()` / `rollback()`.
+    - **Async loop with a `Driver`:** pass a `Driver` implementing `next_event(state)`
+      and `handle(effect)` (sync or async) and run it with `await actor` or
+      `await actor.run()` / `await actor.start()`.
     """
 
     def __init__(
         self,
         *args: Any,
+        init: Any = None,
         transition: Callable[[Any, Any], tuple[Any, Iterable[Any]] | None] | None = None,
         transitions: Mapping[Any, Callable[[Any, Any], tuple[Any, Iterable[Any]] | None]]
         | None = None,
         phase: Callable[[Any], Any] | None = None,
         terminal: Callable[[Any], bool] | None = None,
         is_terminal: Callable[[Any], bool] | None = None,
+        history_limit: int = 1024,
+        check_rules: bool = True,
         max_effect_steps: int = DEFAULT_MAX_EFFECT_STEPS,
     ) -> None:
         explicit_terminal = _resolve_terminal(terminal, is_terminal)
-        if len(args) == 1 and isinstance(args[0], Model):
-            model = args[0]
+        core: Any = None
+        if len(args) == 1 and isinstance(args[0], Machine):
+            machine = args[0]
             if transition is not None or transitions is not None:
                 raise ValueError(
-                    "pass either a Model or explicit transition/transitions, not both"
+                    "pass either a Machine or explicit transition/transitions, not both"
                 )
-            init = model.init
+            resolved_init = machine.init if init is None else init
             driver: Any = _NoOpDriver()
-            resolved_transition = model.transition
-            resolved_phase = model.phase if phase is None else phase
-            resolved_is_terminal = (
-                model.terminal if explicit_terminal is None else explicit_terminal
+            core = machine._create_actor_core(
+                resolved_init, history_limit=history_limit, check_rules=check_rules
             )
-        elif len(args) == 2 and isinstance(args[0], Model):
-            model, driver = args
+            resolved_transition = machine.transition
+            resolved_phase = machine.phase if phase is None else phase
+            resolved_is_terminal = (
+                machine.terminal if explicit_terminal is None else explicit_terminal
+            )
+        elif len(args) == 2 and isinstance(args[0], Machine):
+            machine, driver = args
             if transition is not None or transitions is not None:
                 raise ValueError(
-                    "pass either a Model or explicit transition/transitions, not both"
+                    "pass either a Machine or explicit transition/transitions, not both"
                 )
-            init = model.init
+            resolved_init = machine.init if init is None else init
             if driver is None:
                 driver = _NoOpDriver()
-            resolved_transition = model.transition
-            resolved_phase = model.phase if phase is None else phase
-            resolved_is_terminal = (
-                model.terminal if explicit_terminal is None else explicit_terminal
+            core = machine._create_actor_core(
+                resolved_init, history_limit=history_limit, check_rules=check_rules
             )
-        elif len(args) == 3 and isinstance(args[0], Model):
-            model, init, driver = args
+            resolved_transition = machine.transition
+            resolved_phase = machine.phase if phase is None else phase
+            resolved_is_terminal = (
+                machine.terminal if explicit_terminal is None else explicit_terminal
+            )
+        elif len(args) == 3 and isinstance(args[0], Machine):
+            machine, pos_init, driver = args
             if transition is not None or transitions is not None:
                 raise ValueError(
-                    "pass either a Model or explicit transition/transitions, not both"
+                    "pass either a Machine or explicit transition/transitions, not both"
                 )
+            if pos_init is not None and init is not None:
+                raise ValueError(
+                    "pass init either positionally or as a keyword argument, not both"
+                )
+            resolved_init = (
+                pos_init
+                if pos_init is not None
+                else (init if init is not None else machine.init)
+            )
             if driver is None:
                 driver = _NoOpDriver()
-            resolved_transition = model.transition
-            resolved_phase = model.phase if phase is None else phase
+            core = machine._create_actor_core(
+                resolved_init, history_limit=history_limit, check_rules=check_rules
+            )
+            resolved_transition = machine.transition
+            resolved_phase = machine.phase if phase is None else phase
             resolved_is_terminal = (
-                model.terminal if explicit_terminal is None else explicit_terminal
+                machine.terminal if explicit_terminal is None else explicit_terminal
             )
         elif len(args) == 2:
-            init, driver = args
+            if init is not None:
+                raise ValueError(
+                    "pass init either positionally or as a keyword argument, not both"
+                )
+            resolved_init, driver = args
             if driver is None:
                 driver = _NoOpDriver()
             resolved_transition = _resolve_transition(
@@ -313,7 +343,7 @@ class Actor:
             resolved_is_terminal = explicit_terminal
         else:
             raise TypeError(
-                "Actor expects (model, driver=None), (model, init, driver), or "
+                "Actor expects (machine, driver=None), (machine, init, driver), or "
                 "(init, driver, *, transition=... | transitions=...)"
             )
 
@@ -326,7 +356,10 @@ class Actor:
             raise TypeError("driver.on_commit must be callable")
         self._max_effect_steps = _validate_max_effect_steps(max_effect_steps)
 
-        self._state = init
+        self._core = core
+        self._state = resolved_init
+        self._trace: list[Any] = []
+        self._history_limit = history_limit
         self._driver = driver
         self._transition = resolved_transition
         self._phase = resolved_phase
@@ -337,19 +370,30 @@ class Actor:
 
     @property
     def state(self) -> Any:
+        if self._core is not None:
+            return self._core.state
         return self._state
 
     @property
     def phase(self) -> Any:
+        if self._core is not None:
+            return (
+                self._phase(self._core.state)
+                if self._phase is not None
+                else self._core.phase
+            )
         return self._phase(self._state) if self._phase is not None else None
 
     @property
     def is_terminal(self) -> bool:
-        return (
-            bool(self._is_terminal(self._state))
-            if self._is_terminal is not None
-            else False
-        )
+        st = self.state
+        return bool(self._is_terminal(st)) if self._is_terminal is not None else False
+
+    @property
+    def trace(self) -> list[Any]:
+        if self._core is not None:
+            return self._core.trace
+        return list(self._trace)
 
     @property
     def driver(self) -> Any:
@@ -362,6 +406,55 @@ class Actor:
     @property
     def pending_events(self) -> list[Any]:
         return list(self._pending_events)
+
+    def _record_trace(self, event: Any) -> None:
+        if self._history_limit > 0:
+            if len(self._trace) >= self._history_limit:
+                del self._trace[: len(self._trace) - self._history_limit + 1]
+            self._trace.append(event)
+
+    def step(self, event: Any) -> StepOutcome:
+        if self._running:
+            raise RuntimeError("cannot mutate Actor while run() is in progress")
+        if self._core is not None:
+            return self._core.step(event)
+        res = self._transition(self._state, event)
+        if res is None:
+            self._record_trace(event)
+            return StepOutcome(False, self._state, [])
+        next_state, effects = res
+        effects_list = list(effects)
+        self._state = next_state
+        self._record_trace(event)
+        return StepOutcome(True, next_state, effects_list)
+
+    def preview(self, event: Any) -> Preview:
+        if self._core is not None:
+            return self._core.preview(event)
+        raise RuntimeError("Actor.preview() requires an Actor created from a Machine")
+
+    def commit(self, preview: Preview) -> None:
+        if self._running:
+            raise RuntimeError("cannot mutate Actor while run() is in progress")
+        if self._core is not None:
+            self._core.commit(preview)
+            return
+        raise RuntimeError("Actor.commit() requires an Actor created from a Machine")
+
+    def rollback(self, prev_state: Any) -> None:
+        if self._running:
+            raise RuntimeError("cannot mutate Actor while run() is in progress")
+        self._pending_effects.clear()
+        self._pending_events.clear()
+        if self._core is not None:
+            self._core.rollback(prev_state)
+            return
+        self._state = prev_state
+        self._trace.clear()
+
+    def validate(self, state: Any) -> None:
+        if self._core is not None:
+            self._core.validate(state)
 
     async def _drain(self, initial_event: Any = None, *, has_event: bool = False) -> None:
         if has_event:
@@ -389,19 +482,45 @@ class Actor:
                 break
 
             current_ev = self._pending_events[0]
-            res = self._transition(self._state, current_ev)
-            if res is None:
+            if self._core is not None:
+                try:
+                    prev = self._core.preview(current_ev)
+                except Exception:
+                    self._pending_events.popleft()
+                    raise
+                if not prev.accepted:
+                    self._core.commit(prev)
+                    self._pending_events.popleft()
+                    continue
+                next_state = prev.next
+                effects_list = list(prev.effects)
+                if on_commit is not None:
+                    commit_res = on_commit(next_state, effects_list)
+                    if inspect.isawaitable(commit_res):
+                        await commit_res
+                self._core.commit(prev)
                 self._pending_events.popleft()
-                continue
-            next_state, effects = res
-            effects_list = list(effects)
-            if on_commit is not None:
-                commit_res = on_commit(next_state, effects_list)
-                if inspect.isawaitable(commit_res):
-                    await commit_res
-            self._pending_events.popleft()
-            self._state = next_state
-            self._pending_effects.extend(effects_list)
+                self._pending_effects.extend(effects_list)
+            else:
+                try:
+                    res = self._transition(self._state, current_ev)
+                except Exception:
+                    self._pending_events.popleft()
+                    raise
+                if res is None:
+                    self._record_trace(current_ev)
+                    self._pending_events.popleft()
+                    continue
+                next_state, effects = res
+                effects_list = list(effects)
+                if on_commit is not None:
+                    commit_res = on_commit(next_state, effects_list)
+                    if inspect.isawaitable(commit_res):
+                        await commit_res
+                self._state = next_state
+                self._record_trace(current_ev)
+                self._pending_events.popleft()
+                self._pending_effects.extend(effects_list)
 
     async def run(self) -> Any:
         if self._running:
@@ -412,7 +531,7 @@ class Actor:
                 await self._drain(has_event=False)
 
             while not self.is_terminal:
-                ev = self._driver.next_event(self._state)
+                ev = self._driver.next_event(self.state)
                 if inspect.isawaitable(ev):
                     ev = await ev
                 if ev is None:
@@ -420,9 +539,12 @@ class Actor:
 
                 await self._drain(ev, has_event=True)
 
-            return self._state
+            return self.state
         finally:
             self._running = False
+
+    async def start(self) -> Any:
+        return await self.run()
 
     def __await__(self) -> Generator[Any, None, Any]:
         return self.run().__await__()
@@ -437,15 +559,15 @@ __all__ = [
     "FuzzOptions",
     "LintWarning",
     "LockOrderReport",
-    "Model",
+    "Machine",
     "PhaseGraph",
     "Preview",
     "RuleResult",
-    "Runner",
     "SmtConfig",
     "SmtProof",
     "SmtReport",
     "SmtStatus",
+    "StepOutcome",
     "SymBool",
     "SymInt",
     "TraceStep",

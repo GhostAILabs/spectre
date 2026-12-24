@@ -2,13 +2,13 @@
  * Shared cross-language conformance spec runner (TypeScript / Bun).
  *
  * Loads `conformance/spec.json` and verifies every test vector against the
- * TypeScript binding (`Model`), guaranteeing identical results with Rust and Python.
+ * TypeScript binding (`Machine`), guaranteeing identical results with Rust and Python.
  */
 
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { Model } from "../index";
+import { Machine } from "../index";
 
 type SpecPhase = "init" | "running" | "stuck" | "done";
 type SpecEvent =
@@ -75,7 +75,7 @@ function buildModel(specCase: SpecCase) {
     allow_jump_bad,
   } = specCase.machine;
 
-  const model = new Model<SpecState, SpecEvent, string, undefined, SpecPhase>({
+  const model = new Machine<SpecState, SpecEvent, string, undefined, SpecPhase>({
     init: { phase: "init", count: 0 },
     transition: (state, event) => {
       if (event === "noop_reject") return null;

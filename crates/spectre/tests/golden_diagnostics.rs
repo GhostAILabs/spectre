@@ -3,7 +3,7 @@
 //! Exact golden-output snapshot tests for `format_pretty()`, `format_compact()`,
 //! and `format_json()` across passing reports, linted reports, and counterexamples.
 
-use spectre::verify::{Model, RuleSet, VerifyConfig, VerifyReport};
+use spectre::verify::{RuleSet, Verifier, VerifyConfig, VerifyReport};
 use spectre::{Machine, Phase};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Phase)]
@@ -60,7 +60,7 @@ fn golden_pass_report_exact_snapshots() {
         })
         .terminal_immutable();
 
-    let model = Model::with_ctx(CounterState::Active(0), 2, counter_events, rules);
+    let model = Verifier::with_ctx(CounterState::Active(0), 2, counter_events, rules);
     let report = model.verify(100).expect("must pass exhaustively");
 
     assert_eq!(
@@ -89,7 +89,7 @@ fn golden_pass_with_lint_exact_snapshots() {
             }
         });
 
-    let model = Model::with_ctx(CounterState::Active(0), 1, counter_events, rules);
+    let model = Verifier::with_ctx(CounterState::Active(0), 1, counter_events, rules);
     let report = model.verify(100).expect("must pass with lint");
 
     assert_eq!(
@@ -113,7 +113,7 @@ fn golden_invariant_violation_exact_snapshots() {
         _ => Ok(()),
     });
 
-    let model = Model::with_ctx(CounterState::Active(0), 3, counter_events, rules);
+    let model = Verifier::with_ctx(CounterState::Active(0), 3, counter_events, rules);
     let report = VerifyReport::from_result(model.verify(VerifyConfig::exhaustive(100)));
 
     assert_eq!(
@@ -146,7 +146,7 @@ fn golden_post_condition_violation_exact_snapshots() {
         }
     });
 
-    let model = Model::with_ctx(CounterState::Active(0), 2, counter_events, rules);
+    let model = Verifier::with_ctx(CounterState::Active(0), 2, counter_events, rules);
     let report = VerifyReport::from_result(model.verify(VerifyConfig::exhaustive(100)));
 
     assert_eq!(
@@ -176,7 +176,7 @@ fn golden_fuzz_violation_with_repro_exact_snapshots() {
         _ => Ok(()),
     });
 
-    let model = Model::with_ctx(CounterState::Active(0), 3, counter_events, rules);
+    let model = Verifier::with_ctx(CounterState::Active(0), 3, counter_events, rules);
     let report = VerifyReport::from_result(model.verify(VerifyConfig::fuzz(100, 16, 0xCAFE)));
 
     assert_eq!(

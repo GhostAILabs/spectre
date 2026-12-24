@@ -184,7 +184,7 @@ let final_state = actor.await?;
 
 `actor.await` consumes the actor and returns its final state. To keep the actor and driver for error recovery, declare `let mut actor` and call `actor.run().await` instead. Implement the optional `Driver::on_commit(&mut self, next, effects)` hook to persist `(next, effects)` together (e.g. a transactional outbox) **before** `actor.state()` advances; if `on_commit` returns `Err`, the state is left untouched and no effects are queued (`DriverError::Commit`). Once committed, effects are queued in `actor.pending_effects()` and drained one by one — if `handle` fails or `run()` is cancelled mid-batch, any unstarted effects stay in `actor.pending_effects()` and are resumed automatically on the next `actor.run().await`.
 
-For a synchronous test, `Actor::<M>::standalone(init, ctx).dispatch(&event)` returns one step's effects without running a driver.
+For a synchronous test, `Actor::<M>::standalone(init, ctx).step(&event)` returns a `StepOutcome` (`accepted` + `effects`) without running a driver.
 
 ### Python and TypeScript
 

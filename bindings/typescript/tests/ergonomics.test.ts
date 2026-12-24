@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { Actor, Model, type Driver } from "../index";
+import { Actor, Machine, type Driver } from "../index";
 
 type TurnState =
   | { phase: "Idle" }
@@ -36,7 +36,7 @@ const ALL_EVENTS: readonly TurnEvent[] = [
 const ALL_PHASES = ["Idle", "Thinking", "ToolRunning", "Done", "Failed"] as const;
 
 function makeTurnModel(maxAttempts = 2) {
-  return new Model({
+  return new Machine({
     init: { phase: "Idle" } as TurnState,
     ctx: { maxAttempts },
     events: () => ALL_EVENTS,

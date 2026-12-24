@@ -57,15 +57,20 @@ fn main() {
     let mut actor = Actor::<AccessControlMachine>::standalone(S::SignedOut, ());
     let script = [LoginEditor, Read, Write, DropToViewer, Write, Revoke, Read];
     for ev in script {
-        let fx = actor.dispatch(&ev);
-        println!("{ev:?} -> {:?} fx={fx:?}", actor.state());
+        let out = actor.step(&ev);
+        println!(
+            "{ev:?} -> {:?} accepted={} fx={:?}",
+            actor.state(),
+            out.accepted,
+            out.effects
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{AccessControlMachine as M, *};
-    use spectre::verify::{Model, RuleSet, VerifyResultExt};
+    use spectre::verify::{RuleSet, Verifier, VerifyResultExt};
 
     fn events(_: &S) -> Vec<Ev> {
         use Ev::*;
@@ -82,7 +87,7 @@ mod tests {
             .can_always_reach_terminal()
             .terminal_immutable()
             .require_phases(SessionPhase::ALL);
-        let report = Model::new(S::SignedOut, events, rules)
+        let report = Verifier::new(S::SignedOut, events, rules)
             .verify(10_000)
             .assert_ok();
         assert_eq!(report.phases_covered, SessionPhase::ALL.len());
@@ -90,7 +95,7 @@ mod tests {
 
     #[test]
     fn readme_mermaid_matches_phase_graph() {
-        let mermaid = Model::new(S::SignedOut, events, RuleSet::<M>::new())
+        let mermaid = Verifier::new(S::SignedOut, events, RuleSet::<M>::new())
             .graph()
             .to_mermaid();
         let expected = format!("```mermaid\n{mermaid}```");

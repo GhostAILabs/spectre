@@ -1076,7 +1076,7 @@ fn post_accepted_skips_rejected_transitions_and_checks_accepted_ones() {
     assert!(fail_par.states_explored > 0);
 
     // Runner also skips `post_accepted` on rejected steps and enforces it on accepted steps.
-    let model = spectre::verify::Model::new(Gate(0), events, accepted_only_fail);
+    let model = spectre::verify::Verifier::new(Gate(0), events, accepted_only_fail);
     let mut runner = model.runner().expect("init valid");
     runner
         .step(GateEvent::Rejected)

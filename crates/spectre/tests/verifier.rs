@@ -1,7 +1,7 @@
 #![cfg(feature = "verify")]
 
 use spectre::verify::rules::ensure;
-use spectre::verify::{Model, RuleSet, Runner, StepOutcome, VerifyResultExt, ViolationKind};
+use spectre::verify::{ReplayOutcome, RuleSet, Runner, Verifier, VerifyResultExt, ViolationKind};
 use spectre::{HasPhase, Machine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -139,9 +139,9 @@ fn model_verify_seeds_graph_replay_and_runner() {
         allow_bug: false,
     };
     let rules = vault_rules(&ctx);
-    let model = Model::with_ctx(init.clone(), ctx, vault_events, rules);
+    let model = Verifier::with_ctx(init.clone(), ctx, vault_events, rules);
 
-    // Model::verify + VerifyResultExt::assert_ok and Model::verify_from_seeds
+    // Verifier::verify + VerifyResultExt::assert_ok and Verifier::verify_from_seeds
     let checked = model.verify(500).assert_ok();
     assert!(checked.exhaustive);
     assert_eq!(checked.phases_covered, 3);
@@ -177,7 +177,7 @@ fn model_verify_seeds_graph_replay_and_runner() {
         .expect("valid seeds should verify");
     assert!(seeded.exhaustive);
 
-    // Model::graph and Model::graph_bounded
+    // Verifier::graph and Verifier::graph_bounded
     let graph = model.graph();
     assert_eq!(graph.initial, VaultPhase::Locked);
     assert_eq!(graph.phases.len(), 3);
@@ -186,11 +186,11 @@ fn model_verify_seeds_graph_replay_and_runner() {
     let bounded_graph = model.graph_bounded(1);
     assert_eq!(bounded_graph.initial, VaultPhase::Locked);
 
-    // Model::replay (empty trace and multi-step trace)
+    // Verifier::replay (empty trace and multi-step trace)
     let empty_out = model.replay(&[]).expect("empty replay should pass");
     assert_eq!(
         empty_out,
-        StepOutcome {
+        ReplayOutcome {
             state: init.clone(),
             effects: Vec::new(),
         }
@@ -240,7 +240,7 @@ fn model_verify_seeds_graph_replay_and_runner() {
                 "cannot jump directly to alarm",
             )
         });
-    let buggy_model = Model::with_ctx(init.clone(), buggy_ctx, vault_events, buggy_rules);
+    let buggy_model = Verifier::with_ctx(init.clone(), buggy_ctx, vault_events, buggy_rules);
 
     let mut runner = buggy_model
         .runner()
@@ -252,14 +252,16 @@ fn model_verify_seeds_graph_replay_and_runner() {
     let s1 = runner
         .step(VaultEvent::Unlock)
         .expect("unlock should succeed");
-    assert_eq!(s1.state.phase, VaultPhase::Unlocked);
+    assert!(s1.accepted);
+    assert_eq!(runner.state().phase, VaultPhase::Unlocked);
     assert_eq!(runner.phase(), VaultPhase::Unlocked);
     assert_eq!(runner.trace(), &[VaultEvent::Unlock]);
 
     let s2 = runner
         .step(VaultEvent::Deposit(6))
         .expect("deposit(6) should succeed");
-    assert_eq!(s2.state.balance, 6);
+    assert!(s2.accepted);
+    assert_eq!(runner.state().balance, 6);
     assert_eq!(
         runner.trace(),
         &[VaultEvent::Unlock, VaultEvent::Deposit(6)]
@@ -309,7 +311,8 @@ fn model_verify_seeds_graph_replay_and_runner() {
     let s3 = runner
         .step(VaultEvent::Withdraw(2))
         .expect("withdraw(2) should succeed after failed steps");
-    assert_eq!(s3.state.balance, 4);
+    assert!(s3.accepted);
+    assert_eq!(runner.state().balance, 4);
     assert_eq!(
         runner.trace(),
         &[
@@ -319,7 +322,7 @@ fn model_verify_seeds_graph_replay_and_runner() {
         ]
     );
 
-    // Model::replay returns the exact failing prefix trace
+    // Verifier::replay returns the exact failing prefix trace
     let replay_err = buggy_model
         .replay(&[
             VaultEvent::Unlock,
@@ -352,7 +355,7 @@ fn verify_assert_ok_panics_on_violation() {
         allow_bug: true,
     };
     let rules = vault_rules(&ctx);
-    let _ = Model::with_ctx(init, ctx, vault_events, rules)
+    let _ = Verifier::with_ctx(init, ctx, vault_events, rules)
         .verify(500)
         .assert_ok();
 }
@@ -370,7 +373,7 @@ fn verify_assert_ok_panics_on_non_exhaustive_truncation() {
         allow_bug: false,
     };
     let rules = vault_rules(&ctx);
-    let _ = Model::with_ctx(init, ctx, vault_events, rules)
+    let _ = Verifier::with_ctx(init, ctx, vault_events, rules)
         .verify(2)
         .assert_ok();
 }
@@ -388,7 +391,7 @@ fn verify_assert_ok_panics_on_lint_warning() {
         allow_bug: false,
     };
     let rules = vault_rules(&ctx).lint("always_warn", |_| Err("synthetic lint".to_owned()));
-    let _ = Model::with_ctx(init, ctx, vault_events, rules)
+    let _ = Verifier::with_ctx(init, ctx, vault_events, rules)
         .verify(500)
         .assert_ok();
 }
@@ -435,7 +438,7 @@ fn derive_phase_supports_graph_to_mermaid() {
         }
     }
 
-    let model = Model::<TicketMachine, _>::new(
+    let model = Verifier::<TicketMachine, _>::new(
         Ticket::Open,
         |_| vec![TicketEvent::Assign(1), TicketEvent::Close],
         RuleSet::new(),
@@ -460,7 +463,7 @@ fn runner_bounded_history_and_transactional_preview_commit() {
         allow_bug: true,
     };
     let rules = vault_rules(&ctx);
-    let model = Model::with_ctx(init.clone(), ctx, vault_events, rules);
+    let model = Verifier::with_ctx(init.clone(), ctx, vault_events, rules);
 
     // Zero history limit keeps trace empty for long-running production daemons.
     let mut no_hist = model.runner().expect("valid init").with_history_limit(0);
@@ -697,7 +700,7 @@ fn transition_none_skips_state_key_and_invariants_but_checks_post_rules() {
     //   Open(1) --Tick--> Open(2), --Close--> C1  (2)
     //   Open(2) --Close--> C2                     (1)
     // Total enabled transitions = 6 (out of 7 * 4 = 28 candidate event evaluations).
-    let report = Model::new(init.clone(), all_events, rules)
+    let report = Verifier::new(init.clone(), all_events, rules)
         .state_key(move |s: &GateState| {
             key_counter.fetch_add(1, Ordering::Relaxed);
             (s.phase, s.count)
@@ -735,7 +738,7 @@ fn transition_none_skips_state_key_and_invariants_but_checks_post_rules() {
                 Ok(())
             }
         });
-    let err = Model::new(init, all_events, strict_rules)
+    let err = Verifier::new(init, all_events, strict_rules)
         .verify(100)
         .expect_err("returning None must still evaluate post-conditions and fail");
     assert_eq!(err.kind, ViolationKind::PostCondition);
@@ -756,7 +759,7 @@ fn empty_events_generator_fails_assert_ok_with_empty_exploration() {
         allow_bug: false,
     };
     let rules = vault_rules(&ctx);
-    Model::with_ctx(init, ctx, |_| Vec::new(), rules)
+    Verifier::with_ctx(init, ctx, |_| Vec::new(), rules)
         .verify(100)
         .assert_ok();
 }
@@ -772,7 +775,7 @@ fn terminal_only_initial_state_does_not_trigger_empty_exploration() {
         max_balance: 10,
         allow_bug: false,
     };
-    let report = Model::with_ctx(
+    let report = Verifier::with_ctx(
         terminal_init,
         ctx,
         |_| Vec::new(),
@@ -798,7 +801,7 @@ fn runner_commit_rejects_preview_from_different_runner() {
         allow_bug: false,
     };
     let rules = vault_rules(&ctx);
-    let model = Model::with_ctx(init, ctx, vault_events, rules);
+    let model = Verifier::with_ctx(init, ctx, vault_events, rules);
 
     let r1 = model.runner().expect("r1 init valid");
     let mut r2 = model.runner().expect("r2 init valid");

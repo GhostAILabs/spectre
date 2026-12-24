@@ -1,4 +1,4 @@
-"""Rigorous tests for Model rule utility wrappers and the unified chained RuleSet API:
+"""Rigorous tests for Machine rule utility wrappers and the unified chained RuleSet API:
 - Layer 0 primitives: invariant, pre, post, can_always_reach, count_transitions, track_max, lint
 - Layer 1 helpers: never, in_phase, on_enter, on_exit, on_transition, forbid_phase,
   forbid_transition, no_effects_in, forbid_effect_in, effect_requires,
@@ -26,7 +26,7 @@ EVENTS = (
 )
 
 
-def make_model(init: tuple[str, int] = ("Init", 0), **flags: bool) -> spectre.Model:
+def make_model(init: tuple[str, int] = ("Init", 0), **flags: bool) -> spectre.Machine:
     allow_danger = flags.get("allow_danger", False)
     allow_active_self_loop = flags.get("allow_active_self_loop", False)
     allow_init_to_done = flags.get("allow_init_to_done", False)
@@ -77,7 +77,7 @@ def make_model(init: tuple[str, int] = ("Init", 0), **flags: bool) -> spectre.Mo
             return s, []
         return s, []
 
-    return spectre.Model(
+    return spectre.Machine(
         init,
         transition=transition,
         events=EVENTS,
@@ -219,7 +219,7 @@ class TestRuleUtilities(unittest.TestCase):
 
         # 4. Fail-closed phase validation
         with self.assertRaisesRegex(ValueError, "unknown phase 'Bogus'"):
-            spectre.Model(
+            spectre.Machine(
                 "Init",
                 transition=lambda s, _e: (s, []),
                 events=("Noop",),
@@ -282,12 +282,12 @@ class TestRuleUtilities(unittest.TestCase):
         self.assertEqual(rep_mixed.violation.rule, "no_forbidden_in_active")
         self.assertEqual(rep_mixed.violation.trace, ["Start", "EmitMixed"])
 
-        # 4. Works on runner() as well
-        runner = m_mixed.runner()
-        runner.step("Start")
-        runner.step("EmitAllowed")
+        # 4. Works on actor() as well
+        actor = m_mixed.actor()
+        actor.step("Start")
+        actor.step("EmitAllowed")
         with self.assertRaisesRegex(AssertionError, "no_forbidden_in_active"):
-            runner.step("EmitMixed")
+            actor.step("EmitMixed")
 
         # 5. Non-callable predicate raises TypeError
         with self.assertRaises(TypeError):
@@ -307,7 +307,7 @@ class TestRuleUtilities(unittest.TestCase):
                 return {"phase": "Trapped"}, []
             return s, []
 
-        m_trap = spectre.Model(
+        m_trap = spectre.Machine(
             {"phase": "Init"},
             transition=trap_transition,
             events=["Go", "Trap"],
@@ -330,7 +330,7 @@ class TestRuleUtilities(unittest.TestCase):
                 return {"phase": "Idle"}, []
             return s, []
 
-        m_cycle_ok = spectre.Model(
+        m_cycle_ok = spectre.Machine(
             {"phase": "Idle"},
             transition=cyclic_transition,
             events=["Work", "Reset"],
@@ -353,7 +353,7 @@ class TestRuleUtilities(unittest.TestCase):
                 return {"phase": "StuckA"}, []
             return s, []
 
-        m_cycle_fail = spectre.Model(
+        m_cycle_fail = spectre.Machine(
             {"phase": "Idle"},
             transition=leaky_cycle_transition,
             events=["Work", "Reset", "Leak"],
@@ -424,8 +424,8 @@ class TestRuleUtilities(unittest.TestCase):
     def test_fail_closed_phase_validation(self) -> None:
         phases = ("SignedOut", "Viewer", "Editor", "Revoked")
 
-        def make_rbac() -> spectre.Model:
-            return spectre.Model(
+        def make_rbac() -> spectre.Machine:
+            return spectre.Machine(
                 "SignedOut",
                 transition=lambda s, _e: (s, []),
                 events=("Noop",),
@@ -462,7 +462,7 @@ class TestRuleUtilities(unittest.TestCase):
             make_rbac().require_phases(["SignedOut", "Veiwer"])
 
         with self.assertRaisesRegex(ValueError, "unknown phase 'Veiwer'"):
-            spectre.Model(
+            spectre.Machine(
                 "SignedOut",
                 transition=lambda s, _e: (s, []),
                 events=("Noop",),
@@ -476,7 +476,7 @@ class TestRuleUtilities(unittest.TestCase):
             pass
 
         # Batched BFS path
-        m_fast = spectre.Model(
+        m_fast = spectre.Machine(
             ("Init", 0),
             transition=lambda s, _e: (s, []),
             events=("Noop",),
@@ -490,9 +490,9 @@ class TestRuleUtilities(unittest.TestCase):
         with self.assertRaises(TypeError):
             m_rust.verify(100)
 
-        # Runner path
+        # Actor path
         with self.assertRaises(TypeError):
-            m_fast.runner()
+            m_fast.actor()
 
     def test_terminal_immutable(self) -> None:
         # 1. Clean terminal passes
@@ -516,7 +516,7 @@ class TestRuleUtilities(unittest.TestCase):
                 return ("Done", 0), []
             return s, []
 
-        m_mut = spectre.Model(
+        m_mut = spectre.Machine(
             ("Init", 0),
             transition=mutating_terminal,
             events=("Finish", "PokeDone"),
@@ -529,8 +529,8 @@ class TestRuleUtilities(unittest.TestCase):
         self.assertEqual(rep_mut.violation.rule, "terminal_immutable")
         self.assertEqual(rep_mut.violation.trace, ["Finish", "PokeDone"])
 
-        # Runner also enforces terminal_immutable
-        r = m_mut.runner()
+        # Actor also enforces terminal_immutable
+        r = m_mut.actor()
         r.step("Finish")
         with self.assertRaisesRegex(AssertionError, "terminal_immutable"):
             r.step("PokeDone")
@@ -559,8 +559,8 @@ class TestRuleUtilities(unittest.TestCase):
         self.assertIn("Allowed emitted outside Active", rep_bad.violation.message)
         self.assertEqual(rep_bad.violation.trace, ["EmitAllowed"])
 
-        # Runner enforces effect_requires
-        r = m_bad.runner()
+        # Actor enforces effect_requires
+        r = m_bad.actor()
         with self.assertRaisesRegex(AssertionError, "allowed_only_in_active"):
             r.step("EmitAllowed")
 
@@ -600,7 +600,7 @@ class TestRuleUtilities(unittest.TestCase):
             make_model().verify(1).assert_ok()
 
     def test_model_graph_ctx_and_optional_phase(self) -> None:
-        # 1. Model.graph() produces PhaseGraph with Mermaid, DOT, and LaTeX export
+        # 1. Machine.graph() produces PhaseGraph with Mermaid, DOT, and LaTeX export
         graph = make_model().graph(1_000)
         self.assertIsInstance(graph, spectre.PhaseGraph)
         self.assertEqual(graph.initial, "Init")
@@ -613,14 +613,14 @@ class TestRuleUtilities(unittest.TestCase):
         self.assertIn("digraph PhaseGraph", graph.to_dot())
         self.assertIn("tikzpicture", graph.to_latex())
 
-        # 2. Model with ctx passed to transition(state, event, ctx)
+        # 2. Machine with ctx passed to transition(state, event, ctx)
         def ctx_transition(state: int, ev: str, ctx: dict) -> tuple[int, list[str]]:
             if ev == "inc" and state < ctx["limit"]:
                 return state + 1, []
             return state, []
 
         m_ctx = (
-            spectre.Model(
+            spectre.Machine(
                 0,
                 transition=ctx_transition,
                 events=["inc"],

@@ -10,7 +10,7 @@
  */
 
 import assert from "node:assert/strict";
-import { Model, type Driver, type TransitionResult } from "../../../bindings/typescript";
+import { Machine, type Driver, type TransitionResult } from "../../../bindings/typescript";
 
 type WarehousePhase = "Empty" | "InStock" | "Full" | "Closed";
 type WarehouseEvent = "Restock" | "Ship" | "Reserve" | "ClearWarehouse" | "CloseWarehouse";
@@ -69,7 +69,7 @@ const transition = (
 };
 
 const makeModel = (allowOverflow: boolean) =>
-  new Model<WarehouseState, WarehouseEvent, WarehouseEffect, undefined, WarehousePhase>({
+  new Machine<WarehouseState, WarehouseEvent, WarehouseEffect, undefined, WarehousePhase>({
     init: makeWarehouse(0),
     transition: (s, ev) => transition(s, ev, allowOverflow),
     events: () => [...EVENTS],

@@ -6,17 +6,17 @@ Install `spectre-fsm` for Node or Bun. The `spectre` package on npm is unrelated
 npm install spectre-fsm@alpha
 ```
 
-`Model`, `Runner`, `Actor` and `replay` run in JavaScript. `verify()`, `graph()` and `checkLockOrder()` require the native Rust addon. Prebuilt addons ship for Linux (x64 & arm64, glibc & Alpine/musl), macOS (arm64), and Windows (x64). To build from source, install Rust and Node.js, then run `npm run build:release` in `bindings/typescript` in a repository checkout.
+`Machine`, `Actor` and `replay` run in JavaScript. `verify()`, `graph()` and `checkLockOrder()` require the native Rust addon. Prebuilt addons ship for Linux (x64 & arm64, glibc & Alpine/musl), macOS (arm64), and Windows (x64). To build from source, install Rust and Node.js, then run `npm run build:release` in `bindings/typescript` in a repository checkout.
 
 ## Quickstart
 
 A job can retry twice. Finishing the job must stop further retries.
 
 ```ts
-import { Model } from "spectre-fsm";
+import { Machine } from "spectre-fsm";
 
 type Job = { retries: number; done: boolean };
-const model = new Model({
+const machine = new Machine({
   init: { retries: 0, done: false } as Job,
   events: ["retry", "finish"] as const,
   phase: (job) => (job.done ? "done" : "running"),
@@ -36,10 +36,10 @@ const model = new Model({
       !old.done || (next.done && next.retries === old.retries)
   );
 
-model.verify(100).assertOk();
+machine.verify(100).assertOk();
 ```
 
-`model.verify(100).assertOk()` throws if a rule breaks, the search stops before covering every reachable state, or any lint warning fires. Change `< 2` to `<= 2` to see the three retries that break the limit.
+`machine.verify(100).assertOk()` throws if a rule breaks, the search stops before covering every reachable state, or any lint warning fires. Change `< 2` to `<= 2` to see the three retries that break the limit.
 
 ## State identity
 

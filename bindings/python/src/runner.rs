@@ -82,17 +82,75 @@ pub(crate) fn check_py_invariants(
     Ok(())
 }
 
-/// Result of a non-mutating `Runner.preview(event)` evaluation.
+/// Result of applying a single event to an `Actor` via `actor.step(event)`.
+///
+/// Explicitly distinguishes an accepted transition (`accepted=True`, even when
+/// `effects` is empty) from a rejected transition (`accepted=False`, where
+/// `transition` returned `None` and `state` was left untouched).
+#[pyclass(name = "StepOutcome")]
+pub struct PyStepOutcome {
+    pub(crate) accepted: bool,
+    pub(crate) state: Py<PyAny>,
+    pub(crate) effects: Py<PyList>,
+}
+
+#[pymethods]
+impl PyStepOutcome {
+    #[new]
+    fn new(accepted: bool, state: Py<PyAny>, effects: Py<PyList>) -> Self {
+        Self {
+            accepted,
+            state,
+            effects,
+        }
+    }
+
+    #[getter]
+    fn accepted(&self) -> bool {
+        self.accepted
+    }
+
+    #[getter]
+    fn state(&self, py: Python<'_>) -> Py<PyAny> {
+        self.state.clone_ref(py)
+    }
+
+    #[getter]
+    fn effects(&self, py: Python<'_>) -> Py<PyList> {
+        self.effects.clone_ref(py)
+    }
+
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let Ok(other) = other.extract::<PyRef<'_, PyStepOutcome>>() else {
+            return Ok(false);
+        };
+        Ok(self.accepted == other.accepted
+            && self.state.bind(py).eq(other.state.bind(py))?
+            && self.effects.bind(py).eq(other.effects.bind(py))?)
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let st_repr: String = self.state.bind(py).repr()?.extract()?;
+        let fx_repr: String = self.effects.bind(py).repr()?.extract()?;
+        Ok(format!(
+            "StepOutcome(accepted={}, state={st_repr}, effects={fx_repr})",
+            if self.accepted { "True" } else { "False" }
+        ))
+    }
+}
+
+/// Result of a non-mutating `Actor.preview(event)` evaluation.
 ///
 /// Execute external I/O for `preview.effects`, then pass this handle to
-/// `runner.commit(preview)` so the runner verifies the preview is not stale,
-/// advances its state, and records `preview.event` in `runner.trace`.
+/// `actor.commit(preview)` so the actor verifies the preview is not stale,
+/// advances its state, and records `preview.event` in `actor.trace`.
 ///
-/// Supports 2-tuple unpacking (`next_state, effects = runner.preview(event)`)
-/// as well as attribute access (`preview.next`, `preview.effects`, `preview.event`,
-/// `preview.revision`).
+/// Supports 2-tuple unpacking (`next_state, effects = actor.preview(event)`)
+/// as well as attribute access (`preview.accepted`, `preview.next`,
+/// `preview.effects`, `preview.event`, `preview.revision`).
 #[pyclass(name = "Preview")]
 pub struct PyPreview {
+    pub(crate) accepted: bool,
     pub(crate) event: Py<PyAny>,
     pub(crate) next: Py<PyAny>,
     pub(crate) effects: Py<PyList>,
@@ -102,6 +160,11 @@ pub struct PyPreview {
 
 #[pymethods]
 impl PyPreview {
+    #[getter]
+    fn accepted(&self) -> bool {
+        self.accepted
+    }
+
     #[getter]
     fn event(&self, py: Python<'_>) -> Py<PyAny> {
         self.event.clone_ref(py)
@@ -147,15 +210,16 @@ impl PyPreview {
         let nxt_repr: String = self.next.bind(py).repr()?.extract()?;
         let fx_repr: String = self.effects.bind(py).repr()?.extract()?;
         Ok(format!(
-            "Preview(event={ev_repr}, next={nxt_repr}, effects={fx_repr}, revision={})",
+            "Preview(accepted={}, event={ev_repr}, next={nxt_repr}, effects={fx_repr}, revision={})",
+            if self.accepted { "True" } else { "False" },
             self.revision
         ))
     }
 }
 
-/// Stateful, rule-checked runner created via `Model.runner(init)`.
-#[pyclass(name = "Runner")]
-pub struct PyRunner {
+/// Internal rule-checked transition core backing `spectre.Actor` when created from a `Machine`.
+#[pyclass(name = "_ActorCore")]
+pub struct PyActorCore {
     pub(crate) state: Py<PyAny>,
     pub(crate) trace: Vec<Py<PyAny>>,
     pub(crate) history_limit: usize,
@@ -179,12 +243,12 @@ pub struct PyRunner {
     pub(crate) terminal_immutable: bool,
 }
 
-impl PyRunner {
+impl PyActorCore {
     pub(crate) fn preview_inner(
         &self,
         py: Python<'_>,
         event: &Bound<'_, PyAny>,
-    ) -> PyResult<(Py<PyAny>, Vec<Py<PyAny>>)> {
+    ) -> PyResult<(bool, Py<PyAny>, Vec<Py<PyAny>>)> {
         let cur_state = self.state.bind(py);
         if self.check_rules {
             for rule in &self.pre {
@@ -229,7 +293,7 @@ impl PyRunner {
         };
 
         if !self.check_rules {
-            return Ok((next_state.unbind(), effects_vec));
+            return Ok((!rejected, next_state.unbind(), effects_vec));
         }
 
         let effects_list = PyList::new(py, effects_vec.iter().map(|e| e.clone_ref(py)))?;
@@ -428,7 +492,7 @@ impl PyRunner {
             )?;
         }
 
-        Ok((next_state.unbind(), effects_vec))
+        Ok((!rejected, next_state.unbind(), effects_vec))
     }
 
     fn record_event(&mut self, event: Py<PyAny>) {
@@ -445,17 +509,17 @@ impl PyRunner {
         &mut self,
         py: Python<'_>,
         event: &Bound<'_, PyAny>,
-    ) -> PyResult<(Py<PyAny>, Vec<Py<PyAny>>)> {
-        let (next_py, effects_vec) = self.preview_inner(py, event)?;
+    ) -> PyResult<(bool, Py<PyAny>, Vec<Py<PyAny>>)> {
+        let (accepted, next_py, effects_vec) = self.preview_inner(py, event)?;
         self.state = next_py.clone_ref(py);
         self.revision = self.revision.wrapping_add(1);
         self.record_event(event.clone().unbind());
-        Ok((next_py, effects_vec))
+        Ok((accepted, next_py, effects_vec))
     }
 }
 
 #[pymethods]
-impl PyRunner {
+impl PyActorCore {
     #[getter]
     fn state(&self, py: Python<'_>) -> Py<PyAny> {
         self.state.clone_ref(py)
@@ -472,9 +536,10 @@ impl PyRunner {
     }
 
     fn preview(&self, py: Python<'_>, event: Bound<'_, PyAny>) -> PyResult<PyPreview> {
-        let (next_state, effects) = self.preview_inner(py, &event)?;
+        let (accepted, next_state, effects) = self.preview_inner(py, &event)?;
         let effects_list = PyList::new(py, effects)?.unbind();
         Ok(PyPreview {
+            accepted,
             event: event.unbind(),
             next: next_state,
             effects: effects_list,
@@ -486,13 +551,13 @@ impl PyRunner {
     fn commit(&mut self, py: Python<'_>, preview: &PyPreview) -> PyResult<()> {
         if preview.runner_id != self.runner_id {
             return Err(PyValueError::new_err(format!(
-                "cannot commit Preview from a different Runner (preview runner_id {}, runner_id {})",
+                "cannot commit Preview from a different Actor (preview actor_id {}, actor_id {})",
                 preview.runner_id, self.runner_id
             )));
         }
         if preview.revision != self.revision {
             return Err(PyValueError::new_err(format!(
-                "cannot commit stale Preview (preview revision {}, runner revision {})",
+                "cannot commit stale Preview (preview revision {}, actor revision {})",
                 preview.revision, self.revision
             )));
         }
@@ -520,13 +585,13 @@ impl PyRunner {
         )
     }
 
-    fn step(
-        &mut self,
-        py: Python<'_>,
-        event: Bound<'_, PyAny>,
-    ) -> PyResult<(Py<PyAny>, Py<PyList>)> {
-        let (next_state, effects) = self.step_inner(py, &event)?;
+    fn step(&mut self, py: Python<'_>, event: Bound<'_, PyAny>) -> PyResult<PyStepOutcome> {
+        let (accepted, next_state, effects) = self.step_inner(py, &event)?;
         let effects_list = PyList::new(py, effects)?.unbind();
-        Ok((next_state, effects_list))
+        Ok(PyStepOutcome {
+            accepted,
+            state: next_state,
+            effects: effects_list,
+        })
     }
 }

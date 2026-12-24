@@ -27,7 +27,7 @@ use crate::rules::{
     intern_phase_rules, intern_transition_rules, interpret_rule_result, parse_allowed_phases,
     validate_phase,
 };
-use crate::runner::{PyRunner, check_py_invariants, next_runner_id};
+use crate::runner::{PyActorCore, check_py_invariants, next_runner_id};
 
 const BFS_BATCH_SIZE: usize = 256;
 
@@ -1159,7 +1159,7 @@ fn normalize_events_arg(py: Python<'_>, events: Bound<'_, PyAny>) -> PyResult<Py
     Ok(Py::new(py, PyStaticEvents { events: list })?.into_any())
 }
 
-#[pyclass(name = "Model")]
+#[pyclass(name = "Machine")]
 pub struct PyModel {
     init: Py<PyAny>,
     ctx: Option<Py<PyAny>>,
@@ -1224,7 +1224,7 @@ impl PyModel {
     ) -> PyResult<Self> {
         let events = events
             .filter(|e| !e.is_none())
-            .ok_or_else(|| PyTypeError::new_err("Model() missing required argument: 'events'"))?;
+            .ok_or_else(|| PyTypeError::new_err("Machine() missing required argument: 'events'"))?;
         let has_explicit_phase = phase.as_ref().is_some_and(|p| !p.is_none());
         let phase_bound = match phase.filter(|p| !p.is_none()) {
             Some(p) => {
@@ -1955,13 +1955,13 @@ impl PyModel {
     }
 
     #[pyo3(signature = (init=None, *, history_limit=1024, check_rules=true))]
-    fn runner(
+    fn _create_actor_core(
         &self,
         py: Python<'_>,
         init: Option<Bound<'_, PyAny>>,
         history_limit: usize,
         check_rules: bool,
-    ) -> PyResult<PyRunner> {
+    ) -> PyResult<PyActorCore> {
         let init_state = init
             .filter(|i| !i.is_none())
             .unwrap_or_else(|| self.init.bind(py).clone());
@@ -1976,7 +1976,7 @@ impl PyModel {
                 None,
             )?;
         }
-        Ok(PyRunner {
+        Ok(PyActorCore {
             state: init_state.unbind(),
             trace: Vec::new(),
             history_limit,
@@ -2030,29 +2030,31 @@ impl PyModel {
         self.terminal.as_ref().map(|f| f.clone_ref(py))
     }
 
-    #[pyo3(signature = (driver=None, *, max_effect_steps = 1000))]
+    #[pyo3(signature = (driver=None, *, init=None, history_limit=1024, check_rules=true, max_effect_steps = 1000))]
     fn actor(
-        &self,
+        slf: PyRef<'_, Self>,
         py: Python<'_>,
         driver: Option<Bound<'_, PyAny>>,
+        init: Option<Bound<'_, PyAny>>,
+        history_limit: usize,
+        check_rules: bool,
         max_effect_steps: usize,
     ) -> PyResult<Py<PyAny>> {
         let spectre_mod = py.import("spectre")?;
         let actor_cls = spectre_mod.getattr("Actor")?;
         let kwargs = PyDict::new(py);
-        kwargs.set_item("transition", self.transition.bind(py))?;
-        kwargs.set_item("phase", self.phase.bind(py))?;
-        if let Some(ref is_term) = self.terminal {
-            kwargs.set_item("terminal", is_term.bind(py))?;
+        if let Some(init_obj) = init {
+            kwargs.set_item("init", init_obj)?;
         }
+        kwargs.set_item("history_limit", history_limit)?;
+        kwargs.set_item("check_rules", check_rules)?;
         kwargs.set_item("max_effect_steps", max_effect_steps)?;
-        let init_obj = self.init.bind(py);
         let driver_arg: Py<PyAny> = match driver {
             Some(d) => d.unbind(),
             None => py.None(),
         };
         Ok(actor_cls
-            .call((init_obj, driver_arg), Some(&kwargs))?
+            .call((slf.into_pyobject(py)?, driver_arg), Some(&kwargs))?
             .unbind())
     }
 
@@ -2063,14 +2065,14 @@ impl PyModel {
         trace: Bound<'_, PyAny>,
         init: Option<Bound<'_, PyAny>>,
     ) -> PyResult<(Py<PyAny>, Py<PyList>)> {
-        let mut runner = self.runner(py, init, 1024, true)?;
+        let mut core = self._create_actor_core(py, init, 1024, true)?;
         let mut all_effects = Vec::new();
         for item in trace.try_iter()? {
             let event = item?;
-            let (_next, step_effects) = runner.step_inner(py, &event)?;
+            let (_accepted, _next, step_effects) = core.step_inner(py, &event)?;
             all_effects.extend(step_effects);
         }
         let effects_list = PyList::new(py, all_effects)?.unbind();
-        Ok((runner.state, effects_list))
+        Ok((core.state, effects_list))
     }
 }

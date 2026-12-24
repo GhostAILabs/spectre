@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Model } from "../index.js";
+import { Machine } from "../index.js";
 
 type UtilPhase = "Init" | "Active" | "Danger" | "Done";
 interface UtilState {
@@ -48,7 +48,7 @@ function makeModel(
   flags: UtilFlags = {},
   init: UtilState = { phase: "Init", n: 0 }
 ) {
-  return new Model<UtilState, UtilEvent, UtilEffect, undefined, UtilPhase>({
+  return new Machine<UtilState, UtilEvent, UtilEffect, undefined, UtilPhase>({
     init,
     transition(s, ev): [UtilState, UtilEffect[]] {
       if (s.phase === "Init") {
@@ -110,7 +110,7 @@ function makeModel(
   });
 }
 
-describe("RuleSet utility wrappers on Model", () => {
+describe("RuleSet utility wrappers on Machine", () => {
   test("never: pass, init-state violation, multi-step counterexample, and validation", () => {
     const mOk = makeModel().never("counter_over_2", (s) => s.n > 2);
     const repOk = mOk.verify({ maxStates: 1_000, fuzz: false });
@@ -274,7 +274,7 @@ describe("RuleSet utility wrappers on Model", () => {
     expect(repMixed.violation?.rule).toBe("no_forbidden_in_active");
     expect(repMixed.violation?.trace).toEqual(["Start", "EmitMixed"]);
 
-    const r = mMixed.runner();
+    const r = mMixed.actor();
     r.step("Start");
     r.step("EmitAllowed");
     expect(() => r.step("EmitMixed")).toThrow(/no_forbidden_in_active/);
@@ -291,7 +291,7 @@ describe("RuleSet utility wrappers on Model", () => {
     expect(repPass.ok).toBe(true);
     expect(repPass.exhaustive).toBe(true);
 
-    const mTrap = new Model<{ phase: string }, string, never, undefined, string>({
+    const mTrap = new Machine<{ phase: string }, string, never, undefined, string>({
       init: { phase: "Init" },
       transition: (s, ev) => {
         if (s.phase === "Init" && ev === "Go") return [{ phase: "Done" }, []];
@@ -308,7 +308,7 @@ describe("RuleSet utility wrappers on Model", () => {
     expect(repTrap.violation?.rule).toBe("reach_done");
     expect(repTrap.violation?.trace).toEqual(["Trap"]);
 
-    const mCycleOk = new Model<{ phase: string }, string, never, undefined, string>({
+    const mCycleOk = new Machine<{ phase: string }, string, never, undefined, string>({
       init: { phase: "Idle" },
       transition: (s, ev) => {
         if (s.phase === "Idle" && ev === "Work") return [{ phase: "Busy" }, []];
@@ -322,7 +322,7 @@ describe("RuleSet utility wrappers on Model", () => {
     expect(repCycleOk.ok).toBe(true);
     expect(repCycleOk.exhaustive).toBe(true);
 
-    const mCycleFail = new Model<{ phase: string }, string, never, undefined, string>({
+    const mCycleFail = new Machine<{ phase: string }, string, never, undefined, string>({
       init: { phase: "Idle" },
       transition: (s, ev) => {
         if (s.phase === "Idle" && ev === "Work") return [{ phase: "Busy" }, []];
@@ -407,7 +407,7 @@ describe("RuleSet utility wrappers on Model", () => {
   test("fail-closed phase validation rejects unknown phases immediately", () => {
     const phases = ["SignedOut", "Viewer", "Editor", "Revoked"] as const;
     const makeRbac = () =>
-      new Model<string, string, string, undefined, string>({
+      new Machine<string, string, string, undefined, string>({
         init: "SignedOut",
         transition: (s) => [s, []],
         events: ["Noop"],
@@ -454,7 +454,7 @@ describe("RuleSet utility wrappers on Model", () => {
     }) as unknown as () => boolean;
     const returnsNull = (() => null) as unknown as () => boolean;
 
-    const mFast = new Model<UtilState, UtilEvent, UtilEffect, undefined, UtilPhase>({
+    const mFast = new Machine<UtilState, UtilEvent, UtilEffect, undefined, UtilPhase>({
       init: { phase: "Init", n: 0 },
       transition: (s) => [s, []],
       events: ["Start"],
@@ -474,7 +474,7 @@ describe("RuleSet utility wrappers on Model", () => {
       /must return boolean or string/
     );
 
-    expect(() => mFast.runner()).toThrow(TypeError);
+    expect(() => mFast.actor()).toThrow(TypeError);
   });
 
   test("terminalImmutable: passes on clean terminal, catches mutation & effects", () => {
@@ -489,7 +489,7 @@ describe("RuleSet utility wrappers on Model", () => {
     expect(repFx.violation?.rule).toBe("terminal_immutable");
     expect(repFx.violation?.trace).toEqual(["Start", "Finish", "PokeDone"]);
 
-    const mMut = new Model<UtilState, "Finish" | "PokeDone", never, undefined, UtilPhase>({
+    const mMut = new Machine<UtilState, "Finish" | "PokeDone", never, undefined, UtilPhase>({
       init: { phase: "Init", n: 0 },
       transition: (s, ev) => {
         if (s.phase === "Done" && ev === "PokeDone") {
@@ -509,7 +509,7 @@ describe("RuleSet utility wrappers on Model", () => {
     expect(repMut.violation?.rule).toBe("terminal_immutable");
     expect(repMut.violation?.trace).toEqual(["Finish", "PokeDone"]);
 
-    const r = mMut.runner();
+    const r = mMut.actor();
     r.step("Finish");
     expect(() => r.step("PokeDone")).toThrow(/terminal_immutable/);
   });
@@ -537,7 +537,7 @@ describe("RuleSet utility wrappers on Model", () => {
     expect(repBad.violation?.message).toContain("Allowed emitted outside Active");
     expect(repBad.violation?.trace).toEqual(["EmitAllowed"]);
 
-    const r = mBad.runner();
+    const r = mBad.actor();
     expect(() => r.step("EmitAllowed")).toThrow(/allowed_only_in_active/);
   });
 

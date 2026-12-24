@@ -1,7 +1,7 @@
 /**
  * Concurrent payments and refund state machine (TypeScript).
  *
- * Part 1 — Exhaustive BFS (`Model`):
+ * Part 1 — Exhaustive BFS (`Machine`):
  * - At most one `Charge` effect is emitted per payment (only on initial `Submit` from `Draft`).
  * - Cancelling an in-flight authorization emits a compensating `Void` effect.
  * - Refunded + pending amounts never exceed the captured amount, and `Refunded` equals the full capture.
@@ -20,7 +20,7 @@ import { spawnSync } from "node:child_process";
 import {
   BuiltIn,
   Cvc5,
-  Model,
+  Machine,
   SmtProof,
   SymInt,
   Z3,
@@ -119,7 +119,7 @@ const EVENTS: PaymentEvent[] = [
   ...[0, 20, 40, 60, 100, 150].map((cents): PaymentEvent => ({ type: "RequestRefund", cents })),
 ];
 
-const model = new Model<PaymentState, PaymentEvent, PaymentEffect, undefined, PaymentPhase>({
+const model = new Machine<PaymentState, PaymentEvent, PaymentEffect, undefined, PaymentPhase>({
   init: makePayment(100),
   transitions: TRANSITIONS,
   events: () => EVENTS,

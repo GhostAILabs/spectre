@@ -7,7 +7,7 @@ import {
   Actor,
   BuiltIn,
   Cvc5,
-  Model,
+  Machine,
   SmtBackend,
   SmtProof,
   SmtReport,
@@ -32,14 +32,14 @@ type Equal<A, B> =
 type Expect<T extends true> = T;
 
 // ---------------------------------------------------------------------------
-// 1. Zero-boilerplate inference on `new Model({ ... })` (no `<S, E, Fx, Ctx, Phase>`)
+// 1. Zero-boilerplate inference on `new Machine({ ... })` (no `<S, E, Fx, Ctx, Phase>`)
 // ---------------------------------------------------------------------------
 
 {
   type Job = { retries: number; done: boolean };
   const EVENTS = ["retry", "finish"] as const;
 
-  const model = new Model({
+  const model = new Machine({
     init: { retries: 0, done: false } as Job,
     events: EVENTS,
     phase: (job) => (job.done ? "done" : "running"),
@@ -85,7 +85,7 @@ type Expect<T extends true> = T;
   const okReport = model.verify(100).assertOk();
   type _OkTrue = Expect<Equal<typeof okReport.ok, true>>;
 
-  const runner = model.runner();
+  const runner = model.actor();
   type _Phase = Expect<Equal<typeof runner.phase, "running" | "done">>;
   runner.step("retry");
   // @ts-expect-error invalid event rejected
@@ -133,7 +133,7 @@ type Expect<T extends true> = T;
   const ALL_PHASES = ["Idle", "Thinking", "ToolRunning", "Done"] as const;
   type TurnPhase = (typeof ALL_PHASES)[number];
 
-  // Pattern A: typed `PhaseTransitions` with `PhaseKey = "phase"` + zero generics on `new Model(...)`
+  // Pattern A: typed `PhaseTransitions` with `PhaseKey = "phase"` + zero generics on `new Machine(...)`
   const transitions: PhaseTransitions<
     TurnState,
     TurnEvent,
@@ -195,8 +195,8 @@ type Expect<T extends true> = T;
     },
   };
 
-  // Zero explicit generic parameters on `new Model(...)`!
-  const turnModel = new Model({
+  // Zero explicit generic parameters on `new Machine(...)`!
+  const turnModel = new Machine({
     init: { phase: "Idle" } as TurnState,
     ctx: { maxAttempts: 2 } as TurnCtx,
     events: () => ALL_EVENTS,
@@ -259,7 +259,7 @@ type Expect<T extends true> = T;
 
   // Pattern B: inline `transitions` with `phase: "phase"` and ZERO annotations anywhere
   // (doesn't even need `phases` to narrow `s`!)
-  const inlineModel = new Model({
+  const inlineModel = new Machine({
     init: { phase: "Idle" } as TurnState,
     events: ALL_EVENTS,
     phase: "phase",
@@ -283,7 +283,7 @@ type Expect<T extends true> = T;
   void inlineModel;
 
   // Pattern C: custom `phase` function does NOT unsafely guess narrowing!
-  const customPhaseModel = new Model({
+  const customPhaseModel = new Machine({
     init: { phase: "Idle" } as TurnState,
     events: ALL_EVENTS,
     phase: (s) => (s.phase === "Idle" ? "Done" : "Idle"),
@@ -363,7 +363,7 @@ type Expect<T extends true> = T;
   >;
 
   // Explicitly bound PhaseKey rejects a custom phase function
-  new Model<PayState, "go", never, undefined, "Draft" | "Captured", "status">({
+  new Machine<PayState, "go", never, undefined, "Draft" | "Captured", "status">({
     init: { status: "Draft", amount: 1 },
     // @ts-expect-error custom phase function rejected when PhaseKey is explicitly "status"
     phase: () => "Draft",
@@ -389,14 +389,14 @@ type Expect<T extends true> = T;
   // @ts-expect-error ctx is required when Ctx is non-undefined
   fnWithCtx(1, 2);
 
-  // Required `ctx` enforced on Model, Actor, and checkLockOrder
-  new Model<number, number, never, { limit: number }>({
+  // Required `ctx` enforced on Machine, Actor, and checkLockOrder
+  new Machine<number, number, never, { limit: number }>({
     init: 0,
     ctx: { limit: 5 },
     transition: (s, ev, ctx) => (s + ev <= ctx.limit ? [s + ev, []] : null),
   });
-  // @ts-expect-error omitting required non-undefined ctx on Model
-  new Model<number, number, never, { limit: number }>({
+  // @ts-expect-error omitting required non-undefined ctx on Machine
+  new Machine<number, number, never, { limit: number }>({
     init: 0,
     transition: (s, ev, ctx) => (s + ev <= ctx.limit ? [s + ev, []] : null),
   });
@@ -426,9 +426,9 @@ type Expect<T extends true> = T;
 
 {
   // @ts-expect-error must provide either `transition` or `transitions`
-  new Model({ init: 0 });
+  new Machine({ init: 0 });
 
-  new Model({
+  new Machine({
     init: 0,
     // @ts-expect-error cannot pass both `transition` and `transitions`
     transition: (s, ev: number) => [s + ev, []],
@@ -436,7 +436,7 @@ type Expect<T extends true> = T;
   });
 
   // @ts-expect-error `phase` is required when using `transitions`
-  new Model({
+  new Machine({
     init: { phase: "A" as const },
     transitions: { A: (s) => [s, []] },
   });

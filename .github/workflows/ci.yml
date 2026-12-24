@@ -255,8 +255,8 @@ jobs:
           bun run examples/typescript/http_server/http_server.ts
           bun run examples/typescript/inventory_management/inventory_management.ts
           bun run examples/typescript/multi_service_world/multi_service_world.ts
-          node -e "const { Model } = require('./bindings/typescript'); const r = new Model({ init: 0, transition: (st, ev) => [st + ev, []], events: (st) => st < 2 ? [1] : [], phase: (st) => String(st) }).verify(100); if (!r.ok) process.exit(1);"
-          node --input-type=module -e "import { Model } from './bindings/typescript/index.js'; const r = new Model({ init: 0, transition: (st, ev) => [st + ev, []], events: (st) => st < 2 ? [1] : [], phase: (st) => String(st) }).verify(100); if (!r.ok) process.exit(1);"
+          node -e "const { Machine } = require('./bindings/typescript'); const r = new Machine({ init: 0, transition: (st, ev) => [st + ev, []], events: (st) => st < 2 ? [1] : [], phase: (st) => String(st) }).verify(100); if (!r.ok) process.exit(1);"
+          node --input-type=module -e "import { Machine } from './bindings/typescript/index.js'; const r = new Machine({ init: 0, transition: (st, ev) => [st + ev, []], events: (st) => st < 2 ? [1] : [], phase: (st) => String(st) }).verify(100); if (!r.ok) process.exit(1);"
 
       - name: Test spectre-js SMT external backends (Z3 + cvc5)
         run: |

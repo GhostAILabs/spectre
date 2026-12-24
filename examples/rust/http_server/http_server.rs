@@ -301,7 +301,7 @@ async fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spectre::verify::{Model, RuleSet, VerifyReport, VerifyResultExt};
+    use spectre::verify::{RuleSet, Verifier, VerifyReport, VerifyResultExt};
 
     #[derive(PartialEq, Eq, Hash)]
     enum PartialLine {
@@ -557,7 +557,7 @@ mod tests {
             .terminal_immutable()
             .require_phases(HttpPhase::ALL);
 
-        let report = Model::with_ctx(HttpState::default(), max_body, events, rules)
+        let report = Verifier::with_ctx(HttpState::default(), max_body, events, rules)
             .state_key(state_key)
             .verify(10_000)
             .assert_ok();
@@ -574,7 +574,7 @@ mod tests {
         );
 
         let report = VerifyReport::from_result(
-            Model::with_ctx(HttpState::default(), 4, events, rules)
+            Verifier::with_ctx(HttpState::default(), 4, events, rules)
                 .state_key(state_key)
                 .verify(10_000),
         );
@@ -641,7 +641,7 @@ mod tests {
         let ok_rules = RuleSet::<HttpMachine>::new()
             .on_exit(HttpPhase::Headers, rule, mandatory_host_and_no_te)
             .terminal_immutable();
-        Model::with_ctx(HttpState::default(), 4, split_events, ok_rules)
+        Verifier::with_ctx(HttpState::default(), 4, split_events, ok_rules)
             .state_key(state_key)
             .verify(10_000)
             .assert_ok();
@@ -653,7 +653,7 @@ mod tests {
             rule,
             mandatory_host_and_no_te,
         );
-        let violation = Model::with_ctx(HttpState::default(), 4, split_events, buggy_rules)
+        let violation = Verifier::with_ctx(HttpState::default(), 4, split_events, buggy_rules)
             .state_key(state_key)
             .verify(10_000)
             .expect_err("keyed verification must catch split-line missing-Host completion bug");
@@ -691,7 +691,7 @@ mod tests {
 
     #[test]
     fn readme_mermaid_matches_phase_graph() {
-        let mermaid = Model::with_ctx(
+        let mermaid = Verifier::with_ctx(
             HttpState::default(),
             4,
             events,

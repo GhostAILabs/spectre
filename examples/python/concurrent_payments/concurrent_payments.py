@@ -1,6 +1,6 @@
 """Concurrent payments and refund state machine (Python).
 
-Part 1 — Exhaustive BFS (`spectre.Model`):
+Part 1 — Exhaustive BFS (`spectre.Machine`):
 - At most one `Charge` effect is emitted per payment (only on initial `Submit` from `Draft`).
 - Cancelling an in-flight authorization emits a compensating `Void` effect.
 - Refunded + pending amounts never exceed the captured amount, and `Refunded` equals the full capture.
@@ -118,7 +118,7 @@ EVENTS = [
 ]
 
 MODEL = (
-    spectre.Model(
+    spectre.Machine(
         make_payment(100),
         transitions=TRANSITIONS,
         events=lambda _s: EVENTS,

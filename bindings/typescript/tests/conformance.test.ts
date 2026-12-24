@@ -8,7 +8,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { Model } from "../index";
+import { Machine } from "../index";
 
 interface ConformanceState {
   count: number;
@@ -50,7 +50,7 @@ function transition(
 }
 
 function makeConformanceModel() {
-  return new Model<ConformanceState, ConformanceEvent, unknown, undefined, string>({
+  return new Machine<ConformanceState, ConformanceEvent, unknown, undefined, string>({
     init: INIT,
     transition,
     events,
@@ -133,7 +133,7 @@ describe("diagnostics, formatters, and lints parity", () => {
     type JobEvent = "work" | "finish" | "corrupt";
     type JobEffect = { type: "log"; msg: string };
 
-    const report = new Model<JobState, JobEvent, JobEffect, undefined, string>({
+    const report = new Machine<JobState, JobEvent, JobEffect, undefined, string>({
       init: { step: 0, status: "running" },
       transition: (s, ev) => {
         if (s.status === "done" && ev === "corrupt") {
@@ -203,7 +203,7 @@ describe("diagnostics, formatters, and lints parity", () => {
   });
 
   test("fuzzing violation populates fuzzRepro and shrunkFrom when trace shrinks", () => {
-    const report = new Model<
+    const report = new Machine<
       { n: number; armed: boolean },
       "noop" | "arm" | "boom"
     >({
@@ -255,7 +255,7 @@ describe("diagnostics, formatters, and lints parity", () => {
     type E = "retry" | "stall" | "finish";
 
     const allPhases: Phase[] = ["Running", "Stalled", "Done", "Aborted"];
-    const machine = new Model<S, E, never, undefined, Phase>({
+    const machine = new Machine<S, E, never, undefined, Phase>({
       init: { phase: "Running", retries: 0 },
       transition: (s, ev) => {
         if (s.phase === "Running" && ev === "retry" && s.retries < 2) {
@@ -360,7 +360,7 @@ describe("diagnostics, formatters, and lints parity", () => {
     const initState: S = { phase: "idle", token: null, count: 0 };
 
     const makeBase = () =>
-      new Model<S, E, Fx, undefined, P>({
+      new Machine<S, E, Fx, undefined, P>({
         init: initState,
         transition: pTransition,
         events: pEvents,
@@ -425,7 +425,7 @@ describe("diagnostics, formatters, and lints parity", () => {
     type LiveState = "init" | "done" | "A" | "B";
     type LiveEvent = "finish" | "enter_cycle" | "to_B" | "to_A";
 
-    const livelockModel = new Model<LiveState, LiveEvent, never, undefined, LiveState>({
+    const livelockModel = new Machine<LiveState, LiveEvent, never, undefined, LiveState>({
       init: "init",
       transition: (s, ev) => {
         if (s === "init" && ev === "finish") return ["done", []];
@@ -488,7 +488,7 @@ describe("diagnostics, formatters, and lints parity", () => {
     const pEvents = (): E[] => ["start", "finish", "cancel"];
     const initState: S = { phase: "Draft", n: 0 };
 
-    const model = new Model<S, E, Fx, undefined, P>({
+    const model = new Machine<S, E, Fx, undefined, P>({
       init: initState,
       transitions: handlers,
       events: pEvents,
@@ -503,16 +503,19 @@ describe("diagnostics, formatters, and lints parity", () => {
     expect(rep.exhaustive).toBe(true);
     expect(rep.phasesReached).toBe(4);
 
-    const run = model.runner();
+    const run = model.actor();
     expect(run.step("start")).toEqual({
+      accepted: true,
       state: { phase: "Active", n: 1 },
       effects: ["started"],
     });
     expect(run.step("finish")).toEqual({
+      accepted: true,
       state: { phase: "Done", n: 2 },
       effects: ["finished"],
     });
     expect(run.step("cancel")).toEqual({
+      accepted: true,
       state: { phase: "Done", n: 2 },
       effects: [],
     });
@@ -522,7 +525,7 @@ describe("diagnostics, formatters, and lints parity", () => {
       effects: ["started", "finished"],
     });
 
-    const overrideModel = new Model<S, E, Fx, undefined, P>({
+    const overrideModel = new Machine<S, E, Fx, undefined, P>({
       init: initState,
       transitions: { ...handlers, Done: (s) => [s, ["ping_done"]] },
       events: pEvents,
@@ -535,7 +538,7 @@ describe("diagnostics, formatters, and lints parity", () => {
       "ping_done",
     ]);
 
-    const incomplete = new Model<S, E, Fx, undefined, P>({
+    const incomplete = new Machine<S, E, Fx, undefined, P>({
       init: initState,
       transitions: { Draft: onDraft },
       events: pEvents,
@@ -547,14 +550,14 @@ describe("diagnostics, formatters, and lints parity", () => {
     );
 
     expect(() =>
-      new Model<S, E, Fx, undefined, P>({
+      new Machine<S, E, Fx, undefined, P>({
         init: initState,
         events: pEvents,
         phase: pPhase,
       })
     ).toThrow(/pass either `transition` or `transitions`/);
     expect(() =>
-      new Model<S, E, Fx, undefined, P>({
+      new Machine<S, E, Fx, undefined, P>({
         init: initState,
         transition: onDraft,
         transitions: handlers,
@@ -576,7 +579,7 @@ describe("diagnostics, formatters, and lints parity", () => {
       return [s, []];
     };
 
-    const model = new Model<P, E, string, undefined, P>({
+    const model = new Machine<P, E, string, undefined, P>({
       init: "start",
       transition: lTransition,
       events: lEvents,
@@ -617,7 +620,7 @@ describe("diagnostics, formatters, and lints parity", () => {
     expect(parsed.max_branching).toBe(3);
 
     // Clean-passing case
-    const clean = new Model<P, E, string, undefined, P>({
+    const clean = new Machine<P, E, string, undefined, P>({
       init: "start",
       transition: lTransition,
       events: (s) => (s === "start" ? ["go", "ping"] : []),
@@ -634,7 +637,7 @@ describe("diagnostics, formatters, and lints parity", () => {
     expect(clean.hasLints).toBe(false);
 
     // Explicit expected events list catches ungenerated event
-    const ungenerated = new Model<P, E, string, undefined, P>({
+    const ungenerated = new Machine<P, E, string, undefined, P>({
       init: "start",
       transition: lTransition,
       events: (s) => (s === "start" ? ["go", "ping"] : []),
@@ -647,7 +650,7 @@ describe("diagnostics, formatters, and lints parity", () => {
     expect(ungenerated.lints.some((w) => w.rule === "dead_events" && w.message.includes("noop"))).toBe(true);
 
     // Default fast batched BFS also populates maxBranching accurately.
-    const fastRep = new Model<P, E, string, undefined, P>({
+    const fastRep = new Machine<P, E, string, undefined, P>({
       init: "start",
       transition: lTransition,
       events: lEvents,
@@ -666,7 +669,7 @@ describe("diagnostics, formatters, and lints parity", () => {
     type JobEvent = "start" | "step";
     type JobEffect = "next_step" | "notify_done";
 
-    const model = new Model<
+    const model = new Machine<
       JobState,
       JobEvent,
       JobEffect,
@@ -737,7 +740,7 @@ describe("diagnostics, formatters, and lints parity", () => {
     expect(idleActor.isTerminal).toBe(false);
 
     // 4. maxEffectSteps guard catches runaway effect cycles.
-    const runawayModel = new Model<number, "loop", "again">({
+    const runawayModel = new Machine<number, "loop", "again">({
       init: 0,
       transition: (s) => [s + 1, ["again"]],
       events: ["loop"],
@@ -749,7 +752,7 @@ describe("diagnostics, formatters, and lints parity", () => {
     await expect(runaway.run()).rejects.toThrow(/maxEffectSteps \(3\) exceeded/);
   });
 
-  test("stateKey supports state abstraction on Model", () => {
+  test("stateKey supports state abstraction on Machine", () => {
     type UploadPhase = "idle" | "receiving" | "done" | "failed";
     interface UploadState {
       phase: UploadPhase;
@@ -798,7 +801,7 @@ describe("diagnostics, formatters, and lints parity", () => {
 
     const init: UploadState = { phase: "idle", requestId: 0, body: "" };
 
-    const report = new Model<UploadState, UploadEvent, never, undefined, UploadPhase>({
+    const report = new Machine<UploadState, UploadEvent, never, undefined, UploadPhase>({
       init,
       transition: uploadTransition,
       events: uploadEvents,
@@ -813,7 +816,7 @@ describe("diagnostics, formatters, and lints parity", () => {
     expect(report.exhaustive).toBe(true);
     expect(report.statesExplored).toBeLessThanOrEqual(13);
 
-    const badReport = new Model<UploadState, UploadEvent, never, undefined, UploadPhase>({
+    const badReport = new Machine<UploadState, UploadEvent, never, undefined, UploadPhase>({
       init,
       transition: uploadTransition,
       events: uploadEvents,

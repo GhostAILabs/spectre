@@ -1,5 +1,5 @@
 /**
- * HTTP/1.1 echo server with keep-alive built with `Model` + `Actor` (TypeScript).
+ * HTTP/1.1 echo server with keep-alive built with `Machine` + `Actor` (TypeScript).
  *
  * Proves:
  * - `Content-Length` and `Transfer-Encoding` never co-occur (prevents CL+TE request smuggling).
@@ -23,7 +23,7 @@
 import assert from "node:assert/strict";
 import net from "node:net";
 import {
-  Model,
+  Machine,
   type Driver,
   type PhaseTransitions,
 } from "../../../bindings/typescript";
@@ -375,7 +375,7 @@ function makeStateKey(maxBody: number): (s: HttpState) => unknown {
 }
 
 // ---------------------------------------------------------------------------
-// Verification Model
+// Verification Machine
 // ---------------------------------------------------------------------------
 
 const EVENTS: HttpEvent[] = [
@@ -416,15 +416,19 @@ function mandatoryHostAndNoTe(
 ): boolean {
   if (next.phase === "Closed") return true;
   if (next.phase === "WritingResponse" && next.status === 400) return true;
-  return prev.host !== null && prev.transferEncoding === null;
+  return (
+    next.host !== null &&
+    prev.transferEncoding === null &&
+    next.transferEncoding === null
+  );
 }
 
 function makeModel(
   maxBody = MODEL_MAX_BODY,
   events: readonly HttpEvent[] = EVENTS,
   requiredPhases: readonly HttpPhase[] = ALL_PHASES
-): Model<HttpState, HttpEvent, HttpEffect, undefined, HttpPhase> {
-  const m = new Model<HttpState, HttpEvent, HttpEffect, undefined, HttpPhase>({
+): Machine<HttpState, HttpEvent, HttpEffect, undefined, HttpPhase> {
+  const m = new Machine<HttpState, HttpEvent, HttpEffect, undefined, HttpPhase>({
     init: makeConn(),
     transitions: makeTransitions(maxBody),
     events: () => [...events],
@@ -497,7 +501,7 @@ function verifySplitLineDetection(): void {
   const realTransitions = makeTransitions(MODEL_MAX_BODY);
   const realOnHeaders = realTransitions.ReadingHeaders!;
 
-  const buggyModel = new Model<HttpState, HttpEvent, HttpEffect, undefined, HttpPhase>({
+  const buggyModel = new Machine<HttpState, HttpEvent, HttpEffect, undefined, HttpPhase>({
     init: makeConn(),
     transitions: {
       ...realTransitions,
@@ -632,7 +636,12 @@ function startHttpServer(
 ): Promise<net.Server> {
   const serverModel = makeModel(maxBody);
   const server = net.createServer((socket) => {
-    void serverModel.actor(new HttpConnDriver(socket)).run();
+    void serverModel
+      .actor(new HttpConnDriver(socket))
+      .run()
+      .catch(() => {
+        socket.destroy();
+      });
   });
   return new Promise((resolve, reject) => {
     server.once("error", reject);

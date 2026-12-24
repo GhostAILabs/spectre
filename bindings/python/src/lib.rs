@@ -17,12 +17,13 @@ use model::PyModel;
 use report::{
     PyFuzzOptions, PyLintWarning, PyPhaseGraph, PyTraceStep, PyVerifyReport, PyViolation,
 };
-use runner::{PyPreview, PyRunner};
+use runner::{PyActorCore, PyPreview, PyStepOutcome};
 use smt::{PyBuiltIn, PyCvc5, PySmtConfig, PySmtProof, PySmtReport, PySymBool, PySymInt, PyZ3};
 
 /// Native Python extension module exposing `spectre::verify` and `spectre::smt` in-process.
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyActorCore>()?;
     m.add_class::<PyBuiltIn>()?;
     m.add_class::<PyCvc5>()?;
     m.add_class::<PyFuzzOptions>()?;
@@ -31,10 +32,10 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyModel>()?;
     m.add_class::<PyPhaseGraph>()?;
     m.add_class::<PyPreview>()?;
-    m.add_class::<PyRunner>()?;
     m.add_class::<PySmtConfig>()?;
     m.add_class::<PySmtProof>()?;
     m.add_class::<PySmtReport>()?;
+    m.add_class::<PyStepOutcome>()?;
     m.add_class::<PySymBool>()?;
     m.add_class::<PySymInt>()?;
     m.add_class::<PyTraceStep>()?;

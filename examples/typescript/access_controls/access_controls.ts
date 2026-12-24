@@ -4,7 +4,7 @@
  */
 
 import assert from "node:assert/strict";
-import { Model, type Driver, type PhaseTransitions } from "../../../bindings/typescript";
+import { Machine, type Driver, type PhaseTransitions } from "../../../bindings/typescript";
 
 type SessionPhase = "SignedOut" | "Viewer" | "Editor" | "Revoked";
 type SessionEvent = "LoginViewer" | "LoginEditor" | "Read" | "Write" | "DropToViewer" | "Revoke";
@@ -46,7 +46,7 @@ const baseConfig = {
   terminal: (s: SessionPhase) => s === "Revoked",
 };
 
-const model = new Model<SessionPhase, SessionEvent, SessionEffect, undefined, SessionPhase>({
+const model = new Machine<SessionPhase, SessionEvent, SessionEffect, undefined, SessionPhase>({
   init: "SignedOut",
   ...baseConfig,
 })
@@ -61,7 +61,7 @@ const model = new Model<SessionPhase, SessionEvent, SessionEffect, undefined, Se
   .canAlwaysReachTerminal()
   .requirePhases(ALL_PHASES);
 
-const viewerModel = new Model<SessionPhase, SessionEvent, SessionEffect, undefined, SessionPhase>({
+const viewerModel = new Machine<SessionPhase, SessionEvent, SessionEffect, undefined, SessionPhase>({
   init: "Viewer",
   ...baseConfig,
 })

@@ -1,9 +1,9 @@
 // Median seconds for one medium_grid search, consumed by scripts/bench.sh.
-import { Model } from "./index";
+import { Machine } from "./index";
 
 function sample(): number {
   const start = performance.now();
-  const report = new Model<number[], number>({
+  const report = new Machine<number[], number>({
     init: [0, 0],
     transition(state, axis) {
       const next = [...state];
