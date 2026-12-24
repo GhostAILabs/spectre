@@ -8,7 +8,7 @@ Spectre tests the same state machine you run in production. Give it a starting s
 
 ```toml
 [dependencies]
-spectre-fsm = { version = "0.0.1-alpha.2", features = ["verify"] } # MSRV 1.85; omit features for runtime-only
+spectre-fsm = { version = "0.0.1-alpha.3", features = ["verify"] } # MSRV 1.85; omit features for runtime-only
 ```
 
 Install **`spectre-fsm`** on crates.io, PyPI or npm. The `spectre` packages are unrelated. Prebuilt Python wheels and Node addons ship for Linux (x64 & arm64, glibc & Alpine/musl), macOS (arm64), and Windows (x64). On other platforms, build the bindings from source or use the pure JavaScript runtime without native verification.

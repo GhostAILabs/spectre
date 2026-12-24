@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "spectre-fsm"
-version = "0.0.1a2"
+version = "0.0.1a3"
 description = "In-process Python bindings for spectre state-machine verification."
 readme = "README.md"
 requires-python = ">=3.9"

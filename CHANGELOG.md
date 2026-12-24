@@ -2,11 +2,16 @@
 
 Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.0.1-alpha.3] - Unreleased
+
+### Added
+
+- **SMT inductive prover**: expose `SymInt`, `SymBool`, `SmtProof`, and `BuiltIn` / `Z3` / `Cvc5` backends in the Python and TypeScript bindings.
+- **Native prebuilt packages**: full six-target PyPI and npm matrix (Linux x64/arm64 glibc and Alpine/musl, macOS arm64, Windows x64), with automatic musl detection.
+- **Examples**: add the distributed-contention `multi_service_world`, `inventory_management`, and unified BFS+SMT `concurrent_payments` examples across Rust, Python, and TypeScript.
+- **Release automation**: add idempotent multi-registry release workflow and fix Linux sdist packaging.
+
 ## [0.0.1-alpha.2] - Unreleased
-
-### Fixed
-
-- **Multi-platform PyPI & npm release workflow**: write the Linux Python `sdist` tarball to a separate output directory (`bindings/python/dist-sdist`) to avoid permission conflicts with Docker's root-owned manylinux `dist/` directory, and upload wheel and sdist artifacts cleanly for PyPI publication alongside Linux x64 and macOS arm64 prebuilt binaries.
 
 ## [0.0.1-alpha.1] - 2026-04-12
 
