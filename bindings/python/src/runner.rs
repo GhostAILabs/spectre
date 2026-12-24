@@ -7,7 +7,7 @@ use pyo3::types::{PyList, PyTuple};
 
 use crate::convert::{snapshot_state_key, verify_state_unmutated};
 use crate::rules::{
-    EffectRequiresRule, NamedRule, PhaseRule, TransitionRule, interpret_rule_result,
+    EffectRequiresRule, NamedRule, PhaseRule, PostRule, TransitionRule, interpret_rule_result,
 };
 
 static NEXT_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
@@ -167,7 +167,7 @@ pub struct PyRunner {
     pub(crate) is_terminal: Option<Py<PyAny>>,
     pub(crate) invariants: Vec<NamedRule>,
     pub(crate) pre: Vec<NamedRule>,
-    pub(crate) post: Vec<NamedRule>,
+    pub(crate) post: Vec<PostRule>,
     pub(crate) in_phase: Vec<PhaseRule>,
     pub(crate) on_enter: Vec<PhaseRule>,
     pub(crate) on_exit: Vec<PhaseRule>,
@@ -235,6 +235,9 @@ impl PyRunner {
         let effects_list = PyList::new(py, effects_vec.iter().map(|e| e.clone_ref(py)))?;
 
         for rule in &self.post {
+            if rule.accepted_only && rejected {
+                continue;
+            }
             let res =
                 rule.callback
                     .bind(py)

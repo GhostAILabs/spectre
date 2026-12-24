@@ -21,10 +21,11 @@ use crate::report::{
     PyPhaseGraph, PyVerifyReport, build_py_trace_steps, finalize_verify_result, parse_fuzz_option,
 };
 use crate::rules::{
-    EffectRequiresRule, NamedRule, PhaseRule, PyAllowPhaseTransitionsRule, PyForbidPhaseRule,
-    PyNeverRule, TransitionRule, build_ruleset, clone_effect_requires_rules, clone_named_rules,
-    clone_phase_rules, clone_transition_rules, intern_phase_rules, intern_transition_rules,
-    interpret_rule_result, parse_allowed_phases, validate_phase,
+    EffectRequiresRule, NamedRule, PhaseRule, PostRule, PyAllowPhaseTransitionsRule,
+    PyForbidPhaseRule, PyNeverRule, TransitionRule, build_ruleset, clone_effect_requires_rules,
+    clone_named_rules, clone_phase_rules, clone_post_rules, clone_transition_rules,
+    intern_phase_rules, intern_transition_rules, interpret_rule_result, parse_allowed_phases,
+    validate_phase,
 };
 use crate::runner::{PyRunner, check_py_invariants, next_runner_id};
 
@@ -83,6 +84,25 @@ fn make_py_rule_list<'py>(py: Python<'py>, rules: &[NamedRule]) -> PyResult<Boun
     Ok(list)
 }
 
+fn make_py_post_rule_list<'py>(
+    py: Python<'py>,
+    rules: &[PostRule],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for r in rules {
+        let triple = PyTuple::new(
+            py,
+            [
+                PyString::new(py, &r.name).into_any(),
+                r.callback.bind(py).clone(),
+                r.accepted_only.into_pyobject(py)?.to_owned().into_any(),
+            ],
+        )?;
+        list.append(triple)?;
+    }
+    Ok(list)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_batched_bfs_py(
     py: Python<'_>,
@@ -93,7 +113,7 @@ fn run_batched_bfs_py(
     phase_fn: &Bound<'_, PyAny>,
     inv_rules: &[NamedRule],
     pre_rules: &[NamedRule],
-    post_rules: &[NamedRule],
+    post_rules: &[PostRule],
     max_states: usize,
     max_depth: Option<usize>,
 ) -> PyResult<Result<SpectreVerifyReport<PyMachine>, BfsFailure>> {
@@ -140,7 +160,7 @@ fn run_batched_bfs_py(
         None
     };
     let py_post = if has_rules {
-        Some(make_py_rule_list(py, post_rules)?)
+        Some(make_py_post_rule_list(py, post_rules)?)
     } else {
         None
     };
@@ -429,6 +449,7 @@ fn run_batched_bfs_py(
     report.states_explored = states_explored;
     report.transitions_checked = transitions_checked;
     report.phases_covered = ctx.observed_phases.len();
+    report.reached_phases = ctx.observed_phase_order.clone();
     report.exhaustive = exhaustive;
     report.dead_end_states = dead_end_states;
     report.max_branching = max_branching;
@@ -447,7 +468,7 @@ fn verify_impl(
     is_terminal: Option<Bound<'_, PyAny>>,
     inv_rules: Vec<NamedRule>,
     pre_rules: Vec<NamedRule>,
-    post_rules: Vec<NamedRule>,
+    post_rules: Vec<PostRule>,
     in_phase_rules: Vec<PhaseRule>,
     on_enter_rules: Vec<PhaseRule>,
     on_exit_rules: Vec<PhaseRule>,
@@ -717,6 +738,19 @@ fn verify_impl(
                     combined.lints = fuzz_report.lints;
                     combined
                 })
+                .map_err(|mut violation| {
+                    let mut merged_phases = bfs_report.reached_phases.clone();
+                    for p in &violation.reached_phases {
+                        if !merged_phases.contains(p) {
+                            merged_phases.push(*p);
+                        }
+                    }
+                    violation.states_explored += bfs_report.states_explored;
+                    violation.transitions_checked += bfs_report.transitions_checked;
+                    violation.phases_covered = merged_phases.len();
+                    violation.reached_phases = merged_phases;
+                    violation
+                })
             }
             Err(violation) => Err(violation),
         };
@@ -796,18 +830,34 @@ fn verify_impl(
                 .take_ctx()
                 .ok_or_else(|| PyRuntimeError::new_err("Internal spectre context missing"))?;
             let union_phases = ctx.observed_phases.len();
-            let result = fuzz_res.map(|fuzz_report| {
-                let mut combined = SpectreVerifyReport::default();
-                combined.states_explored = bfs_report.states_explored + fuzz_report.states_explored;
-                combined.transitions_checked =
-                    bfs_report.transitions_checked + fuzz_report.transitions_checked;
-                combined.phases_covered = union_phases;
-                combined.exhaustive = false;
-                combined.dead_end_states = bfs_report.dead_end_states;
-                combined.max_branching = bfs_report.max_branching.max(fuzz_report.max_branching);
-                combined.lints = fuzz_report.lints;
-                combined
-            });
+            let result = fuzz_res
+                .map(|fuzz_report| {
+                    let mut combined = SpectreVerifyReport::default();
+                    combined.states_explored =
+                        bfs_report.states_explored + fuzz_report.states_explored;
+                    combined.transitions_checked =
+                        bfs_report.transitions_checked + fuzz_report.transitions_checked;
+                    combined.phases_covered = union_phases;
+                    combined.exhaustive = false;
+                    combined.dead_end_states = bfs_report.dead_end_states;
+                    combined.max_branching =
+                        bfs_report.max_branching.max(fuzz_report.max_branching);
+                    combined.lints = fuzz_report.lints;
+                    combined
+                })
+                .map_err(|mut violation| {
+                    let mut merged_phases = bfs_report.reached_phases.clone();
+                    for p in &violation.reached_phases {
+                        if !merged_phases.contains(p) {
+                            merged_phases.push(*p);
+                        }
+                    }
+                    violation.states_explored += bfs_report.states_explored;
+                    violation.transitions_checked += bfs_report.transitions_checked;
+                    violation.phases_covered = merged_phases.len();
+                    violation.reached_phases = merged_phases;
+                    violation
+                });
             finalize_verify_result(
                 py,
                 ctx,
@@ -834,7 +884,7 @@ fn verify_impl(
                 let rules = build_ruleset(
                     clone_named_rules(py, &inv_rules),
                     clone_named_rules(py, &pre_rules),
-                    clone_named_rules(py, &post_rules),
+                    clone_post_rules(py, &post_rules),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -1120,7 +1170,7 @@ pub struct PyModel {
     terminal: Option<Py<PyAny>>,
     invariants: Vec<NamedRule>,
     pre: Vec<NamedRule>,
-    post: Vec<NamedRule>,
+    post: Vec<PostRule>,
     lints: Vec<NamedRule>,
     in_phase: Vec<PhaseRule>,
     on_enter: Vec<PhaseRule>,
@@ -1330,9 +1380,24 @@ impl PyModel {
         check: Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
         ensure_callable(&check, "post")?;
-        slf.post.push(NamedRule {
+        slf.post.push(PostRule {
             name,
             callback: check.unbind(),
+            accepted_only: false,
+        });
+        Ok(slf)
+    }
+
+    fn post_accepted<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        name: String,
+        check: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        ensure_callable(&check, "post_accepted")?;
+        slf.post.push(PostRule {
+            name,
+            callback: check.unbind(),
+            accepted_only: true,
         });
         Ok(slf)
     }
@@ -1649,9 +1714,10 @@ impl PyModel {
             )?
             .into_any()
         };
-        slf.post.push(NamedRule {
+        slf.post.push(PostRule {
             name: "allow_phase_transitions".to_owned(),
             callback: rule_obj,
+            accepted_only: false,
         });
         Ok(slf)
     }
@@ -1764,7 +1830,7 @@ impl PyModel {
             self.terminal.as_ref().map(|cb| cb.bind(py).clone()),
             clone_named_rules(py, &self.invariants),
             clone_named_rules(py, &self.pre),
-            clone_named_rules(py, &self.post),
+            clone_post_rules(py, &self.post),
             clone_phase_rules(py, &self.in_phase),
             clone_phase_rules(py, &self.on_enter),
             clone_phase_rules(py, &self.on_exit),
@@ -1922,7 +1988,7 @@ impl PyModel {
             is_terminal: self.terminal.as_ref().map(|cb| cb.clone_ref(py)),
             invariants: clone_named_rules(py, &self.invariants),
             pre: clone_named_rules(py, &self.pre),
-            post: clone_named_rules(py, &self.post),
+            post: clone_post_rules(py, &self.post),
             in_phase: clone_phase_rules(py, &self.in_phase),
             on_enter: clone_phase_rules(py, &self.on_enter),
             on_exit: clone_phase_rules(py, &self.on_exit),

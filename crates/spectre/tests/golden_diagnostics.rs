@@ -122,7 +122,8 @@ fn golden_invariant_violation_exact_snapshots() {
             "FAIL [invariant] under_two: counter reached 2\n",
             "  init: Active(0) [phase: Active]\n",
             "  1. Inc -> Active(1) [phase: Active]\n",
-            "  2. Inc -> Active(2) [phase: Active]  <-- violated `under_two`"
+            "  2. Inc -> Active(2) [phase: Active]  <-- violated `under_two`\n",
+            "  note: 2 states explored, bounded"
         )
     );
     assert_eq!(
@@ -131,7 +132,7 @@ fn golden_invariant_violation_exact_snapshots() {
     );
     assert_eq!(
         report.format_json(),
-        r#"{"ok":false,"exhaustive":false,"states_explored":0,"transitions_explored":0,"phases_covered":0,"dead_end_states":0,"max_branching":0,"lints":[],"violation":{"kind":"invariant","rule":"under_two","message":"counter reached 2","seed_index":0,"initial_state":"Active(0)","violating_state":"Active(2)","shrunk_from":null,"fuzz_repro":null,"steps":[{"step":1,"event":"Inc","prev_state":"Active(0)","next_state":"Active(1)","effects":["Tick"]},{"step":2,"event":"Inc","prev_state":"Active(1)","next_state":"Active(2)","effects":["Tick"]}]}}"#
+        r#"{"ok":false,"exhaustive":false,"states_explored":2,"transitions_explored":2,"phases_covered":2,"dead_end_states":0,"max_branching":0,"lints":[],"violation":{"kind":"invariant","rule":"under_two","message":"counter reached 2","seed_index":0,"initial_state":"Active(0)","violating_state":"Active(2)","shrunk_from":null,"fuzz_repro":null,"steps":[{"step":1,"event":"Inc","prev_state":"Active(0)","next_state":"Active(1)","effects":["Tick"]},{"step":2,"event":"Inc","prev_state":"Active(1)","next_state":"Active(2)","effects":["Tick"]}]}}"#
     );
 }
 
@@ -154,7 +155,8 @@ fn golden_post_condition_violation_exact_snapshots() {
             "FAIL [post_condition] no_ticks: unexpected tick\n",
             "  init: Active(0) [phase: Active]\n",
             "  1. Inc -> Active(1) [phase: Active]  <-- violated `no_ticks`\n",
-            "    diff: prev = Active(0) -> next = Active(1)"
+            "    diff: prev = Active(0) -> next = Active(1)\n",
+            "  note: 1 states explored, bounded"
         )
     );
     assert_eq!(
@@ -163,7 +165,7 @@ fn golden_post_condition_violation_exact_snapshots() {
     );
     assert_eq!(
         report.format_json(),
-        r#"{"ok":false,"exhaustive":false,"states_explored":0,"transitions_explored":0,"phases_covered":0,"dead_end_states":0,"max_branching":0,"lints":[],"violation":{"kind":"post_condition","rule":"no_ticks","message":"unexpected tick","seed_index":0,"initial_state":"Active(0)","violating_state":"Active(1)","shrunk_from":null,"fuzz_repro":null,"steps":[{"step":1,"event":"Inc","prev_state":"Active(0)","next_state":"Active(1)","effects":["Tick"]}]}}"#
+        r#"{"ok":false,"exhaustive":false,"states_explored":1,"transitions_explored":0,"phases_covered":1,"dead_end_states":0,"max_branching":0,"lints":[],"violation":{"kind":"post_condition","rule":"no_ticks","message":"unexpected tick","seed_index":0,"initial_state":"Active(0)","violating_state":"Active(1)","shrunk_from":null,"fuzz_repro":null,"steps":[{"step":1,"event":"Inc","prev_state":"Active(0)","next_state":"Active(1)","effects":["Tick"]}]}}"#
     );
 }
 
@@ -184,6 +186,7 @@ fn golden_fuzz_violation_with_repro_exact_snapshots() {
             "  init: Active(0) [phase: Active]\n",
             "  1. Inc -> Active(1) [phase: Active]\n",
             "  2. Inc -> Active(2) [phase: Active]  <-- violated `under_two`\n",
+            "  note: 6 states explored, bounded\n",
             "  reproduce: VerifyConfig::fuzz(100, 16, 0xcafe)"
         )
     );
@@ -193,6 +196,6 @@ fn golden_fuzz_violation_with_repro_exact_snapshots() {
     );
     assert_eq!(
         report.format_json(),
-        r#"{"ok":false,"exhaustive":false,"states_explored":0,"transitions_explored":0,"phases_covered":0,"dead_end_states":0,"max_branching":0,"lints":[],"violation":{"kind":"invariant","rule":"under_two","message":"counter reached 2","seed_index":0,"initial_state":"Active(0)","violating_state":"Active(2)","shrunk_from":null,"fuzz_repro":{"iterations":100,"max_steps":16,"seed":"0xcafe"},"steps":[{"step":1,"event":"Inc","prev_state":"Active(0)","next_state":"Active(1)","effects":["Tick"]},{"step":2,"event":"Inc","prev_state":"Active(1)","next_state":"Active(2)","effects":["Tick"]}]}}"#
+        r#"{"ok":false,"exhaustive":false,"states_explored":6,"transitions_explored":5,"phases_covered":2,"dead_end_states":0,"max_branching":0,"lints":[],"violation":{"kind":"invariant","rule":"under_two","message":"counter reached 2","seed_index":0,"initial_state":"Active(0)","violating_state":"Active(2)","shrunk_from":null,"fuzz_repro":{"iterations":100,"max_steps":16,"seed":"0xcafe"},"steps":[{"step":1,"event":"Inc","prev_state":"Active(0)","next_state":"Active(1)","effects":["Tick"]},{"step":2,"event":"Inc","prev_state":"Active(1)","next_state":"Active(2)","effects":["Tick"]}]}}"#
     );
 }

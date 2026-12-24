@@ -89,6 +89,7 @@ def build_model() -> Model:
             terminal=_terminal,
         )
         .invariant("non_negative", lambda s: int(s["count"]) >= 0)
+        .post_accepted("monotonic_count", lambda prev, _ev, nxt, _fx: int(nxt["count"]) >= int(prev["count"]))
         .allow_phase_transitions([("active", "active"), ("active", "done")])
         .terminal_immutable()
         .can_always_reach_terminal()

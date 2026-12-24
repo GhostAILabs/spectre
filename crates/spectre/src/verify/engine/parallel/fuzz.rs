@@ -19,6 +19,7 @@ pub(crate) fn verify_fuzz_parallel_seeds<M, F>(
     rules: &RuleSet<M>,
     events: &F,
     config: FuzzOptions,
+    mut phases: FxHashSet<MachinePhase<M>>,
 ) -> SeededRunResult<M>
 where
     M: Machine,
@@ -29,16 +30,14 @@ where
     F: Fn(&M::State) -> Vec<M::Event> + Sync,
 {
     if seeds.is_empty() {
-        return Ok((
-            VerifyReport::default(),
-            FxHashSet::default(),
-            RunDiagnostics::default(),
-        ));
+        return Ok((VerifyReport::default(), phases, RunDiagnostics::default()));
     }
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
         if let Err(mut violation) = rules.check_invariants(seed) {
             violation.seed_index = seed_idx;
+            violation.reached_phases = phases.into_iter().collect();
+            violation.phases_covered = violation.reached_phases.len();
             violation.fuzz_repro = Some(FuzzRepro {
                 runs: config.iterations,
                 max_steps: config.max_steps,
@@ -48,7 +47,6 @@ where
         }
     }
 
-    let mut phases: FxHashSet<MachinePhase<M>> = FxHashSet::default();
     let mut seed_maxima = vec![0u64; rules.state_maxima.len()];
     let mut seed_phase_hits = rules.init_phase_hits();
     let track_maxima = rules.has_state_maxima();
@@ -100,7 +98,7 @@ where
         let mut local_counters = vec![0u64; rules.transition_counters.len()];
         let mut local_maxima = seed_maxima;
         for iter_idx in 0..config.iterations {
-            let (st, tr, mb) = run_fuzz_iteration(
+            let (st, tr, mb) = match run_fuzz_iteration(
                 seeds,
                 ctx,
                 rules,
@@ -113,7 +111,16 @@ where
                 &mut local_phase_hits,
                 &mut local_counters,
                 &mut local_maxima,
-            )?;
+            ) {
+                Ok(stats) => stats,
+                Err((seed_idx, mut violation)) => {
+                    violation.states_explored += seeds.len() + local_states;
+                    violation.transitions_checked += local_transitions;
+                    violation.reached_phases = phases.into_iter().collect();
+                    violation.phases_covered = violation.reached_phases.len();
+                    return Err((seed_idx, violation));
+                }
+            };
             local_states += st;
             local_transitions += tr;
             if mb > local_max_branching {
@@ -201,7 +208,11 @@ where
                                     local_max_branching = mb;
                                 }
                             }
-                            Err((seed_idx, violation)) => {
+                            Err((seed_idx, mut violation)) => {
+                                local_states += violation.states_explored;
+                                local_transitions += violation.transitions_checked;
+                                violation.states_explored = 0;
+                                violation.transitions_checked = 0;
                                 earliest_ref.fetch_min(iter_idx, Ordering::AcqRel);
                                 let mut slot = best_ref.lock().unwrap_or_else(|e| e.into_inner());
                                 if slot
@@ -242,7 +253,19 @@ where
     if let Some((_iter_idx, seed_idx, raw_violation)) =
         best_failure.into_inner().unwrap_or_else(|e| e.into_inner())
     {
-        return Err((seed_idx, raw_violation.into_violation()));
+        let mut states_explored = seeds.len();
+        let mut transitions_checked = 0usize;
+        for out in worker_stats {
+            states_explored += out.states;
+            transitions_checked += out.transitions;
+            phases.extend(out.phases);
+        }
+        let mut violation = raw_violation.into_violation();
+        violation.states_explored = states_explored;
+        violation.transitions_checked = transitions_checked;
+        violation.reached_phases = phases.into_iter().collect();
+        violation.phases_covered = violation.reached_phases.len();
+        return Err((seed_idx, violation));
     }
 
     let mut states_explored = seeds.len();

@@ -18,7 +18,7 @@ name = "spectre"
 default = ["derive"]
 derive = ["dep:spectre-macros"]
 verify = []
-smt = []
+smt = ["verify"]
 tokio = ["dep:tokio"]
 
 [dependencies]

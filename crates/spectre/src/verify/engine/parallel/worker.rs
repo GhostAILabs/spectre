@@ -303,7 +303,6 @@ fn expand_worker_frontier<M, F>(
     F: Fn(&M::State) -> Vec<M::Event> + Sync,
 {
     // Phase 1: expand owned frontier slice lock-free and hash-partition outputs.
-    local.states_explored += local.frontier.len();
     let phase1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         for (node_idx, state) in local.frontier.drain(..) {
             if shared.violation_found.load(Ordering::Relaxed)
@@ -311,6 +310,7 @@ fn expand_worker_frontier<M, F>(
             {
                 break;
             }
+            local.states_explored += 1;
             if shared.flags.track_maxima {
                 shared.rules.record_state_maxima(&mut local.maxima, &state);
             }

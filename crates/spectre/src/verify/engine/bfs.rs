@@ -119,6 +119,10 @@ pub(crate) fn make_liveness_violation<M: Machine>(
         steps: Vec::new(),
         shrunk_from: None,
         fuzz_repro: None,
+        states_explored: 0,
+        transitions_checked: 0,
+        phases_covered: 0,
+        reached_phases: Vec::new(),
     })
 }
 
@@ -712,6 +716,10 @@ where
                 Err(mut violation) => {
                     violation.trace = reconstruct_trace(&bfs.nodes, node_idx, event);
                     violation.seed_index = node_seed_idx;
+                    violation.states_explored = states_explored;
+                    violation.transitions_checked = transitions_checked;
+                    violation.reached_phases = bfs.phases.into_iter().collect();
+                    violation.phases_covered = violation.reached_phases.len();
                     return Err((node_seed_idx, violation));
                 }
             };
@@ -740,7 +748,15 @@ where
                 );
             }
 
-            deduper.visit_next(node_idx, event, next, rules, &mut bfs)?;
+            if let Err((seed_idx, mut violation)) =
+                deduper.visit_next(node_idx, event, next, rules, &mut bfs)
+            {
+                violation.states_explored = states_explored;
+                violation.transitions_checked = transitions_checked;
+                violation.reached_phases = bfs.phases.into_iter().collect();
+                violation.phases_covered = violation.reached_phases.len();
+                return Err((seed_idx, violation));
+            }
         }
 
         if !is_terminal && !has_progress {
@@ -756,10 +772,12 @@ where
                 let seed_idx = bfs.nodes[bad_idx].seed_idx;
                 let trace = reconstruct_trace_to_node(&bfs.nodes, bad_idx);
                 let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
-                return Err((
-                    seed_idx,
-                    make_liveness_violation(rule_name, seed_idx, trace, bad_state),
-                ));
+                let mut violation = make_liveness_violation(rule_name, seed_idx, trace, bad_state);
+                violation.states_explored = states_explored;
+                violation.transitions_checked = transitions_checked;
+                violation.reached_phases = bfs.phases.into_iter().collect();
+                violation.phases_covered = violation.reached_phases.len();
+                return Err((seed_idx, violation));
             }
         }
     }

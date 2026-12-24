@@ -239,7 +239,9 @@ def expand_rules(batch_states, batch_keys, events_fn, transition_fn, check_unmut
             if check_key is not None:
                 check_unmutated(state, check_key)
             if res is None:
-                for name, cb in post_rules:
+                for name, cb, accepted_only in post_rules:
+                    if accepted_only:
+                        continue
                     msg = _check_rule(name, cb(state, ev, state, []))
                     if msg is not None:
                         return (False, idx, ev, "post", name, msg, len(nxts))
@@ -250,7 +252,7 @@ def expand_rules(batch_states, batch_keys, events_fn, transition_fn, check_unmut
                 )
             nxt, fx = res
             fx_list = fx if type(fx) is list else list(fx)
-            for name, cb in post_rules:
+            for name, cb, _accepted_only in post_rules:
                 msg = _check_rule(name, cb(state, ev, nxt, fx_list))
                 if msg is not None:
                     return (False, idx, ev, "post", name, msg, len(nxts))

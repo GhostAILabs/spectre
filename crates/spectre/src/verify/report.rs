@@ -218,6 +218,14 @@ pub struct Violation<M: Machine> {
     pub shrunk_from: Option<usize>,
     /// Fuzzing reproducibility parameters when found by fuzzing.
     pub fuzz_repro: Option<FuzzRepro>,
+    /// Number of states explored before this violation was found (`0` for direct rule/runner checks).
+    pub states_explored: usize,
+    /// Number of transitions checked before this violation was found (`0` for direct rule/runner checks).
+    pub transitions_checked: usize,
+    /// Number of distinct phases reached before this violation was found (`0` for direct rule/runner checks).
+    pub phases_covered: usize,
+    /// Deduplicated list of phases reached before this violation was found (empty for direct rule/runner checks).
+    pub reached_phases: Vec<MachinePhase<M>>,
 }
 
 impl<M: Machine> Violation<M> {
@@ -241,6 +249,10 @@ impl<M: Machine> Violation<M> {
             steps: Vec::new(),
             shrunk_from: None,
             fuzz_repro: None,
+            states_explored: 0,
+            transitions_checked: 0,
+            phases_covered: 0,
+            reached_phases: Vec::new(),
         }
     }
 
@@ -261,7 +273,12 @@ impl<M: Machine> Violation<M> {
         M::Effect: fmt::Debug,
         MachinePhase<M>: fmt::Debug,
     {
-        format_violation_pretty(self, None)
+        let stats = if self.states_explored > 0 {
+            Some((self.states_explored, false))
+        } else {
+            None
+        };
+        format_violation_pretty(self, stats)
     }
 
     /// Render a single-line compact CI summary for this violation.
@@ -296,6 +313,10 @@ impl<M: Machine> Clone for Violation<M> {
             steps: self.steps.clone(),
             shrunk_from: self.shrunk_from,
             fuzz_repro: self.fuzz_repro,
+            states_explored: self.states_explored,
+            transitions_checked: self.transitions_checked,
+            phases_covered: self.phases_covered,
+            reached_phases: self.reached_phases.clone(),
         }
     }
 }
@@ -306,6 +327,11 @@ where
     M::Effect: PartialEq,
 {
     fn eq(&self, other: &Self) -> bool {
+        let phases_eq = self.reached_phases.len() == other.reached_phases.len()
+            && self
+                .reached_phases
+                .iter()
+                .all(|p| other.reached_phases.contains(p));
         self.kind == other.kind
             && self.rule == other.rule
             && self.message == other.message
@@ -315,6 +341,10 @@ where
             && self.steps == other.steps
             && self.shrunk_from == other.shrunk_from
             && self.fuzz_repro == other.fuzz_repro
+            && self.states_explored == other.states_explored
+            && self.transitions_checked == other.transitions_checked
+            && self.phases_covered == other.phases_covered
+            && phases_eq
     }
 }
 
@@ -330,6 +360,7 @@ where
     M::State: fmt::Debug,
     M::Event: fmt::Debug,
     M::Effect: fmt::Debug,
+    MachinePhase<M>: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Violation")
@@ -342,6 +373,10 @@ where
             .field("steps", &self.steps)
             .field("shrunk_from", &self.shrunk_from)
             .field("fuzz_repro", &self.fuzz_repro)
+            .field("states_explored", &self.states_explored)
+            .field("transitions_checked", &self.transitions_checked)
+            .field("phases_covered", &self.phases_covered)
+            .field("reached_phases", &self.reached_phases)
             .finish()
     }
 }
@@ -384,6 +419,7 @@ where
     M::State: fmt::Debug,
     M::Event: fmt::Debug,
     M::Effect: fmt::Debug,
+    MachinePhase<M>: fmt::Debug,
 {
 }
 
@@ -549,6 +585,10 @@ impl<M: Machine> VerifyReport<M> {
         match result {
             Ok(report) => report,
             Err(violation) => Self {
+                states_explored: violation.states_explored,
+                transitions_checked: violation.transitions_checked,
+                phases_covered: violation.phases_covered,
+                reached_phases: violation.reached_phases.clone(),
                 violation: Some(*violation),
                 ..Self::default()
             },

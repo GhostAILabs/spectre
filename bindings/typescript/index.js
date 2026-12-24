@@ -591,7 +591,14 @@ function buildMachineBridge(opts, callerName = "Model") {
     opts.pre,
     (fn) => (stateId, eventId) => fn(states.get(stateId), events.get(eventId))
   );
-  const post = normalizeRules(opts.post, wrapPost);
+  const post =
+    opts.post && opts.post.length > 0
+      ? opts.post.map((entry) => ({
+          name: entry.name,
+          check: wrapPost(entry.check),
+          acceptedOnly: Boolean(entry.acceptedOnly),
+        }))
+      : undefined;
 
   const inPhase = normalizePhaseRules(opts.inPhase, phases, wrapInv);
   const onEnter = normalizePhaseRules(opts.onEnter, phases, wrapPost);
@@ -642,6 +649,13 @@ function buildMachineBridge(opts, callerName = "Model") {
 
   const expandBatch = (stateIds) => {
     let outLen = 0;
+    const collectBatchPhases = () => {
+      const ps = [];
+      for (let k = 3; k < outLen; k += 4) {
+        ps.push(batchBuf[k]);
+      }
+      return ps;
+    };
     const batchLen = stateIds.length;
     for (let i = 0; i < batchLen; i++) {
       const stateId = stateIds[i];
@@ -672,6 +686,8 @@ function buildMachineBridge(opts, callerName = "Model") {
                 kind: "pre",
                 rule: rule.name,
                 message: msg,
+                batchTransitions: outLen >>> 2,
+                batchPhases: collectBatchPhases(),
               };
             }
           }
@@ -686,6 +702,7 @@ function buildMachineBridge(opts, callerName = "Model") {
           if (rawPost !== null) {
             for (let r = 0; r < rawPost.length; r++) {
               const rule = rawPost[r];
+              if (rule.acceptedOnly) continue;
               const msg = evalRuleJs(
                 rule.check(state, ev, state, EMPTY_ARRAY),
                 rule.name
@@ -697,6 +714,8 @@ function buildMachineBridge(opts, callerName = "Model") {
                   kind: "post",
                   rule: rule.name,
                   message: msg,
+                  batchTransitions: outLen >>> 2,
+                  batchPhases: collectBatchPhases(),
                 };
               }
             }
@@ -730,6 +749,8 @@ function buildMachineBridge(opts, callerName = "Model") {
                 kind: "post",
                 rule: rule.name,
                 message: msg,
+                batchTransitions: outLen >>> 2,
+                batchPhases: collectBatchPhases(),
               };
             }
           }
@@ -745,6 +766,8 @@ function buildMachineBridge(opts, callerName = "Model") {
                 kind: "invariant",
                 rule: rule.name,
                 message: msg,
+                batchTransitions: outLen >>> 2,
+                batchPhases: collectBatchPhases(),
               };
             }
           }
@@ -1282,7 +1305,15 @@ class Model {
     if (typeof fn !== "function") {
       throw new TypeError("post: check must be a function");
     }
-    this._post.push({ name, check: fn });
+    this._post.push({ name, check: fn, acceptedOnly: false });
+    return this;
+  }
+
+  postAccepted(name, fn) {
+    if (typeof fn !== "function") {
+      throw new TypeError("postAccepted: check must be a function");
+    }
+    this._post.push({ name, check: fn, acceptedOnly: true });
     return this;
   }
 
@@ -1787,6 +1818,7 @@ class Model {
       if (checkRules) {
         for (let i = 0; i < self._post.length; i++) {
           const rule = self._post[i];
+          if (rule.acceptedOnly && rejected) continue;
           const msg = evalRuleJs(
             rule.check(currentState, event, nextState, fxList),
             rule.name

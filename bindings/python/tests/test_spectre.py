@@ -1612,6 +1612,91 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final_state, {"total": 15, "processed": [1, 2, 3, 4, 5]})
         self.assertEqual(actor.pending_events, [])
 
+    def test_post_accepted_skips_rejected_and_checks_accepted(self) -> None:
+        def transition(s: dict, ev: str):
+            if ev == "rejected":
+                return None
+            if s["n"] < 2:
+                return {"n": s["n"] + 1}, ["step"]
+            return None
+
+        # Regular `post` runs on rejected `None` transitions and fails when requiring progress.
+        regular_post_report = (
+            spectre.Model(
+                {"n": 0},
+                transition=transition,
+                events=lambda _s: ["rejected", "accept"],
+                phase=lambda s: "done" if s["n"] >= 2 else "active",
+            )
+            .post("must_advance", lambda prev, _ev, nxt, _fx: nxt["n"] > prev["n"])
+            .verify()
+        )
+        self.assertFalse(regular_post_report.ok)
+        assert regular_post_report.violation is not None
+        self.assertEqual(regular_post_report.violation.kind, "post")
+        self.assertEqual(regular_post_report.violation.rule, "must_advance")
+
+        # `post_accepted` skips rejected `None` transitions and passes when accepted steps advance.
+        pass_report = (
+            spectre.Model(
+                {"n": 0},
+                transition=transition,
+                events=lambda _s: ["rejected", "accept"],
+                phase=lambda s: "done" if s["n"] >= 2 else "active",
+            )
+            .post_accepted(
+                "must_advance_when_accepted",
+                lambda prev, _ev, nxt, _fx: nxt["n"] > prev["n"],
+            )
+            .verify()
+        )
+        self.assertTrue(pass_report.ok)
+        self.assertEqual(pass_report.states_explored, 3)
+
+        # `post_accepted` fails when an accepted transition violates it (both batched BFS and Rust BFS).
+        fail_model = (
+            spectre.Model(
+                {"n": 0},
+                transition=transition,
+                events=lambda _s: ["rejected", "accept"],
+                phase=lambda s: "done" if s["n"] >= 2 else "active",
+            )
+            .post_accepted("no_reach_two", lambda _prev, _ev, nxt, _fx: nxt["n"] < 2)
+        )
+        fail_report = fail_model.verify()
+        self.assertFalse(fail_report.ok)
+        assert fail_report.violation is not None
+        self.assertEqual(fail_report.violation.kind, "post")
+        self.assertEqual(fail_report.violation.rule, "no_reach_two")
+        self.assertGreater(fail_report.states_explored, 0)
+        self.assertGreater(fail_report.transitions_explored, 0)
+
+        # Rust BFS path (triggered by `in_phase`) also enforces `post_accepted` and reports non-zero stats.
+        rust_bfs_fail = (
+            spectre.Model(
+                {"n": 0},
+                transition=transition,
+                events=lambda _s: ["rejected", "accept"],
+                phase=lambda s: "done" if s["n"] >= 2 else "active",
+            )
+            .in_phase("active", "non_neg", lambda s: s["n"] >= 0)
+            .post_accepted("no_reach_two", lambda _prev, _ev, nxt, _fx: nxt["n"] < 2)
+            .verify()
+        )
+        self.assertFalse(rust_bfs_fail.ok)
+        assert rust_bfs_fail.violation is not None
+        self.assertEqual(rust_bfs_fail.violation.kind, "post")
+        self.assertEqual(rust_bfs_fail.violation.rule, "no_reach_two")
+        self.assertGreater(rust_bfs_fail.states_explored, 0)
+        self.assertGreater(rust_bfs_fail.transitions_explored, 0)
+
+        # Runner also skips `post_accepted` on rejected `None` steps and enforces it on accepted steps.
+        runner = fail_model.runner()
+        runner.step("rejected")
+        runner.step("accept")
+        with self.assertRaisesRegex(AssertionError, r"FAIL \[post\] no_reach_two"):
+            runner.step("accept")
+
 
 if __name__ == "__main__":
     unittest.main()

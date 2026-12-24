@@ -963,3 +963,172 @@ fn ruleset_and_parallel_property_helpers() {
     assert_eq!(v_regress_par.kind, ViolationKind::PostCondition);
     assert_eq!(v_regress_par.rule, "monotonic");
 }
+
+#[test]
+fn post_accepted_skips_rejected_transitions_and_checks_accepted_ones() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    struct Gate(u8);
+
+    impl HasPhase for Gate {
+        type Phase = bool;
+        fn phase(&self) -> bool {
+            self.0 > 0
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GateEvent {
+        Rejected,
+        Accept,
+    }
+
+    struct GateMachine;
+    impl Machine for GateMachine {
+        type State = Gate;
+        type Event = GateEvent;
+        type Effect = ();
+        type Ctx = ();
+
+        fn transition(s: &Gate, e: &GateEvent, _: &()) -> Option<(Gate, Vec<()>)> {
+            match e {
+                GateEvent::Rejected => None,
+                GateEvent::Accept => {
+                    if s.0 < 2 {
+                        Some((Gate(s.0 + 1), vec![]))
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    let events = |_: &Gate| vec![GateEvent::Rejected, GateEvent::Accept];
+
+    // Regular `post` runs on rejected (`None`) transitions too -> fails when asserting progress.
+    let regular_post_rules =
+        RuleSet::<GateMachine>::new().post("must_advance", |prev, _ev, next, _fx| {
+            if next.0 > prev.0 {
+                Ok(())
+            } else {
+                Err("did not advance")
+            }
+        });
+    let err = verify(
+        &Gate(0),
+        &(),
+        &regular_post_rules,
+        events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect_err("regular post must fail on rejected None transition");
+    assert_eq!(err.kind, ViolationKind::PostCondition);
+    assert_eq!(err.rule, "must_advance");
+
+    // `post_accepted` skips rejected (`None`) transitions -> passes when all accepted transitions advance!
+    let accepted_only_pass = RuleSet::<GateMachine>::new().post_accepted(
+        "must_advance_when_accepted",
+        |prev, _ev, next, _fx| {
+            if next.0 > prev.0 {
+                Ok(())
+            } else {
+                Err("accepted transition did not advance")
+            }
+        },
+    );
+    let report = verify(
+        &Gate(0),
+        &(),
+        &accepted_only_pass,
+        events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect("post_accepted must skip rejected None transitions");
+    assert_eq!(report.states_explored, 3);
+
+    // `post_accepted` DOES trigger and fail on accepted (`Some`) transitions that violate it.
+    let accepted_only_fail = RuleSet::<GateMachine>::new()
+        .post_accepted("no_reach_two", |_prev, _ev, next, _fx| next.0 < 2);
+    let fail_err = verify(
+        &Gate(0),
+        &(),
+        &accepted_only_fail,
+        events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect_err("post_accepted must fail on violating accepted transition");
+    assert_eq!(fail_err.kind, ViolationKind::PostCondition);
+    assert_eq!(fail_err.rule, "no_reach_two");
+    assert!(fail_err.states_explored > 0);
+    assert!(fail_err.transitions_checked > 0);
+
+    // Parallel BFS agrees.
+    let fail_par = verify_parallel(
+        &Gate(0),
+        &(),
+        &accepted_only_fail,
+        events,
+        VerifyConfig::exhaustive(100),
+    )
+    .expect_err("parallel verify must also enforce post_accepted");
+    assert_eq!(fail_par.kind, ViolationKind::PostCondition);
+    assert_eq!(fail_par.rule, "no_reach_two");
+    assert!(fail_par.states_explored > 0);
+
+    // Runner also skips `post_accepted` on rejected steps and enforces it on accepted steps.
+    let model = spectre::verify::Model::new(Gate(0), events, accepted_only_fail);
+    let mut runner = model.runner().expect("init valid");
+    runner
+        .step(GateEvent::Rejected)
+        .expect("rejected step must not trigger post_accepted");
+    runner
+        .step(GateEvent::Accept)
+        .expect("0 -> 1 accepted and satisfies post_accepted");
+    let runner_err = runner
+        .step(GateEvent::Accept)
+        .expect_err("1 -> 2 accepted and violates post_accepted");
+    assert_eq!(runner_err.kind, ViolationKind::PostCondition);
+    assert_eq!(runner_err.rule, "no_reach_two");
+}
+
+#[test]
+fn failing_report_tracks_states_and_transitions_explored() {
+    let ctx = VaultCtx {
+        max_balance: 50,
+        allow_bug: true,
+    };
+    let res = verify(
+        &init_vault(),
+        &ctx,
+        &vault_rules(&ctx),
+        vault_events,
+        VerifyConfig::exhaustive(1_000),
+    );
+    let report = VerifyReport::from_result(res);
+    assert!(!report.is_ok());
+    assert!(report.violation.is_some());
+    assert!(
+        report.states_explored > 0,
+        "failing BFS report must report states_explored > 0"
+    );
+    assert!(
+        report.transitions_checked > 0,
+        "failing BFS report must report transitions_checked > 0"
+    );
+    assert!(
+        report.phases_covered > 0,
+        "failing BFS report must report phases_covered > 0"
+    );
+
+    let par_res = verify_parallel(
+        &init_vault(),
+        &ctx,
+        &vault_rules(&ctx),
+        vault_events,
+        VerifyConfig::exhaustive(1_000),
+    );
+    let par_report = VerifyReport::from_result(par_res);
+    assert!(!par_report.is_ok());
+    assert!(par_report.states_explored > 0);
+    assert!(par_report.transitions_checked > 0);
+}

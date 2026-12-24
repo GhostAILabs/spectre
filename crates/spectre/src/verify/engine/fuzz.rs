@@ -130,6 +130,9 @@ where
                     max_steps: config.max_steps,
                     seed: config.rng_seed,
                 });
+                violation.states_explored = states_explored;
+                violation.transitions_checked = transitions_checked;
+                violation.phases_covered = phases.len();
                 return Err((seed_idx, violation));
             }
         };
@@ -174,22 +177,21 @@ pub(crate) fn verify_fuzz_seeds<M, F>(
     rules: &RuleSet<M>,
     events: F,
     config: FuzzOptions,
+    mut phases: FxHashSet<MachinePhase<M>>,
 ) -> SeededRunResult<M>
 where
     M: Machine,
     F: Fn(&M::State) -> Vec<M::Event>,
 {
     if seeds.is_empty() {
-        return Ok((
-            VerifyReport::default(),
-            FxHashSet::default(),
-            RunDiagnostics::default(),
-        ));
+        return Ok((VerifyReport::default(), phases, RunDiagnostics::default()));
     }
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
         if let Err(mut violation) = rules.check_invariants(seed) {
             violation.seed_index = seed_idx;
+            violation.reached_phases = phases.into_iter().collect();
+            violation.phases_covered = violation.reached_phases.len();
             violation.fuzz_repro = Some(FuzzRepro {
                 runs: config.iterations,
                 max_steps: config.max_steps,
@@ -199,7 +201,6 @@ where
         }
     }
 
-    let mut phases: FxHashSet<MachinePhase<M>> = FxHashSet::default();
     let mut local_counters = vec![0u64; rules.transition_counters.len()];
     let mut local_maxima = vec![0u64; rules.state_maxima.len()];
     let mut local_phase_hits = rules.init_phase_hits();
@@ -222,7 +223,7 @@ where
     let mut local_dead_events: FxHashMap<String, bool> = FxHashMap::default();
 
     for iter_idx in 0..config.iterations {
-        let (st, tr, mb) = run_fuzz_iteration(
+        let (st, tr, mb) = match run_fuzz_iteration(
             seeds,
             ctx,
             rules,
@@ -235,7 +236,16 @@ where
             &mut local_phase_hits,
             &mut local_counters,
             &mut local_maxima,
-        )?;
+        ) {
+            Ok(stats) => stats,
+            Err((seed_idx, mut violation)) => {
+                violation.states_explored += seeds.len() + local_states;
+                violation.transitions_checked += transitions_checked;
+                violation.reached_phases = phases.into_iter().collect();
+                violation.phases_covered = violation.reached_phases.len();
+                return Err((seed_idx, violation));
+            }
+        };
         local_states += st;
         transitions_checked += tr;
         if mb > max_branching {

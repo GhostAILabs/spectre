@@ -1764,4 +1764,92 @@ describe("spectre-fsm", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("postAccepted skips rejected null transitions and checks accepted ones", () => {
+    type S = { n: number };
+    type E = "rejected" | "accept";
+    const transition = (s: S, ev: E): [S, string[]] | null => {
+      if (ev === "rejected") return null;
+      return s.n < 2 ? [{ n: s.n + 1 }, ["step"]] : null;
+    };
+
+    // Regular `post` runs on rejected `null` transitions too and fails when asserting progress.
+    const regularPostReport = new Model<S, E, string>({
+      init: { n: 0 },
+      transition,
+      events: () => ["rejected", "accept"],
+      phase: (s) => (s.n >= 2 ? "done" : "active"),
+    })
+      .post("must_advance", (prev, _ev, next) => next.n > prev.n)
+      .verify();
+    expect(regularPostReport.ok).toBe(false);
+    expect(regularPostReport.violation?.kind).toBe("post");
+    expect(regularPostReport.violation?.rule).toBe("must_advance");
+
+    // `postAccepted` skips rejected `null` transitions -> passes!
+    const passReport = new Model<S, E, string>({
+      init: { n: 0 },
+      transition,
+      events: () => ["rejected", "accept"],
+      phase: (s) => (s.n >= 2 ? "done" : "active"),
+    })
+      .postAccepted("must_advance_when_accepted", (prev, _ev, next) => next.n > prev.n)
+      .verify();
+    expect(passReport.ok).toBe(true);
+    expect(passReport.statesExplored).toBe(3);
+
+    // `postAccepted` fails when an accepted transition violates it (batched BFS).
+    const failModel = new Model<S, E, string>({
+      init: { n: 0 },
+      transition,
+      events: () => ["rejected", "accept"],
+      phase: (s) => (s.n >= 2 ? "done" : "active"),
+    }).postAccepted("no_reach_two", (_prev, _ev, next) => next.n < 2);
+
+    const failReport = failModel.verify();
+    expect(failReport.ok).toBe(false);
+    expect(failReport.violation?.kind).toBe("post");
+    expect(failReport.violation?.rule).toBe("no_reach_two");
+    expect(failReport.statesExplored).toBeGreaterThan(0);
+    expect(failReport.transitionsExplored).toBeGreaterThan(0);
+
+    // Rust BFS path (triggered by `inPhase`) also enforces `postAccepted` and reports non-zero stats.
+    const rustBfsFail = new Model<S, E, string>({
+      init: { n: 0 },
+      transition,
+      events: () => ["rejected", "accept"],
+      phase: (s) => (s.n >= 2 ? "done" : "active"),
+    })
+      .inPhase("active", "non_neg", (s) => s.n >= 0)
+      .postAccepted("no_reach_two", (_prev, _ev, next) => next.n < 2)
+      .verify();
+    expect(rustBfsFail.ok).toBe(false);
+    expect(rustBfsFail.violation?.kind).toBe("post");
+    expect(rustBfsFail.violation?.rule).toBe("no_reach_two");
+    expect(rustBfsFail.statesExplored).toBeGreaterThan(0);
+    expect(rustBfsFail.transitionsExplored).toBeGreaterThan(0);
+
+    // Runner also skips `postAccepted` on rejected `null` steps and enforces it on accepted steps.
+    const runner = failModel.runner();
+    runner.step("rejected");
+    runner.step("accept");
+    expect(() => runner.step("accept")).toThrow(/FAIL \[post\] no_reach_two/);
+  });
+
+  test("failing VerifyReport reports accurate non-zero statesExplored and transitionsExplored", () => {
+    const report = new Model<{ n: number }, "inc">({
+      init: { n: 0 },
+      transition: (s, _ev) => [{ n: s.n + 1 }, []],
+      events: () => ["inc"],
+      phase: (s) => (s.n === 0 ? "zero" : "pos"),
+    })
+      .invariant("max_two", (s) => s.n <= 2)
+      .verify();
+
+    expect(report.ok).toBe(false);
+    expect(report.violation?.rule).toBe("max_two");
+    expect(report.statesExplored).toBe(3);
+    expect(report.transitionsExplored).toBe(2);
+    expect(report.phasesReached).toBe(2);
+  });
 });
