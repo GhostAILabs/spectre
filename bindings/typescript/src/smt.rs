@@ -2,8 +2,9 @@
 
 use napi::{Error, JsBoolean, JsObject, JsString, JsUnknown, Result, Status, ValueType};
 use napi_derive::napi;
+use spectre::smt::__internal::{RawSmtProof as SmtProof, SymBool, SymInt};
 use spectre::smt::backend::{BuiltIn, Cvc5, Z3};
-use spectre::smt::{SmtConfig, SmtOutcome, SmtProof, SmtReport, SymBool, SymInt};
+use spectre::smt::{SmtConfig, SmtOutcome, SmtReport};
 
 /// Maximum AST depth accepted by `to_smtlib2_*` (matching Rust's `MAX_EXPR_DEPTH`).
 const MAX_SMTLIB_AST_DEPTH: usize = 256;

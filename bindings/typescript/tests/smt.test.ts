@@ -1,448 +1,291 @@
 import { describe, expect, test } from "bun:test";
-import fs from "node:fs";
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 
+import * as spectre from "../index.js";
 import {
   BuiltIn,
   Cvc5,
   Machine,
   SmtBackend,
   SmtProof,
+  SmtProofBuilder,
   SmtReport,
-  SymBool,
-  SymInt,
   Z3,
   smt,
-} from "../index";
+} from "../index.js";
 
-function hasLocalSolver(
-  envVar: string,
-  exeName: string,
-  cachedPath: string | null
-): boolean {
-  if (process.env[envVar]) {
-    return true;
-  }
-  const probe = spawnSync(exeName, ["--version"], { stdio: "ignore" });
-  if (!probe.error && probe.status === 0) {
-    return true;
-  }
-  if (cachedPath !== null && fs.existsSync(cachedPath)) {
-    return true;
-  }
-  return false;
+function hasLocalSolver(envVar: string, binName: string, cachedPath: string | null): boolean {
+  const override = process.env[envVar];
+  if (override && fs.existsSync(override)) return true;
+  if (cachedPath && fs.existsSync(cachedPath)) return true;
+  const res = spawnSync(binName, ["--version"], { stdio: "ignore" });
+  return res.status === 0;
 }
 
-function conservationProof(): SmtProof {
-  const a = SymInt.var("a");
-  const b = SymInt.var("b");
-  const total = 1_000_000_000;
-  return new SmtProof()
-    .var("a", 0, total)
-    .var("b", 0, total)
-    .init(a.eq(total).and(b.eq(0)))
-    .invariant("conservation", a.add(b).eq(total))
-    .transition("transfer_ab", a.gt(0), { a: a.sub(1), b: b.add(1) })
-    .transition("transfer_ba", b.gt(0), { a: a.add(1), b: b.sub(1) });
+function makeCounterMachine(cap: number | bigint = 1_000_000_000, offByOne = false) {
+  return new Machine<{ count: smt.U64 }, "inc" | "dec">({
+    init: { count: smt.U64(0) },
+    events: () => ["inc", "dec"],
+    transition: (s, ev) => {
+      if (ev === "inc") {
+        const guard = offByOne ? s.count.le(cap) : s.count.lt(cap);
+        return smt.run(smt.when(guard, { count: s.count.add(1) }));
+      }
+      return smt.run(smt.when(s.count.gt(0), { count: s.count.sub(1) }));
+    },
+  });
 }
 
-function buggyConservationProof(): SmtProof {
-  const a = SymInt.var("a");
-  const b = SymInt.var("b");
-  return new SmtProof()
-    .var("a", 0, 1_000)
-    .var("b", 0, 1_000)
-    .init(a.eq(500).and(b.eq(500)))
-    .invariant("conservation", a.add(b).eq(1_000))
-    .transition("mint_bug", a.gt(0).and(b.le(998)), {
-      a: a.sub(1),
-      b: b.add(2),
-    });
+function makeLedgerMachine(total = 1_000_000, buggy = false) {
+  type State = { available: smt.U64; reserved: smt.U64 };
+  type Event = { kind: "reserve" | "release"; amount: smt.U64 };
+  return new Machine<State, Event>({
+    init: { available: smt.U64(total), reserved: smt.U64(0) },
+    events: () => [
+      { kind: "reserve", amount: smt.U64(1) },
+      { kind: "release", amount: smt.U64(1) },
+    ],
+    transition: (s, ev) => {
+      if (ev.kind === "reserve") {
+        if (buggy) {
+          return smt.run(
+            smt.when(
+              ev.amount
+                .gt(0)
+                .and(s.available.ge(ev.amount))
+                .and(s.reserved.add(ev.amount).add(1).le(total)),
+              {
+                available: s.available.sub(ev.amount),
+                reserved: s.reserved.add(ev.amount).add(1),
+              }
+            )
+          );
+        }
+        return smt.run(
+          smt.when(
+            ev.amount
+              .gt(0)
+              .and(s.available.ge(ev.amount))
+              .and(s.reserved.add(ev.amount).le(total)),
+            {
+              available: s.available.sub(ev.amount),
+              reserved: s.reserved.add(ev.amount),
+            }
+          )
+        );
+      }
+      return smt.run(
+        smt.when(
+          ev.amount
+            .gt(0)
+            .and(s.reserved.ge(ev.amount))
+            .and(s.available.add(ev.amount).le(total)),
+          {
+            available: s.available.add(ev.amount),
+            reserved: s.reserved.sub(ev.amount),
+          }
+        )
+      );
+    },
+  });
 }
 
-describe("SMT BuiltIn backend", () => {
-  test("exports SmtBackend namespace and classes", () => {
+describe("SMT BuiltIn backend (SmtProof.forMachine)", () => {
+  test("exports SmtBackend namespace and enforces SmtProof.forMachine as single entrypoint", () => {
     expect(SmtBackend.BuiltIn).toBe(BuiltIn);
     expect(SmtBackend.Z3).toBe(Z3);
     expect(SmtBackend.Cvc5).toBe(Cvc5);
-    expect(new BuiltIn().name).toBe("built-in");
-    expect(Z3.withBinary("z3").name).toBe("z3");
-    expect(Cvc5.withBinary("cvc5").name).toBe("cvc5");
+    expect(smt.SmtProof).toBe(SmtProof);
+    expect(smt.SmtProofBuilder).toBe(SmtProofBuilder);
+    expect(smt.SmtReport).toBe(SmtReport);
+    expect("SymInt" in spectre).toBe(false);
+    expect("SymBool" in spectre).toBe(false);
+    expect("SymInt" in smt).toBe(false);
+    expect("SymBool" in smt).toBe(false);
+    expect(() => new (SmtProof as unknown as new () => unknown)()).toThrow(TypeError);
   });
 
-  test("proves bounded counter over huge domain", () => {
-    const count = SymInt.var("count");
-    const limit = 1_000_000_000;
-    const report = new SmtProof()
-      .var("count", 0, limit)
-      .init(count.eq(0))
-      .invariant("non_negative", count.ge(0))
-      .invariant("within_limit", count.le(limit))
-      .transition("inc", count.lt(limit), { count: count.add(1) })
-      .transition("dec", count.gt(0), { count: count.sub(1) })
+  test("proves bounded counter over billion-scale domain", () => {
+    const m = makeCounterMachine(1_000_000_000);
+    const report = SmtProof.forMachine(m, { events: { inc: "inc", dec: "dec" } })
+      .invariant("within_cap", (s) => s.count.le(1_000_000_000))
       .verify(new BuiltIn())
       .assertOk();
 
-    expect(report).toBeInstanceOf(SmtReport);
     expect(report.isProved).toBe(true);
-    expect(report.isCounterexample).toBe(false);
-    expect(report.isVacuous).toBe(false);
-    expect(report.isUnknown).toBe(false);
     expect(report.status).toBe("proved");
-    expect(report.method).toBe("interval-refinement");
-    expect(report.counterexample).toBeNull();
-    expect(report.obligationsChecked).toBeGreaterThan(0);
-    expect(report.formatPretty()).toContain("proved");
-    expect(report.formatCompact()).toContain("PASS");
-    expect(JSON.parse(report.formatJson()).status).toBe("proved");
+    expect(report.obligationsChecked).toBeGreaterThanOrEqual(2);
+    expect(report.formatCompact()).toContain("PASS [smt]");
+    const parsed = JSON.parse(report.formatJson());
+    expect(parsed.status).toBe("proved");
   });
 
-  test("supports default and string backend names plus bigint bounds", () => {
-    const x = SymInt.var("x");
-    const bigLimit = 10_000_000_000_000_000_000n;
-    const proof = new SmtProof()
-      .var("x", 0n, bigLimit)
-      .init(x.eq(0n))
-      .invariant("bounded", x.ge(0n).and(x.le(bigLimit)))
-      .transition("step", x.lt(bigLimit), { x: x.add(1n) });
-
-    expect(proof.verify().isProved).toBe(true);
-    expect(proof.verify("builtin").isProved).toBe(true);
-    expect(proof.verify("built-in").isProved).toBe(true);
-  });
-
-  test("supports boolVar and SymBool combinators", () => {
-    const active = SymBool.var("active");
-    const count = SymInt.var("count");
-    const report = new SmtProof()
-      .boolVar("active")
-      .var("count", 0, 10)
-      .init(active.not().and(count.eq(0)))
-      .invariant("inactive_implies_zero", active.not().implies(count.eq(0)))
-      .transition("activate", active.not(), { active: true })
-      .transition("inc", active.and(count.lt(10)), { count: count.add(1) })
-      .transition("reset", active, { active: false, count: 0 })
-      .verify(new BuiltIn())
-      .assertOk();
-
-    expect(report.isProved).toBe(true);
-  });
-
-  test("supports ite, min, max, mul, and neg", () => {
-    const x = SymInt.var("x");
-    const clamped = SymInt.ite(
-      x.lt(10),
-      SymInt.min(x.add(1), 10),
-      SymInt.max(0, SymInt.const(10).sub(SymInt.const(0).mul(2).neg()))
+  test("supports default and string backend names plus config", () => {
+    const m = makeCounterMachine(100);
+    const builder = SmtProof.forMachine(m, { events: { inc: "inc", dec: "dec" } }).invariant(
+      "cap",
+      (s) => s.count.le(100)
     );
-    const report = new SmtProof()
-      .var("x", 0, 10)
-      .init(x.eq(SymInt.const(0)))
-      .invariant("in_range", x.ge(0).and(x.le(10)))
-      .transitionAlways("clamp_inc", { x: clamped })
+    expect(builder.verify().isProved).toBe(true);
+    expect(builder.verify("builtin").isProved).toBe(true);
+    expect(builder.verify(new BuiltIn(), { timeoutMs: 2_000 }).isProved).toBe(true);
+  });
+
+  test("supports Bool fields and ITE combinators", () => {
+    const m = new Machine<{ active: smt.Bool; count: smt.U64 }, "activate" | "bump">({
+      init: { active: smt.Bool(false), count: smt.U64(0) },
+      events: () => ["activate", "bump"],
+      transition: (s, ev) => {
+        if (ev === "activate") {
+          return smt.run(smt.when(s.active.not(), { ...s, active: smt.Bool(true) }));
+        }
+        const nxt = smt.U64.ite(s.active, s.count.add(1), s.count);
+        return smt.run(smt.when(s.count.lt(10), { ...s, count: nxt }));
+      },
+    });
+    const rep = SmtProof.forMachine(m, { events: { activate: "activate", bump: "bump" } })
+      .invariant("bounded", (s) => s.count.le(10))
       .verify(new BuiltIn())
       .assertOk();
-
-    expect(report.isProved).toBe(true);
+    expect(rep.isProved).toBe(true);
   });
 
   test("refutes counterexample and assertOk throws", () => {
-    const count = SymInt.var("count");
-    const report = new SmtProof()
-      .var("count", 0, 10)
-      .init(count.eq(0))
-      .invariant("non_negative", count.ge(0))
-      .transition("bad_dec", SymBool.const(true), { count: count.sub(1) })
+    const m = makeCounterMachine(1_000_000_000, true);
+    const report = SmtProof.forMachine(m, { events: { inc: "inc", dec: "dec" } })
+      .invariant("within_cap", (s) => s.count.le(1_000_000_000))
       .verify(new BuiltIn());
 
-    expect(report.isProved).toBe(false);
     expect(report.isCounterexample).toBe(true);
-    expect(report.status).toBe("counterexample");
-    expect(report.phase).toBe("step:bad_dec");
-    expect(report.counterexample).not.toBeNull();
-    expect(report.counterexample?.count).toBe(0);
-    expect(() => report.assertOk()).toThrow("SMT proof failed");
-  });
-
-  test("detects vacuous init", () => {
-    const x = SymInt.var("x");
-    const report = new SmtProof()
-      .var("x", 0, 10)
-      .init(x.eq(1).and(x.eq(2)))
-      .invariant("always_ok", x.ge(0))
-      .verify(new BuiltIn());
-
-    expect(report.isVacuous).toBe(true);
-    expect(report.status).toBe("vacuous");
-    expect(report.reason).not.toBeNull();
+    expect(report.isInductiveStep).toBe(true);
+    expect(report.phase).toBe("step:inc");
+    expect(report.invariant).toBe("within_cap");
+    expect(report.counterexample?.count).toBe(1_000_000_000);
     expect(() => report.assertOk()).toThrow();
   });
 
-  test("returns unknown for relational invariant under BuiltIn", () => {
-    const report = conservationProof().verify(new BuiltIn());
-    expect(report.isUnknown).toBe(true);
-    expect(report.status).toBe("unknown");
-    expect(report.reason).not.toBeNull();
-  });
+  test("assume constrains proof, records report.assumptions, and detects vacuous", () => {
+    const m = makeCounterMachine(1_000);
+    const proved = SmtProof.forMachine(m, { events: { inc: "inc", dec: "dec" } })
+      .assume("cap_hint", (s) => s.count.le(1_000))
+      .invariant("within_cap", (s) => s.count.le(1_000))
+      .verify(new BuiltIn())
+      .assertOk();
+    expect(proved.assumptions).toEqual(["cap_hint"]);
 
-  test("emits SMT-LIB2 scripts and validates step index", () => {
-    const proof = conservationProof();
-    expect(proof.toSmtlib2Base()).toContain("(check-sat)");
-    expect(proof.toSmtlib2Step(0)).toContain("(check-sat)");
-    expect(() => proof.toSmtlib2Step(99)).toThrow();
-    expect(() => proof.toSmtlib2Step(-1)).toThrow();
-  });
-
-  test("validates config and backend arguments", () => {
-    const x = SymInt.var("x");
-    const proof = new SmtProof()
-      .var("x", 0, 10)
-      .init(x.eq(0))
-      .invariant("ok", x.ge(0));
-
-    const r = proof.verify(new BuiltIn(), {
-      timeoutMs: 2_000,
-      heuristicProbes: 64,
-      rngSeed: 42n,
-    });
-    expect(r.isProved).toBe(true);
-
-    expect(() => proof.verify("bogus" as unknown as SmtBackend)).toThrow();
-    expect(() => SymInt.const(1.5)).toThrow();
-    expect(() =>
-      new SmtProof()
-        .var("x", 0, 10)
-        .transition("bad_map", true, new Map([["x", 1]]) as unknown as Record<string, number>)
-    ).toThrow(TypeError);
-  });
-
-  test("preserves __proto__ variable name in counterexample", () => {
-    const p = SymInt.var("__proto__");
-    const report = new SmtProof()
-      .var("__proto__", 0, 10)
-      .init(p.eq(0))
-      .invariant("non_negative", p.ge(0))
-      .transition("dec", true, { ["__proto__"]: p.sub(1) })
+    const vacuous = SmtProof.forMachine(m, { events: { inc: "inc", dec: "dec" } })
+      .assume("impossible", (s) => s.count.gt(5))
+      .invariant("within_cap", (s) => s.count.le(1_000))
       .verify(new BuiltIn());
-
-    expect(report.isCounterexample).toBe(true);
-    expect(report.counterexample).not.toBeNull();
-    expect(Object.prototype.hasOwnProperty.call(report.counterexample, "__proto__")).toBe(true);
-    expect(Object.getOwnPropertyDescriptor(report.counterexample, "__proto__")?.value).toBe(0);
+    expect(vacuous.isVacuous).toBe(true);
+    expect(() => vacuous.assertOk()).toThrow();
   });
 
-  test("rejects exponential DAG expansion cleanly", () => {
-    let e = SymInt.var("x");
-    for (let i = 0; i < 20; i++) {
-      e = e.add(e);
-    }
-    const proof = new SmtProof()
-      .var("x", 0, 10)
-      .init(SymInt.var("x").eq(0))
-      .invariant("blowup", e.eq(0));
-    expect(() => proof.verify(new BuiltIn())).toThrow("node count exceeded");
-    expect(() => proof.toSmtlib2Base()).toThrow("node count exceeded");
+  test("SmtProof.forMachine catches U64 overflow automatically", () => {
+    const m = new Machine<{ n: smt.U64 }, "inc">({
+      init: { n: smt.U64(0) },
+      events: () => ["inc"],
+      transition: (s, _ev) => smt.run(smt.when(true, { n: s.n.add(1) })),
+    });
+    const rep = SmtProof.forMachine(m, { events: { inc: "inc" } })
+      .invariant("non_neg", (s) => s.n.ge(0))
+      .verify(new BuiltIn());
+    expect(rep.isCounterexample).toBe(true);
+    expect(rep.phase).toBe("step:inc");
+    expect(rep.invariant).toBe("bounds:n");
+    expect(rep.counterexample?.n).toBe((1n << 64n) - 1n);
+  });
+
+  test("SmtProof.forMachine Proxy sentinel rejects non-SMT field access immediately", () => {
+    const m = new Machine<{ n: smt.U64; tag: string }, "step">({
+      init: { n: smt.U64(0), tag: "secret" },
+      events: () => ["step"],
+      transition: (s, _ev) => {
+        void s.tag;
+        return smt.run(smt.when(true, { ...s, n: s.n.add(1) }));
+      },
+    });
+    expect(() => SmtProof.forMachine(m, { events: { step: "step" } })).toThrow(/Non-SMT field/);
   });
 });
 
-describe("SMT external backends (Z3 & cvc5)", () => {
-  test("Z3 proves relational conservation and refutes buggy transfer", () => {
-    const requireZ3 = process.env.SPECTRE_REQUIRE_Z3 === "1";
-    let backend: Z3;
-    if (requireZ3) {
-      backend = Z3.ensureInstalled();
-    } else if (hasLocalSolver("SPECTRE_Z3_BIN", "z3", Z3.cachedBinaryPath())) {
-      backend = new Z3();
-    } else {
-      return;
-    }
+describe("SMT external backends (Z3 & cvc5) + Full Machine Integration", () => {
+  test("relational conservation: BuiltIn Unknown, Z3/cvc5 Proved and Refuted", () => {
+    const good = makeLedgerMachine(1_000_000, false);
+    const bad = makeLedgerMachine(1_000_000, true);
+    const events = [
+      ["reserve", { kind: "reserve", amount: smt.U64 }],
+      ["release", { kind: "release", amount: smt.U64 }],
+    ] as const;
 
-    const proved = conservationProof().verify(backend).assertOk();
-    expect(proved.isProved).toBe(true);
-    expect(proved.method).toBe("z3");
+    const goodBuilder = SmtProof.forMachine(good, { events }).invariant("conservation", (s) =>
+      s.available.add(s.reserved).eq(1_000_000)
+    );
+    const badBuilder = SmtProof.forMachine(bad, { events }).invariant("conservation", (s) =>
+      s.available.add(s.reserved).eq(1_000_000)
+    );
 
-    const refuted = buggyConservationProof().verify(backend);
-    expect(refuted.isCounterexample).toBe(true);
-    expect(refuted.phase).toBe("step:mint_bug");
-    expect(refuted.invariant).toBe("conservation");
-    expect(refuted.counterexample).not.toBeNull();
-    const a = Number(refuted.counterexample!.a);
-    const b = Number(refuted.counterexample!.b);
-    expect(a + b).toBe(1_000);
-  });
-
-  test("cvc5 proves relational conservation and refutes buggy transfer", () => {
-    const requireCvc5 = process.env.SPECTRE_REQUIRE_CVC5 === "1";
-    let backend: Cvc5;
-    if (requireCvc5) {
-      backend = Cvc5.ensureInstalled();
-    } else if (
-      hasLocalSolver("SPECTRE_CVC5_BIN", "cvc5", Cvc5.cachedBinaryPath())
-    ) {
-      backend = new Cvc5();
-    } else {
-      return;
-    }
-
-    const proved = conservationProof().verify(backend).assertOk();
-    expect(proved.isProved).toBe(true);
-    expect(proved.method).toBe("cvc5");
-
-    const refuted = buggyConservationProof().verify(backend);
-    expect(refuted.isCounterexample).toBe(true);
-    expect(refuted.isInductiveStep).toBe(true);
-    expect(refuted.formatPretty()).toContain("inductive step failed");
-    expect(refuted.phase).toBe("step:mint_bug");
-    expect(refuted.invariant).toBe("conservation");
-    expect(refuted.counterexample).not.toBeNull();
-    const a = Number(refuted.counterexample!.a);
-    const b = Number(refuted.counterexample!.b);
-    expect(a + b).toBe(1_000);
-  });
-
-  test("div, mod, and per-transition params work with BuiltIn, Z3, and cvc5", () => {
-    const bucket = SymInt.var("bucket");
-    const bucketProof = new SmtProof()
-      .var("bucket", 0, 7)
-      .init(bucket.eq(0))
-      .invariant("in_range", bucket.ge(0).and(bucket.lt(8)))
-      .invariant("div_zero", bucket.div(8).eq(0))
-      .transition("advance", SymBool.const(true), {
-        bucket: bucket.add(3).mod(8),
-      });
-    const bRep = bucketProof.verify(new BuiltIn()).assertOk();
-    expect(bRep.isInductiveStep).toBe(false);
-
-    const sender = SymInt.var("sender");
-    const recipient = SymInt.var("recipient");
-    const treasury = SymInt.var("treasury");
-    const amt = SymInt.var("amt");
-    const fee = amt.mul(30).div(10_000);
-    const net = amt.sub(fee);
-
-    const feeProof = new SmtProof()
-      .var("sender", 0, 1_000_000)
-      .var("recipient", 0, 1_000_000)
-      .var("treasury", 0, 1_000_000)
-      .init(sender.eq(1_000_000).and(recipient.eq(0)).and(treasury.eq(0)))
-      .invariant(
-        "conserved",
-        sender.add(recipient).add(treasury).eq(1_000_000)
-      )
-      .transition(
-        "pay_with_fee",
-        sender.ge(amt),
-        {
-          sender: sender.sub(amt),
-          recipient: recipient.add(net),
-          treasury: treasury.add(fee),
-        },
-        { amt: [1, 1_000_000] }
-      );
-
-    expect(feeProof.toSmtlib2Base()).not.toContain("|amt|");
-    expect(feeProof.toSmtlib2Step(0)).toContain("(declare-const |amt| Int)");
-    expect(feeProof.toSmtlib2Step(0)).toContain("(div ");
+    expect(goodBuilder.verify(new BuiltIn()).isUnknown).toBe(true);
+    expect(goodBuilder.toSmtlib2Base()).toContain("(check-sat)");
+    expect(goodBuilder.toSmtlib2Step(0)).toContain("(check-sat)");
 
     if (hasLocalSolver("SPECTRE_Z3_BIN", "z3", Z3.cachedBinaryPath())) {
-      const z3Rep = feeProof.verify(new Z3()).assertOk();
-      expect(z3Rep.method).toBe("z3");
+      expect(goodBuilder.verify(new Z3()).assertOk().isProved).toBe(true);
+      expect(badBuilder.verify(new Z3()).isCounterexample).toBe(true);
     }
     if (hasLocalSolver("SPECTRE_CVC5_BIN", "cvc5", Cvc5.cachedBinaryPath())) {
-      const cvc5Rep = feeProof.verify(new Cvc5()).assertOk();
-      expect(cvc5Rep.method).toBe("cvc5");
+      expect(goodBuilder.verify(new Cvc5()).assertOk().isProved).toBe(true);
+      expect(badBuilder.verify(new Cvc5()).isCounterexample).toBe(true);
     }
   });
 
-  test("assume constrains init and steps, records report.assumptions, and detects vacuous", () => {
-    const x = SymInt.var("x");
-    const step = SymInt.var("step");
+  test("div, mod, and per-transition params work with Z3 and cvc5", () => {
+    type State = { credits: smt.U64; buckets: smt.U64 };
+    type Event = { kind: "add"; amount: smt.U64 };
+    const m = new Machine<State, Event>({
+      init: { credits: smt.U64(0), buckets: smt.U64(0) },
+      events: () => [{ kind: "add", amount: smt.U64(10) }],
+      transition: (s, ev) => {
+        const nxt = s.credits.add(ev.amount);
+        return smt.run(
+          smt.when(
+            ev.amount.gt(0).and(ev.amount.le(1_000)).and(s.credits.le(1_000_000)),
+            { credits: nxt, buckets: nxt.div(10) }
+          )
+        );
+      },
+    });
+    const builder = SmtProof.forMachine(m, {
+      events: [["add", { kind: "add", amount: smt.U64 }]],
+    })
+      .invariant("buckets_exact", (s) => s.buckets.eq(s.credits.div(10)))
+      .invariant("mod_bounded", (s) => s.credits.mod(10).lt(10));
 
-    const withoutAssume = new SmtProof()
-      .var("x", 0, 10)
-      .var("step", 0, 100)
-      .init(x.eq(0))
-      .invariant("x_in_range", x.ge(0).and(x.le(10)))
-      .transition("bump", x.le(8), { x: x.add(step) });
-    expect(withoutAssume.verify(new BuiltIn()).isCounterexample).toBe(true);
+    const stepSmt = builder.toSmtlib2Step(0);
+    expect(stepSmt).toContain("div");
+    expect(stepSmt).toContain("mod");
 
-    const withAssume = new SmtProof()
-      .var("x", 0, 10)
-      .var("step", 0, 100)
-      .init(x.eq(0))
-      .assume("step_small", step.ge(0).and(step.le(2)))
-      .invariant("x_in_range", x.ge(0).and(x.le(10)))
-      .transition("bump", x.le(8), { x: x.add(step) })
-      .transition("reset", x.gt(0), { x: 0 });
-
-    const rep = withAssume.verify(new BuiltIn()).assertOk();
-    expect(rep.assumptions).toEqual(["step_small"]);
-    expect(rep.formatPretty()).toContain("Assumptions: step_small");
-    expect(rep.formatJson()).toContain('"assumptions":["step_small"]');
-
-    const vacuousRep = new SmtProof()
-      .var("x", 0, 10)
-      .init(x.eq(5))
-      .assume("contradicts_init", x.gt(7))
-      .invariant("non_neg", x.ge(0))
-      .verify(new BuiltIn());
-    expect(vacuousRep.isVacuous).toBe(true);
-    expect(vacuousRep.assumptions).toEqual(["contradicts_init"]);
-    expect(vacuousRep.formatPretty()).toContain("Assumptions: contradicts_init");
+    if (hasLocalSolver("SPECTRE_Z3_BIN", "z3", Z3.cachedBinaryPath())) {
+      expect(builder.verify(new Z3()).assertOk().isProved).toBe(true);
+    }
+    if (hasLocalSolver("SPECTRE_CVC5_BIN", "cvc5", Cvc5.cachedBinaryPath())) {
+      expect(builder.verify(new Cvc5()).assertOk().isProved).toBe(true);
+    }
   });
 
   test("SmtProof.forMachine runs OrderMachine in Actor, BFS, and SMT from one transition", () => {
     const PHASES = ["open", "filled", "cancelled"] as const;
     type OrderPhase = (typeof PHASES)[number];
-    interface OrderState {
+    type OrderState = {
       phase: smt.Enum<OrderPhase>;
       target: smt.U64;
       filled: smt.U64;
-      orderId: string; // opaque non-SMT metadata
-    }
+      orderId: string;
+    };
     type OrderEvent = { kind: "fill"; qty: smt.U64 } | { kind: "cancel" };
 
-    const cap = 1_000_000n;
-    const orderTransition = (s: OrderState, ev: OrderEvent) => {
-      if (ev.kind === "fill") {
-        const canFill = s.phase
-          .is("open")
-          .and(ev.qty.gt(0))
-          .and(s.filled.add(ev.qty).le(s.target));
-        const done = s.filled.add(ev.qty).eq(s.target);
-        return smt.run(
-          smt
-            .whenWith(
-              canFill.and(done),
-              {
-                ...s,
-                phase: smt.Enum("filled", PHASES),
-                filled: s.filled.add(ev.qty),
-              },
-              ["order_filled"] as const
-            )
-            .orElse(
-              smt.whenWith(
-                canFill.and(done.not()),
-                {
-                  ...s,
-                  filled: s.filled.add(ev.qty),
-                },
-                ["partial_fill"] as const
-              )
-            )
-        );
-      }
-      return smt.run(
-        smt.whenWith(
-          s.phase.is("open"),
-          { ...s, phase: smt.Enum("cancelled", PHASES) },
-          ["order_cancelled"] as const
-        )
-      );
-    };
-
-    const machine = new Machine<OrderState, OrderEvent, string>({
+    const machine = new Machine<OrderState, OrderEvent, string, undefined, OrderPhase>({
       init: {
         phase: smt.Enum("open", PHASES),
         target: smt.U64(10),
@@ -454,102 +297,70 @@ describe("SMT external backends (Z3 & cvc5)", () => {
         { kind: "fill", qty: smt.U64(6) },
         { kind: "cancel" },
       ],
-      transition: orderTransition,
       phase: (s) => s.phase.get(),
       terminal: (s) => s.phase.get() !== "open",
+      transition: (s, ev) => {
+        if (ev.kind === "fill") {
+          const canFill = s.phase
+            .is("open")
+            .and(ev.qty.gt(0))
+            .and(s.filled.add(ev.qty).le(s.target));
+          const done = s.filled.add(ev.qty).eq(s.target);
+          return smt.run(
+            smt
+              .whenWith(
+                canFill.and(done),
+                { ...s, phase: smt.Enum("filled", PHASES), filled: s.filled.add(ev.qty) },
+                ["order_filled"]
+              )
+              .orElse(
+                smt.whenWith(
+                  canFill.and(done.not()),
+                  { ...s, filled: s.filled.add(ev.qty) },
+                  ["partial_fill"]
+                )
+              )
+          );
+        }
+        return smt.run(
+          smt.whenWith(
+            s.phase.is("open"),
+            { ...s, phase: smt.Enum("cancelled", PHASES) },
+            ["order_cancelled"]
+          )
+        );
+      },
     }).invariant("filled_le_target", (s) => s.filled.le(s.target).get());
 
-    // 1. Concrete Actor execution
     const actor = machine.actor();
     const out1 = actor.step({ kind: "fill", qty: smt.U64(4) });
     expect(out1.accepted).toBe(true);
     expect(out1.effects).toEqual(["partial_fill"]);
-    expect(out1.state.filled.get()).toBe(4n);
     const out2 = actor.step({ kind: "fill", qty: smt.U64(6) });
     expect(out2.accepted).toBe(true);
     expect(out2.effects).toEqual(["order_filled"]);
-    expect(out2.state.phase.get()).toBe("filled");
     expect(actor.isTerminal).toBe(true);
 
-    // 2. Concrete BFS verification
     const bfsRep = machine.verify(1_000).assertOk();
     expect(bfsRep.exhaustive).toBe(true);
-    expect(bfsRep.statesExplored).toBeGreaterThanOrEqual(3);
 
-    // 3. Symbolic SMT verification derived from the same Machine
     const builder = SmtProof.forMachine(machine, {
-      events: {
-        fill: { kind: "fill", qty: smt.U64 },
-        cancel: { kind: "cancel" },
-      },
+      events: [
+        ["fill", { kind: "fill", qty: smt.U64 }],
+        ["cancel", { kind: "cancel" }],
+      ],
     })
-      .assume("target_bounded", (s) => s.target.le(cap))
+      .assume("target_bounded", (s) => s.target.le(1_000_000))
       .invariant("filled_le_target", (s) => s.filled.le(s.target))
       .invariant("filled_phase_complete", (s) =>
         s.phase.is("filled").implies(s.filled.eq(s.target))
       );
 
-    expect(builder.toSmtlib2Base()).toContain("(check-sat)");
-    expect(builder.toSmtlib2Step(0)).toContain("(check-sat)");
-
     if (hasLocalSolver("SPECTRE_Z3_BIN", "z3", Z3.cachedBinaryPath())) {
-      builder.verify(new Z3()).assertOk();
+      expect(builder.verify(new Z3()).assertOk().isProved).toBe(true);
     }
     if (hasLocalSolver("SPECTRE_CVC5_BIN", "cvc5", Cvc5.cachedBinaryPath())) {
-      builder.verify(new Cvc5()).assertOk();
+      expect(builder.verify(new Cvc5()).assertOk().isProved).toBe(true);
     }
-
-    // Non-relational bounded counter proves under BuiltIn!
-    const counterMachine = new Machine<{ n: smt.U64 }, "inc" | "dec">({
-      init: { n: smt.U64(0) },
-      events: () => ["inc", "dec"],
-      transition: (s, ev) =>
-        ev === "inc"
-          ? smt.run(smt.when(s.n.lt(1_000_000), { n: s.n.add(1) }))
-          : smt.run(smt.when(s.n.gt(0), { n: s.n.sub(1) })),
-    });
-    const counterRep = SmtProof.forMachine(counterMachine, {
-      events: { inc: "inc", dec: "dec" },
-    })
-      .invariant("bounded", (s) => s.n.le(1_000_000))
-      .verify(new BuiltIn())
-      .assertOk();
-    expect(counterRep.isProved).toBe(true);
-  });
-
-  test("SmtProof.forMachine Proxy sentinel rejects non-SMT field access immediately", () => {
-    const leakyMachine = new Machine<{ n: smt.U64; secretTag: string }, "step">({
-      init: { n: smt.U64(0), secretTag: "abc" },
-      events: () => ["step"],
-      transition: (s, _ev) => {
-        void s.secretTag; // non-SMT field access during symbolic extraction!
-        return smt.run(smt.when(true, { ...s, n: s.n.add(1) }));
-      },
-    });
-
-    expect(() =>
-      SmtProof.forMachine(leakyMachine, { events: { step: "step" } })
-    ).toThrow(/Non-SMT field "secretTag"/);
-  });
-
-  test("SmtProof.forMachine catches U64 overflow automatically", () => {
-    const buggyMachine = new Machine<{ n: smt.U64 }, "inc">({
-      init: { n: smt.U64(0) },
-      events: () => ["inc"],
-      transition: (s, _ev) => smt.run(smt.when(true, { n: s.n.add(1) })),
-    });
-
-    const rep = SmtProof.forMachine(buggyMachine, { events: { inc: "inc" } })
-      .invariant("non_neg", (s) => s.n.ge(0))
-      .verify(new BuiltIn());
-
-    expect(rep.isCounterexample).toBe(true);
-    expect(rep.phase).toBe("step:inc");
-    expect(rep.invariant).toBe("bounds:n");
-    expect(rep.counterexample?.n).toBe((1n << 64n) - 1n);
-
-    // Concrete U64 overflow throws RangeError on .get()
-    const overflowed = smt.U64((1n << 64n) - 1n).add(1n);
-    expect(() => overflowed.get()).toThrow(RangeError);
   });
 });

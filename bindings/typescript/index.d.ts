@@ -556,17 +556,6 @@ export type SmtStatus = "proved" | "counterexample" | "vacuous" | "unknown";
 
 export type SmtBackendName = "builtin" | "built-in" | "z3" | "cvc5";
 
-export type SymIntInput = SymInt | number | bigint;
-
-export type SymBoolInput = SymBool | boolean;
-
-export type SmtUpdateValue = SymInt | SymBool | number | bigint | boolean;
-
-export type SmtTransitionParams = Record<
-  string,
-  readonly [number | bigint, number | bigint] | null
->;
-
 export interface SmtConfig {
   /** Overall wall-clock timeout in milliseconds (default: 5000). */
   timeoutMs?: number;
@@ -574,66 +563,6 @@ export interface SmtConfig {
   heuristicProbes?: number;
   /** Seed for the deterministic SplitMix64 PRNG in Stage 1. */
   rngSeed?: number | bigint;
-}
-
-/** Symbolic integer expression over unbounded mathematical integers (`Int`). */
-export declare class SymInt {
-  private constructor();
-
-  /** Reference a symbolic integer state variable by name. */
-  static var(name: string): SymInt;
-
-  /** Construct a symbolic integer constant. */
-  static const(value: number | bigint): SymInt;
-
-  /** Alias for `SymInt.const(value)` matching Rust's `SymInt::constant`. */
-  static constant(value: number | bigint): SymInt;
-
-  /** Conditional expression: `cond ? thenExpr : elseExpr`. */
-  static ite(
-    cond: SymBoolInput,
-    thenExpr: SymIntInput,
-    elseExpr: SymIntInput
-  ): SymInt;
-
-  /** Minimum of two symbolic integers. */
-  static min(a: SymIntInput, b: SymIntInput): SymInt;
-
-  /** Maximum of two symbolic integers. */
-  static max(a: SymIntInput, b: SymIntInput): SymInt;
-
-  add(other: SymIntInput): SymInt;
-  sub(other: SymIntInput): SymInt;
-  mul(other: SymIntInput): SymInt;
-  div(other: SymIntInput): SymInt;
-  mod(other: SymIntInput): SymInt;
-  neg(): SymInt;
-
-  eq(other: SymIntInput): SymBool;
-  ne(other: SymIntInput): SymBool;
-  lt(other: SymIntInput): SymBool;
-  le(other: SymIntInput): SymBool;
-  gt(other: SymIntInput): SymBool;
-  ge(other: SymIntInput): SymBool;
-}
-
-/** Symbolic boolean formula over `SymInt` expressions. */
-export declare class SymBool {
-  private constructor();
-
-  /** Construct a boolean constant (`true` or `false`). */
-  static const(value: boolean): SymBool;
-
-  /** Alias for `SymBool.const(value)` matching Rust's `SymBool::constant`. */
-  static constant(value: boolean): SymBool;
-
-  /** Reference a symbolic boolean variable declared with `SmtProof.boolVar(name)`. */
-  static var(name: string): SymBool;
-
-  and(other: SymBoolInput): SymBool;
-  or(other: SymBoolInput): SymBool;
-  not(): SymBool;
-  implies(other: SymBoolInput): SymBool;
 }
 
 /** Pure-Rust, zero-dependency SMT solver backend. */
@@ -711,58 +640,36 @@ export declare class SmtProofBuilder<S> {
   toSmtlib2Base(): string;
   toSmtlib2Step(transitionIdx: number): string;
   verify(backend?: SmtBackend, config?: SmtConfig): SmtReport;
-  asProof(): SmtProof;
-  intoProof(): SmtProof;
 }
 
-/** Inductive safety proof builder over symbolic integer and boolean variables. */
+/** Inductive safety verifier derived from a dual-mode `smt.*` `Machine`.
+ *
+ * Construct a proof exclusively via `SmtProof.forMachine(...)`.
+ */
 export declare class SmtProof {
-  constructor();
+  private constructor();
 
   static forMachine<S, E, Fx = unknown, Ctx = undefined, Phase = unknown>(
     machine: Machine<S, E, Fx, Ctx, Phase>,
     options: ForMachineOptions<S, E, Fx, Ctx>
   ): SmtProofBuilder<S>;
-
-  var(name: string, min: number | bigint, max: number | bigint): this;
-  unboundedVar(name: string): this;
-  boolVar(name: string): this;
-  init(expr: SymBoolInput): this;
-  assume(name: string, expr: SymBoolInput): this;
-  invariant(name: string, expr: SymBoolInput): this;
-  transition(
-    name: string,
-    guard: SymBoolInput,
-    updates: Record<string, SmtUpdateValue>,
-    params?: SmtTransitionParams
-  ): this;
-  transitionAlways(
-    name: string,
-    updates: Record<string, SmtUpdateValue>,
-    params?: SmtTransitionParams
-  ): this;
-
-  toSmtlib2Base(): string;
-  toSmtlib2Step(transitionIdx: number): string;
-  verify(backend?: SmtBackend, config?: SmtConfig): SmtReport;
 }
 
 export interface SmtIntValue<Self extends SmtIntValue<Self>> {
   readonly isSymbolic: boolean;
   get(): bigint;
-  asSym(): SymInt;
-  add(other: SmtIntValue<any> | number | bigint | SymInt): Self;
-  sub(other: SmtIntValue<any> | number | bigint | SymInt): Self;
-  mul(other: SmtIntValue<any> | number | bigint | SymInt): Self;
-  div(other: SmtIntValue<any> | number | bigint | SymInt): Self;
-  mod(other: SmtIntValue<any> | number | bigint | SymInt): Self;
+  add(other: SmtIntValue<any> | number | bigint): Self;
+  sub(other: SmtIntValue<any> | number | bigint): Self;
+  mul(other: SmtIntValue<any> | number | bigint): Self;
+  div(other: SmtIntValue<any> | number | bigint): Self;
+  mod(other: SmtIntValue<any> | number | bigint): Self;
   neg(): Self;
-  eq(other: SmtIntValue<any> | number | bigint | SymInt): smt.Bool;
-  ne(other: SmtIntValue<any> | number | bigint | SymInt): smt.Bool;
-  lt(other: SmtIntValue<any> | number | bigint | SymInt): smt.Bool;
-  le(other: SmtIntValue<any> | number | bigint | SymInt): smt.Bool;
-  gt(other: SmtIntValue<any> | number | bigint | SymInt): smt.Bool;
-  ge(other: SmtIntValue<any> | number | bigint | SymInt): smt.Bool;
+  eq(other: SmtIntValue<any> | number | bigint): smt.Bool;
+  ne(other: SmtIntValue<any> | number | bigint): smt.Bool;
+  lt(other: SmtIntValue<any> | number | bigint): smt.Bool;
+  le(other: SmtIntValue<any> | number | bigint): smt.Bool;
+  gt(other: SmtIntValue<any> | number | bigint): smt.Bool;
+  ge(other: SmtIntValue<any> | number | bigint): smt.Bool;
 }
 
 export interface SmtIntConstructor<T extends SmtIntValue<T>> {
@@ -779,13 +686,12 @@ export declare namespace smt {
   export interface Bool {
     readonly isSymbolic: boolean;
     get(): boolean;
-    asSym(): SymBool;
-    and(other: Bool | boolean | SymBool): Bool;
-    or(other: Bool | boolean | SymBool): Bool;
+    and(other: Bool | boolean): Bool;
+    or(other: Bool | boolean): Bool;
     not(): Bool;
-    implies(other: Bool | boolean | SymBool): Bool;
-    eq(other: Bool | boolean | SymBool): Bool;
-    ne(other: Bool | boolean | SymBool): Bool;
+    implies(other: Bool | boolean): Bool;
+    eq(other: Bool | boolean): Bool;
+    ne(other: Bool | boolean): Bool;
   }
   export const Bool: {
     new (value: boolean): Bool;
@@ -811,7 +717,6 @@ export declare namespace smt {
     readonly isSymbolic: boolean;
     readonly variants: readonly T[];
     get(): T;
-    asSym(): SymInt;
     eq(other: Enum<T> | T): Bool;
     ne(other: Enum<T> | T): Bool;
     is(variant: T): Bool;
@@ -836,8 +741,6 @@ export declare namespace smt {
 
   export {
     SmtProofBuilder,
-    SymInt,
-    SymBool,
     SmtProof,
     SmtReport,
     BuiltIn,

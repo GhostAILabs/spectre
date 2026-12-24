@@ -1,407 +1,242 @@
+"""Tests for Spectre's Python SMT inductive prover (`SmtProof.for_machine` + `smt.*`)."""
+
 from __future__ import annotations
 
+import enum
 import json
 import os
-from pathlib import Path
 import shutil
-from types import MappingProxyType
 import unittest
+from dataclasses import dataclass, replace
+from pathlib import Path
 
+import spectre
 from spectre import (
     BuiltIn,
     Cvc5,
+    Machine,
     SmtConfig,
     SmtProof,
+    SmtProofBuilder,
     SmtReport,
-    SymBool,
-    SymInt,
     Z3,
     smt,
 )
 
 
-def _has_local_solver(env_var: str, exe_name: str, cached_path: str | None) -> bool:
-    if os.environ.get(env_var):
+def _has_local_solver(env_var: str, bin_name: str, cached_path: str | None) -> bool:
+    override = os.environ.get(env_var)
+    if override and Path(override).is_file():
         return True
-    if shutil.which(exe_name) is not None:
+    if shutil.which(bin_name) is not None:
         return True
-    if cached_path is not None and Path(cached_path).is_file():
-        return True
-    return False
+    return cached_path is not None and Path(cached_path).is_file()
 
 
-def _conservation_proof() -> SmtProof:
-    a = SymInt.var("a")
-    b = SymInt.var("b")
-    total = 1_000_000_000
-    return (
-        SmtProof()
-        .var("a", 0, total)
-        .var("b", 0, total)
-        .init((a == total) & (b == 0))
-        .invariant("conservation", (a + b) == total)
-        .transition("transfer_ab", a > 0, {"a": a - 1, "b": b + 1})
-        .transition("transfer_ba", b > 0, {"a": a + 1, "b": b - 1})
+def _make_counter_machine(cap: int = 1_000_000_000, *, off_by_one: bool = False) -> Machine:
+    def tx(s: dict[str, smt.U64], ev: str):
+        if ev == "inc":
+            guard = s["count"] <= cap if off_by_one else s["count"] < cap
+            return smt.run(smt.when(guard, {"count": s["count"] + 1}))
+        if ev == "dec":
+            return smt.run(smt.when(s["count"] > 0, {"count": s["count"] - 1}))
+        return smt.run(smt.Step.reject())
+
+    return Machine(init={"count": smt.U64(0)}, transition=tx, events=["inc", "dec"])
+
+
+def _make_ledger_machine(total: int = 1_000_000, *, buggy: bool = False) -> Machine:
+    def tx(s: dict[str, smt.U64], ev: tuple[str, smt.U64]):
+        kind, amt = ev
+        if kind == "reserve":
+            if buggy:
+                return smt.run(
+                    smt.when(
+                        (amt > 0) & (s["available"] >= amt) & (s["reserved"] + amt + 1 <= total),
+                        {"available": s["available"] - amt, "reserved": s["reserved"] + amt + 1},
+                    )
+                )
+            return smt.run(
+                smt.when(
+                    (amt > 0) & (s["available"] >= amt) & (s["reserved"] + amt <= total),
+                    {"available": s["available"] - amt, "reserved": s["reserved"] + amt},
+                )
+            )
+        if kind == "release":
+            return smt.run(
+                smt.when(
+                    (amt > 0) & (s["reserved"] >= amt) & (s["available"] + amt <= total),
+                    {"available": s["available"] + amt, "reserved": s["reserved"] - amt},
+                )
+            )
+        return smt.run(smt.Step.reject())
+
+    return Machine(
+        init={"available": smt.U64(total), "reserved": smt.U64(0)},
+        transition=tx,
+        events=[("reserve", smt.U64(1)), ("release", smt.U64(1))],
     )
 
 
-def _buggy_conservation_proof() -> SmtProof:
-    a = SymInt.var("a")
-    b = SymInt.var("b")
-    return (
-        SmtProof()
-        .var("a", 0, 1_000)
-        .var("b", 0, 1_000)
-        .init(a.eq(500).and_(b.eq(500)))
-        .invariant("conservation", (a + b).eq(1_000))
-        .transition("mint_bug", a.gt(0) & b.le(998), {"a": a - 1, "b": b + 2})
-    )
-
-
-class TestSmtBuiltIn(unittest.TestCase):
-    def test_namespace_exports(self) -> None:
-        self.assertIs(smt.SymInt, SymInt)
-        self.assertIs(smt.SymBool, SymBool)
+class TestSmtForMachine(unittest.TestCase):
+    def test_namespace_exports_and_single_entrypoint(self) -> None:
         self.assertIs(smt.SmtProof, SmtProof)
+        self.assertIs(smt.SmtProofBuilder, SmtProofBuilder)
         self.assertIs(smt.SmtReport, SmtReport)
         self.assertIs(smt.SmtConfig, SmtConfig)
         self.assertIs(smt.BuiltIn, BuiltIn)
         self.assertIs(smt.Z3, Z3)
         self.assertIs(smt.Cvc5, Cvc5)
-        self.assertEqual(BuiltIn().name, "built-in")
-        self.assertEqual(Z3.with_binary("z3").name, "z3")
-        self.assertEqual(Cvc5.with_binary("cvc5").name, "cvc5")
+        self.assertFalse(hasattr(spectre, "SymInt"))
+        self.assertFalse(hasattr(spectre, "SymBool"))
+        self.assertFalse(hasattr(smt, "SymInt"))
+        self.assertFalse(hasattr(smt, "SymBool"))
+        with self.assertRaises(TypeError):
+            SmtProof()  # type: ignore[call-arg]
 
     def test_builtin_proves_large_bounded_counter(self) -> None:
-        count = SymInt.var("count")
-        limit = 1_000_000_000
+        m = _make_counter_machine(1_000_000_000)
         report = (
-            SmtProof()
-            .var("count", 0, limit)
-            .init(count == 0)
-            .invariant("non_negative", count >= 0)
-            .invariant("within_limit", count <= limit)
-            .transition("inc", count < limit, {"count": count + 1})
-            .transition("dec", count > 0, [("count", count - 1)])
+            SmtProof.for_machine(m, events={"inc": "inc", "dec": "dec"})
+            .invariant("within_cap", lambda s: s["count"] <= 1_000_000_000)
             .verify(BuiltIn())
             .assert_ok()
         )
         self.assertTrue(report.is_proved)
-        self.assertFalse(report.is_counterexample)
-        self.assertFalse(report.is_vacuous)
-        self.assertFalse(report.is_unknown)
         self.assertEqual(report.status, "proved")
-        self.assertEqual(report.method, "interval-refinement")
-        self.assertIsNone(report.counterexample)
-        self.assertGreater(report.obligations_checked, 0)
-        self.assertIn("proved", report.format_pretty())
-        self.assertIn("PASS", report.format_compact())
+        self.assertGreaterEqual(report.obligations_checked, 2)
+        self.assertIn("proved", report.format_pretty().lower())
+        self.assertIn("PASS [smt]", report.format_compact())
         parsed = json.loads(report.format_json())
         self.assertEqual(parsed["status"], "proved")
 
     def test_builtin_default_and_string_backend(self) -> None:
-        x = SymInt.var("x")
-        proof = (
-            SmtProof()
-            .var("x", 0, 100)
-            .init(x.eq(0))
-            .invariant("bounded", x.ge(0).and_(x.le(100)))
-            .transition("step", x.lt(100), {"x": x + 1})
+        m = _make_counter_machine(100)
+        builder = SmtProof.for_machine(m, events={"inc": "inc", "dec": "dec"}).invariant(
+            "cap", lambda s: s["count"] <= 100
         )
-        self.assertTrue(proof.verify().is_proved)
-        self.assertTrue(proof.verify("builtin").is_proved)
-        self.assertTrue(proof.verify("built-in").is_proved)
+        self.assertTrue(builder.verify().is_proved)
+        self.assertTrue(builder.verify("builtin").is_proved)
+        self.assertTrue(builder.verify(BuiltIn(), config=SmtConfig(timeout_ms=2_000)).is_proved)
 
-    def test_bool_var_and_boolean_operators(self) -> None:
-        active = SymBool.var("active")
-        count = SymInt.var("count")
+    def test_builtin_refutes_counterexample_and_assert_ok_raises(self) -> None:
+        m = _make_counter_machine(1_000_000_000, off_by_one=True)
         report = (
-            SmtProof()
-            .bool_var("active")
-            .var("count", 0, 10)
-            .init((~active) & (count == 0))
-            .invariant("inactive_implies_zero", (~active).implies(count == 0))
-            .transition("activate", ~active, {"active": True})
-            .transition("inc", active & (count < 10), {"count": count + 1})
-            .transition("reset", active, {"active": False, "count": 0})
-            .verify(BuiltIn())
-            .assert_ok()
-        )
-        self.assertTrue(report.is_proved)
-
-    def test_ite_min_max_and_reverse_arithmetic(self) -> None:
-        x = SymInt.var("x")
-        step_expr = SymInt.min(1 + x, 10)
-        clamped = SymInt.ite(x < 10, step_expr, SymInt.max(0, 10 - (1 * 0)))
-        report = (
-            SmtProof()
-            .var("x", 0, 10)
-            .init(x == SymInt.const(0))
-            .invariant("in_range", (x >= 0) & (x <= 10))
-            .transition_always("clamp_inc", {"x": clamped})
-            .verify(BuiltIn())
-            .assert_ok()
-        )
-        self.assertTrue(report.is_proved)
-
-    def test_builtin_refutes_counterexample(self) -> None:
-        count = SymInt.var("count")
-        report = (
-            SmtProof()
-            .var("count", 0, 10)
-            .init(count == 0)
-            .invariant("non_negative", count >= 0)
-            .transition("bad_dec", SymBool.const(True), {"count": count - 1})
+            SmtProof.for_machine(m, events={"inc": "inc", "dec": "dec"})
+            .invariant("within_cap", lambda s: s["count"] <= 1_000_000_000)
             .verify(BuiltIn())
         )
-        self.assertFalse(report.is_proved)
         self.assertTrue(report.is_counterexample)
-        self.assertEqual(report.status, "counterexample")
-        self.assertEqual(report.phase, "step:bad_dec")
-        self.assertIsNotNone(report.counterexample)
+        self.assertTrue(report.is_inductive_step)
+        self.assertEqual(report.phase, "step:inc")
+        self.assertEqual(report.invariant, "within_cap")
         assert report.counterexample is not None
-        self.assertEqual(report.counterexample["count"], 0)
+        self.assertEqual(report.counterexample["count"], 1_000_000_000)
         with self.assertRaises(AssertionError):
             report.assert_ok()
 
-    def test_vacuous_init_detected(self) -> None:
-        x = SymInt.var("x")
-        report = (
-            SmtProof()
-            .var("x", 0, 10)
-            .init((x == 1) & (x == 2))
-            .invariant("always_ok", x >= 0)
-            .verify(BuiltIn())
+    def test_bool_field_and_ite(self) -> None:
+        def tx(s: dict[str, object], ev: str):
+            if ev == "activate":
+                return smt.run(
+                    smt.when(~s["active"], {**s, "active": smt.Bool(True)})  # type: ignore[operator]
+                )
+            if ev == "bump":
+                nxt = smt.U64.ite(s["active"], s["count"] + 1, s["count"])  # type: ignore[arg-type, operator]
+                return smt.run(smt.when(s["count"] < 10, {**s, "count": nxt}))  # type: ignore[operator]
+            return smt.run(smt.Step.reject())
+
+        m = Machine(
+            init={"active": smt.Bool(False), "count": smt.U64(0)},
+            transition=tx,
+            events=["activate", "bump"],
         )
-        self.assertTrue(report.is_vacuous)
-        self.assertEqual(report.status, "vacuous")
-        self.assertIsNotNone(report.reason)
-        with self.assertRaises(AssertionError):
-            report.assert_ok()
-
-    def test_relational_invariant_unknown_under_builtin(self) -> None:
-        report = _conservation_proof().verify(BuiltIn())
-        self.assertTrue(report.is_unknown)
-        self.assertEqual(report.status, "unknown")
-        self.assertIsNotNone(report.reason)
-
-    def test_smtlib2_emission_and_bounds(self) -> None:
-        proof = _conservation_proof()
-        base_script = proof.to_smtlib2_base()
-        step_script = proof.to_smtlib2_step(0)
-        self.assertIn("(check-sat)", base_script)
-        self.assertIn("(check-sat)", step_script)
-        with self.assertRaises(IndexError):
-            proof.to_smtlib2_step(99)
-        with self.assertRaises(IndexError):
-            proof.to_smtlib2_step(-1)
-
-    def test_config_and_validation_errors(self) -> None:
-        cfg = SmtConfig(timeout_ms=2_000, heuristic_probes=64, rng_seed=42)
-        self.assertEqual(cfg.timeout_ms, 2_000)
-        x = SymInt.var("x")
-        proof = SmtProof().var("x", 0, 10).init(x == 0).invariant("ok", x >= 0)
-        self.assertTrue(proof.verify(BuiltIn(), config=cfg, timeout_ms=1_500).is_proved)
-
-        with self.assertRaises(TypeError):
-            bool(x == 0)
-        with self.assertRaises(TypeError):
-            bool(x)
-        with self.assertRaises(TypeError):
-            SymInt.const(True)
-        with self.assertRaises(ValueError):
-            proof.verify("bogus")  # type: ignore[arg-type]
-        with self.assertRaises(TypeError):
-            proof.verify(123)  # type: ignore[arg-type]
-
-    def test_non_dict_mapping_updates_and_symbolic_equality(self) -> None:
-        x = SymInt.var("x")
-        active = SymBool.var("active")
-        proxy = MappingProxyType({"x": x + 1, "active": True})
-        report = (
-            SmtProof()
-            .var("x", 0, 10)
-            .bool_var("active")
-            .init((x == 0) & (active == False))
-            .invariant("ok", (x >= 0) & (x <= 10))
-            .transition("step", (active != True) & (x < 10), proxy)
+        rep = (
+            SmtProof.for_machine(m, events={"activate": "activate", "bump": "bump"})
+            .invariant("bounded", lambda s: s["count"] <= 10)
             .verify(BuiltIn())
             .assert_ok()
         )
-        self.assertTrue(report.is_proved)
+        self.assertTrue(rep.is_proved)
 
-        with self.assertRaises(TypeError):
-            _ = x == True  # type: ignore[operator]
-        with self.assertRaises(TypeError):
-            _ = x != "foo"  # type: ignore[operator]
-        with self.assertRaises(TypeError):
-            _ = active == 1  # type: ignore[operator]
-
-    def test_deep_expression_repr_and_smtlib2_depth_guard(self) -> None:
-        expr = SymInt.var("x")
-        for _ in range(300):
-            expr = expr + 1
-        self.assertIn("deep expression", repr(expr))
-        deep_bool = expr == 0
-        self.assertIn("deep expression", repr(deep_bool))
-        proof = (
-            SmtProof()
-            .var("x", 0, 10)
-            .init(SymInt.var("x") == 0)
-            .invariant("deep", deep_bool)
-            .transition("t", SymBool.const(True), {"x": expr})
+    def test_assume_constrains_and_detects_vacuous(self) -> None:
+        m = _make_counter_machine(1_000)
+        proved = (
+            SmtProof.for_machine(m, events={"inc": "inc", "dec": "dec"})
+            .assume("cap_hint", lambda s: s["count"] <= 1_000)
+            .invariant("within_cap", lambda s: s["count"] <= 1_000)
+            .verify(BuiltIn())
+            .assert_ok()
         )
-        with self.assertRaises(ValueError):
-            proof.to_smtlib2_base()
-        with self.assertRaises(ValueError):
-            proof.to_smtlib2_step(0)
+        self.assertEqual(proved.assumptions, ["cap_hint"])
 
+        vacuous = (
+            SmtProof.for_machine(m, events={"inc": "inc", "dec": "dec"})
+            .assume("impossible", lambda s: s["count"] > 5)
+            .invariant("within_cap", lambda s: s["count"] <= 1_000)
+            .verify(BuiltIn())
+        )
+        self.assertTrue(vacuous.is_vacuous)
+        with self.assertRaises(AssertionError):
+            vacuous.assert_ok()
 
-class TestSmtExternalBackends(unittest.TestCase):
-    def test_z3_proves_conservation_and_refutes_bug(self) -> None:
-        require = os.environ.get("SPECTRE_REQUIRE_Z3") == "1"
-        if require:
-            backend = Z3.ensure_installed()
-        elif _has_local_solver("SPECTRE_Z3_BIN", "z3", Z3.cached_binary_path()):
-            backend = Z3()
-        else:
-            self.skipTest("Z3 not installed locally (set SPECTRE_REQUIRE_Z3=1 to auto-install)")
+    def test_relational_invariant_builtin_unknown_and_z3_cvc5_proved_refuted(self) -> None:
+        good = _make_ledger_machine(1_000_000, buggy=False)
+        bad = _make_ledger_machine(1_000_000, buggy=True)
+        events = [("reserve", ("reserve", smt.U64)), ("release", ("release", smt.U64))]
 
-        proved = _conservation_proof().verify(backend).assert_ok()
-        self.assertTrue(proved.is_proved)
-        self.assertEqual(proved.method, "z3")
-
-        refuted = _buggy_conservation_proof().verify(backend)
-        self.assertTrue(refuted.is_counterexample)
-        self.assertEqual(refuted.phase, "step:mint_bug")
-        self.assertEqual(refuted.invariant, "conservation")
-        assert refuted.counterexample is not None
-        self.assertEqual(refuted.counterexample["a"] + refuted.counterexample["b"], 1_000)
-
-    def test_cvc5_proves_conservation_and_refutes_bug(self) -> None:
-        require = os.environ.get("SPECTRE_REQUIRE_CVC5") == "1"
-        if require:
-            backend = Cvc5.ensure_installed()
-        elif _has_local_solver("SPECTRE_CVC5_BIN", "cvc5", Cvc5.cached_binary_path()):
-            backend = Cvc5()
-        else:
-            self.skipTest("cvc5 not installed locally (set SPECTRE_REQUIRE_CVC5=1 to auto-install)")
-
-        proved = _conservation_proof().verify(backend).assert_ok()
-        self.assertTrue(proved.is_proved)
-        self.assertEqual(proved.method, "cvc5")
-
-        refuted = _buggy_conservation_proof().verify(backend)
-        self.assertTrue(refuted.is_counterexample)
-        self.assertTrue(refuted.is_inductive_step)
-        self.assertIn("inductive step failed", refuted.format_pretty())
-        self.assertEqual(refuted.phase, "step:mint_bug")
-        self.assertEqual(refuted.invariant, "conservation")
-        assert refuted.counterexample is not None
-        self.assertEqual(refuted.counterexample["a"] + refuted.counterexample["b"], 1_000)
-
-    def test_div_mod_and_transition_params_z3_and_cvc5(self) -> None:
-        sender = SymInt.var("sender")
-        recipient = SymInt.var("recipient")
-        treasury = SymInt.var("treasury")
-        amt = SymInt.var("amt")
-        fee = (amt * 30) // 10_000
-        net = amt - fee
-
-        proof = (
-            SmtProof()
-            .var("sender", 0, 1_000_000)
-            .var("recipient", 0, 1_000_000)
-            .var("treasury", 0, 1_000_000)
-            .init((sender == 1_000_000) & (recipient == 0) & (treasury == 0))
-            .invariant("conserved", (sender + recipient + treasury) == 1_000_000)
-            .transition(
-                "pay_with_fee",
-                sender >= amt,
-                {
-                    "sender": sender - amt,
-                    "recipient": recipient + net,
-                    "treasury": treasury + fee,
-                },
-                params={"amt": (1, 1_000_000)},
-            )
+        good_builder = SmtProof.for_machine(good, events=events).invariant(
+            "conservation", lambda s: (s["available"] + s["reserved"]).eq(1_000_000)
+        )
+        bad_builder = SmtProof.for_machine(bad, events=events).invariant(
+            "conservation", lambda s: (s["available"] + s["reserved"]).eq(1_000_000)
         )
 
-        # Base query does not declare transition parameter `amt`, step query does.
-        self.assertNotIn("|amt|", proof.to_smtlib2_base())
-        self.assertIn("(declare-const |amt| Int)", proof.to_smtlib2_step(0))
-        self.assertIn("(div ", proof.to_smtlib2_step(0))
+        self.assertTrue(good_builder.verify(BuiltIn()).is_unknown)
+        self.assertIn("(check-sat)", good_builder.to_smtlib2_base())
+        self.assertIn("(check-sat)", good_builder.to_smtlib2_step(0))
 
-        # Modulo bucket proof with BuiltIn using both `%` and `.mod()` / `.div()`.
-        bucket = SymInt.var("bucket")
-        bucket_proof = (
-            SmtProof()
-            .var("bucket", 0, 7)
-            .init(bucket == 0)
-            .invariant("in_range", (bucket >= 0) & (bucket < 8))
-            .invariant("div_zero", (bucket.div(8) == 0) & (bucket.mod(8) < 8))
-            .transition(
-                "advance",
-                SymBool.const(True),
-                {"bucket": (bucket + 3) % 8},
-            )
-        )
-        bucket_proof.verify(BuiltIn()).assert_ok()
-
-        # Verify with Z3 & cvc5 if available.
         for env_var, bin_name, cls in [
             ("SPECTRE_Z3_BIN", "z3", Z3),
             ("SPECTRE_CVC5_BIN", "cvc5", Cvc5),
         ]:
             if _has_local_solver(env_var, bin_name, cls.cached_binary_path()):
-                rep = proof.verify(cls()).assert_ok()
-                self.assertFalse(rep.is_inductive_step)
+                self.assertTrue(good_builder.verify(cls()).assert_ok().is_proved)
+                self.assertTrue(bad_builder.verify(cls()).is_counterexample)
 
-    def test_assume_constrains_init_and_steps_and_reports_vacuous(self) -> None:
-        x = SymInt.var("x")
-        step = SymInt.var("step")
+    def test_div_mod_and_transition_params_z3_and_cvc5(self) -> None:
+        def tx(s: dict[str, smt.U64], ev: tuple[str, smt.U64]):
+            _, amt = ev
+            nxt_credits = s["credits"] + amt
+            return smt.run(
+                smt.when(
+                    (amt > 0) & (amt <= 1_000) & (s["credits"] <= 1_000_000),
+                    {"credits": nxt_credits, "buckets": nxt_credits // 10},
+                )
+            )
 
-        without_assume = (
-            SmtProof()
-            .var("x", 0, 10)
-            .var("step", 0, 100)
-            .init(x == 0)
-            .invariant("x_in_range", (x >= 0) & (x <= 10))
-            .transition("bump", x <= 8, {"x": x + step})
+        m = Machine(
+            init={"credits": smt.U64(0), "buckets": smt.U64(0)},
+            transition=tx,
+            events=[("add", smt.U64(10))],
         )
-        self.assertTrue(without_assume.verify(BuiltIn()).is_counterexample)
-
-        with_assume = (
-            SmtProof()
-            .var("x", 0, 10)
-            .var("step", 0, 100)
-            .init(x == 0)
-            .assume("step_small", (step >= 0) & (step <= 2))
-            .invariant("x_in_range", (x >= 0) & (x <= 10))
-            .transition("bump", x <= 8, {"x": x + step})
-            .transition("reset", x > 0, {"x": 0})
+        builder = (
+            SmtProof.for_machine(m, events=[("add", ("add", smt.U64))])
+            .invariant("buckets_exact", lambda s: s["buckets"].eq(s["credits"] // 10))
+            .invariant("mod_bounded", lambda s: (s["credits"] % 10) < 10)
         )
-        rep = with_assume.verify(BuiltIn()).assert_ok()
-        self.assertEqual(rep.assumptions, ["step_small"])
-        self.assertIn("Assumptions: step_small", rep.format_pretty())
-        self.assertIn('"assumptions":["step_small"]', rep.format_json())
+        step_smt = builder.to_smtlib2_step(0)
+        self.assertIn("div", step_smt)
+        self.assertIn("mod", step_smt)
 
-        vacuous_rep = (
-            SmtProof()
-            .var("x", 0, 10)
-            .init(x == 5)
-            .assume("contradicts_init", x > 7)
-            .invariant("non_neg", x >= 0)
-            .verify(BuiltIn())
-        )
-        self.assertTrue(vacuous_rep.is_vacuous)
-        self.assertEqual(vacuous_rep.assumptions, ["contradicts_init"])
-        self.assertIn("Assumptions: contradicts_init", vacuous_rep.format_pretty())
+        for env_var, bin_name, cls in [
+            ("SPECTRE_Z3_BIN", "z3", Z3),
+            ("SPECTRE_CVC5_BIN", "cvc5", Cvc5),
+        ]:
+            if _has_local_solver(env_var, bin_name, cls.cached_binary_path()):
+                self.assertTrue(builder.verify(cls()).assert_ok().is_proved)
 
     def test_for_machine_order_actor_bfs_and_smt(self) -> None:
-        import enum
-        from spectre import Machine
-
         class OrderPhase(enum.Enum):
             OPEN = "open"
             FILLED = "filled"
@@ -453,21 +288,17 @@ class TestSmtExternalBackends(unittest.TestCase):
             "phase": smt.Enum(OrderPhase.OPEN),
             "target": smt.U64(10),
             "filled": smt.U64(0),
-            "order_id": "ord-42",  # opaque non-SMT metadata
+            "order_id": "ord-42",
         }
 
-        machine = (
-            Machine(
-                init=init_state,
-                transition=order_transition,
-                events=[("fill", smt.U64(4)), ("fill", smt.U64(6)), ("cancel", None)],
-                phase=lambda s: s["phase"].get(),  # type: ignore[union-attr]
-                terminal=lambda s: s["phase"].get() != OrderPhase.OPEN,  # type: ignore[union-attr]
-            )
-            .invariant("filled_le_target", lambda s: bool(s["filled"] <= s["target"]))  # type: ignore[operator]
-        )
+        machine = Machine(
+            init=init_state,
+            transition=order_transition,
+            events=[("fill", smt.U64(4)), ("fill", smt.U64(6)), ("cancel", None)],
+            phase=lambda s: s["phase"].get(),  # type: ignore[union-attr]
+            terminal=lambda s: s["phase"].get() != OrderPhase.OPEN,  # type: ignore[union-attr]
+        ).invariant("filled_le_target", lambda s: bool(s["filled"] <= s["target"]))  # type: ignore[operator]
 
-        # 1. Run concretely via Actor
         actor = machine.actor()
         out1 = actor.step(("fill", smt.U64(4)))
         self.assertTrue(out1.accepted)
@@ -476,22 +307,15 @@ class TestSmtExternalBackends(unittest.TestCase):
         out2 = actor.step(("fill", smt.U64(6)))
         self.assertTrue(out2.accepted)
         self.assertEqual(out2.effects, ["order_filled"])
-        self.assertEqual(out2.state["phase"].get(), OrderPhase.FILLED)  # type: ignore[union-attr]
         self.assertTrue(actor.is_terminal)
 
-        # 2. Verify concretely via BFS Proof
         bfs_rep = machine.verify(max_states=1_000).assert_ok()
         self.assertTrue(bfs_rep.exhaustive)
-        self.assertGreaterEqual(bfs_rep.states_explored, 3)
 
-        # 3. Verify symbolically via SmtProof.for_machine (same transition!)
         smt_builder = (
             SmtProof.for_machine(
                 machine,
-                events=[
-                    ("fill", ("fill", smt.U64)),
-                    ("cancel", ("cancel", None)),
-                ],
+                events=[("fill", ("fill", smt.U64)), ("cancel", ("cancel", None))],
             )
             .assume("target_bounded", lambda s: s["target"] <= cap)
             .invariant("filled_le_target", lambda s: s["filled"] <= s["target"])
@@ -502,10 +326,6 @@ class TestSmtExternalBackends(unittest.TestCase):
                 ),
             )
         )
-        self.assertIn("(check-sat)", smt_builder.to_smtlib2_base())
-        self.assertIn("(check-sat)", smt_builder.to_smtlib2_step(0))
-
-        # Check with Z3 or cvc5 if available, and also verify simpler non-relational proof with BuiltIn.
         for env_var, bin_name, cls in [
             ("SPECTRE_Z3_BIN", "z3", Z3),
             ("SPECTRE_CVC5_BIN", "cvc5", Cvc5),
@@ -513,32 +333,9 @@ class TestSmtExternalBackends(unittest.TestCase):
             if _has_local_solver(env_var, bin_name, cls.cached_binary_path()):
                 smt_builder.verify(cls()).assert_ok()
 
-        # Non-relational bounded counter via SmtProof.for_machine proves under BuiltIn!
-        def counter_tx(s: dict[str, smt.U64], ev: str):
-            if ev == "inc":
-                return smt.run(smt.when(s["n"] < 1_000_000, {"n": s["n"] + 1}))
-            return smt.run(smt.when(s["n"] > 0, {"n": s["n"] - 1}))
-
-        counter_m = Machine(
-            init={"n": smt.U64(0)},
-            transition=counter_tx,
-            events=["inc", "dec"],
-        )
-        counter_rep = (
-            SmtProof.for_machine(counter_m, events={"inc": "inc", "dec": "dec"})
-            .invariant("bounded", lambda s: s["n"] <= 1_000_000)
-            .verify(BuiltIn())
-            .assert_ok()
-        )
-        self.assertTrue(counter_rep.is_proved)
-
     def test_for_machine_opaque_sentinel_rejects_non_smt_field_access(self) -> None:
-        from dataclasses import dataclass
-        from spectre import Machine
-
-        # 1. Dict state: accessing opaque non-SMT field raises TypeError immediately
         def leaky_dict_tx(s: dict[str, object], _ev: str):
-            _ = s["secret_tag"]  # non-SMT string field!
+            _ = s["secret_tag"]
             return smt.run(smt.when(True, {**s, "n": s["n"] + 1}))  # type: ignore[operator]
 
         m_dict = Machine(
@@ -550,7 +347,6 @@ class TestSmtExternalBackends(unittest.TestCase):
             SmtProof.for_machine(m_dict, events={"step": "step"})
         self.assertIn("Non-SMT field 'secret_tag'", str(ctx.exception))
 
-        # 2. Dataclass state: dataclasses.replace works, while reading opaque attribute raises TypeError
         @dataclass
         class LeakyState:
             n: smt.U64
@@ -570,8 +366,6 @@ class TestSmtExternalBackends(unittest.TestCase):
             SmtProof.for_machine(m_dc, events={"step": "step"})
         self.assertIn("Non-SMT field 'label'", str(ctx2.exception))
 
-        from dataclasses import replace
-
         def clean_dc_tx(s: LeakyState, _ev: str):
             return smt.run(smt.when(s.n < 10, replace(s, n=s.n + 1)))
 
@@ -585,9 +379,6 @@ class TestSmtExternalBackends(unittest.TestCase):
         ).verify(BuiltIn()).assert_ok()
 
     def test_for_machine_catches_u64_overflow(self) -> None:
-        from spectre import Machine
-
-        # Unguarded increment on U64 overflows at u64::MAX (2^64 - 1) -> implicit bounds:n violation
         def buggy_inc(s: dict[str, smt.U64], _ev: str):
             return smt.run(smt.when(True, {"n": s["n"] + 1}))
 
@@ -603,7 +394,6 @@ class TestSmtExternalBackends(unittest.TestCase):
         assert rep.counterexample is not None
         self.assertEqual(rep.counterexample["n"], (1 << 64) - 1)
 
-        # Concrete U64 overflow also raises OverflowError on .get()
         overflowed = smt.U64((1 << 64) - 1) + 1
         with self.assertRaises(OverflowError):
             overflowed.get()

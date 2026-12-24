@@ -23,7 +23,7 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ### Added
 
-- **SMT inductive prover**: expose `SymInt`, `SymBool`, `SmtProof`, and `BuiltIn` / `Z3` / `Cvc5` backends in the Python and TypeScript bindings.
+- **SMT inductive prover**: expose `SmtProof`, `SmtProofBuilder`, and `BuiltIn` / `Z3` / `Cvc5` backends in the Python and TypeScript bindings.
 - **Native prebuilt packages**: full six-target PyPI and npm matrix (Linux x64/arm64 glibc and Alpine/musl, macOS arm64, Windows x64), with automatic musl detection.
 - **Examples**: add the distributed-contention `multi_service_world`, `inventory_management`, and unified BFS+SMT `concurrent_payments` examples across Rust, Python, and TypeScript.
 - **Release automation**: add idempotent multi-registry release workflow and fix Linux sdist packaging.

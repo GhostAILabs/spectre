@@ -178,11 +178,11 @@ impl Bool {
         Self(BoolRepr::Concrete(value))
     }
     /// Construct a symbolic `Bool` from a [`SymBool`] expression.
-    pub fn from_sym(expr: SymBool) -> Self {
+    pub(crate) fn from_sym(expr: SymBool) -> Self {
         Self(BoolRepr::Sym(expr))
     }
     /// Construct a symbolic `Bool` referencing variable `name`.
-    pub fn sym_var(name: impl Into<String>) -> Self {
+    pub(crate) fn sym_var(name: impl Into<String>) -> Self {
         Self(BoolRepr::SymVar(name.into()))
     }
     /// Return the concrete `bool` if concrete, or `None` if symbolic.
@@ -199,7 +199,7 @@ impl Bool {
             .expect("called `smt::Bool::get()` on a symbolic value")
     }
     /// Convert to a [`SymBool`] expression.
-    pub fn as_sym(&self) -> SymBool {
+    pub(crate) fn as_sym(&self) -> SymBool {
         match &self.0 {
             BoolRepr::Concrete(b) => SymBool::constant(*b),
             BoolRepr::Err(msg) => panic!("{msg}"),
@@ -551,13 +551,13 @@ macro_rules! define_smt_int {
             /// Construct a concrete value.
             pub fn new(value: $Prim) -> Self { Self(IntVal::Concrete(value)) }
             /// Construct a symbolic value from a [`SymInt`] expression.
-            pub fn from_sym(expr: SymInt) -> Self { Self(IntVal::Sym(expr)) }
+            pub(crate) fn from_sym(expr: SymInt) -> Self { Self(IntVal::Sym(expr)) }
             /// Return the concrete value if concrete and in range, or `None` otherwise.
             pub fn as_concrete(&self) -> Option<$Prim> { self.0.as_concrete() }
             /// Unwrap the concrete value (panics if symbolic or out of range).
             pub fn get(&self) -> $Prim { self.0.get(stringify!($Name), <$Prim>::MIN, <$Prim>::MAX) }
             /// Convert to a [`SymInt`] expression.
-            pub fn as_sym(&self) -> SymInt { self.0.as_sym() }
+            pub(crate) fn as_sym(&self) -> SymInt { self.0.as_sym() }
             /// Equality comparison (`self == other`).
             pub fn eq(&self, o: impl Into<Self>) -> Bool { self.0.cmp(&o.into().0, |a, b| a == b, SymInt::eq) }
             /// Inequality comparison (`self != other`).
@@ -691,7 +691,7 @@ impl<T: SmtEnum> Enum<T> {
         Self(EnumRepr::Concrete(value))
     }
     /// Construct a symbolic `Enum<T>` from a [`SymInt`] discriminant expression.
-    pub fn from_sym(expr: SymInt) -> Self {
+    pub(crate) fn from_sym(expr: SymInt) -> Self {
         Self(EnumRepr::Sym(expr))
     }
     /// Return the concrete variant if concrete, or `None` if symbolic.
@@ -708,7 +708,7 @@ impl<T: SmtEnum> Enum<T> {
             .expect("called `smt::Enum::get()` on a symbolic value")
     }
     /// Convert to a [`SymInt`] discriminant expression.
-    pub fn as_sym(&self) -> SymInt {
+    pub(crate) fn as_sym(&self) -> SymInt {
         match &self.0 {
             EnumRepr::Concrete(v) => SymInt::constant(v.to_discriminant() as i128),
             EnumRepr::Err(msg) => panic!("{msg}"),
@@ -949,14 +949,6 @@ where
     /// Execute verification using an explicit backend instance and [`SmtConfig`].
     pub fn verify_with<B: SmtBackend>(&self, backend: &B, config: SmtConfig) -> SmtReport {
         self.proof.verify_with(backend, config)
-    }
-    /// Borrow the underlying [`SmtProof`].
-    pub fn as_proof(&self) -> &SmtProof {
-        &self.proof
-    }
-    /// Consume this builder and return the underlying [`SmtProof`].
-    pub fn into_proof(self) -> SmtProof {
-        self.proof
     }
 }
 

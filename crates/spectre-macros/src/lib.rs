@@ -279,7 +279,7 @@ fn expand_derive_smt_state(input: DeriveInput) -> syn::Result<TokenStream2> {
             fn field_schema() -> ::std::vec::Vec<::spectre::smt::SmtFieldSpec> { ::std::vec![#(#schema),*] }
             fn extract_concrete(&self) -> ::std::vec::Vec<(&'static str, i128)> { ::std::vec![#(#concrete),*] }
             fn symbolic() -> Self { Self { #(#sym_inits,)* } }
-            fn extract_symbolic(&self) -> ::std::vec::Vec<(&'static str, ::spectre::smt::SymInt)> { ::std::vec![#(#sym_ex),*] }
+            fn extract_symbolic(&self) -> ::std::vec::Vec<(&'static str, ::spectre::smt::__internal::SymInt)> { ::std::vec![#(#sym_ex),*] }
         }
     })
 }

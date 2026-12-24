@@ -53,26 +53,56 @@ pub(super) struct Transition {
     pub(super) updates: BTreeMap<String, IntExpr>,
 }
 
-/// Inductive safety verifier over symbolic integer and boolean variables.
+/// Inductive safety verifier derived from a [`Symbolic`](super::Symbolic) [`Machine`](crate::Machine).
+///
+/// Construct a proof via [`SmtProof::for_machine`].
 ///
 /// # Example
 ///
 /// ```
+/// # #[cfg(feature = "derive")] {
+/// use spectre::{HasPhase, Machine};
 /// use spectre::smt::backend::BuiltIn;
-/// use spectre::smt::{SmtProof, SymInt};
+/// use spectre::smt::{self, SmtEvent, SmtProof, SmtState, Symbolic, U64};
 ///
-/// let count = SymInt::var("count");
-/// let report = SmtProof::new()
-///     .var("count", 0, 1_000_000)
-///     .init(count.eq(0))
-///     .invariant("non_negative", count.ge(0))
-///     .transition("inc", count.lt(1_000_000), [("count", &count + 1)])
-///     .transition("dec", count.gt(0), [("count", &count - 1)])
+/// #[derive(Clone, Debug, PartialEq, Eq, Hash, SmtState)]
+/// struct Counter { count: U64 }
+///
+/// impl HasPhase for Counter {
+///     type Phase = ();
+///     fn phase(&self) {}
+/// }
+///
+/// #[derive(Clone, Debug, SmtEvent)]
+/// enum Event { Inc, Dec }
+///
+/// struct CounterMachine;
+/// impl Machine for CounterMachine {
+///     type State = Counter;
+///     type Event = Event;
+///     type Effect = ();
+///     type Ctx = ();
+///     fn transition(s: &Counter, e: &Event, _: &()) -> Option<(Counter, Vec<()>)> {
+///         smt::run(Self::step(s, e))
+///     }
+/// }
+/// impl Symbolic for CounterMachine {
+///     fn step(s: &Counter, e: &Event) -> smt::Step<Counter> {
+///         match e {
+///             Event::Inc => smt::when(s.count.lt(1_000_000), Counter { count: s.count.clone() + 1 }),
+///             Event::Dec => smt::when(s.count.gt(0), Counter { count: s.count.clone() - 1 }),
+///         }
+///     }
+/// }
+///
+/// let report = SmtProof::for_machine::<CounterMachine>(&Counter { count: U64::new(0) })
+///     .invariant("within_cap", |s| s.count.le(1_000_000))
 ///     .verify::<BuiltIn>()
 ///     .assert_ok();
 /// assert!(report.is_proved());
+/// # }
 /// ```
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SmtProof {
     pub(super) vars: Vec<VarDecl>,
     pub(super) inits: Vec<BoolExpr>,
@@ -400,20 +430,19 @@ impl fmt::Display for SmtReport {
 }
 
 impl SmtProof {
-    /// Create an empty inductive proof builder.
-    pub fn new() -> Self {
-        Self::default()
+    /// Create an empty inductive proof IR.
+    pub(crate) fn new() -> Self {
+        Self {
+            vars: Vec::new(),
+            inits: Vec::new(),
+            assumptions: Vec::new(),
+            invariants: Vec::new(),
+            transitions: Vec::new(),
+        }
     }
 
     /// Declare a bounded integer variable (`lo <= var <= hi`).
-    ///
-    /// Declaring bounds automatically generates an implicit inductive invariant
-    /// `bounds:<name>` (`lo <= name && name <= hi`) that is checked in both the
-    /// base case (`Init => Bounds`) and every transition step.
-    ///
-    /// If `lo > hi`, the empty domain is preserved so [`Self::verify`] cleanly
-    /// reports [`SmtOutcome::Vacuous`].
-    pub fn var(mut self, name: impl Into<String>, lo: i128, hi: i128) -> Self {
+    pub(crate) fn var(mut self, name: impl Into<String>, lo: i128, hi: i128) -> Self {
         let name = name.into();
         self.vars.push(VarDecl {
             name,
@@ -423,17 +452,14 @@ impl SmtProof {
     }
 
     /// Declare an unbounded integer variable (`-∞ < var < +∞`).
-    pub fn unbounded_var(mut self, name: impl Into<String>) -> Self {
+    pub(crate) fn unbounded_var(mut self, name: impl Into<String>) -> Self {
         let name = name.into();
         self.vars.push(VarDecl { name, bounds: None });
         self
     }
 
     /// Declare a symbolic boolean state variable encoded over `{0, 1}` (`0 = false`, `1 = true`).
-    ///
-    /// Reference the variable in boolean formulas with [`SymBool::var`], and update it in
-    /// transitions with `0` (`false`) or `1` (`true`).
-    pub fn bool_var(self, name: impl Into<String>) -> Self {
+    pub(crate) fn bool_var(self, name: impl Into<String>) -> Self {
         let name = name.into();
         let v = SymInt::var(name.as_str());
         let domain = v.ge(0).and(v.le(1));
@@ -441,16 +467,14 @@ impl SmtProof {
     }
 
     /// Add an initial-state constraint. Multiple calls are conjoined (`&&`).
-    pub fn init(mut self, cond: SymBool) -> Self {
+    pub(crate) fn init(mut self, cond: SymBool) -> Self {
         self.inits.push(cond.0);
         self
     }
 
     /// Add a named assumption conjoined into both initial states (`init ∧ assumptions`)
     /// and every transition's pre-state (`bounds ∧ invariants ∧ assumptions ∧ guard`).
-    ///
-    /// All registered assumption names are recorded in [`SmtReport::assumptions`].
-    pub fn assume(mut self, name: impl Into<String>, cond: SymBool) -> Self {
+    pub(crate) fn assume(mut self, name: impl Into<String>, cond: SymBool) -> Self {
         self.assumptions.push(Assumption {
             name: name.into(),
             cond: cond.0,
@@ -459,7 +483,7 @@ impl SmtProof {
     }
 
     /// Add a named safety invariant to prove inductively.
-    pub fn invariant(mut self, name: impl Into<String>, cond: SymBool) -> Self {
+    pub(crate) fn invariant(mut self, name: impl Into<String>, cond: SymBool) -> Self {
         self.invariants.push(Invariant {
             name: name.into(),
             cond: cond.0,
@@ -468,9 +492,7 @@ impl SmtProof {
     }
 
     /// Add a named symbolic transition with a guard and variable updates.
-    ///
-    /// Any declared variable omitted from `updates` stays unchanged in the next state.
-    pub fn transition<S: Into<String>>(
+    pub(crate) fn transition<S: Into<String>>(
         self,
         name: impl Into<String>,
         guard: SymBool,
@@ -481,17 +503,7 @@ impl SmtProof {
 
     /// Add a named symbolic transition with per-transition event parameters,
     /// a guard, and state variable updates.
-    ///
-    /// Each parameter `(param_name, bounds)` is declared as a fresh symbolic
-    /// integer constant **only** inside this transition's inductive step query
-    /// (never polluting `init`, base-case obligations, or other transitions):
-    /// - `Some((lo, hi))` constrains `lo <= param <= hi`
-    /// - `None` leaves the parameter unbounded (`Int`)
-    ///
-    /// Parameter names must not collide with declared state variable names or
-    /// repeat within the same transition, and `updates` may only assign state
-    /// variables.
-    pub fn transition_with_params<P: Into<String>, S: Into<String>>(
+    pub(crate) fn transition_with_params<P: Into<String>, S: Into<String>>(
         mut self,
         name: impl Into<String>,
         params: impl IntoIterator<Item = (P, Option<(i128, i128)>)>,
@@ -519,9 +531,7 @@ impl SmtProof {
     }
 
     /// Add an unguarded named symbolic transition (`guard = true`).
-    ///
-    /// Any declared variable omitted from `updates` stays unchanged in the next state.
-    pub fn transition_always<S: Into<String>>(
+    pub(crate) fn transition_always<S: Into<String>>(
         self,
         name: impl Into<String>,
         updates: impl IntoIterator<Item = (S, SymInt)>,
@@ -529,40 +539,28 @@ impl SmtProof {
         self.transition(name, SymBool::constant(true), updates)
     }
 
-    /// Emit a standalone SMT-LIB2 script checking the base case for all invariants
-    /// (including implicit `bounds:<name>` invariants for bounded variables).
-    ///
-    /// `unsat` means `Init(s) ⇒ Bounds(s) ∧ ∀i. Inv_i(s)`.
-    pub fn to_smtlib2_base(&self) -> String {
+    /// Emit a standalone SMT-LIB2 script checking the base case for all invariants.
+    pub(crate) fn to_smtlib2_base(&self) -> String {
         let eff_invs = self.effective_invariants();
         let inv_refs: Vec<&BoolExpr> = eff_invs.iter().map(|i| &i.cond).collect();
         self.emit_base_query(&inv_refs)
     }
 
-    /// Emit a standalone SMT-LIB2 script checking the inductive step for `transitions[transition_idx]`
-    /// (including implicit `bounds:<name>` invariants for bounded variables).
-    ///
-    /// `unsat` means `Bounds(s) ∧ Inv(s) ∧ Guard(s) ⇒ Bounds(next(s)) ∧ ∀i. Inv_i(next(s))`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `transition_idx >= number of transitions`.
-    pub fn to_smtlib2_step(&self, transition_idx: usize) -> String {
+    /// Emit a standalone SMT-LIB2 script checking the inductive step for `transitions[transition_idx]`.
+    pub(crate) fn to_smtlib2_step(&self, transition_idx: usize) -> String {
         let tr = &self.transitions[transition_idx];
         let eff_invs = self.effective_invariants();
         let inv_refs: Vec<&BoolExpr> = eff_invs.iter().map(|i| &i.cond).collect();
         self.emit_step_query(tr, &inv_refs)
     }
 
-    /// Execute the verification pipeline using the default instance of backend `B`
-    /// and [`SmtConfig::default()`].
-    pub fn verify<B: SmtBackend + Default>(&self) -> SmtReport {
+    /// Execute the verification pipeline using the default instance of backend `B`.
+    pub(crate) fn verify<B: SmtBackend + Default>(&self) -> SmtReport {
         self.verify_with(&B::default(), SmtConfig::default())
     }
 
-    /// Execute the verification pipeline using an explicit backend instance and
-    /// [`SmtConfig`].
-    pub fn verify_with<B: SmtBackend>(&self, backend: &B, config: SmtConfig) -> SmtReport {
+    /// Execute the verification pipeline using an explicit backend instance and [`SmtConfig`].
+    pub(crate) fn verify_with<B: SmtBackend>(&self, backend: &B, config: SmtConfig) -> SmtReport {
         backend.solve(self, &config)
     }
 

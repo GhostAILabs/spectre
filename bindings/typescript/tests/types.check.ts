@@ -13,8 +13,6 @@ import {
   SmtProof,
   SmtProofBuilder,
   SmtReport,
-  SymBool,
-  SymInt,
   System,
   Z3,
   checkLockOrder,
@@ -485,8 +483,6 @@ void (null as unknown as _CompatReport);
 // SMT Symbolic Inductive Safety Prover types
 // ---------------------------------------------------------------------------
 {
-  const count: SymInt = SymInt.var("count");
-  const active: SymBool = SymBool.var("active");
   const cfg: SmtConfig = { timeoutMs: 2_000, heuristicProbes: 64, rngSeed: 42n };
   const backend: SmtBackend = new SmtBackend.BuiltIn();
   const z3: Z3 = SmtBackend.Z3.withBinary("z3");
@@ -495,26 +491,6 @@ void (null as unknown as _CompatReport);
   void cvc5;
   void BuiltIn;
   void Cvc5;
-
-  const report: SmtReport = new SmtProof()
-    .var("count", 0, 1_000)
-    .boolVar("active")
-    .init(count.eq(0).and(active.not()))
-    .assume("count_bounded", count.le(1_000))
-    .invariant("non_negative", count.ge(0))
-    .transition("activate", active.not(), { active: true })
-    .transition("inc", active.and(count.lt(1_000)), { count: count.add(1) })
-    .verify(backend, cfg)
-    .assertOk();
-
-  const status: SmtStatus = report.status;
-  const smtAssumptions: string[] = report.assumptions;
-  const cex: Record<string, number | bigint> | null = report.counterexample;
-  const pretty: string = report.formatPretty();
-  void status;
-  void smtAssumptions;
-  void cex;
-  void pretty;
 
   const assumedMachine = new Machine<number, number>({
     init: 0,
@@ -532,10 +508,20 @@ void (null as unknown as _CompatReport);
   const builder: SmtProofBuilder<{ n: smt.U64; flag: smt.Bool }> = SmtProof.forMachine(
     smtMachine,
     { events: { inc: "inc" } }
-  ).invariant("bounded", (s) => s.n.le(100));
-  const builderRep: SmtReport = builder.verify(new BuiltIn()).assertOk();
+  )
+    .assume("n_bounded", (s) => s.n.le(100))
+    .invariant("bounded", (s) => s.n.le(100));
+  const report: SmtReport = builder.verify(backend, cfg).assertOk();
+
+  const status: SmtStatus = report.status;
+  const smtAssumptions: string[] = report.assumptions;
+  const cex: Record<string, number | bigint> | null = report.counterexample;
+  const pretty: string = report.formatPretty();
+  void status;
+  void smtAssumptions;
+  void cex;
+  void pretty;
   void builder;
-  void builderRep;
 
   const net: Network = Network.fifo(4).withCrash(true).withPartition(true);
   const unrel: Network = Network.unreliable(4)

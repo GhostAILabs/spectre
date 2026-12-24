@@ -7,7 +7,7 @@ For explicit-state verification, check **`report.exhaustive`** and read **`repor
 | Exhaustive BFS | Every reachable state and generated step passed the safety rules. Each requested reachability target is reachable from every state, given a sound state key. | Inputs, seeds, driver behavior or interleavings missing from the model. |
 | BFS cut short by a state or depth limit | The checked states and steps passed. A failing safety trace is a concrete counterexample. | Unexplored steps, including exits from apparent traps. |
 | Random-walk fuzzing | The sampled steps passed. A failing safety trace is a concrete counterexample. | Absence of bugs, even after many runs. |
-| `spectre::smt` with `SmtOutcome::Proved` | The symbolic initial states and transitions establish and preserve the stated bounds and invariants. When derived via `SmtProof::for_machine`, the symbolic proof is extracted directly from the `Machine`'s own transition function. | Progress, scheduling, and any hand-written `SmtProof` not derived via `SmtProof::for_machine`. |
+| `spectre::smt` with `SmtOutcome::Proved` | The symbolic initial states and transitions derived via `SmtProof::for_machine` establish and preserve the stated bounds and invariants directly from the `Machine`'s own transition function. | Progress and scheduling. |
 | Exhaustive `check_lock_order` | The modeled acquisition graph has no directed cycle. | Waits outside that graph, starvation or failure to release a lock. |
 
 ## When BFS is complete

@@ -28,8 +28,6 @@ from spectre import (
     SmtReport,
     SmtStatus,
     StepOutcome,
-    SymBool,
-    SymInt,
     System,
     TransitionFn,
     VerifyReport,
@@ -164,27 +162,7 @@ async def check_actor(model: CounterMachine) -> CounterState:
 
 
 def check_smt() -> SmtReport:
-    count: SymInt = SymInt.var("count")
-    active: SymBool = SymBool.var("active")
     cfg = SmtConfig(timeout_ms=2_000)
-    proof = (
-        SmtProof()
-        .var("count", 0, 1_000)
-        .bool_var("active")
-        .init((count == 0) & (~active))
-        .assume("count_bounded", count <= 1_000)
-        .invariant("non_negative", count >= 0)
-        .transition("activate", ~active, {"active": True})
-        .transition("inc", active & (count < 1_000), {"count": count + 1})
-    )
-    report: SmtReport = proof.verify(BuiltIn(), config=cfg).assert_ok()
-    _status: SmtStatus = report.status
-    _assumptions: list[str] = report.assumptions
-    _cex: dict[str, int] | None = report.counterexample
-    _pretty: str = report.format_pretty()
-    _z3_bin: str = Z3().binary
-    _cvc5_bin: str = Cvc5().binary
-    _ns_proof: type[SmtProof] = smt.SmtProof
     _u64 = smt.U64(0)
     _flag = smt.Bool(False)
     _smt_machine: Machine[dict[str, smt.U64], str, None, None, str] = Machine(
@@ -192,11 +170,20 @@ def check_smt() -> SmtReport:
         transition=lambda s, _ev: smt.run(smt.when(s["n"] < 100, {"n": s["n"] + 1})),
         events=["inc"],
     )
-    _builder: SmtProofBuilder[dict[str, smt.U64]] = SmtProof.for_machine(
-        _smt_machine, events={"inc": "inc"}
-    ).invariant("bounded", lambda s: s["n"] <= 100)
-    _builder_rep: SmtReport = _builder.verify(BuiltIn()).assert_ok()
-    _, _, _, _, _, _, _, _, _, _ = (
+    _builder: SmtProofBuilder[dict[str, smt.U64]] = (
+        SmtProof.for_machine(_smt_machine, events={"inc": "inc"})
+        .assume("n_bounded", lambda s: s["n"] <= 100)
+        .invariant("bounded", lambda s: s["n"] <= 100)
+    )
+    report: SmtReport = _builder.verify(BuiltIn(), config=cfg).assert_ok()
+    _status: SmtStatus = report.status
+    _assumptions: list[str] = report.assumptions
+    _cex: dict[str, int] | None = report.counterexample
+    _pretty: str = report.format_pretty()
+    _z3_bin: str = Z3().binary
+    _cvc5_bin: str = Cvc5().binary
+    _ns_proof: type[SmtProof] = smt.SmtProof
+    _, _, _, _, _, _, _, _ = (
         _status,
         _assumptions,
         _cex,
@@ -205,8 +192,6 @@ def check_smt() -> SmtReport:
         _cvc5_bin,
         _ns_proof,
         _flag,
-        _builder,
-        _builder_rep,
     )
     return report
 

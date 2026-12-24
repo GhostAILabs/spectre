@@ -16,8 +16,6 @@
       "SmtProofBuilder",
       "SmtReport",
       "SmtConfig",
-      "SymInt",
-      "SymBool",
       "BuiltIn",
       "Z3",
       "Cvc5"
@@ -72,17 +70,6 @@
     "format_json"
   ],
   "smt_proof_methods": [
-    "var",
-    "unbounded_var",
-    "bool_var",
-    "init",
-    "assume",
-    "invariant",
-    "transition",
-    "transition_always",
-    "to_smtlib2_base",
-    "to_smtlib2_step",
-    "verify",
     "for_machine"
   ],
   "smt_types": [

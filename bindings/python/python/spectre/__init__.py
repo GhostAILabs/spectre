@@ -18,8 +18,6 @@ from ._native import (
     SmtConfig,
     SmtReport,
     StepOutcome,
-    SymBool,
-    SymInt,
     TraceStep,
     VerifyReport,
     Violation,
@@ -63,8 +61,6 @@ class smt:
     when_with = staticmethod(_smt_when_with)
     run = staticmethod(_smt_run)
     SmtProofBuilder = SmtProofBuilder
-    SymInt = SymInt
-    SymBool = SymBool
     SmtProof = SmtProof
     SmtReport = SmtReport
     SmtConfig = SmtConfig
@@ -1064,8 +1060,6 @@ __all__ = [
     "SmtReport",
     "SmtStatus",
     "StepOutcome",
-    "SymBool",
-    "SymInt",
     "System",
     "TraceStep",
     "TransitionFn",

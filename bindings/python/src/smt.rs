@@ -4,8 +4,9 @@ use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyAssertionError, PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyIterator, PyString};
+use spectre::smt::__internal::{RawSmtProof as SmtProof, SymBool, SymInt};
 use spectre::smt::backend::{BuiltIn, Cvc5, SmtBackend, Z3};
-use spectre::smt::{SmtConfig, SmtOutcome, SmtProof, SmtReport, SymBool, SymInt};
+use spectre::smt::{SmtConfig, SmtOutcome, SmtReport};
 
 /// Maximum expression depth formatted recursively in `__repr__`.
 const MAX_REPR_DEPTH: usize = 64;

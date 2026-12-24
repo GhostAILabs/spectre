@@ -119,8 +119,6 @@ describe("spectre-fsm", () => {
       "SmtProof",
       "SmtProofBuilder",
       "SmtReport",
-      "SymBool",
-      "SymInt",
       "System",
       "Z3",
       "checkLockOrder",
@@ -1299,6 +1297,7 @@ describe("spectre-fsm", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "spectre-native-test-"));
     try {
       fs.copyFileSync(path.join(__dirname, "..", "index.js"), path.join(tmpDir, "index.js"));
+      fs.copyFileSync(path.join(__dirname, "..", "smt_types.js"), path.join(tmpDir, "smt_types.js"));
       fs.writeFileSync(path.join(tmpDir, "spectre_js.node"), "not a valid ELF/Mach-O binary");
       const proc = Bun.spawnSync(
         [

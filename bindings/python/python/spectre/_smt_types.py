@@ -705,16 +705,18 @@ class SmtProofBuilder:
             heuristic_probes=heuristic_probes, rng_seed=rng_seed,
         )
 
-    def as_proof(self) -> SmtProof: return self._proof  # type: ignore[return-value]
-    def into_proof(self) -> SmtProof: return self._proof  # type: ignore[return-value]
 
+class SmtProof:
+    """Inductive safety verifier derived from a dual-mode `smt.*` `Machine`.
 
-class SmtProof(_NativeSmtProof):
-    """Inductive safety verifier over symbolic variables or dual-mode `smt.*` Machines."""
+    Construct a proof exclusively via `SmtProof.for_machine(...)`.
+    """
 
-    @classmethod
+    def __init__(self) -> None:
+        raise TypeError("SmtProof cannot be constructed directly; use SmtProof.for_machine(...)")
+
+    @staticmethod
     def for_machine(
-        cls,
         machine: Any,
         *,
         events: Sequence[tuple[str, Any]] | Mapping[str, Any],
@@ -724,7 +726,7 @@ class SmtProof(_NativeSmtProof):
         raw_fields = _extract_state_fields(init)
         smt_fields: dict[str, _SmtValue] = {}
         opaque_keys: set[str] = set()
-        proof = cls()
+        proof = _NativeSmtProof()
 
         for name, val in raw_fields.items():
             if isinstance(val, _SmtValue):
