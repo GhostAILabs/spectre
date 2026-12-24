@@ -390,17 +390,12 @@ fn main() {
     ];
 
     for ev in script {
-        let mut effects = Vec::new();
-        actor
-            .drive(ev, |fx| {
-                effects.push(fx);
-                None
-            })
-            .expect("world actor step should be bounded");
+        let out = actor.step(&ev);
         println!(
-            "{ev:?} -> phase={:?} store={:?} effects={effects:?}",
+            "{ev:?} -> phase={:?} store={:?} effects={:?}",
             actor.state().phase(),
-            actor.state().store
+            actor.state().store,
+            out.effects
         );
     }
 }

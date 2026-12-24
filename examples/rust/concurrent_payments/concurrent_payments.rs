@@ -337,9 +337,12 @@ fn main() {
     println!("=== Part 1: Exhaustive BFS Payment Actor ===");
     let mut actor = Actor::<PaymentMachine>::standalone(S::Draft(100), ());
     for ev in [Submit, Submit, Refund(40), Refund(80), Refund(60)] {
-        actor
-            .drive(ev, |fx| matches!(fx, Fx::Charge(_)).then_some(AuthOk))
-            .expect("payment effect loop should be bounded");
+        let out = actor.step(&ev);
+        for fx in out.effects {
+            if matches!(fx, Fx::Charge(_)) {
+                actor.step(&AuthOk);
+            }
+        }
         println!("{ev:?} -> {:?}", actor.state());
     }
 
