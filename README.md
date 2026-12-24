@@ -4,6 +4,12 @@
 
 A state-machine library for writing production services and testing them with techniques inspired by formal verification.
 
+| Spectre is | Spectre isn't |
+| --- | --- |
+| A runtime for using the same state machine in production and tests. | A separate modeling language or a distributed actor framework. |
+| A verifier that finds event sequences that break your rules. | A replacement for unit, integration, or end-to-end tests. |
+| A tool for proving properties of your state machine. | A general-purpose theorem prover. |
+
 [Install](#install) · [Guide](docs/guide.md) · [Examples](#more-examples) · [Docs](docs/README.md)
 
 <a id="the-job-that-retried-three-times"></a>
@@ -138,8 +144,6 @@ FAIL [post] terminal_immutable: terminal state mutated or emitted effects
 - Start with `util::network::{clean, flaky, chaos}` or set drop, duplicate, crash, and partition rates in `0.0..=1.0`. Reordering is a toggle. Positive rates enable faults in BFS and weight them in fuzzing.
 
 </details>
-
-Spectre complements unit, integration, and end-to-end tests. It isn't a general-purpose theorem prover.
 
 [Verification guarantees](docs/spec/guarantees.md) · [API reference](docs/spec/primitives.md#core-primitives)
 
