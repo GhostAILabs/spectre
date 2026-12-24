@@ -66,6 +66,7 @@
 pub mod driver;
 mod machine;
 pub mod system;
+pub mod util;
 
 pub use driver::{Actor, Driver, DriverError, StepOutcome};
 pub use machine::{HasPhase, Machine, MachinePhase};
@@ -73,21 +74,22 @@ pub use system::{Envelope, Network, NodeState, System, SystemContext, SystemEven
 
 /// Common imports for defining, composing, and verifying Spectre state machines.
 pub mod prelude {
+    pub use crate::System;
     pub use crate::driver::{Actor, Driver, DriverError, StepOutcome};
     pub use crate::machine::{HasPhase, Machine, MachinePhase};
     pub use crate::system::{
-        Envelope, Network, NodeState, System, SystemContext, SystemEvent, SystemState,
+        Envelope, Network, NodeState, SystemContext, SystemEvent, SystemState,
     };
 
     #[cfg(feature = "derive")]
-    pub use crate::Phase;
+    pub use crate::{Node, Phase};
 
     #[cfg(feature = "verify")]
     pub use crate::verify::{Proof, RuleSet, VerifyConfig, VerifyResultExt};
 }
 
 #[cfg(feature = "derive")]
-pub use spectre_macros::Phase;
+pub use spectre_macros::{Node, Phase};
 
 #[cfg(any(feature = "verify", feature = "smt"))]
 pub(crate) mod fmt_util;

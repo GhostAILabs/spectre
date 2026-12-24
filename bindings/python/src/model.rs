@@ -519,6 +519,7 @@ fn verify_impl(
     expected_dead_events: Option<Vec<Py<PyAny>>>,
     lint_rules: Vec<NamedRule>,
     state_key: Option<Py<PyAny>>,
+    fuzz_network: Option<spectre::Network>,
 ) -> PyResult<Py<PyVerifyReport>> {
     ensure_callable(&events, "events")?;
     let fuzz_opts = parse_fuzz_option(fuzz)?;
@@ -532,6 +533,7 @@ fn verify_impl(
     }
 
     let mut ctx = PyVerifyContext::new(py, transition.clone(), phase.clone(), is_terminal)?;
+    ctx.fuzz_network = fuzz_network;
 
     let mut seed_states = Vec::new();
     if let Some(init_obj) = init
@@ -1235,6 +1237,7 @@ pub struct PyModel {
     expected_dead_events: Option<Vec<Py<PyAny>>>,
     warn_dead_ends: bool,
     state_key: Option<Py<PyAny>>,
+    fuzz_network: Option<spectre::Network>,
 }
 
 #[pymethods]
@@ -1387,6 +1390,7 @@ impl PyModel {
             expected_dead_events: None,
             warn_dead_ends: false,
             state_key: resolved_state_key,
+            fuzz_network: None,
         })
     }
 
@@ -1855,6 +1859,44 @@ impl PyModel {
         Ok(slf)
     }
 
+    #[pyo3(signature = (drop_rate, duplicate_rate, reorder, crash_rate, partition_rate, max_in_flight, max_faults=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn _set_fuzz_network(
+        &mut self,
+        drop_rate: f64,
+        duplicate_rate: f64,
+        reorder: bool,
+        crash_rate: f64,
+        partition_rate: f64,
+        max_in_flight: usize,
+        max_faults: Option<usize>,
+    ) -> PyResult<()> {
+        for (name, rate) in [
+            ("drop", drop_rate),
+            ("duplicate", duplicate_rate),
+            ("crash", crash_rate),
+            ("partition", partition_rate),
+        ] {
+            if !rate.is_finite() || !(0.0..=1.0).contains(&rate) {
+                return Err(PyValueError::new_err(format!(
+                    "Network.{name} rate must be finite and in 0.0..=1.0, got {rate}"
+                )));
+            }
+        }
+        let mut net = spectre::Network::new()
+            .drop(drop_rate)
+            .duplicate(duplicate_rate)
+            .reorder(reorder)
+            .crash(crash_rate)
+            .partition(partition_rate)
+            .max_in_flight(max_in_flight);
+        if let Some(limit) = max_faults {
+            net = net.max_faults(limit);
+        }
+        self.fuzz_network = Some(net);
+        Ok(())
+    }
+
     // ---- Verification & Runtime Methods ----
 
     #[pyo3(signature = (max_states=10_000, *, max_depth=None, fuzz=None, seeds=None))]
@@ -1918,6 +1960,7 @@ impl PyModel {
                 .map(|evs| evs.iter().map(|e| e.clone_ref(py)).collect()),
             clone_named_rules(py, &self.lints),
             self.state_key.as_ref().map(|f| f.clone_ref(py)),
+            self.fuzz_network,
         )
     }
 
@@ -2076,6 +2119,11 @@ impl PyModel {
     #[getter]
     fn transition(&self, py: Python<'_>) -> Py<PyAny> {
         self.transition.clone_ref(py)
+    }
+
+    #[getter]
+    fn events(&self, py: Python<'_>) -> Py<PyAny> {
+        self.events.clone_ref(py)
     }
 
     #[getter]

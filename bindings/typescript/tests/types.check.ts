@@ -17,6 +17,7 @@ import {
   Z3,
   checkLockOrder,
   smt,
+  util,
   type Driver,
   type LintReport,
   type NarrowState,
@@ -523,24 +524,24 @@ void (null as unknown as _CompatReport);
   void pretty;
   void builder;
 
-  const net: Network = Network.fifo(4).withCrash(true).withPartition(true);
-  const unrel: Network = Network.unreliable(4)
-    .withDrop(true)
-    .withDuplicate(true)
-    .withReorder(true);
-  const sys = System.create({
-    machines: { a: assumedMachine, b: assumedMachine },
-    route: () => [],
-    network: net,
-    externalEvents: [["a", 1]],
-    onCrash: { a: (s) => s },
-  }).invariant("has_nodes", (s) => "nodes" in s);
-  const sys2 = new System({
-    machines: { a: assumedMachine },
-    route: () => [],
-    network: unrel,
-  });
+  const net: Network = new Network()
+    .crash(0.05)
+    .partition(0.05)
+    .maxFaults(2)
+    .maxInFlight(4);
+  const flaky: Network = util.network.flaky();
+  const chaos: Network = util.network.chaos();
+  const clean: Network = util.network.clean();
+  const sys = new System(net)
+    .node("a", assumedMachine, { onCrash: (s) => s })
+    .node("b", assumedMachine)
+    .route("a", () => [])
+    .external("a", [1])
+    .invariant("has_nodes", (s) => "nodes" in s && s.faultsUsed >= 0);
+  const sys2 = new System(flaky).node("a", assumedMachine);
   const sysReport = sys.verify(64);
+  void chaos;
+  void clean;
   void sys2;
   void sysReport;
 }

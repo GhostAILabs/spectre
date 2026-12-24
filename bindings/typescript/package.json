@@ -18,6 +18,7 @@
     "index.js",
     "index.d.ts",
     "smt_types.js",
+    "system.js",
     "spectre_js.node",
     "spectre_js.*.node"
   ],

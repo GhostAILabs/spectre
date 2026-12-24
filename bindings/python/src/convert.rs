@@ -11,6 +11,7 @@ use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyModule, PySet,
     PyString, PyTuple,
 };
+use spectre::system::{Network as SpectreNetwork, SystemEventKind, select_weighted_event};
 use spectre::{HasPhase, Machine};
 
 /// Fast non-cryptographic hasher for canonical state keys (same multiply-xor as FxHash).
@@ -672,6 +673,7 @@ pub(crate) struct PyVerifyContext {
     pub(crate) observed_events: DenseSet,
     pub(crate) scratch: String,
     pub(crate) py_err: Option<PyErr>,
+    pub(crate) fuzz_network: Option<SpectreNetwork>,
 }
 
 impl PyVerifyContext {
@@ -704,6 +706,7 @@ impl PyVerifyContext {
             observed_events: DenseSet::with_capacity(64),
             scratch: String::with_capacity(128),
             py_err: None,
+            fuzz_network: None,
         })
     }
 
@@ -1012,6 +1015,51 @@ impl Machine for PyMachine {
                     None
                 }
             }
+        })
+    }
+
+    fn select_fuzz_event(
+        _state: &Self::State,
+        _ctx: &Self::Ctx,
+        candidates: &[Self::Event],
+        rand: u64,
+    ) -> usize {
+        if candidates.len() <= 1 {
+            return 0;
+        }
+        let network = ACTIVE_CTX.with(|slot| slot.borrow().as_ref().and_then(|c| c.fuzz_network));
+        let Some(network) = network else {
+            return (rand as usize) % candidates.len();
+        };
+        Python::attach(|py| {
+            let kinds: Vec<SystemEventKind> = ACTIVE_CTX.with(|slot| {
+                let borrow = slot.borrow();
+                let Some(ctx) = borrow.as_ref() else {
+                    return vec![SystemEventKind::Normal; candidates.len()];
+                };
+                candidates
+                    .iter()
+                    .map(|ev| {
+                        let obj = ctx.id_to_py[ev.0].bind(py);
+                        if let Ok(tup) = obj.cast::<PyTuple>()
+                            && let Ok(first) = tup.get_item(0)
+                            && let Ok(tag) = first.cast::<PyString>()
+                            && let Ok(s) = tag.to_cow()
+                        {
+                            match s.as_ref() {
+                                "drop" => SystemEventKind::Drop,
+                                "duplicate" => SystemEventKind::Duplicate,
+                                "crash" => SystemEventKind::Crash,
+                                "partition" => SystemEventKind::Partition,
+                                _ => SystemEventKind::Normal,
+                            }
+                        } else {
+                            SystemEventKind::Normal
+                        }
+                    })
+                    .collect()
+            });
+            select_weighted_event(&network, &kinds, |k| *k, rand)
         })
     }
 }

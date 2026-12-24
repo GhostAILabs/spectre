@@ -123,6 +123,7 @@ describe("spectre-fsm", () => {
       "Z3",
       "checkLockOrder",
       "smt",
+      "util",
     ]);
   });
 
@@ -1298,6 +1299,7 @@ describe("spectre-fsm", () => {
     try {
       fs.copyFileSync(path.join(__dirname, "..", "index.js"), path.join(tmpDir, "index.js"));
       fs.copyFileSync(path.join(__dirname, "..", "smt_types.js"), path.join(tmpDir, "smt_types.js"));
+      fs.copyFileSync(path.join(__dirname, "..", "system.js"), path.join(tmpDir, "system.js"));
       fs.writeFileSync(path.join(tmpDir, "spectre_js.node"), "not a valid ELF/Mach-O binary");
       const proc = Bun.spawnSync(
         [

@@ -802,7 +802,11 @@ fn smt_machine_types_work_in_actor_bfs_fuzz_system_and_smt_proof() {
 
     // 4. System composer works with OrderMachine.
     let sys_init = System::<OrderMachine>::init_state([("a", init.clone()), ("b", init.clone())]);
-    let sys_ctx = SystemContext::<OrderMachine>::new((), Network::fifo(2), |_from, _fx| vec![]);
+    let sys_ctx = SystemContext::<OrderMachine>::new(
+        (),
+        Network::new().max_in_flight(2),
+        |_from, _fx| vec![],
+    );
     let sys_rules = RuleSet::<System<OrderMachine>>::new().invariant("nodes_bounded", |st| {
         st.nodes
             .values()

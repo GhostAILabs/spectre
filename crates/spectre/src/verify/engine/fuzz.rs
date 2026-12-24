@@ -114,7 +114,8 @@ where
             break;
         }
 
-        let event = candidates.swap_remove(rng.gen_index(candidates.len()));
+        let idx = M::select_fuzz_event(&state, ctx, &candidates, rng.next_u64());
+        let event = candidates.swap_remove(idx.min(candidates.len() - 1));
 
         let (next, effects) = match rules.check_step(&state, &event, ctx) {
             Ok(Some(res)) => res,

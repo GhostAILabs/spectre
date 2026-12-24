@@ -13,6 +13,7 @@ use napi::{
 use napi_derive::napi;
 use spectre::concurrency::check_lock_order as spectre_check_lock_order;
 use spectre::graph::{DEFAULT_MAX_STATES as DEFAULT_GRAPH_MAX_STATES, PhaseGraph};
+use spectre::system::{Network as SpectreNetwork, SystemEventKind, select_weighted_event};
 use spectre::verify::engine::{
     shrink_trace_with_events, verify as spectre_verify_from_seeds,
     verify_with_key as spectre_verify_from_seeds_with_key,
@@ -94,6 +95,26 @@ impl Machine for JsMachine {
         _ctx: &Self::Ctx,
     ) -> Option<(Self::State, Vec<Self::Effect>)> {
         call_transition(state, event)
+    }
+
+    fn select_fuzz_event(
+        _state: &Self::State,
+        _ctx: &Self::Ctx,
+        candidates: &[Self::Event],
+        rand: u64,
+    ) -> usize {
+        if candidates.len() <= 1 {
+            return 0;
+        }
+        let network = RUNTIME.with(|cell| cell.borrow().as_ref().and_then(|rt| rt.fuzz_network));
+        let Some(network) = network else {
+            return (rand as usize) % candidates.len();
+        };
+        let kinds: Vec<SystemEventKind> = candidates
+            .iter()
+            .map(|&ev| call_classify_event(ev))
+            .collect();
+        select_weighted_event(&network, &kinds, |k| *k, rand)
     }
 }
 
@@ -198,6 +219,8 @@ struct Runtime {
     describe: Option<JsFunction>,
     is_terminal: Option<JsFunction>,
     state_key: Option<JsFunction>,
+    classify_event: Option<JsFunction>,
+    fuzz_network: Option<SpectreNetwork>,
     held: Option<JsFunction>,
     requested: Option<JsFunction>,
     assumptions: Vec<JsFunction>,
@@ -313,6 +336,37 @@ fn eval_rule_result(res: JsUnknown, rule_name: &str) -> Result<Option<String>> {
             format!("rule `{rule_name}` must return boolean or string (got {other:?})"),
         )),
     }
+}
+
+fn call_classify_event(event: JsEvent) -> SystemEventKind {
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return SystemEventKind::Normal;
+        };
+        if rt.error.is_some() {
+            return SystemEventKind::Normal;
+        }
+        let Some(func) = rt.classify_event.as_ref() else {
+            return SystemEventKind::Normal;
+        };
+        let result = (|| -> Result<u32> {
+            let arg = rt.env.create_uint32(event.0)?;
+            let out: JsUnknown = func.call(None, &[arg])?;
+            out.coerce_to_number()?.get_uint32()
+        })();
+        match result {
+            Ok(1) => SystemEventKind::Drop,
+            Ok(2) => SystemEventKind::Duplicate,
+            Ok(3) => SystemEventKind::Crash,
+            Ok(4) => SystemEventKind::Partition,
+            Ok(_) => SystemEventKind::Normal,
+            Err(err) => {
+                rt.error = Some(err);
+                SystemEventKind::Normal
+            }
+        }
+    })
 }
 
 fn call_describe(kind: u32, id: u32) -> String {
@@ -1313,6 +1367,17 @@ pub struct JsFuzzOptions {
 }
 
 #[napi(object)]
+pub struct JsFuzzNetwork {
+    pub drop_rate: f64,
+    pub duplicate_rate: f64,
+    pub reorder: bool,
+    pub crash_rate: f64,
+    pub partition_rate: f64,
+    pub max_in_flight: u32,
+    pub max_faults: Option<u32>,
+}
+
+#[napi(object)]
 pub struct JsVerifyOptions {
     pub seeds: Vec<u32>,
     pub transition: JsFunction,
@@ -1348,6 +1413,8 @@ pub struct JsVerifyOptions {
     pub warn_dead_events: Option<bool>,
     pub lints: Option<Vec<JsRuleEntry>>,
     pub state_key: Option<JsFunction>,
+    pub fuzz_network: Option<JsFuzzNetwork>,
+    pub classify_event: Option<JsFunction>,
 }
 
 #[napi(object)]
@@ -1804,6 +1871,36 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         }
     }
 
+    let fuzz_network = match opts.fuzz_network {
+        Some(n) => {
+            for (name, rate) in [
+                ("drop", n.drop_rate),
+                ("duplicate", n.duplicate_rate),
+                ("crash", n.crash_rate),
+                ("partition", n.partition_rate),
+            ] {
+                if !rate.is_finite() || !(0.0..=1.0).contains(&rate) {
+                    return Err(Error::new(
+                        Status::InvalidArg,
+                        format!("Network.{name} rate must be finite and in 0.0..=1.0, got {rate}"),
+                    ));
+                }
+            }
+            let mut net = SpectreNetwork::new()
+                .drop(n.drop_rate)
+                .duplicate(n.duplicate_rate)
+                .reorder(n.reorder)
+                .crash(n.crash_rate)
+                .partition(n.partition_rate)
+                .max_in_flight(n.max_in_flight as usize);
+            if let Some(limit) = n.max_faults {
+                net = net.max_faults(limit as usize);
+            }
+            Some(net)
+        }
+        None => None,
+    };
+
     let seeds: Vec<JsState> = opts.seeds.into_iter().map(JsState).collect();
     let expand_batch = opts.expand_batch;
     let require_phases = opts.require_phases;
@@ -1819,6 +1916,8 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         describe: opts.describe,
         is_terminal: opts.is_terminal,
         state_key: opts.state_key,
+        classify_event: opts.classify_event,
+        fuzz_network,
         held: None,
         requested: None,
         assumptions: rule_cbs.assumptions,
@@ -2011,6 +2110,8 @@ pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLock
         describe: None,
         is_terminal: None,
         state_key: None,
+        classify_event: None,
+        fuzz_network: None,
         held: Some(opts.held),
         requested: Some(opts.requested),
         assumptions: Vec::new(),
@@ -2119,6 +2220,8 @@ pub fn graph_raw(env: Env, opts: JsGraphOptions) -> Result<JsPhaseGraph> {
         describe: opts.describe,
         is_terminal: opts.is_terminal,
         state_key: opts.state_key,
+        classify_event: None,
+        fuzz_network: None,
         held: None,
         requested: None,
         assumptions: Vec::new(),

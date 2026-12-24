@@ -60,6 +60,24 @@ pub trait Machine {
         event: &Self::Event,
         ctx: &Self::Ctx,
     ) -> Option<(Self::State, Vec<Self::Effect>)>;
+
+    /// Optional custom event selector for deterministic fuzzing / DST.
+    ///
+    /// Given the current `state`, static `ctx`, non-empty `candidates` list, and a
+    /// deterministic random `u64`, returns an index in `0..candidates.len()`.
+    ///
+    /// The default implementation selects uniformly across `candidates`.
+    /// [`crate::System`] overrides this to sample by event category according to
+    /// the configured [`crate::Network`] fault rates.
+    #[inline]
+    fn select_fuzz_event(
+        _state: &Self::State,
+        _ctx: &Self::Ctx,
+        candidates: &[Self::Event],
+        rand: u64,
+    ) -> usize {
+        (rand as usize) % candidates.len()
+    }
 }
 
 #[cfg(test)]

@@ -55,3 +55,13 @@ An effect-only loop can therefore be a dead end without its event being dead.
 Check both `report.is_ok()` (equivalent to `report.cycle.is_none()`) and `report.is_exhaustive()` before relying on an acyclic result.
 
 Report locks held by the **requesting task**, not every lock held in the system. See [what acyclicity proves](guarantees.md#lock-order).
+
+## Network presets (`util::network`)
+
+Preset `Network` configurations for multi-machine `System` verification and Fuzz/DST:
+
+| Helper | Configuration |
+| --- | --- |
+| `util::network::clean()` | `Network::new()` — reliable per-link FIFO, no faults (`max_in_flight = 8`, `max_faults = None`). |
+| `util::network::flaky()` | `Network::new().drop(0.05).duplicate(0.02).reorder(true)` — asynchronous flaky network with canonical sorted-bag reordering. |
+| `util::network::chaos()` | `Network::new().drop(0.05).duplicate(0.02).reorder(true).crash(0.01).partition(0.02)` — full chaos profile with node crashes and link partitions. |

@@ -145,8 +145,12 @@ def check_parity(surface: dict, errors: list[str]) -> None:
         )
     )
     rust_system = (RUST_SRC / "system.rs").read_text(encoding="utf-8")
+    rust_util = (RUST_SRC / "util.rs").read_text(encoding="utf-8")
     rust_network_impls = "\n".join(
         extract_brace_blocks(rust_system, r"^impl\s+Network\b[^{]*\{")
+    )
+    rust_util_network_mod = "\n".join(
+        extract_brace_blocks(rust_util, r"^pub\s+mod\s+network\b[^{]*\{")
     )
     rust_ruleset_impls = "\n".join(
         extract_brace_blocks(rust_src, r"^impl(?:<[^>]*>)?\s+RuleSet\b[^{]*\{")
@@ -209,6 +213,11 @@ def check_parity(surface: dict, errors: list[str]) -> None:
     ts_network_body = "\n".join(
         extract_brace_blocks(
             ts_dts, r"^export\s+(?:declare\s+)?class\s+Network\b[^{]*\{"
+        )
+    )
+    ts_util_network_body = "\n".join(
+        extract_brace_blocks(
+            ts_dts, r"^export\s+interface\s+UtilNetwork\b[^{]*\{"
         )
     )
 
@@ -333,6 +342,17 @@ def check_parity(surface: dict, errors: list[str]) -> None:
             errors.append(f"Python Network: missing method `{method}`")
         if not re.search(rf"^\s*(?:static\s+)?{ts_method}\s*[<(]", ts_network_body, re.M):
             errors.append(f"TypeScript Network: missing method `{ts_method}`")
+
+    # 6d. util.network presets (scoped to util::network / _UtilNetwork / UtilNetwork)
+    py_util_network = py_classes.get("_UtilNetwork", set())
+    for method in surface.get("util_network_methods", []):
+        ts_method = to_camel(method)
+        if not re.search(rf"\bpub\s+(?:const\s+)?fn\s+{method}\b", rust_util_network_mod):
+            errors.append(f"Rust util::network: missing pub fn `{method}`")
+        if method not in py_util_network:
+            errors.append(f"Python util.network: missing method `{method}`")
+        if not re.search(rf"^\s*{ts_method}\s*[<(]", ts_util_network_body, re.M):
+            errors.append(f"TypeScript util.network: missing method `{ts_method}`")
 
     # 7. Rule methods (scoped to RuleSet in Rust, Machine in Python/TypeScript)
     py_machine = py_classes.get("Machine", set())

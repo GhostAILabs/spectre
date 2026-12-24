@@ -333,17 +333,216 @@ fn expand_derive_smt_event(input: DeriveInput) -> syn::Result<TokenStream2> {
     })
 }
 
+/// Derives a heterogeneous node wrapper [`spectre::Machine`] from an enum whose variants
+/// each wrap a [`spectre::Machine`] type.
+///
+/// For an enum `Service { Client(ClientMachine), Order(OrderMachine), Ledger(LedgerMachine) }`,
+/// this generates:
+/// - `ServicePhase` (`Clone, Debug, PartialEq, Eq, Hash`)
+/// - `ServiceState` (`Clone, Debug, PartialEq, Eq, Hash`) + `impl spectre::HasPhase`
+/// - `ServiceEvent` (`Clone, Debug, PartialEq, Eq, Hash`)
+/// - `ServiceEffect` (`Clone, Debug, PartialEq, Eq`)
+/// - `ServiceCtx` (`Clone, Default`) with one snake_case field per variant
+/// - `impl spectre::Machine for Service` dispatching matching `(State::V(s), Event::V(e))`
+///   pairs to `M::transition(s, e, &ctx.v)` and returning `None` on variant mismatches.
+///
+/// Plug `Service` directly into `spectre::System<Service>` to compose arbitrary topologies
+/// (including multiple instances of each role) over a single deterministic `Network` engine.
+#[proc_macro_derive(Node)]
+pub fn derive_node(input: TokenStream) -> TokenStream {
+    expand_derive_node(parse_macro_input!(input as DeriveInput))
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+fn to_snake_case(ident: &str) -> String {
+    let mut out = String::with_capacity(ident.len() + 4);
+    let chars: Vec<char> = ident.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_uppercase() {
+            if i > 0 {
+                let prev = chars[i - 1];
+                let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+                if prev.is_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_uppercase() && next_lower)
+                {
+                    out.push('_');
+                }
+            }
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn expand_derive_node(input: DeriveInput) -> syn::Result<TokenStream2> {
+    let Data::Enum(data_enum) = &input.data else {
+        return Err(syn::Error::new_spanned(
+            &input.ident,
+            "#[derive(Node)] can only be derived for enums",
+        ));
+    };
+    if data_enum.variants.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &input.ident,
+            "#[derive(Node)] requires at least one variant",
+        ));
+    }
+
+    let enum_ident = &input.ident;
+    let vis = &input.vis;
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+
+    let phase_ident = format_ident!("{enum_ident}Phase");
+    let state_ident = format_ident!("{enum_ident}State");
+    let event_ident = format_ident!("{enum_ident}Event");
+    let effect_ident = format_ident!("{enum_ident}Effect");
+    let ctx_ident = format_ident!("{enum_ident}Ctx");
+
+    let mut var_idents = Vec::with_capacity(data_enum.variants.len());
+    let mut var_tys = Vec::with_capacity(data_enum.variants.len());
+    let mut field_idents = Vec::with_capacity(data_enum.variants.len());
+
+    for variant in &data_enum.variants {
+        let Fields::Unnamed(unnamed) = &variant.fields else {
+            return Err(syn::Error::new_spanned(
+                variant,
+                "#[derive(Node)] variants must be single-field tuple variants like `Order(OrderMachine)`",
+            ));
+        };
+        if unnamed.unnamed.len() != 1 {
+            return Err(syn::Error::new_spanned(
+                unnamed,
+                "#[derive(Node)] variants must wrap exactly one `Machine` type",
+            ));
+        }
+        let ty = &unnamed.unnamed[0].ty;
+        let v = &variant.ident;
+        let field = format_ident!("{}", to_snake_case(&v.to_string()), span = v.span());
+        var_idents.push(v);
+        var_tys.push(ty);
+        field_idents.push(field);
+    }
+
+    let mismatch_arm = if var_idents.len() > 1 {
+        quote! { _ => ::core::option::Option::None, }
+    } else {
+        quote! {}
+    };
+
+    Ok(quote! {
+        #[allow(missing_docs)]
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        #vis enum #phase_ident #impl_generics #where_clause {
+            #(#var_idents(<<#var_tys as ::spectre::Machine>::State as ::spectre::HasPhase>::Phase),)*
+        }
+
+        #[allow(missing_docs)]
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        #vis enum #state_ident #impl_generics #where_clause {
+            #(#var_idents(<#var_tys as ::spectre::Machine>::State),)*
+        }
+
+        impl #impl_generics ::spectre::HasPhase for #state_ident #ty_generics #where_clause {
+            type Phase = #phase_ident #ty_generics;
+
+            fn phase(&self) -> Self::Phase {
+                match self {
+                    #(Self::#var_idents(s) => #phase_ident::#var_idents(::spectre::HasPhase::phase(s)),)*
+                }
+            }
+
+            fn is_terminal(&self) -> bool {
+                match self {
+                    #(Self::#var_idents(s) => ::spectre::HasPhase::is_terminal(s),)*
+                }
+            }
+        }
+
+        #[allow(missing_docs)]
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        #vis enum #event_ident #impl_generics #where_clause {
+            #(#var_idents(<#var_tys as ::spectre::Machine>::Event),)*
+        }
+
+        #[allow(missing_docs)]
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        #vis enum #effect_ident #impl_generics #where_clause {
+            #(#var_idents(<#var_tys as ::spectre::Machine>::Effect),)*
+        }
+
+        #[allow(missing_docs)]
+        #[derive(Clone, Default)]
+        #vis struct #ctx_ident #impl_generics #where_clause {
+            #(pub #field_idents: <#var_tys as ::spectre::Machine>::Ctx,)*
+        }
+
+        impl #impl_generics ::spectre::Machine for #enum_ident #ty_generics #where_clause {
+            type State = #state_ident #ty_generics;
+            type Event = #event_ident #ty_generics;
+            type Effect = #effect_ident #ty_generics;
+            type Ctx = #ctx_ident #ty_generics;
+
+            fn transition(
+                state: &Self::State,
+                event: &Self::Event,
+                ctx: &Self::Ctx,
+            ) -> ::core::option::Option<(Self::State, ::std::vec::Vec<Self::Effect>)> {
+                match (state, event) {
+                    #(
+                        (#state_ident::#var_idents(s), #event_ident::#var_idents(e)) => {
+                            <#var_tys as ::spectre::Machine>::transition(s, e, &ctx.#field_idents)
+                                .map(|(next, effects)| (
+                                    #state_ident::#var_idents(next),
+                                    effects.into_iter().map(#effect_ident::#var_idents).collect(),
+                                ))
+                        }
+                    )*
+                    #mismatch_arm
+                }
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use quote::quote;
 
-    use super::expand_derive_phase;
+    use super::{expand_derive_node, expand_derive_phase};
 
     fn expand_err(tokens: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(tokens).expect("valid rust item");
         expand_derive_phase(input)
             .expect_err("expected derive error")
             .to_string()
+    }
+
+    fn expand_node_err(tokens: proc_macro2::TokenStream) -> String {
+        let input: syn::DeriveInput = syn::parse2(tokens).expect("valid rust item");
+        expand_derive_node(input)
+            .expect_err("expected derive(Node) error")
+            .to_string()
+    }
+
+    #[test]
+    fn node_rejects_invalid_inputs() {
+        assert!(
+            expand_node_err(quote! { struct S { a: A } }).contains("only be derived for enums")
+        );
+        assert!(expand_node_err(quote! { enum Empty {} }).contains("at least one variant"));
+        assert!(
+            expand_node_err(quote! { enum Unit { A } }).contains("single-field tuple variants")
+        );
+        assert!(
+            expand_node_err(quote! { enum Pair { A(X, Y) } })
+                .contains("exactly one `Machine` type")
+        );
     }
 
     #[test]
