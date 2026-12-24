@@ -231,19 +231,19 @@ impl Interval {
     }
 }
 
-fn scale_interval(iv: Interval, c: i128) -> Interval {
+fn scale_interval(interval: Interval, c: i128) -> Interval {
     if c == 0 {
         return Interval::point(0);
     }
     if c > 0 {
         Interval {
-            lo: iv.lo.and_then(|v| v.checked_mul(c)),
-            hi: iv.hi.and_then(|v| v.checked_mul(c)),
+            lo: interval.lo.and_then(|v| v.checked_mul(c)),
+            hi: interval.hi.and_then(|v| v.checked_mul(c)),
         }
     } else {
         Interval {
-            lo: iv.hi.and_then(|v| v.checked_mul(c)),
-            hi: iv.lo.and_then(|v| v.checked_mul(c)),
+            lo: interval.hi.and_then(|v| v.checked_mul(c)),
+            hi: interval.lo.and_then(|v| v.checked_mul(c)),
         }
     }
 }
@@ -339,29 +339,29 @@ impl WorkBudget {
 pub(super) fn initial_interval_env(vars: &[VarDecl]) -> IntervalEnv {
     let mut env = IntervalEnv::new();
     for v in vars {
-        let iv = match v.bounds {
+        let interval = match v.bounds {
             Some((lo, hi)) => Interval {
                 lo: Some(lo),
                 hi: Some(hi),
             },
             None => Interval::TOP,
         };
-        env.insert(v.name.clone(), iv);
+        env.insert(v.name.clone(), interval);
     }
     env
 }
 
 pub(super) fn is_env_feasible(env: &IntervalEnv) -> bool {
-    !env.values().any(|iv| iv.is_empty())
+    !env.values().any(|interval| interval.is_empty())
 }
 
 pub(super) fn infeasible_reason(env: &IntervalEnv) -> Option<String> {
-    for (name, iv) in env {
-        if iv.is_empty() {
+    for (name, interval) in env {
+        if interval.is_empty() {
             if name == "__infeasible__" {
                 return Some("an initial constraint evaluated to false".to_string());
             }
-            if let (Some(lo), Some(hi)) = (iv.lo, iv.hi) {
+            if let (Some(lo), Some(hi)) = (interval.lo, interval.hi) {
                 return Some(format!(
                     "variable '{name}' has contradictory bounds ({name} >= {lo} && {name} <= {hi})"
                 ));
@@ -373,8 +373,8 @@ pub(super) fn infeasible_reason(env: &IntervalEnv) -> Option<String> {
 }
 
 fn mark_infeasible(env: &mut IntervalEnv) {
-    if let Some((_, iv)) = env.iter_mut().next() {
-        *iv = Interval::EMPTY;
+    if let Some((_, interval)) = env.iter_mut().next() {
+        *interval = Interval::EMPTY;
     } else {
         env.insert("__infeasible__".to_string(), Interval::EMPTY);
     }

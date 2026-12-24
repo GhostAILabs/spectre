@@ -236,7 +236,7 @@ impl PyViolation {
 }
 
 /// Configuration for deterministic random-walk fuzzing passed to [`verify`].
-#[pyclass(name = "FuzzOptions")]
+#[pyclass(name = "FuzzOptions", from_py_object)]
 #[derive(Clone, Copy)]
 pub struct PyFuzzOptions {
     #[pyo3(get, set)]
