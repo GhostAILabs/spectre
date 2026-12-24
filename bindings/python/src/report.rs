@@ -660,7 +660,11 @@ pub(crate) fn finalize_verify_result(
                 },
             )?;
             let (states_explored, transitions_explored, phases_reached) =
-                partial_stats.unwrap_or((0, 0, 0));
+                partial_stats.unwrap_or((
+                    violation.states_explored,
+                    violation.transitions_checked,
+                    violation.phases_covered,
+                ));
             let mut inner = SpectreVerifyReport::<PyFormattedMachine>::default();
             inner.states_explored = states_explored;
             inner.transitions_checked = transitions_explored;

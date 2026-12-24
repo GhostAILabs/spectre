@@ -150,7 +150,13 @@ fn dispatch_verify_mode<M: Machine>(
                 };
                 let (fuzz_report, fuzz_phases, fuzz_diag) = match run_fuzz(fuzz_opts) {
                     Ok(res) => res,
-                    Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
+                    Err((seed_idx, mut violation)) => {
+                        violation.states_explored += bfs_report.states_explored;
+                        violation.transitions_checked += bfs_report.transitions_checked;
+                        violation.phases_covered =
+                            violation.phases_covered.max(bfs_report.phases_covered);
+                        return Err(shrink(seed_idx, violation));
+                    }
                 };
 
                 bfs_phases.extend(fuzz_phases);
@@ -213,6 +219,9 @@ where
 {
     let orig_len = violation.trace.len();
     let fuzz_repro = violation.fuzz_repro;
+    let states_explored = violation.states_explored;
+    let transitions_checked = violation.transitions_checked;
+    let phases_covered = violation.phases_covered;
     let mut shrunk = if violation.kind == ViolationKind::Liveness {
         violation
     } else {
@@ -222,6 +231,9 @@ where
     };
     shrunk.seed_index = seed_idx;
     shrunk.fuzz_repro = fuzz_repro;
+    shrunk.states_explored = states_explored;
+    shrunk.transitions_checked = transitions_checked;
+    shrunk.phases_covered = phases_covered;
     if shrunk.trace.len() < orig_len {
         shrunk.shrunk_from = Some(orig_len);
     }

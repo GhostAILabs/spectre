@@ -133,6 +133,9 @@ struct RawViolation<M: Machine> {
     state: Box<M::State>,
     seed_index: usize,
     fuzz_repro: Option<FuzzRepro>,
+    states_explored: usize,
+    transitions_checked: usize,
+    phases_covered: usize,
 }
 
 impl<M: Machine> RawViolation<M> {
@@ -145,6 +148,9 @@ impl<M: Machine> RawViolation<M> {
             state: v.state,
             seed_index: v.seed_index,
             fuzz_repro: v.fuzz_repro,
+            states_explored: v.states_explored,
+            transitions_checked: v.transitions_checked,
+            phases_covered: v.phases_covered,
         }
     }
 
@@ -159,6 +165,9 @@ impl<M: Machine> RawViolation<M> {
             steps: Vec::new(),
             shrunk_from: None,
             fuzz_repro: self.fuzz_repro,
+            states_explored: self.states_explored,
+            transitions_checked: self.transitions_checked,
+            phases_covered: self.phases_covered,
         })
     }
 }
@@ -355,6 +364,9 @@ where
                     Err(mut violation) => {
                         violation.trace = reconstruct_trace(&nodes, node_idx, event);
                         violation.seed_index = node_seed_idx;
+                        violation.states_explored = states_explored;
+                        violation.transitions_checked = transitions_checked;
+                        violation.phases_covered = phases.len();
                         return Err((node_seed_idx, violation));
                     }
                 };
@@ -475,10 +487,11 @@ fn finalize_inline_prefix_bfs<M: Machine>(
                 let seed_idx = prefix.nodes[bad_idx].seed_idx;
                 let trace = reconstruct_trace_to_node(&prefix.nodes, bad_idx);
                 let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
-                return Err((
-                    seed_idx,
-                    make_liveness_violation(rule_name, seed_idx, trace, bad_state),
-                ));
+                let mut violation = make_liveness_violation(rule_name, seed_idx, trace, bad_state);
+                violation.states_explored = prefix.states_explored;
+                violation.transitions_checked = prefix.transitions_checked;
+                violation.phases_covered = prefix.phases.len();
+                return Err((seed_idx, violation));
             }
         }
     }
@@ -557,12 +570,20 @@ where
 fn select_parallel_violation<M: Machine>(
     outputs: Vec<BfsWorkerOutput<M>>,
     prefix_nodes: &[BfsNode<M::Event>],
+    prefix_states: usize,
+    prefix_transitions: usize,
+    mut phases: FxHashSet<MachinePhase<M>>,
 ) -> (usize, Box<Violation<M>>) {
     let mut all_nodes: Vec<Vec<ShardedNode<M::Event>>> =
         outputs.iter().map(|_| Vec::new()).collect();
     let mut first_violation: Option<(usize, usize, M::Event, RawViolation<M>)> = None;
+    let mut total_states = prefix_states;
+    let mut total_transitions = prefix_transitions;
 
     for (shard_id, out) in outputs.into_iter().enumerate() {
+        total_states += out.states_explored;
+        total_transitions += out.transitions_checked;
+        phases.extend(out.phases);
         all_nodes[shard_id] = out.nodes;
         if first_violation.is_none() {
             if let Some((node_idx, event, violation)) = out.violation {
@@ -578,6 +599,9 @@ fn select_parallel_violation<M: Machine>(
     violation.trace =
         reconstruct_sharded_trace(prefix_nodes, &all_nodes, shard_id, node_idx, event);
     violation.seed_index = seed_idx;
+    violation.states_explored = total_states;
+    violation.transitions_checked = total_transitions;
+    violation.phases_covered = phases.len();
     (seed_idx, violation)
 }
 
@@ -654,7 +678,7 @@ fn merge_parallel_outputs_and_finalize<M: Machine>(
     }
 
     if collect_liveness_graph {
-        check_sharded_liveness(
+        if let Err((seed_idx, mut violation)) = check_sharded_liveness(
             seeds,
             ctx,
             rules,
@@ -666,7 +690,12 @@ fn merge_parallel_outputs_and_finalize<M: Machine>(
                 all_edges: &all_edges,
                 all_targets: &all_targets,
             },
-        )?;
+        ) {
+            violation.states_explored = prefix.states_explored;
+            violation.transitions_checked = prefix.transitions_checked;
+            violation.phases_covered = prefix.phases.len();
+            return Err((seed_idx, violation));
+        }
     }
 
     let reached_phases: Vec<MachinePhase<M>> = prefix.phases.iter().cloned().collect();
@@ -815,7 +844,13 @@ where
     }
 
     if outputs.iter().any(|out| out.violation.is_some()) {
-        return Err(select_parallel_violation(outputs, &prefix.nodes));
+        return Err(select_parallel_violation(
+            outputs,
+            &prefix.nodes,
+            prefix.states_explored,
+            prefix.transitions_checked,
+            prefix.phases,
+        ));
     }
 
     let is_exhaustive = shared.exhaustive.load(Ordering::Relaxed);

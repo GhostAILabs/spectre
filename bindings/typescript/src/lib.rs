@@ -830,6 +830,7 @@ fn build_ruleset(
     invariants: Option<Vec<JsRuleEntry>>,
     pre: Option<Vec<JsRuleEntry>>,
     post: Option<Vec<JsRuleEntry>>,
+    post_accepted: Option<Vec<JsRuleEntry>>,
     in_phase: Option<Vec<JsPhaseRuleEntry>>,
     on_enter: Option<Vec<JsPhaseRuleEntry>>,
     on_exit: Option<Vec<JsPhaseRuleEntry>>,
@@ -878,6 +879,18 @@ fn build_ruleset(
         let rule_name = entry.name.clone();
         post_fns.push(entry.check);
         rules = rules.post(
+            entry.name,
+            move |prev: &JsState, event: &JsEvent, next: &JsState, effects: &[JsEffect]| {
+                call_post(idx, &rule_name, prev, event, next, effects)
+            },
+        );
+    }
+
+    for entry in post_accepted.unwrap_or_default() {
+        let idx = post_fns.len();
+        let rule_name = entry.name.clone();
+        post_fns.push(entry.check);
+        rules = rules.post_accepted(
             entry.name,
             move |prev: &JsState, event: &JsEvent, next: &JsState, effects: &[JsEffect]| {
                 call_post(idx, &rule_name, prev, event, next, effects)
@@ -1254,6 +1267,7 @@ pub struct JsVerifyOptions {
     pub invariants: Option<Vec<JsRuleEntry>>,
     pub pre: Option<Vec<JsRuleEntry>>,
     pub post: Option<Vec<JsRuleEntry>>,
+    pub post_accepted: Option<Vec<JsRuleEntry>>,
     pub in_phase: Option<Vec<JsPhaseRuleEntry>>,
     pub on_enter: Option<Vec<JsPhaseRuleEntry>>,
     pub on_exit: Option<Vec<JsPhaseRuleEntry>>,
@@ -1551,6 +1565,7 @@ fn run_batched_bfs(
             let kind_str: String = obj.get_named_property("kind")?;
             let rule: String = obj.get_named_property("rule")?;
             let message: String = obj.get_named_property("message")?;
+            let batch_transitions = obj.get_named_property::<u32>("batchTransitions")? as usize;
 
             let parent_node_idx = batch_nodes[batch_idx];
             let seed_idx = nodes[parent_node_idx].seed_idx;
@@ -1571,6 +1586,9 @@ fn run_batched_bfs(
             if shrunk.trace.len() < orig_len {
                 shrunk.shrunk_from = Some(orig_len);
             }
+            shrunk.states_explored = states_explored + batch_idx + 1;
+            shrunk.transitions_checked = transitions_checked + batch_transitions;
+            shrunk.phases_covered = reached_phases.len();
             shrunk.steps = build_trace_steps_js(&seeds[seed_idx], &shrunk.trace, shrunk.kind);
             if let Some(err) = take_runtime_error() {
                 return Err(err);
@@ -1666,6 +1684,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         opts.invariants,
         opts.pre,
         opts.post,
+        opts.post_accepted,
         opts.in_phase,
         opts.on_enter,
         opts.on_exit,
@@ -1856,6 +1875,13 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                     combined.maxima = maxima;
                     combined.lints = fuzz_report.lints;
                     combined
+                })
+                .map_err(|mut violation| {
+                    violation.states_explored += bfs_report.states_explored;
+                    violation.transitions_checked += bfs_report.transitions_checked;
+                    violation.phases_covered =
+                        violation.phases_covered.max(bfs_report.phases_covered);
+                    violation
                 }),
                 Err(violation) => Err(violation),
             }

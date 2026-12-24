@@ -185,6 +185,7 @@ pub(crate) fn build_ruleset(
     inv_rules: Vec<NamedRule>,
     pre_rules: Vec<NamedRule>,
     post_rules: Vec<NamedRule>,
+    post_accepted_rules: Vec<NamedRule>,
     in_phase_rules: Vec<InternedPhaseRule>,
     on_enter_rules: Vec<InternedPhaseRule>,
     on_exit_rules: Vec<InternedPhaseRule>,
@@ -248,6 +249,11 @@ pub(crate) fn build_ruleset(
     for rule in post_rules {
         let rule_name = rule.name.clone();
         rules = rules.post(rule.name, make_py_post_closure(rule_name, rule.callback));
+    }
+
+    for rule in post_accepted_rules {
+        let rule_name = rule.name.clone();
+        rules = rules.post_accepted(rule.name, make_py_post_closure(rule_name, rule.callback));
     }
 
     for rule in in_phase_rules {

@@ -94,6 +94,7 @@ fn run_batched_bfs_py(
     inv_rules: &[NamedRule],
     pre_rules: &[NamedRule],
     post_rules: &[NamedRule],
+    post_accepted_rules: &[NamedRule],
     max_states: usize,
     max_depth: Option<usize>,
 ) -> PyResult<Result<SpectreVerifyReport<PyMachine>, BfsFailure>> {
@@ -133,7 +134,10 @@ fn run_batched_bfs_py(
     }
 
     let helpers = get_batch_helpers(py)?;
-    let has_rules = !inv_rules.is_empty() || !pre_rules.is_empty() || !post_rules.is_empty();
+    let has_rules = !inv_rules.is_empty()
+        || !pre_rules.is_empty()
+        || !post_rules.is_empty()
+        || !post_accepted_rules.is_empty();
     let py_pre = if has_rules {
         Some(make_py_rule_list(py, pre_rules)?)
     } else {
@@ -141,6 +145,11 @@ fn run_batched_bfs_py(
     };
     let py_post = if has_rules {
         Some(make_py_rule_list(py, post_rules)?)
+    } else {
+        None
+    };
+    let py_post_accepted = if has_rules {
+        Some(make_py_rule_list(py, post_accepted_rules)?)
     } else {
         None
     };
@@ -284,6 +293,7 @@ fn run_batched_bfs_py(
                 helpers.check_unmutated.bind(py),
                 py_pre.as_ref().unwrap(),
                 py_post.as_ref().unwrap(),
+                py_post_accepted.as_ref().unwrap(),
                 py_inv.as_ref().unwrap(),
             ))?;
             let tuple = res.cast::<PyTuple>()?;
@@ -448,6 +458,7 @@ fn verify_impl(
     inv_rules: Vec<NamedRule>,
     pre_rules: Vec<NamedRule>,
     post_rules: Vec<NamedRule>,
+    post_accepted_rules: Vec<NamedRule>,
     in_phase_rules: Vec<PhaseRule>,
     on_enter_rules: Vec<PhaseRule>,
     on_exit_rules: Vec<PhaseRule>,
@@ -550,6 +561,7 @@ fn verify_impl(
             inv_rules,
             pre_rules,
             post_rules,
+            post_accepted_rules,
             in_phase_interned,
             on_enter_interned,
             on_exit_interned,
@@ -623,6 +635,7 @@ fn verify_impl(
             inv_rules,
             pre_rules,
             post_rules,
+            post_accepted_rules,
             in_phase_interned,
             on_enter_interned,
             on_exit_interned,
@@ -717,6 +730,13 @@ fn verify_impl(
                     combined.lints = fuzz_report.lints;
                     combined
                 })
+                .map_err(|mut violation| {
+                    violation.states_explored += bfs_report.states_explored;
+                    violation.transitions_checked += bfs_report.transitions_checked;
+                    violation.phases_covered =
+                        violation.phases_covered.max(bfs_report.phases_covered);
+                    violation
+                })
             }
             Err(violation) => Err(violation),
         };
@@ -745,6 +765,7 @@ fn verify_impl(
         &inv_rules,
         &pre_rules,
         &post_rules,
+        &post_accepted_rules,
         max_states,
         max_depth,
     )?;
@@ -766,6 +787,7 @@ fn verify_impl(
                 inv_rules,
                 pre_rules,
                 post_rules,
+                post_accepted_rules,
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -796,18 +818,27 @@ fn verify_impl(
                 .take_ctx()
                 .ok_or_else(|| PyRuntimeError::new_err("Internal spectre context missing"))?;
             let union_phases = ctx.observed_phases.len();
-            let result = fuzz_res.map(|fuzz_report| {
-                let mut combined = SpectreVerifyReport::default();
-                combined.states_explored = bfs_report.states_explored + fuzz_report.states_explored;
-                combined.transitions_checked =
-                    bfs_report.transitions_checked + fuzz_report.transitions_checked;
-                combined.phases_covered = union_phases;
-                combined.exhaustive = false;
-                combined.dead_end_states = bfs_report.dead_end_states;
-                combined.max_branching = bfs_report.max_branching.max(fuzz_report.max_branching);
-                combined.lints = fuzz_report.lints;
-                combined
-            });
+            let result = fuzz_res
+                .map(|fuzz_report| {
+                    let mut combined = SpectreVerifyReport::default();
+                    combined.states_explored =
+                        bfs_report.states_explored + fuzz_report.states_explored;
+                    combined.transitions_checked =
+                        bfs_report.transitions_checked + fuzz_report.transitions_checked;
+                    combined.phases_covered = union_phases;
+                    combined.exhaustive = false;
+                    combined.dead_end_states = bfs_report.dead_end_states;
+                    combined.max_branching =
+                        bfs_report.max_branching.max(fuzz_report.max_branching);
+                    combined.lints = fuzz_report.lints;
+                    combined
+                })
+                .map_err(|mut violation| {
+                    violation.states_explored += bfs_report.states_explored;
+                    violation.transitions_checked += bfs_report.transitions_checked;
+                    violation.phases_covered = union_phases;
+                    violation
+                });
             finalize_verify_result(
                 py,
                 ctx,
@@ -835,6 +866,7 @@ fn verify_impl(
                     clone_named_rules(py, &inv_rules),
                     clone_named_rules(py, &pre_rules),
                     clone_named_rules(py, &post_rules),
+                    clone_named_rules(py, &post_accepted_rules),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -1121,6 +1153,7 @@ pub struct PyModel {
     invariants: Vec<NamedRule>,
     pre: Vec<NamedRule>,
     post: Vec<NamedRule>,
+    post_accepted: Vec<NamedRule>,
     lints: Vec<NamedRule>,
     in_phase: Vec<PhaseRule>,
     on_enter: Vec<PhaseRule>,
@@ -1272,6 +1305,7 @@ impl PyModel {
             invariants: Vec::new(),
             pre: Vec::new(),
             post: Vec::new(),
+            post_accepted: Vec::new(),
             lints: Vec::new(),
             in_phase: Vec::new(),
             on_enter: Vec::new(),
@@ -1331,6 +1365,19 @@ impl PyModel {
     ) -> PyResult<PyRefMut<'py, Self>> {
         ensure_callable(&check, "post")?;
         slf.post.push(NamedRule {
+            name,
+            callback: check.unbind(),
+        });
+        Ok(slf)
+    }
+
+    fn post_accepted<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        name: String,
+        check: Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        ensure_callable(&check, "post_accepted")?;
+        slf.post_accepted.push(NamedRule {
             name,
             callback: check.unbind(),
         });
@@ -1765,6 +1812,7 @@ impl PyModel {
             clone_named_rules(py, &self.invariants),
             clone_named_rules(py, &self.pre),
             clone_named_rules(py, &self.post),
+            clone_named_rules(py, &self.post_accepted),
             clone_phase_rules(py, &self.in_phase),
             clone_phase_rules(py, &self.on_enter),
             clone_phase_rules(py, &self.on_exit),
@@ -1923,6 +1971,7 @@ impl PyModel {
             invariants: clone_named_rules(py, &self.invariants),
             pre: clone_named_rules(py, &self.pre),
             post: clone_named_rules(py, &self.post),
+            post_accepted: clone_named_rules(py, &self.post_accepted),
             in_phase: clone_phase_rules(py, &self.in_phase),
             on_enter: clone_phase_rules(py, &self.on_enter),
             on_exit: clone_phase_rules(py, &self.on_exit),

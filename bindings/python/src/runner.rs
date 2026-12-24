@@ -168,6 +168,7 @@ pub struct PyRunner {
     pub(crate) invariants: Vec<NamedRule>,
     pub(crate) pre: Vec<NamedRule>,
     pub(crate) post: Vec<NamedRule>,
+    pub(crate) post_accepted: Vec<NamedRule>,
     pub(crate) in_phase: Vec<PhaseRule>,
     pub(crate) on_enter: Vec<PhaseRule>,
     pub(crate) on_exit: Vec<PhaseRule>,
@@ -249,6 +250,26 @@ impl PyRunner {
                     Some(event),
                 )?;
                 return Err(PyAssertionError::new_err(formatted));
+            }
+        }
+
+        if !rejected {
+            for rule in &self.post_accepted {
+                let res =
+                    rule.callback
+                        .bind(py)
+                        .call1((cur_state, event, &next_state, &effects_list))?;
+                if let Err(msg) = interpret_rule_result(&rule.name, &res)? {
+                    let formatted = format_runner_violation(
+                        py,
+                        "post",
+                        &rule.name,
+                        &msg,
+                        &self.trace,
+                        Some(event),
+                    )?;
+                    return Err(PyAssertionError::new_err(formatted));
+                }
             }
         }
 

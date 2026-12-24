@@ -130,6 +130,7 @@ pub(crate) struct PreCondition<M: Machine> {
 pub(crate) struct PostCondition<M: Machine> {
     pub(crate) name: Cow<'static, str>,
     pub(crate) check: PostConditionFn<M>,
+    pub(crate) accepted_only: bool,
 }
 
 /// Advisory lint hook evaluated on a passing [`VerifyReport`].
@@ -511,6 +512,9 @@ impl<M: Machine> RuleSet<M> {
                     steps: Vec::new(),
                     shrunk_from: None,
                     fuzz_repro: None,
+                    states_explored: 0,
+                    transitions_checked: 0,
+                    phases_covered: 0,
                 }));
             }
         }
@@ -521,8 +525,10 @@ impl<M: Machine> RuleSet<M> {
     /// post-conditions, and invariants.
     ///
     /// Returns `Ok(None)` when [`Machine::transition`] rejects the event (no state
-    /// change and no effects). Post-conditions still run against `(state, event, state, &[])`
-    /// without cloning `state`, while next-state invariant re-evaluation is skipped.
+    /// change and no effects). Regular [`RuleSet::post`] conditions still run against
+    /// `(state, event, state, &[])` without cloning `state`, whereas
+    /// [`RuleSet::post_accepted`] conditions and next-state invariant re-evaluation
+    /// are skipped.
     pub fn check_step(
         &self,
         state: &M::State,
@@ -541,17 +547,23 @@ impl<M: Machine> RuleSet<M> {
                     steps: Vec::new(),
                     shrunk_from: None,
                     fuzz_repro: None,
+                    states_explored: 0,
+                    transitions_checked: 0,
+                    phases_covered: 0,
                 }));
             }
         }
 
         let step_out = M::transition(state, event, ctx);
-        let (next_ref, effects_slice) = match &step_out {
-            Some((next, effects)) => (next, effects.as_slice()),
-            None => (state, &[][..]),
+        let (accepted, next_ref, effects_slice) = match &step_out {
+            Some((next, effects)) => (true, next, effects.as_slice()),
+            None => (false, state, &[][..]),
         };
 
         for post in &self.post_conditions {
+            if post.accepted_only && !accepted {
+                continue;
+            }
             if let Err(message) = (post.check)(state, event, next_ref, effects_slice) {
                 return Err(Box::new(Violation {
                     kind: ViolationKind::PostCondition,
@@ -563,6 +575,9 @@ impl<M: Machine> RuleSet<M> {
                     steps: Vec::new(),
                     shrunk_from: None,
                     fuzz_repro: None,
+                    states_explored: 0,
+                    transitions_checked: 0,
+                    phases_covered: 0,
                 }));
             }
         }

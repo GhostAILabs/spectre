@@ -58,6 +58,12 @@ type Expect<T extends true> = T;
       type _S = Expect<Equal<typeof job, Job>>;
       return job.retries <= 2;
     })
+    .postAccepted("monotonicRetries", (prev, ev, next) => {
+      type _Prev = Expect<Equal<typeof prev, Job>>;
+      type _Ev = Expect<Equal<typeof ev, "retry" | "finish">>;
+      type _Next = Expect<Equal<typeof next, Job>>;
+      return next.retries >= prev.retries;
+    })
     .inPhase("done", "done flag set", (job) => job.done)
     .forbidTransition("done", "running");
 

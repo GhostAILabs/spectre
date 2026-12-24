@@ -130,6 +130,9 @@ where
                     max_steps: config.max_steps,
                     seed: config.rng_seed,
                 });
+                violation.states_explored = states_explored;
+                violation.transitions_checked = transitions_checked;
+                violation.phases_covered = phases.len();
                 return Err((seed_idx, violation));
             }
         };
@@ -222,7 +225,7 @@ where
     let mut local_dead_events: FxHashMap<String, bool> = FxHashMap::default();
 
     for iter_idx in 0..config.iterations {
-        let (st, tr, mb) = run_fuzz_iteration(
+        let (st, tr, mb) = match run_fuzz_iteration(
             seeds,
             ctx,
             rules,
@@ -235,7 +238,15 @@ where
             &mut local_phase_hits,
             &mut local_counters,
             &mut local_maxima,
-        )?;
+        ) {
+            Ok(stats) => stats,
+            Err((seed_idx, mut violation)) => {
+                violation.states_explored += seeds.len() + local_states;
+                violation.transitions_checked += transitions_checked;
+                violation.phases_covered = phases.len();
+                return Err((seed_idx, violation));
+            }
+        };
         local_states += st;
         transitions_checked += tr;
         if mb > max_branching {

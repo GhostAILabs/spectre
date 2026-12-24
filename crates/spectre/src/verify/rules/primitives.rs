@@ -2,6 +2,7 @@
 //! - [`RuleSet::invariant`]
 //! - [`RuleSet::pre`]
 //! - [`RuleSet::post`]
+//! - [`RuleSet::post_accepted`]
 //! - [`RuleSet::can_always_reach`]
 //! - [`RuleSet::count_transitions`]
 //! - [`RuleSet::track_max`]
@@ -48,6 +49,10 @@ impl<M: Machine> RuleSet<M> {
     }
 
     /// Add a transition post-condition (Layer 0 primitive).
+    ///
+    /// Runs on **both** accepted (`Some((next, effects))`) and rejected (`None`) transitions.
+    /// For rejected stuttering steps, `next` equals `prev` and `effects` is empty (`&[]`).
+    /// Use [`RuleSet::post_accepted`] to check only accepted transitions.
     #[must_use]
     pub fn post<F, R>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self
     where
@@ -61,6 +66,31 @@ impl<M: Machine> RuleSet<M> {
             check: Box::new(move |prev, event, next, effects| {
                 check(prev, event, next, effects).into_rule_result(&err_name)
             }),
+            accepted_only: false,
+        });
+        self
+    }
+
+    /// Add a transition post-condition that runs **only on accepted transitions**
+    /// (Layer 0 primitive).
+    ///
+    /// Unlike [`RuleSet::post`], which runs on both accepted (`Some`) and rejected (`None`)
+    /// stuttering steps, `post_accepted` is skipped whenever [`Machine::transition`] returns
+    /// `None`.
+    #[must_use]
+    pub fn post_accepted<F, R>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self
+    where
+        F: Fn(&M::State, &M::Event, &M::State, &[M::Effect]) -> R + Send + Sync + 'static,
+        R: RuleOutcome,
+    {
+        let name: Cow<'static, str> = name.into();
+        let err_name = name.clone();
+        self.post_conditions.push(PostCondition {
+            name,
+            check: Box::new(move |prev, event, next, effects| {
+                check(prev, event, next, effects).into_rule_result(&err_name)
+            }),
+            accepted_only: true,
         });
         self
     }

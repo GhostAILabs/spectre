@@ -375,7 +375,16 @@ export class Model<
   // Layer 0 primitives
   invariant(name: string, fn: InvariantFn<S>): this;
   pre(name: string, fn: PreConditionFn<S, E>): this;
+  /**
+   * Add a transition post-condition checked on both accepted (`[next, effects]`)
+   * and rejected (`null`) stuttering steps.
+   */
   post(name: string, fn: PostConditionFn<S, E, Fx>): this;
+  /**
+   * Add a transition post-condition checked only on accepted transitions
+   * (`[next, effects]`), skipping rejected (`null`) stuttering steps.
+   */
+  postAccepted(name: string, fn: PostConditionFn<S, E, Fx>): this;
   canAlwaysReach(name: string, pred: (state: S) => boolean): this;
   countTransitions(
     name: string,
