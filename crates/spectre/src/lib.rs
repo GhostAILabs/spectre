@@ -82,14 +82,16 @@ pub mod prelude {
     };
 
     #[cfg(feature = "derive")]
-    pub use crate::{Node, Phase};
+    pub use crate::Phase;
+    #[cfg(feature = "derive")]
+    pub use spectre_macros::Machine;
 
     #[cfg(feature = "verify")]
     pub use crate::verify::{Proof, RuleSet, VerifyConfig, VerifyResultExt};
 }
 
 #[cfg(feature = "derive")]
-pub use spectre_macros::{Node, Phase};
+pub use spectre_macros::{Machine, Phase};
 
 #[cfg(any(feature = "verify", feature = "smt"))]
 pub(crate) mod fmt_util;

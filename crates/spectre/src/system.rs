@@ -8,7 +8,7 @@
 //! `max_faults` budget.
 //!
 //! For heterogeneous multi-machine systems (nodes running different [`Machine`] types
-//! with zero manual wrapper boilerplate), derive `#[derive(Node)]` on an enum whose
+//! with zero manual wrapper boilerplate), derive `#[derive(Machine)]` on an enum whose
 //! variants wrap each node's [`Machine`] type, then compose arbitrary topologies with
 //! `System<Service>`.
 //!
@@ -600,7 +600,7 @@ impl<M: Machine> SystemContext<M> {
 /// Pure, deterministic multi-machine composer implementing [`Machine`].
 ///
 /// For heterogeneous multi-machine systems (nodes running different [`Machine`] types,
-/// including multiple instances per role), derive `#[derive(Node)]` on an enum whose
+/// including multiple instances per role), derive `#[derive(Machine)]` on an enum whose
 /// variants wrap each [`Machine`] type and pass that enum as `M`.
 pub struct System<M: Machine>(PhantomData<fn() -> M>);
 

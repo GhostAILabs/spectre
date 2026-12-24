@@ -333,7 +333,7 @@ fn expand_derive_smt_event(input: DeriveInput) -> syn::Result<TokenStream2> {
     })
 }
 
-/// Derives a heterogeneous node wrapper [`spectre::Machine`] from an enum whose variants
+/// Derives a heterogeneous [`spectre::Machine`] wrapper from an enum whose variants
 /// each wrap a [`spectre::Machine`] type.
 ///
 /// For an enum `Service { Client(ClientMachine), Order(OrderMachine), Ledger(LedgerMachine) }`,
@@ -348,9 +348,9 @@ fn expand_derive_smt_event(input: DeriveInput) -> syn::Result<TokenStream2> {
 ///
 /// Plug `Service` directly into `spectre::System<Service>` to compose arbitrary topologies
 /// (including multiple instances of each role) over a single deterministic `Network` engine.
-#[proc_macro_derive(Node)]
-pub fn derive_node(input: TokenStream) -> TokenStream {
-    expand_derive_node(parse_macro_input!(input as DeriveInput))
+#[proc_macro_derive(Machine)]
+pub fn derive_machine(input: TokenStream) -> TokenStream {
+    expand_derive_machine(parse_macro_input!(input as DeriveInput))
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }
@@ -380,17 +380,17 @@ fn to_snake_case(ident: &str) -> String {
     out
 }
 
-fn expand_derive_node(input: DeriveInput) -> syn::Result<TokenStream2> {
+fn expand_derive_machine(input: DeriveInput) -> syn::Result<TokenStream2> {
     let Data::Enum(data_enum) = &input.data else {
         return Err(syn::Error::new_spanned(
             &input.ident,
-            "#[derive(Node)] can only be derived for enums",
+            "#[derive(Machine)] can only be derived for enums",
         ));
     };
     if data_enum.variants.is_empty() {
         return Err(syn::Error::new_spanned(
             &input.ident,
-            "#[derive(Node)] requires at least one variant",
+            "#[derive(Machine)] requires at least one variant",
         ));
     }
 
@@ -412,13 +412,13 @@ fn expand_derive_node(input: DeriveInput) -> syn::Result<TokenStream2> {
         let Fields::Unnamed(unnamed) = &variant.fields else {
             return Err(syn::Error::new_spanned(
                 variant,
-                "#[derive(Node)] variants must be single-field tuple variants like `Order(OrderMachine)`",
+                "#[derive(Machine)] variants must be single-field tuple variants like `Order(OrderMachine)`",
             ));
         };
         if unnamed.unnamed.len() != 1 {
             return Err(syn::Error::new_spanned(
                 unnamed,
-                "#[derive(Node)] variants must wrap exactly one `Machine` type",
+                "#[derive(Machine)] variants must wrap exactly one `Machine` type",
             ));
         }
         let ty = &unnamed.unnamed[0].ty;
@@ -514,7 +514,7 @@ fn expand_derive_node(input: DeriveInput) -> syn::Result<TokenStream2> {
 mod tests {
     use quote::quote;
 
-    use super::{expand_derive_node, expand_derive_phase};
+    use super::{expand_derive_machine, expand_derive_phase};
 
     fn expand_err(tokens: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(tokens).expect("valid rust item");
@@ -523,24 +523,24 @@ mod tests {
             .to_string()
     }
 
-    fn expand_node_err(tokens: proc_macro2::TokenStream) -> String {
+    fn expand_machine_err(tokens: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(tokens).expect("valid rust item");
-        expand_derive_node(input)
-            .expect_err("expected derive(Node) error")
+        expand_derive_machine(input)
+            .expect_err("expected derive(Machine) error")
             .to_string()
     }
 
     #[test]
-    fn node_rejects_invalid_inputs() {
+    fn machine_rejects_invalid_inputs() {
         assert!(
-            expand_node_err(quote! { struct S { a: A } }).contains("only be derived for enums")
+            expand_machine_err(quote! { struct S { a: A } }).contains("only be derived for enums")
         );
-        assert!(expand_node_err(quote! { enum Empty {} }).contains("at least one variant"));
+        assert!(expand_machine_err(quote! { enum Empty {} }).contains("at least one variant"));
         assert!(
-            expand_node_err(quote! { enum Unit { A } }).contains("single-field tuple variants")
+            expand_machine_err(quote! { enum Unit { A } }).contains("single-field tuple variants")
         );
         assert!(
-            expand_node_err(quote! { enum Pair { A(X, Y) } })
+            expand_machine_err(quote! { enum Pair { A(X, Y) } })
                 .contains("exactly one `Machine` type")
         );
     }

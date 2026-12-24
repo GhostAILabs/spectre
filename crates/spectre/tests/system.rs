@@ -1,10 +1,10 @@
 #![cfg(all(feature = "derive", feature = "verify"))]
 
-//! Integration tests for `System<M>`, `#[derive(Node)]`, and tunable `Network`:
+//! Integration tests for `System<M>`, `#[derive(Machine)]`, and tunable `Network`:
 //! 1. Dynamic 3-node Raft cluster (`System<RaftMachine>`) catching split-brain under
 //!    partition and preserving durable term across crash/restart via `on_crash`.
 //! 2. Mixed heterogeneous + multi-instance topology (`2 Clients + 1 Order + 1 Ledger` via
-//!    `#[derive(Node)]` + `System<Service>`) passing on `util::network::clean()`, catching
+//!    `#[derive(Machine)]` + `System<Service>`) passing on `util::network::clean()`, catching
 //!    non-idempotent double-debit on `Network::new().duplicate(0.1).max_faults(1)`, and
 //!    preserving durable state on crash.
 //! 3. Canonical sorted-bag BFS state-space deduplication when `reorder(true)`.
@@ -213,7 +213,7 @@ fn three_node_raft_crash_restart_preserves_durable_term() {
 }
 
 // ============================================================================
-// 2. Heterogeneous + Multi-Instance (`#[derive(Node)]` + `System<Service>`)
+// 2. Heterogeneous + Multi-Instance (`#[derive(Machine)]` + `System<Service>`)
 //    Topology: 2 Clients (c1, c2) + 1 Order (order) + 1 Ledger (ledger)
 // ============================================================================
 
@@ -384,7 +384,7 @@ impl Machine for LedgerMachine {
 }
 
 #[allow(dead_code)]
-#[derive(Node)]
+#[derive(Machine)]
 enum Service {
     Client(ClientMachine),
     Order(OrderMachine),
