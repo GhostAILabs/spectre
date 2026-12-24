@@ -32,7 +32,7 @@ For a finite model, fail the test on a broken rule, an incomplete search, or any
 
 | Language | Require a clean run |
 | --- | --- |
-| Rust | `let report = verifier.verify(10_000).assert_ok();` |
+| Rust | `let report = proof.verify(10_000).assert_ok();` |
 | Python | `report = machine.verify(10_000).assert_ok()` |
 | TypeScript | `const report = machine.verify(10_000).assertOk();` |
 
@@ -44,7 +44,7 @@ For lock-order checks, require both an acyclic result and an [exhaustive search]
 
 These settings sample 500 traces of up to 24 steps with seed 7:
 
-- Rust: `verifier.verify(VerifyConfig::fuzz(500, 24, 7))`
+- Rust: `proof.verify(VerifyConfig::fuzz(500, 24, 7))`
 - Python: `machine.verify(max_states=0, fuzz=FuzzOptions(iterations=500, max_steps=24, rng_seed=7))`
 - TypeScript: `machine.verify({ maxStates: 0, fuzz: { iterations: 500, maxSteps: 24, rngSeed: 7 } })`
 

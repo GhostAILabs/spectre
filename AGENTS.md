@@ -1,5 +1,18 @@
 # Contributor guardrails for Spectre
 
+## Canonical Vocabulary & API Parity
+
+| Concept | Rust | Python | TypeScript |
+| --- | --- | --- | --- |
+| Core model / I/O / runtime | `Machine`, `Driver`, `Actor` | `Machine`, `Driver`, `Actor` | `Machine`, `Driver`, `Actor` |
+| Finite-state verification | `Proof`, `RuleSet`, `VerifyReport` | `Machine.verify(...) -> VerifyReport` | `machine.verify(...) -> VerifyReport` |
+| Unbounded symbolic proof | `SmtProof`, `SmtReport`, `SymInt`, `SymBool` | `SmtProof`, `SmtReport`, `SymInt`, `SymBool` | `SmtProof`, `SmtReport`, `SymInt`, `SymBool` |
+| Report assertions | `.assert_ok()`, `.assert_ok_bounded()` | `.assert_ok(exhaustive=...)` | `.assertOk({ exhaustive })` |
+| Canonical report fields | `transitions_explored`, `phases_reached`, `assumptions` | `transitions_explored`, `phases_reached`, `assumptions` | `transitionsExplored`, `phasesReached`, `assumptions` |
+| `ViolationKind` strings | `"invariant"`, `"pre"`, `"post"`, `"liveness"` | `"invariant"`, `"pre"`, `"post"`, `"liveness"` | `"invariant"`, `"pre"`, `"post"`, `"liveness"` |
+
+Locked by `conformance/api_surface.json` and `python3 scripts/check_api_parity.py` in CI. Never reintroduce retired terms (`MachineRunner`, `SmtVerifier`, `assert_proved`, `AsyncioDriver.dispatch`, `Actor.start`, `verify::Runner`, `transitions_checked`, `phases_covered`).
+
 Use the [source map](CONTRIBUTING.md#where-to-work) and [PR checklist](CONTRIBUTING.md#pr-checklist).
 Never edit `README.md` or `CONTRIBUTING.md` unless the user explicitly requests it.
 

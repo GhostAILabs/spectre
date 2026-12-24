@@ -91,7 +91,7 @@ impl Machine for RandMachine {
 #[derive(Debug, PartialEq, Eq)]
 struct OracleSummary {
     states_explored: usize,
-    transitions_checked: usize,
+    transitions_explored: usize,
     exhaustive: bool,
     lints: Vec<LintWarning>,
     max_frontier: usize,
@@ -111,7 +111,7 @@ fn naive_oracle(spec: &MachineSpec) -> Result<OracleSummary, ViolationKind> {
     let (
         mut rev_edges,
         mut states_explored,
-        mut transitions_checked,
+        mut transitions_explored,
         mut dead_ends,
         mut exhaustive,
     ) = (vec![Vec::new()], 0, 0, 0, true);
@@ -136,7 +136,7 @@ fn naive_oracle(spec: &MachineSpec) -> Result<OracleSummary, ViolationKind> {
                 return Err(ViolationKind::PostCondition);
             }
             let Some((next, _)) = step else { continue };
-            transitions_checked += 1;
+            transitions_explored += 1;
             if spec.bad_invariant_state == Some(next.id) {
                 return Err(ViolationKind::Invariant);
             }
@@ -188,7 +188,7 @@ fn naive_oracle(spec: &MachineSpec) -> Result<OracleSummary, ViolationKind> {
         }
     }
     let mut lints = Vec::new();
-    if transitions_checked == 0 && !init.terminal {
+    if transitions_explored == 0 && !init.terminal {
         lints.push(LintWarning::new(
             "empty_exploration",
             "0 transitions explored — check that your events generator returns events for the initial state",
@@ -208,7 +208,7 @@ fn naive_oracle(spec: &MachineSpec) -> Result<OracleSummary, ViolationKind> {
     }
     Ok(OracleSummary {
         states_explored,
-        transitions_checked,
+        transitions_explored,
         exhaustive,
         lints,
         max_frontier: level_counts.into_iter().max().unwrap_or(0),
@@ -590,8 +590,8 @@ fn verify_and_compare(case_idx: usize, spec: &MachineSpec) {
                     "case #{case_idx} ({engine_name}): states_explored mismatch"
                 );
                 assert_eq!(
-                    report.transitions_checked, expected.transitions_checked,
-                    "case #{case_idx} ({engine_name}): transitions_checked mismatch"
+                    report.transitions_explored, expected.transitions_explored,
+                    "case #{case_idx} ({engine_name}): transitions_explored mismatch"
                 );
                 assert_eq!(
                     report.exhaustive, expected.exhaustive,

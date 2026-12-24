@@ -24,8 +24,8 @@ impl ViolationKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Invariant => "invariant",
-            Self::PreCondition => "pre_condition",
-            Self::PostCondition => "post_condition",
+            Self::PreCondition => "pre",
+            Self::PostCondition => "post",
             Self::Liveness => "liveness",
         }
     }
@@ -220,10 +220,10 @@ pub struct Violation<M: Machine> {
     pub fuzz_repro: Option<FuzzRepro>,
     /// Number of states explored before this violation was found (`0` for direct rule/replay checks).
     pub states_explored: usize,
-    /// Number of transitions checked before this violation was found (`0` for direct rule/replay checks).
-    pub transitions_checked: usize,
+    /// Number of transitions explored before this violation was found (`0` for direct rule/replay checks).
+    pub transitions_explored: usize,
     /// Number of distinct phases reached before this violation was found (`0` for direct rule/replay checks).
-    pub phases_covered: usize,
+    pub phases_reached: usize,
     /// Deduplicated list of phases reached before this violation was found (empty for direct rule/replay checks).
     pub reached_phases: Vec<MachinePhase<M>>,
     /// Names of assumptions registered on the [`super::RuleSet`] during verification.
@@ -252,8 +252,8 @@ impl<M: Machine> Violation<M> {
             shrunk_from: None,
             fuzz_repro: None,
             states_explored: 0,
-            transitions_checked: 0,
-            phases_covered: 0,
+            transitions_explored: 0,
+            phases_reached: 0,
             reached_phases: Vec::new(),
             assumptions: Vec::new(),
         }
@@ -317,8 +317,8 @@ impl<M: Machine> Clone for Violation<M> {
             shrunk_from: self.shrunk_from,
             fuzz_repro: self.fuzz_repro,
             states_explored: self.states_explored,
-            transitions_checked: self.transitions_checked,
-            phases_covered: self.phases_covered,
+            transitions_explored: self.transitions_explored,
+            phases_reached: self.phases_reached,
             reached_phases: self.reached_phases.clone(),
             assumptions: self.assumptions.clone(),
         }
@@ -346,8 +346,8 @@ where
             && self.shrunk_from == other.shrunk_from
             && self.fuzz_repro == other.fuzz_repro
             && self.states_explored == other.states_explored
-            && self.transitions_checked == other.transitions_checked
-            && self.phases_covered == other.phases_covered
+            && self.transitions_explored == other.transitions_explored
+            && self.phases_reached == other.phases_reached
             && self.assumptions == other.assumptions
             && phases_eq
     }
@@ -379,8 +379,8 @@ where
             .field("shrunk_from", &self.shrunk_from)
             .field("fuzz_repro", &self.fuzz_repro)
             .field("states_explored", &self.states_explored)
-            .field("transitions_checked", &self.transitions_checked)
-            .field("phases_covered", &self.phases_covered)
+            .field("transitions_explored", &self.transitions_explored)
+            .field("phases_reached", &self.phases_reached)
             .field("reached_phases", &self.reached_phases)
             .field("assumptions", &self.assumptions)
             .finish()
@@ -435,9 +435,9 @@ pub struct VerifyReport<M: Machine> {
     /// Number of unique states explored.
     pub states_explored: usize,
     /// Number of transitions evaluated against rules.
-    pub transitions_checked: usize,
+    pub transitions_explored: usize,
     /// Number of distinct [`HasPhase::Phase`] values reached.
-    pub phases_covered: usize,
+    pub phases_reached: usize,
     /// `true` if BFS saturated the entire reachable state space before hitting any bound.
     pub exhaustive: bool,
     /// `true` if BFS deduplicated visited states using a user-supplied `state_key` projection.
@@ -464,8 +464,8 @@ impl<M: Machine> Default for VerifyReport<M> {
     fn default() -> Self {
         Self {
             states_explored: 0,
-            transitions_checked: 0,
-            phases_covered: 0,
+            transitions_explored: 0,
+            phases_reached: 0,
             exhaustive: false,
             used_state_key: false,
             reached_phases: Vec::new(),
@@ -484,8 +484,8 @@ impl<M: Machine> Clone for VerifyReport<M> {
     fn clone(&self) -> Self {
         Self {
             states_explored: self.states_explored,
-            transitions_checked: self.transitions_checked,
-            phases_covered: self.phases_covered,
+            transitions_explored: self.transitions_explored,
+            phases_reached: self.phases_reached,
             exhaustive: self.exhaustive,
             used_state_key: self.used_state_key,
             reached_phases: self.reached_phases.clone(),
@@ -512,8 +512,8 @@ where
                 .iter()
                 .all(|p| other.reached_phases.contains(p));
         self.states_explored == other.states_explored
-            && self.transitions_checked == other.transitions_checked
-            && self.phases_covered == other.phases_covered
+            && self.transitions_explored == other.transitions_explored
+            && self.phases_reached == other.phases_reached
             && self.exhaustive == other.exhaustive
             && self.used_state_key == other.used_state_key
             && self.dead_end_states == other.dead_end_states
@@ -544,8 +544,8 @@ where
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VerifyReport")
             .field("states_explored", &self.states_explored)
-            .field("transitions_checked", &self.transitions_checked)
-            .field("phases_covered", &self.phases_covered)
+            .field("transitions_explored", &self.transitions_explored)
+            .field("phases_reached", &self.phases_reached)
             .field("exhaustive", &self.exhaustive)
             .field("used_state_key", &self.used_state_key)
             .field("reached_phases", &self.reached_phases)
@@ -598,8 +598,8 @@ impl<M: Machine> VerifyReport<M> {
             Ok(report) => report,
             Err(violation) => Self {
                 states_explored: violation.states_explored,
-                transitions_checked: violation.transitions_checked,
-                phases_covered: violation.phases_covered,
+                transitions_explored: violation.transitions_explored,
+                phases_reached: violation.phases_reached,
                 reached_phases: violation.reached_phases.clone(),
                 assumptions: violation.assumptions.clone(),
                 violation: Some(*violation),
@@ -641,7 +641,7 @@ impl<M: Machine> VerifyReport<M> {
         };
         let mut out = format!(
             "PASS ({mode}): {} states, {} transitions, {} phases",
-            self.states_explored, self.transitions_checked, self.phases_covered
+            self.states_explored, self.transitions_explored, self.phases_reached
         );
         if !self.assumptions.is_empty() {
             let _ = write!(out, "\n  Assumptions: {}", self.assumptions.join(", "));
@@ -691,14 +691,14 @@ impl<M: Machine> VerifyReport<M> {
         if self.lints.is_empty() {
             format!(
                 "PASS ({mode}): {} states, {} transitions, {} phases",
-                self.states_explored, self.transitions_checked, self.phases_covered
+                self.states_explored, self.transitions_explored, self.phases_reached
             )
         } else {
             format!(
                 "PASS ({mode}): {} states, {} transitions, {} phases, {} lint warning(s)",
                 self.states_explored,
-                self.transitions_checked,
-                self.phases_covered,
+                self.transitions_explored,
+                self.phases_reached,
                 self.lints.len()
             )
         }
@@ -717,12 +717,12 @@ impl<M: Machine> VerifyReport<M> {
         out.push('{');
         let _ = write!(
             out,
-            "\"ok\":{},\"exhaustive\":{},\"states_explored\":{},\"transitions_explored\":{},\"phases_covered\":{},\"dead_end_states\":{},\"max_branching\":{}",
+            "\"ok\":{},\"exhaustive\":{},\"states_explored\":{},\"transitions_explored\":{},\"phases_reached\":{},\"dead_end_states\":{},\"max_branching\":{}",
             self.is_ok(),
             self.exhaustive,
             self.states_explored,
-            self.transitions_checked,
-            self.phases_covered,
+            self.transitions_explored,
+            self.phases_reached,
             self.dead_end_states,
             self.max_branching
         );
@@ -803,7 +803,7 @@ where
 /// Extension methods on [`super::VerifyResult`] for ergonomic test assertions.
 ///
 /// Re-exported from both [`crate::verify`] and the crate root (`spectre::VerifyResultExt`),
-/// so `verifier.verify(10_000).assert_ok()` works automatically with `use spectre::*` or
+/// so `proof.verify(10_000).assert_ok()` works automatically with `use spectre::*` or
 /// `use spectre::verify::*`.
 pub trait VerifyResultExt<M: Machine> {
     /// Unwrap a verification result, panicking with [`VerifyReport::format_pretty`] on any
@@ -815,6 +815,24 @@ pub trait VerifyResultExt<M: Machine> {
     /// state space, or emitted any advisory lint warning.
     #[track_caller]
     fn assert_ok(self) -> VerifyReport<M>
+    where
+        M::State: fmt::Debug,
+        M::Event: fmt::Debug,
+        M::Effect: fmt::Debug,
+        MachinePhase<M>: fmt::Debug;
+
+    /// Unwrap a bounded or fuzz verification result, panicking with [`VerifyReport::format_pretty`]
+    /// on any violation, zero explored states, or lint warning, while permitting `!report.exhaustive`.
+    ///
+    /// Use this for [`super::Mode::Fuzz`] or [`super::Mode::Auto`] fallback runs where exhaustive
+    /// BFS saturation is not expected. For exhaustive proofs, prefer [`Self::assert_ok`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if verification found a counterexample, explored 0 states, or emitted any advisory
+    /// lint warning.
+    #[track_caller]
+    fn assert_ok_bounded(self) -> VerifyReport<M>
     where
         M::State: fmt::Debug,
         M::Event: fmt::Debug,
@@ -840,6 +858,33 @@ impl<M: Machine> VerifyResultExt<M> for super::VerifyResult<M> {
         assert!(
             report.exhaustive,
             "verification did not exhaust state space:\n{}",
+            report.format_pretty()
+        );
+        assert!(
+            report.states_explored > 0,
+            "verification explored 0 states (no initial seeds provided)"
+        );
+        assert!(
+            report.lints.is_empty(),
+            "verification failed with {} lint warning(s):\n{}",
+            report.lints.len(),
+            report.format_pretty()
+        );
+        report
+    }
+
+    #[track_caller]
+    fn assert_ok_bounded(self) -> VerifyReport<M>
+    where
+        M::State: fmt::Debug,
+        M::Event: fmt::Debug,
+        M::Effect: fmt::Debug,
+        MachinePhase<M>: fmt::Debug,
+    {
+        let report = VerifyReport::from_result(self);
+        assert!(
+            report.violation.is_none(),
+            "verification failed with violation:\n{}",
             report.format_pretty()
         );
         assert!(

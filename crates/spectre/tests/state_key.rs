@@ -158,7 +158,7 @@ fn state_key_terminates_exhaustively_with_unbounded_payload_and_id() {
         "expected <= 13 abstract states, got {}",
         report.states_explored
     );
-    assert_eq!(report.phases_covered, 4);
+    assert_eq!(report.phases_reached, 4);
 
     // KeyedProof::graph deduplicates via state_key without turbofish
     let graph = model.graph();

@@ -62,7 +62,7 @@ Enable `verify` on `spectre-fsm`. In the example's test module, `M` is `PaymentM
 let report = Proof::new(INIT, events, payment_rules::<M>())
     .verify(10_000)
     .assert_ok();
-assert_eq!(report.phases_covered, PaymentPhase::ALL.len());
+assert_eq!(report.phases_reached, PaymentPhase::ALL.len());
 ```
 
 `payment_rules` checks when a charge is allowed. To make the duplicate case explicit, add this postcondition:
@@ -131,11 +131,11 @@ Replay from the failing seed. `seed_index` (`seedIndex` in TypeScript) counts fr
 
 | Language | Replay the whole trace | Step through it |
 | --- | --- | --- |
-| Rust | `verifier.replay(&trace)` | `let mut actor = spectre::Actor::<M>::standalone(INIT, ());` |
+| Rust | `proof.replay(&trace)` | `let mut actor = spectre::Actor::<M>::standalone(INIT, ());` |
 | Python | `state, effects = machine.replay(trace)` | `actor = machine.actor()` |
 | TypeScript | `const { state, effects } = machine.replay(trace);` | `const actor = machine.actor();` |
 
-For another seed, pass it instead of `INIT` in Rust, use `machine.actor(init=seed)` in Python or `machine.actor({ init: seed })` in TypeScript. Rust's standalone actor does not check rules; use `verifier.replay_from(&seed, &trace)` for checked replay.
+For another seed, pass it instead of `INIT` in Rust, use `machine.actor(init=seed)` in Python or `machine.actor({ init: seed })` in TypeScript. Rust's standalone actor does not check rules; use `proof.replay_from(&seed, &trace)` for checked replay.
 
 A regression test should tell you **which click** caused the charge:
 
@@ -144,7 +144,7 @@ actor = machine.actor()
 first = actor.step({"type": "Submit"})
 second = actor.step({"type": "Submit"})
 assert first.accepted and first.effects == [{"type": "Charge", "cents": 100}]
-assert second.accepted and second.effects == []
+assert not second.accepted and second.effects == []
 ```
 
 The duplicate is an **accepted self-loop** in this Python example. Returning `None` instead would leave the same state and effects but set `StepOutcome.accepted` to false. Rust's `actor.step(&event)` returns `accepted` and `effects`; read `actor.state()` for the state. Python and TypeScript also include `state` in the result.
@@ -212,7 +212,7 @@ For a job with a phase, retry count and logging-only request ID:
 
 | Language | Project to the relevant fields |
 | --- | --- |
-| Rust | `verifier.state_key(\|s\| (s.phase.clone(), s.retries))` |
+| Rust | `proof.state_key(\|s\| (s.phase.clone(), s.retries))` |
 | Python | `state_key=lambda s: (s["phase"], s["retries"])` |
 | TypeScript | `stateKey: (s) => [s.phase, s.retries]` |
 

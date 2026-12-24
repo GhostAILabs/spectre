@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Verify cross-language API surface parity and banned-term lint against conformance/api_surface.json."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SURFACE_PATH = ROOT / "conformance" / "api_surface.json"
+RUST_SRC = ROOT / "crates" / "spectre" / "src"
+PY_STUB = ROOT / "bindings" / "python" / "python" / "spectre" / "__init__.pyi"
+TS_DTS = ROOT / "bindings" / "typescript" / "index.d.ts"
+
+SCAN_ROOTS = [
+    ROOT / "crates",
+    ROOT / "bindings",
+    ROOT / "docs",
+    ROOT / "README.md",
+]
+SCAN_EXTS = {".rs", ".py", ".pyi", ".ts", ".js", ".md"}
+SKIP_DIRS = {"target", "node_modules", "__pycache__", ".git"}
+
+
+def to_camel(name: str) -> str:
+    parts = name.split("_")
+    return parts[0] + "".join(p.capitalize() for p in parts[1:])
+
+
+def load_rust_sources() -> str:
+    chunks: list[str] = []
+    for p in sorted(RUST_SRC.rglob("*.rs")):
+        chunks.append(p.read_text(encoding="utf-8"))
+    return "\n".join(chunks)
+
+
+def check_violation_kinds(
+    expected: list[str], rust_report: str, py_stub: str, ts_dts: str, errors: list[str]
+) -> None:
+    expected_set = set(expected)
+
+    # Rust: parse ViolationKind::as_str match arms
+    m_rust = re.search(
+        r"impl\s+ViolationKind\s*\{.*?fn\s+as_str\b.*?match\s+self\s*\{(.*?)\}",
+        rust_report,
+        re.S,
+    )
+    if not m_rust:
+        errors.append("Rust: could not locate ViolationKind::as_str in report.rs")
+    else:
+        rust_kinds = set(re.findall(r'=>\s*"([^"]+)"', m_rust.group(1)))
+        if rust_kinds != expected_set:
+            errors.append(
+                f"Rust ViolationKind::as_str mismatch: got {sorted(rust_kinds)}, expected {sorted(expected_set)}"
+            )
+
+    # Python: ViolationKind = Literal[...]
+    m_py = re.search(r"^ViolationKind\s*=\s*Literal\[([^\]]+)\]", py_stub, re.M)
+    if not m_py:
+        errors.append("Python: could not locate ViolationKind = Literal[...] in __init__.pyi")
+    else:
+        py_kinds = set(re.findall(r'"([^"]+)"', m_py.group(1)))
+        if py_kinds != expected_set:
+            errors.append(
+                f"Python ViolationKind mismatch: got {sorted(py_kinds)}, expected {sorted(expected_set)}"
+            )
+
+    # TypeScript: export type ViolationKind = ...;
+    m_ts = re.search(r"^export\s+type\s+ViolationKind\s*=\s*([^;]+);", ts_dts, re.M)
+    if not m_ts:
+        errors.append("TypeScript: could not locate export type ViolationKind in index.d.ts")
+    else:
+        ts_kinds = set(re.findall(r'"([^"]+)"', m_ts.group(1)))
+        if ts_kinds != expected_set:
+            errors.append(
+                f"TypeScript ViolationKind mismatch: got {sorted(ts_kinds)}, expected {sorted(expected_set)}"
+            )
+
+
+def check_parity(surface: dict, errors: list[str]) -> None:
+    rust_src = load_rust_sources()
+    rust_report = (RUST_SRC / "verify" / "report.rs").read_text(encoding="utf-8")
+    rust_smt_proof = (RUST_SRC / "smt" / "proof.rs").read_text(encoding="utf-8")
+    py_stub = PY_STUB.read_text(encoding="utf-8")
+    ts_dts = TS_DTS.read_text(encoding="utf-8")
+
+    # 1. Public nouns
+    for noun in surface["nouns"]["shared"]:
+        if not re.search(rf"\bpub\s+(?:struct|enum|trait|type)\s+{noun}\b", rust_src):
+            errors.append(f"Rust: missing shared public noun `{noun}`")
+        if not re.search(rf"^class\s+{noun}\b", py_stub, re.M):
+            errors.append(f"Python (__init__.pyi): missing shared public noun `{noun}`")
+        if not re.search(rf"^export\s+(?:declare\s+)?(?:class|interface|type)\s+{noun}\b", ts_dts, re.M):
+            errors.append(f"TypeScript (index.d.ts): missing shared public noun `{noun}`")
+
+    for noun in surface["nouns"]["rust_only"]:
+        if not re.search(rf"\bpub\s+(?:struct|enum|trait)\s+{noun}\b", rust_src):
+            errors.append(f"Rust: missing public noun `{noun}`")
+
+    for noun in surface["nouns"].get("rust_and_python", []):
+        if not re.search(rf"\bpub\s+(?:struct|enum|trait)\s+{noun}\b", rust_src):
+            errors.append(f"Rust: missing public noun `{noun}`")
+        if not re.search(rf"^class\s+{noun}\b", py_stub, re.M):
+            errors.append(f"Python (__init__.pyi): missing public noun `{noun}`")
+
+    for noun in surface["nouns"]["bindings_only"]:
+        if not re.search(rf"^class\s+{noun}\b", py_stub, re.M):
+            errors.append(f"Python (__init__.pyi): missing public noun `{noun}`")
+        if not re.search(rf"^export\s+(?:declare\s+)?(?:class|interface|type)\s+{noun}\b", ts_dts, re.M):
+            errors.append(f"TypeScript (index.d.ts): missing public noun `{noun}`")
+
+    # 2. ViolationKind exact string parity
+    check_violation_kinds(surface["violation_kinds"], rust_report, py_stub, ts_dts, errors)
+
+    # 3. VerifyReport fields & methods
+    for field in surface["verify_report_fields"]:
+        ts_field = to_camel(field)
+        if not re.search(rf"\bpub\s+{field}\s*:", rust_report):
+            errors.append(f"Rust VerifyReport: missing pub field `{field}`")
+        if not re.search(rf"^\s*def\s+{field}\s*\(", py_stub, re.M):
+            errors.append(f"Python VerifyReport: missing property `{field}`")
+        if not re.search(rf"\b{ts_field}\??\s*:", ts_dts):
+            errors.append(f"TypeScript VerifyReport: missing field `{ts_field}`")
+
+    for method in surface["verify_report_methods"]:
+        ts_method = to_camel(method)
+        if not re.search(rf"\bpub\s+(?:const\s+)?fn\s+{method}\b", rust_report):
+            errors.append(f"Rust VerifyReport: missing pub fn `{method}`")
+        if not re.search(rf"^\s*def\s+{method}\s*\(", py_stub, re.M):
+            errors.append(f"Python VerifyReport: missing method `{method}`")
+        if not re.search(rf"\b{ts_method}\s*(?:<[^\n]*>)?\s*(?:\(|:)", ts_dts):
+            errors.append(f"TypeScript VerifyReport: missing member `{ts_method}`")
+
+    # 4. Rust VerifyResultExt methods
+    for method in surface["rust_verify_result_ext_methods"]:
+        if not re.search(rf"\bfn\s+{method}\(self\)", rust_report):
+            errors.append(f"Rust VerifyResultExt: missing method `{method}`")
+
+    # 5. SmtReport fields & methods
+    for field in surface["smt_report_fields"]:
+        ts_field = to_camel(field)
+        if not re.search(rf"\bpub\s+{field}\s*:", rust_smt_proof):
+            errors.append(f"Rust SmtReport: missing pub field `{field}`")
+        if not re.search(rf"^\s*def\s+{field}\s*\(", py_stub, re.M):
+            errors.append(f"Python SmtReport: missing property `{field}`")
+        if not re.search(rf"\b{ts_field}\??\s*:", ts_dts):
+            errors.append(f"TypeScript SmtReport: missing field `{ts_field}`")
+
+    for method in surface["smt_report_methods"]:
+        ts_method = to_camel(method)
+        if not re.search(rf"\bpub\s+fn\s+{method}\b", rust_smt_proof):
+            errors.append(f"Rust SmtReport: missing pub fn `{method}`")
+        if not re.search(rf"^\s*def\s+{method}\s*\(", py_stub, re.M):
+            errors.append(f"Python SmtReport: missing method `{method}`")
+        if not re.search(rf"\b{ts_method}\s*(?:<[^>]*>)?\s*\(", ts_dts):
+            errors.append(f"TypeScript SmtReport: missing method `{ts_method}`")
+
+    # 6. SmtProof methods
+    for method in surface["smt_proof_methods"]:
+        ts_method = to_camel(method)
+        if not re.search(rf"\bpub\s+fn\s+{method}\b", rust_smt_proof):
+            errors.append(f"Rust SmtProof: missing pub fn `{method}`")
+        if not re.search(rf"^\s*def\s+{method}\s*\(", py_stub, re.M):
+            errors.append(f"Python SmtProof: missing method `{method}`")
+        if not re.search(rf"\b{ts_method}\s*(?:<[^>]*>)?\s*\(", ts_dts):
+            errors.append(f"TypeScript SmtProof: missing method `{ts_method}`")
+
+    # 7. Rule methods across RuleSet (Rust) and Machine (Python/TS)
+    for method in surface["rule_methods"]:
+        ts_method = to_camel(method)
+        if not re.search(rf"\bpub\s+fn\s+{method}\b", rust_src):
+            errors.append(f"Rust RuleSet: missing pub fn `{method}`")
+        if not re.search(rf"^\s*def\s+{method}\s*\(", py_stub, re.M):
+            errors.append(f"Python Machine: missing method `{method}`")
+        if not re.search(rf"^\s*{ts_method}\s*[<(]", ts_dts, re.M):
+            errors.append(f"TypeScript Machine: missing method `{ts_method}`")
+
+
+def iter_scan_files() -> list[Path]:
+    files: list[Path] = []
+    for root in SCAN_ROOTS:
+        if root.is_file():
+            files.append(root)
+            continue
+        if not root.exists():
+            continue
+        for p in sorted(root.rglob("*")):
+            if any(part in SKIP_DIRS for part in p.parts):
+                continue
+            if p.is_file() and p.suffix in SCAN_EXTS:
+                files.append(p)
+    return files
+
+
+def check_banned_terms(banned: list[str], errors: list[str]) -> None:
+    pattern = re.compile("|".join(re.escape(term) for term in banned))
+    for path in iter_scan_files():
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            m = pattern.search(line)
+            if m:
+                rel = path.relative_to(ROOT)
+                errors.append(
+                    f"Banned term `{m.group(0)}` found in {rel}:{lineno}: {line.strip()}"
+                )
+
+
+def main() -> int:
+    surface = json.loads(SURFACE_PATH.read_text(encoding="utf-8"))
+    errors: list[str] = []
+    check_parity(surface, errors)
+    check_banned_terms(surface["banned_terms"], errors)
+
+    if errors:
+        print(f"API parity / banned-term check FAILED ({len(errors)} issue(s)):", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    print(
+        f"API parity & banned-term check PASSED "
+        f"({len(surface['nouns']['shared'])} shared nouns, "
+        f"{len(surface['rule_methods'])} rule methods, "
+        f"{len(surface['banned_terms'])} banned terms checked)."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

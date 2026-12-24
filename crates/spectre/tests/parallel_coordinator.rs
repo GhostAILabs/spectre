@@ -225,7 +225,7 @@ fn coordinator_safety_properties_hold_exhaustively() {
 
     assert!(report.exhaustive, "state space must saturate exhaustively");
     assert_eq!(
-        report.phases_covered, 3,
+        report.phases_reached, 3,
         "Running, DonePassed, and DoneFailed must all be reachable"
     );
 }

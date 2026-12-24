@@ -41,7 +41,7 @@ fn measure_verify<M: Machine>(
             let report = std::hint::black_box(run());
             assert_eq!(report.exhaustive, exhaustive, "{name}");
             assert_eq!(report.states_explored, states, "{name}");
-            assert_eq!(report.transitions_checked, transitions, "{name}");
+            assert_eq!(report.transitions_explored, transitions, "{name}");
         }
         start.elapsed()
     };
@@ -195,7 +195,7 @@ mod tests {
             exhaustive
         );
         assert_eq!(report.states_explored, 23);
-        assert_eq!(report.transitions_checked, 23);
+        assert_eq!(report.transitions_explored, 23);
     }
 
     #[test]
@@ -237,7 +237,7 @@ mod tests {
             exhaustive
         );
         assert_eq!(report.states_explored, 10_000);
-        assert_eq!(report.transitions_checked, 19_800);
+        assert_eq!(report.transitions_explored, 19_800);
     }
 
     #[test]
@@ -273,7 +273,7 @@ mod tests {
         );
         assert_eq!(seq.states_explored, 400);
         assert_eq!(par.states_explored, seq.states_explored);
-        assert_eq!(par.transitions_checked, seq.transitions_checked);
+        assert_eq!(par.transitions_explored, seq.transitions_explored);
     }
 
     #[test]

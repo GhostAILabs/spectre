@@ -1137,8 +1137,8 @@ fn apply_post_lints(
         let mut js_report = env.create_object()?;
         js_report.set_named_property("ok", true)?;
         js_report.set_named_property("statesExplored", report.states_explored as u32)?;
-        js_report.set_named_property("transitionsExplored", report.transitions_checked as u32)?;
-        js_report.set_named_property("phasesReached", report.phases_covered as u32)?;
+        js_report.set_named_property("transitionsExplored", report.transitions_explored as u32)?;
+        js_report.set_named_property("phasesReached", report.phases_reached as u32)?;
         js_report.set_named_property("exhaustive", report.exhaustive)?;
         js_report.set_named_property("deadEndStates", report.dead_end_states as u32)?;
         js_report.set_named_property("maxBranching", report.max_branching as u32)?;
@@ -1246,8 +1246,8 @@ fn finalize_verify_result(
     Ok(JsVerifyReport {
         ok,
         states_explored: report.states_explored as u32,
-        transitions_explored: report.transitions_checked as u32,
-        phases_reached: report.phases_covered as u32,
+        transitions_explored: report.transitions_explored as u32,
+        phases_reached: report.phases_reached as u32,
         exhaustive: report.exhaustive,
         violation,
         lints: js_lints,
@@ -1482,7 +1482,7 @@ fn run_batched_bfs(
     }
 
     let mut states_explored = 0usize;
-    let mut transitions_checked = 0usize;
+    let mut transitions_explored = 0usize;
     let mut dead_end_states = 0usize;
     let mut max_branching = 0usize;
     let mut batch_nodes: Vec<usize> = Vec::with_capacity(BFS_BATCH_SIZE);
@@ -1577,7 +1577,7 @@ fn run_batched_bfs(
                 let batch_idx = batch_idx_u32 as usize;
                 let event_id = JsEvent(event_id_u32);
                 let next_id = JsState(next_id_u32);
-                transitions_checked += 1;
+                transitions_explored += 1;
                 batch_event_counts[batch_idx] += 1;
                 if next_id_u32 != batch_state_ids[batch_idx] {
                     batch_has_progress[batch_idx] = true;
@@ -1660,8 +1660,8 @@ fn run_batched_bfs(
                 shrunk.shrunk_from = Some(orig_len);
             }
             shrunk.states_explored = states_explored + batch_idx + 1;
-            shrunk.transitions_checked = transitions_checked + batch_transitions;
-            shrunk.phases_covered = reached_phases.len();
+            shrunk.transitions_explored = transitions_explored + batch_transitions;
+            shrunk.phases_reached = reached_phases.len();
             shrunk.reached_phases = reached_phases;
             shrunk.steps = build_trace_steps_js(&seeds[seed_idx], &shrunk.trace, shrunk.kind);
             if let Some(err) = take_runtime_error() {
@@ -1672,7 +1672,7 @@ fn run_batched_bfs(
     }
 
     let mut lints = Vec::new();
-    if !seeds.is_empty() && transitions_checked == 0 {
+    if !seeds.is_empty() && transitions_explored == 0 {
         let mut all_terminal = true;
         for seed in seeds {
             let is_term = call_is_terminal(seed);
@@ -1694,8 +1694,8 @@ fn run_batched_bfs(
 
     let mut report = SpectreVerifyReport::default();
     report.states_explored = states_explored;
-    report.transitions_checked = transitions_checked;
-    report.phases_covered = reached_phases.len();
+    report.transitions_explored = transitions_explored;
+    report.phases_reached = reached_phases.len();
     report.exhaustive = exhaustive;
     report.reached_phases = reached_phases;
     report.dead_end_states = dead_end_states;
@@ -1956,9 +1956,9 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                         let mut combined = SpectreVerifyReport::default();
                         combined.states_explored =
                             bfs_report.states_explored + fuzz_report.states_explored;
-                        combined.transitions_checked =
-                            bfs_report.transitions_checked + fuzz_report.transitions_checked;
-                        combined.phases_covered = merged_phases.len();
+                        combined.transitions_explored =
+                            bfs_report.transitions_explored + fuzz_report.transitions_explored;
+                        combined.phases_reached = merged_phases.len();
                         combined.exhaustive = false;
                         combined.used_state_key = bfs_report.used_state_key;
                         combined.reached_phases = merged_phases;
@@ -1978,8 +1978,8 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                             }
                         }
                         violation.states_explored += bfs_report.states_explored;
-                        violation.transitions_checked += bfs_report.transitions_checked;
-                        violation.phases_covered = merged_phases.len();
+                        violation.transitions_explored += bfs_report.transitions_explored;
+                        violation.phases_reached = merged_phases.len();
                         violation.reached_phases = merged_phases;
                         violation
                     })

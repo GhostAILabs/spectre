@@ -18,7 +18,7 @@ Use deterministic transitions, rules and event generation with fixed context. In
 
 ## The `state_key` contract
 
-Rust's `verifier.state_key(...)` changes which BFS states count as already visited. The first state for a key represents all others when generating future steps. Rules still see concrete states. `exhaustive` now describes the keyed graph.
+Rust's `proof.state_key(...)` changes which BFS states count as already visited. The first state for a key represents all others when generating future steps. Rules still see concrete states. `exhaustive` now describes the keyed graph.
 
 Before merging two states, ask: **could any future input distinguish them in a way that matters?** They must agree on enabled events, rule outcomes, target membership and relevant observations. Corresponding steps must produce equivalent effects and the same successor keys. Omit a logging ID only if nothing checked reads it. Do not omit a retry count that changes when cancellation becomes available.
 

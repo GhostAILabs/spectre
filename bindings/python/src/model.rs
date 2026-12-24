@@ -225,7 +225,7 @@ fn run_batched_bfs_py(
     }
 
     let mut states_explored = 0usize;
-    let mut transitions_checked = 0usize;
+    let mut transitions_explored = 0usize;
     let mut dead_end_states = 0usize;
     let mut max_branching = 0usize;
     let mut batch_nodes: Vec<usize> = Vec::with_capacity(BFS_BATCH_SIZE);
@@ -355,7 +355,7 @@ fn run_batched_bfs_py(
                     seed_idx,
                     violation,
                     states_explored: states_explored + batch_idx + 1,
-                    transitions_explored: transitions_checked + batch_transitions,
+                    transitions_explored: transitions_explored + batch_transitions,
                     phases_reached: ctx.observed_phases.len(),
                 }));
             }
@@ -367,7 +367,7 @@ fn run_batched_bfs_py(
         let evs_list = evs_obj.cast::<PyList>()?;
         let nxts_list = nxts_obj.cast::<PyList>()?;
         let n_trans = nxts_list.len();
-        transitions_checked += n_trans;
+        transitions_explored += n_trans;
         new_phase_ids.clear();
 
         let mut offset = 0usize;
@@ -443,7 +443,7 @@ fn run_batched_bfs_py(
     }
 
     let mut lints = Vec::new();
-    if !seeds.is_empty() && transitions_checked == 0 {
+    if !seeds.is_empty() && transitions_explored == 0 {
         let all_terminal = match ctx.is_terminal {
             Some(ref cb) => {
                 let mut all = true;
@@ -471,8 +471,8 @@ fn run_batched_bfs_py(
 
     let mut report = SpectreVerifyReport::default();
     report.states_explored = states_explored;
-    report.transitions_checked = transitions_checked;
-    report.phases_covered = ctx.observed_phases.len();
+    report.transitions_explored = transitions_explored;
+    report.phases_reached = ctx.observed_phases.len();
     report.reached_phases = ctx.observed_phase_order.clone();
     report.exhaustive = exhaustive;
     report.dead_end_states = dead_end_states;
@@ -727,7 +727,7 @@ fn verify_impl(
                     let union_phases = ACTIVE_CTX.with(|slot| {
                         slot.borrow()
                             .as_ref()
-                            .map_or(bfs_report.phases_covered, |c| c.observed_phases.len())
+                            .map_or(bfs_report.phases_reached, |c| c.observed_phases.len())
                     });
                     let max_branching = bfs_report.max_branching.max(fuzz_report.max_branching);
                     if bfs_report.max_branching > fuzz_report.max_branching
@@ -760,9 +760,9 @@ fn verify_impl(
                     let mut combined = SpectreVerifyReport::default();
                     combined.states_explored =
                         bfs_report.states_explored + fuzz_report.states_explored;
-                    combined.transitions_checked =
-                        bfs_report.transitions_checked + fuzz_report.transitions_checked;
-                    combined.phases_covered = union_phases;
+                    combined.transitions_explored =
+                        bfs_report.transitions_explored + fuzz_report.transitions_explored;
+                    combined.phases_reached = union_phases;
                     combined.exhaustive = false;
                     combined.dead_end_states = bfs_report.dead_end_states;
                     combined.max_branching = max_branching;
@@ -780,8 +780,8 @@ fn verify_impl(
                         }
                     }
                     violation.states_explored += bfs_report.states_explored;
-                    violation.transitions_checked += bfs_report.transitions_checked;
-                    violation.phases_covered = merged_phases.len();
+                    violation.transitions_explored += bfs_report.transitions_explored;
+                    violation.phases_reached = merged_phases.len();
                     violation.reached_phases = merged_phases;
                     violation
                 })
@@ -873,9 +873,9 @@ fn verify_impl(
                     let mut combined = SpectreVerifyReport::default();
                     combined.states_explored =
                         bfs_report.states_explored + fuzz_report.states_explored;
-                    combined.transitions_checked =
-                        bfs_report.transitions_checked + fuzz_report.transitions_checked;
-                    combined.phases_covered = union_phases;
+                    combined.transitions_explored =
+                        bfs_report.transitions_explored + fuzz_report.transitions_explored;
+                    combined.phases_reached = union_phases;
                     combined.exhaustive = false;
                     combined.dead_end_states = bfs_report.dead_end_states;
                     combined.max_branching =
@@ -892,8 +892,8 @@ fn verify_impl(
                         }
                     }
                     violation.states_explored += bfs_report.states_explored;
-                    violation.transitions_checked += bfs_report.transitions_checked;
-                    violation.phases_covered = merged_phases.len();
+                    violation.transitions_explored += bfs_report.transitions_explored;
+                    violation.phases_reached = merged_phases.len();
                     violation.reached_phases = merged_phases;
                     violation
                 });

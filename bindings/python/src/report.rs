@@ -381,11 +381,6 @@ fn compute_missing_phases<'py>(
 
 #[pymethods]
 impl PyVerifyReport {
-    #[getter]
-    fn transitions_checked(&self) -> usize {
-        self.transitions_explored
-    }
-
     fn has_lints(&self) -> bool {
         self.inner.has_lints()
     }
@@ -497,8 +492,8 @@ pub(crate) fn finalize_verify_result(
             }
             let mut inner = SpectreVerifyReport::<PyFormattedMachine>::default();
             inner.states_explored = report.states_explored;
-            inner.transitions_checked = report.transitions_checked;
-            inner.phases_covered = report.phases_covered;
+            inner.transitions_explored = report.transitions_explored;
+            inner.phases_reached = report.phases_reached;
             inner.exhaustive = report.exhaustive;
             let assumptions = if report.assumptions.is_empty() {
                 assumption_names
@@ -517,8 +512,8 @@ pub(crate) fn finalize_verify_result(
                 PyVerifyReport {
                     ok: true,
                     states_explored: report.states_explored,
-                    transitions_explored: report.transitions_checked,
-                    phases_reached: report.phases_covered,
+                    transitions_explored: report.transitions_explored,
+                    phases_reached: report.phases_reached,
                     exhaustive: report.exhaustive,
                     violation: None,
                     lints: PyList::empty(py).unbind(),
@@ -673,14 +668,14 @@ pub(crate) fn finalize_verify_result(
             let (states_explored, transitions_explored, phases_reached) =
                 partial_stats.unwrap_or((
                     violation.states_explored,
-                    violation.transitions_checked,
-                    violation.phases_covered,
+                    violation.transitions_explored,
+                    violation.phases_reached,
                 ));
             let py_assumptions = PyList::new(py, &assumption_names)?;
             let mut inner = SpectreVerifyReport::<PyFormattedMachine>::default();
             inner.states_explored = states_explored;
-            inner.transitions_checked = transitions_explored;
-            inner.phases_covered = phases_reached;
+            inner.transitions_explored = transitions_explored;
+            inner.phases_reached = phases_reached;
             inner.assumptions = assumption_names;
             inner.violation = Some(fmt_violation);
             Py::new(

@@ -546,8 +546,8 @@ impl<M: Machine> RuleSet<M> {
                     shrunk_from: None,
                     fuzz_repro: None,
                     states_explored: 0,
-                    transitions_checked: 0,
-                    phases_covered: 0,
+                    transitions_explored: 0,
+                    phases_reached: 0,
                     reached_phases: Vec::new(),
                     assumptions: self.assumption_names(),
                 }));
@@ -587,8 +587,8 @@ impl<M: Machine> RuleSet<M> {
                     shrunk_from: None,
                     fuzz_repro: None,
                     states_explored: 0,
-                    transitions_checked: 0,
-                    phases_covered: 0,
+                    transitions_explored: 0,
+                    phases_reached: 0,
                     reached_phases: Vec::new(),
                     assumptions: self.assumption_names(),
                 }));
@@ -617,8 +617,8 @@ impl<M: Machine> RuleSet<M> {
                     shrunk_from: None,
                     fuzz_repro: None,
                     states_explored: 0,
-                    transitions_checked: 0,
-                    phases_covered: 0,
+                    transitions_explored: 0,
+                    phases_reached: 0,
                     reached_phases: Vec::new(),
                     assumptions: self.assumption_names(),
                 }));

@@ -37,7 +37,7 @@ where
         if let Err(mut violation) = rules.check_invariants(seed) {
             violation.seed_index = seed_idx;
             violation.reached_phases = phases.into_iter().collect();
-            violation.phases_covered = violation.reached_phases.len();
+            violation.phases_reached = violation.reached_phases.len();
             violation.fuzz_repro = Some(FuzzRepro {
                 runs: config.iterations,
                 max_steps: config.max_steps,
@@ -66,8 +66,8 @@ where
         return Ok((
             VerifyReport {
                 states_explored: seeds.len(),
-                transitions_checked: 0,
-                phases_covered: reached_phases.len(),
+                transitions_explored: 0,
+                phases_reached: reached_phases.len(),
                 exhaustive: false,
                 used_state_key: false,
                 reached_phases,
@@ -116,9 +116,9 @@ where
                 Ok(stats) => stats,
                 Err((seed_idx, mut violation)) => {
                     violation.states_explored += seeds.len() + local_states;
-                    violation.transitions_checked += local_transitions;
+                    violation.transitions_explored += local_transitions;
                     violation.reached_phases = phases.into_iter().collect();
-                    violation.phases_covered = violation.reached_phases.len();
+                    violation.phases_reached = violation.reached_phases.len();
                     return Err((seed_idx, violation));
                 }
             };
@@ -131,8 +131,8 @@ where
         let reached_phases: Vec<MachinePhase<M>> = phases.iter().cloned().collect();
         let report = VerifyReport {
             states_explored: seeds.len() + local_states,
-            transitions_checked: local_transitions,
-            phases_covered: reached_phases.len(),
+            transitions_explored: local_transitions,
+            phases_reached: reached_phases.len(),
             exhaustive: false,
             used_state_key: false,
             reached_phases,
@@ -212,9 +212,9 @@ where
                             }
                             Err((seed_idx, mut violation)) => {
                                 local_states += violation.states_explored;
-                                local_transitions += violation.transitions_checked;
+                                local_transitions += violation.transitions_explored;
                                 violation.states_explored = 0;
-                                violation.transitions_checked = 0;
+                                violation.transitions_explored = 0;
                                 earliest_ref.fetch_min(iter_idx, Ordering::AcqRel);
                                 let mut slot = best_ref.lock().unwrap_or_else(|e| e.into_inner());
                                 if slot
@@ -256,22 +256,22 @@ where
         best_failure.into_inner().unwrap_or_else(|e| e.into_inner())
     {
         let mut states_explored = seeds.len();
-        let mut transitions_checked = 0usize;
+        let mut transitions_explored = 0usize;
         for out in worker_stats {
             states_explored += out.states;
-            transitions_checked += out.transitions;
+            transitions_explored += out.transitions;
             phases.extend(out.phases);
         }
         let mut violation = raw_violation.into_violation();
         violation.states_explored = states_explored;
-        violation.transitions_checked = transitions_checked;
+        violation.transitions_explored = transitions_explored;
         violation.reached_phases = phases.into_iter().collect();
-        violation.phases_covered = violation.reached_phases.len();
+        violation.phases_reached = violation.reached_phases.len();
         return Err((seed_idx, violation));
     }
 
     let mut states_explored = seeds.len();
-    let mut transitions_checked = 0usize;
+    let mut transitions_explored = 0usize;
     let mut max_branching = 0usize;
     let mut total_counters = vec![0u64; rules.transition_counters.len()];
     let mut total_maxima = seed_maxima;
@@ -282,7 +282,7 @@ where
 
     for out in worker_stats {
         states_explored += out.states;
-        transitions_checked += out.transitions;
+        transitions_explored += out.transitions;
         if out.max_branching > max_branching {
             max_branching = out.max_branching;
         }
@@ -304,8 +304,8 @@ where
     let reached_phases: Vec<MachinePhase<M>> = phases.iter().cloned().collect();
     let report = VerifyReport {
         states_explored,
-        transitions_checked,
-        phases_covered: reached_phases.len(),
+        transitions_explored,
+        phases_reached: reached_phases.len(),
         exhaustive: false,
         used_state_key: false,
         reached_phases,

@@ -56,7 +56,7 @@ fn readme_quickstart_compiles_and_passes() {
     let report = proof.verify(100).assert_ok();
     assert!(report.exhaustive);
     assert!(!report.used_state_key);
-    assert_eq!(report.phases_covered, 2);
+    assert_eq!(report.phases_reached, 2);
 
     // Ensure README.md stays synced with the zero-boilerplate API (no Machine::Phase boilerplate).
     let readme = include_str!("../../../README.md").replace("\r\n", "\n");

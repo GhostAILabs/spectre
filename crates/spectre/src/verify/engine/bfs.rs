@@ -120,8 +120,8 @@ pub(crate) fn make_liveness_violation<M: Machine>(
         shrunk_from: None,
         fuzz_repro: None,
         states_explored: 0,
-        transitions_checked: 0,
-        phases_covered: 0,
+        transitions_explored: 0,
+        phases_reached: 0,
         reached_phases: Vec::new(),
         assumptions: Vec::new(),
     })
@@ -662,7 +662,7 @@ where
     }
 
     let mut states_explored = 0usize;
-    let mut transitions_checked = 0usize;
+    let mut transitions_explored = 0usize;
     let mut dead_end_states = 0usize;
     let mut max_branching = 0usize;
     let track_dead_events = rules.tracks_dead_events();
@@ -724,13 +724,13 @@ where
                     violation.trace = reconstruct_trace(&bfs.nodes, node_idx, event);
                     violation.seed_index = node_seed_idx;
                     violation.states_explored = states_explored;
-                    violation.transitions_checked = transitions_checked;
+                    violation.transitions_explored = transitions_explored;
                     violation.reached_phases = bfs.phases.into_iter().collect();
-                    violation.phases_covered = violation.reached_phases.len();
+                    violation.phases_reached = violation.reached_phases.len();
                     return Err((node_seed_idx, violation));
                 }
             };
-            transitions_checked += 1;
+            transitions_explored += 1;
             if track_vacuity {
                 rules.record_transition_vacuity(&mut local_phase_hits, &state, &next);
             }
@@ -759,9 +759,9 @@ where
                 deduper.visit_next(node_idx, event, next, rules, &mut bfs)
             {
                 violation.states_explored = states_explored;
-                violation.transitions_checked = transitions_checked;
+                violation.transitions_explored = transitions_explored;
                 violation.reached_phases = bfs.phases.into_iter().collect();
-                violation.phases_covered = violation.reached_phases.len();
+                violation.phases_reached = violation.reached_phases.len();
                 return Err((seed_idx, violation));
             }
         }
@@ -781,9 +781,9 @@ where
                 let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
                 let mut violation = make_liveness_violation(rule_name, seed_idx, trace, bad_state);
                 violation.states_explored = states_explored;
-                violation.transitions_checked = transitions_checked;
+                violation.transitions_explored = transitions_explored;
                 violation.reached_phases = bfs.phases.into_iter().collect();
-                violation.phases_covered = violation.reached_phases.len();
+                violation.phases_reached = violation.reached_phases.len();
                 return Err((seed_idx, violation));
             }
         }
@@ -793,8 +793,8 @@ where
     let reached_phases: Vec<MachinePhase<M>> = bfs.phases.iter().cloned().collect();
     let report = VerifyReport {
         states_explored,
-        transitions_checked,
-        phases_covered: reached_phases.len(),
+        transitions_explored,
+        phases_reached: reached_phases.len(),
         exhaustive: bfs.exhaustive,
         used_state_key: D::USED_STATE_KEY,
         reached_phases,

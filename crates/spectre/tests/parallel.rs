@@ -238,8 +238,8 @@ fn parallel_bfs_matches_single_threaded_counts() {
     assert_eq!(par_grid, seq_grid);
     assert!(par_grid.exhaustive);
     assert_eq!(par_grid.states_explored, 14 * 14 * 14);
-    assert_eq!(par_grid.transitions_checked, 14 * 14 * 14 * 3);
-    assert_eq!(par_grid.phases_covered, 14 * 14 * 14);
+    assert_eq!(par_grid.transitions_explored, 14 * 14 * 14 * 3);
+    assert_eq!(par_grid.phases_reached, 14 * 14 * 14);
 
     // Bounded depth must also match single-threaded BFS.
     let bounded_cfg = VerifyConfig::exhaustive(3_000).with_max_depth(10);

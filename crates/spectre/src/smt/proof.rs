@@ -429,6 +429,17 @@ impl SmtProof {
         self
     }
 
+    /// Declare a symbolic boolean state variable encoded over `{0, 1}` (`0 = false`, `1 = true`).
+    ///
+    /// Reference the variable in boolean formulas with [`SymBool::var`], and update it in
+    /// transitions with `0` (`false`) or `1` (`true`).
+    pub fn bool_var(self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        let v = SymInt::var(name.as_str());
+        let domain = v.ge(0).and(v.le(1));
+        self.var(name, 0, 1).init(domain)
+    }
+
     /// Add an initial-state constraint. Multiple calls are conjoined (`&&`).
     pub fn init(mut self, cond: SymBool) -> Self {
         self.inits.push(cond.0);

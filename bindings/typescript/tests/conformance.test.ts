@@ -183,19 +183,19 @@ describe("diagnostics, formatters, and lints parity", () => {
     ]);
 
     const pretty = report.formatPretty();
-    expect(pretty).toContain("FAIL [post_condition] terminal_immutable:");
+    expect(pretty).toContain("FAIL [post] terminal_immutable:");
     expect(pretty).toContain("diff: prev =");
     expect(pretty).toContain("violated `terminal_immutable`");
 
     const compact = report.formatCompact();
     expect(compact).not.toContain("\n");
-    expect(compact).toContain("FAIL [post_condition] terminal_immutable:");
+    expect(compact).toContain("FAIL [post] terminal_immutable:");
     expect(compact).toContain("2 steps");
 
     const jsonStr = report.formatJson();
     const parsed = JSON.parse(jsonStr);
     expect(parsed.ok).toBe(false);
-    expect(parsed.violation.kind).toBe("post_condition");
+    expect(parsed.violation.kind).toBe("post");
     expect(parsed.violation.rule).toBe("terminal_immutable");
     expect(parsed.violation.steps.length).toBe(2);
     expect(parsed.violation.steps[1].effects.length).toBe(1);

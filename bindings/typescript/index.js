@@ -1559,10 +1559,6 @@ class Actor {
     }
   }
 
-  async start() {
-    return this.run();
-  }
-
   then(onfulfilled, onrejected) {
     return this.run().then(onfulfilled, onrejected);
   }

@@ -565,7 +565,7 @@ describe("RuleSet utility wrappers on Machine", () => {
         .forbidTransition("Init", "Done")
         .verify(1_000)
         .assertOk()
-    ).toThrow(/FAIL \[post_condition\]/);
+    ).toThrow(/FAIL \[post\]/);
     expect(() => makeModel().verify(1).assertOk()).toThrow(
       /exhaustive verification required/
     );

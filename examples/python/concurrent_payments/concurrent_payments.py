@@ -49,52 +49,52 @@ def is_terminal(state: dict) -> bool:
     return state["status"] in TERMINAL
 
 
-def on_draft(s: dict, ev: dict) -> tuple[dict, list[dict]]:
+def on_draft(s: dict, ev: dict) -> tuple[dict, list[dict]] | None:
     if ev["type"] == "Submit" and s["amount_cents"] > 0:
         return {**s, "status": "Authorizing", "charges_emitted": s["charges_emitted"] + 1}, [
             {"type": "Charge", "cents": s["amount_cents"]}
         ]
     if ev["type"] == "Cancel":
         return {**s, "status": "Cancelled"}, []
-    return s, []
+    return None
 
 
-def on_authorizing(s: dict, ev: dict) -> tuple[dict, list[dict]]:
+def on_authorizing(s: dict, ev: dict) -> tuple[dict, list[dict]] | None:
     if ev["type"] == "ChargeSucceeded":
         return {**s, "status": "Captured", "captured_cents": s["amount_cents"]}, []
     if ev["type"] == "ChargeFailed":
         return {**s, "status": "Cancelled"}, []
     if ev["type"] == "Cancel":
         return {**s, "status": "Cancelling"}, [{"type": "Void", "cents": s["amount_cents"]}]
-    return s, []
+    return None
 
 
-def on_cancelling(s: dict, ev: dict) -> tuple[dict, list[dict]]:
+def on_cancelling(s: dict, ev: dict) -> tuple[dict, list[dict]] | None:
     if ev["type"] == "VoidSucceeded":
         return {**s, "status": "Cancelled"}, []
     if ev["type"] == "VoidFailed":
         return s, [{"type": "Void", "cents": s["amount_cents"]}]
     if ev["type"] == "ChargeSucceeded":
         return {**s, "status": "Captured", "captured_cents": s["amount_cents"]}, []
-    return s, []
+    return None
 
 
-def on_captured(s: dict, ev: dict) -> tuple[dict, list[dict]]:
+def on_captured(s: dict, ev: dict) -> tuple[dict, list[dict]] | None:
     if ev["type"] == "RequestRefund" and 0 < ev["cents"] <= s["captured_cents"] - s["refunded_cents"]:
         return {**s, "status": "Refunding", "pending_cents": ev["cents"]}, [
             {"type": "Refund", "cents": ev["cents"]}
         ]
-    return s, []
+    return None
 
 
-def on_refunding(s: dict, ev: dict) -> tuple[dict, list[dict]]:
+def on_refunding(s: dict, ev: dict) -> tuple[dict, list[dict]] | None:
     if ev["type"] == "RefundSucceeded":
         refunded = s["refunded_cents"] + s["pending_cents"]
         status = "Refunded" if refunded == s["captured_cents"] else "Captured"
         return {**s, "status": status, "refunded_cents": refunded, "pending_cents": 0}, []
     if ev["type"] == "RefundFailed":
         return {**s, "status": "Captured", "pending_cents": 0}, []
-    return s, []
+    return None
 
 
 TRANSITIONS = {

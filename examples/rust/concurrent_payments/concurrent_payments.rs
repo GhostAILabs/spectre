@@ -454,7 +454,7 @@ mod tests {
         let report = Proof::new(INIT, events, payment_rules::<M>())
             .verify(10_000)
             .assert_ok();
-        assert_eq!(report.phases_covered, PaymentPhase::ALL.len());
+        assert_eq!(report.phases_reached, PaymentPhase::ALL.len());
     }
 
     #[test]

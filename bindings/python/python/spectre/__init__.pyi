@@ -2,17 +2,26 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from typing import Any, Literal, Protocol, overload
+from typing import Any, Generic, Literal, Protocol, TypeVar, overload
+
+S = TypeVar("S")
+E = TypeVar("E")
+Fx = TypeVar("Fx")
+Ctx = TypeVar("Ctx")
+Phase = TypeVar("Phase")
+S_contra = TypeVar("S_contra", contravariant=True)
+E_co = TypeVar("E_co", covariant=True)
+Fx_contra = TypeVar("Fx_contra", contravariant=True)
 
 RuleResult = bool | str
-TransitionFn = Callable[..., tuple[Any, Iterable[Any]] | None]
-PhaseTransitions = Mapping[Any, TransitionFn]
-InvariantFn = Callable[[Any], RuleResult]
-PreConditionFn = Callable[[Any, Any], RuleResult]
-PostConditionFn = Callable[[Any, Any, Any, list[Any]], RuleResult]
-LintFn = Callable[[VerifyReport], RuleResult]
+TransitionFn = Callable[..., tuple[S, Iterable[Fx]] | None]
+PhaseTransitions = Mapping[Phase, TransitionFn[S, Fx]]
+InvariantFn = Callable[[S], RuleResult]
+PreConditionFn = Callable[[S, E], RuleResult]
+PostConditionFn = Callable[[S, E, S, list[Fx]], RuleResult]
+LintFn = Callable[[VerifyReport[S, E, Fx]], RuleResult]
 
-ViolationKind = Literal["invariant", "pre", "post", "liveness", "lint"]
+ViolationKind = Literal["invariant", "pre", "post", "liveness"]
 SmtStatus = Literal["proved", "counterexample", "vacuous", "unknown"]
 SmtBackendName = Literal["builtin", "built-in", "z3", "cvc5"]
 SmtBackend = SmtBackendName | BuiltIn | Z3 | Cvc5
@@ -36,23 +45,23 @@ class FuzzOptions:
     ) -> None: ...
 
 
-class TraceStep:
+class TraceStep(Generic[S, E, Fx]):
     """A single replayed transition step in a counterexample trajectory."""
 
     @property
     def step(self) -> int: ...
 
     @property
-    def event(self) -> Any: ...
+    def event(self) -> E: ...
 
     @property
-    def prev_state(self) -> Any: ...
+    def prev_state(self) -> S: ...
 
     @property
-    def next_state(self) -> Any: ...
+    def next_state(self) -> S: ...
 
     @property
-    def effects(self) -> list[Any]: ...
+    def effects(self) -> list[Fx]: ...
 
 
 class LintWarning:
@@ -67,7 +76,7 @@ class LintWarning:
     def __str__(self) -> str: ...
 
 
-class Violation:
+class Violation(Generic[S, E, Fx]):
     """Counterexample produced when a verification rule fails."""
 
     @property
@@ -80,13 +89,13 @@ class Violation:
     def message(self) -> str: ...
 
     @property
-    def trace(self) -> list[Any]: ...
+    def trace(self) -> list[E]: ...
 
     @property
     def seed_index(self) -> int: ...
 
     @property
-    def steps(self) -> list[TraceStep]: ...
+    def steps(self) -> list[TraceStep[S, E, Fx]]: ...
 
     @property
     def shrunk_from(self) -> int | None: ...
@@ -103,7 +112,7 @@ class Violation:
     def __str__(self) -> str: ...
 
 
-class VerifyReport:
+class VerifyReport(Generic[S, E, Fx]):
     """Summary returned by `Machine.verify`."""
 
     @property
@@ -116,16 +125,13 @@ class VerifyReport:
     def transitions_explored(self) -> int: ...
 
     @property
-    def transitions_checked(self) -> int: ...
-
-    @property
     def phases_reached(self) -> int: ...
 
     @property
     def exhaustive(self) -> bool: ...
 
     @property
-    def violation(self) -> Violation | None: ...
+    def violation(self) -> Violation[S, E, Fx] | None: ...
 
     @property
     def lints(self) -> list[LintWarning]: ...
@@ -150,7 +156,7 @@ class VerifyReport:
 
     def has_lints(self) -> bool: ...
 
-    def missing_phases(self, expected: Iterable[Any]) -> list[Any]: ...
+    def missing_phases(self, expected: Iterable[Phase]) -> list[Phase]: ...
 
     def format_pretty(self) -> str: ...
 
@@ -160,25 +166,25 @@ class VerifyReport:
 
     def assert_ok(
         self, *, exhaustive: bool = True, allow_lints: bool = False
-    ) -> VerifyReport: ...
+    ) -> VerifyReport[S, E, Fx]: ...
 
     def __str__(self) -> str: ...
 
 
-class PhaseGraph:
+class PhaseGraph(Generic[Phase]):
     """Directed graph of coarse machine phases extracted via `Machine.graph`."""
 
     @property
-    def initial(self) -> Any: ...
+    def initial(self) -> Phase: ...
 
     @property
-    def phases(self) -> list[Any]: ...
+    def phases(self) -> list[Phase]: ...
 
     @property
-    def terminals(self) -> list[Any]: ...
+    def terminals(self) -> list[Phase]: ...
 
     @property
-    def edges(self) -> dict[tuple[Any, Any], list[str]]: ...
+    def edges(self) -> dict[tuple[Phase, Phase], list[str]]: ...
 
     def to_mermaid(self) -> str: ...
 
@@ -189,35 +195,35 @@ class PhaseGraph:
     def __str__(self) -> str: ...
 
 
-class StepOutcome:
-    """Result of applying a single event via `Actor.step(event)`."""
+class StepOutcome(Generic[S, Fx]):
+    """Result of applying a single event via `Actor.step(event)` or `AsyncioDriver.step(event)`."""
 
-    def __init__(self, accepted: bool, state: Any, effects: list[Any]) -> None: ...
+    def __init__(self, accepted: bool, state: S, effects: list[Fx]) -> None: ...
 
     @property
     def accepted(self) -> bool: ...
 
     @property
-    def state(self) -> Any: ...
+    def state(self) -> S: ...
 
     @property
-    def effects(self) -> list[Any]: ...
+    def effects(self) -> list[Fx]: ...
 
 
-class Preview:
+class Preview(Generic[S, E, Fx]):
     """Result of a non-mutating `Actor.preview(event)` evaluation."""
 
     @property
     def accepted(self) -> bool: ...
 
     @property
-    def event(self) -> Any: ...
+    def event(self) -> E: ...
 
     @property
-    def next(self) -> Any: ...
+    def next(self) -> S: ...
 
     @property
-    def effects(self) -> list[Any]: ...
+    def effects(self) -> list[Fx]: ...
 
     @property
     def revision(self) -> int: ...
@@ -229,30 +235,30 @@ class Preview:
     def __iter__(self) -> Iterator[Any]: ...
 
 
-class Driver(Protocol):
+class Driver(Protocol[S_contra, E_co, Fx_contra]):
     """Protocol for unverified I/O drivers passed to `Actor`.
 
     Drivers may also define an optional `on_commit(next_state, effects)` method
     (sync or async) that runs before `Actor` advances its state or queues effects.
     """
 
-    def next_event(self, state: Any) -> Any | Awaitable[Any]: ...
+    def next_event(self, state: S_contra) -> E_co | None | Awaitable[E_co | None]: ...
 
     def handle(
-        self, effect: Any
-    ) -> Iterable[Any] | None | Awaitable[Iterable[Any] | None]: ...
+        self, effect: Fx_contra
+    ) -> Iterable[E_co] | None | Awaitable[Iterable[E_co] | None]: ...
 
 
-class Actor:
+class Actor(Generic[S, E, Fx]):
     """Pairs a verified `Machine` with an optional `Driver` object."""
 
     @overload
     def __init__(
         self,
-        machine: Machine,
-        driver: Driver | None = None,
+        machine: Machine[S, E, Fx, Any, Any],
+        driver: Driver[S, E, Fx] | None = None,
         *,
-        init: Any = None,
+        init: S | None = None,
         history_limit: int = 1024,
         check_rules: bool = True,
         max_effect_steps: int = 1000,
@@ -261,9 +267,9 @@ class Actor:
     @overload
     def __init__(
         self,
-        machine: Machine,
-        init: Any,
-        driver: Driver | None,
+        machine: Machine[S, E, Fx, Any, Any],
+        init: S,
+        driver: Driver[S, E, Fx] | None,
         *,
         history_limit: int = 1024,
         check_rules: bool = True,
@@ -273,21 +279,20 @@ class Actor:
     @overload
     def __init__(
         self,
-        init: Any,
-        driver: Driver | None,
+        init: S,
+        driver: Driver[S, E, Fx] | None,
         *,
-        transition: TransitionFn | None = None,
-        transitions: PhaseTransitions | None = None,
-        phase: Callable[[Any], Any] | None = None,
-        terminal: Callable[[Any], bool] | None = None,
-        is_terminal: Callable[[Any], bool] | None = None,
+        transition: TransitionFn[S, Fx] | None = None,
+        transitions: PhaseTransitions[S, Fx, Any] | None = None,
+        phase: Callable[[S], Any] | None = None,
+        terminal: Callable[[S], bool] | None = None,
         history_limit: int = 1024,
         check_rules: bool = True,
         max_effect_steps: int = 1000,
     ) -> None: ...
 
     @property
-    def state(self) -> Any: ...
+    def state(self) -> S: ...
 
     @property
     def phase(self) -> Any: ...
@@ -296,181 +301,218 @@ class Actor:
     def is_terminal(self) -> bool: ...
 
     @property
-    def trace(self) -> list[Any]: ...
+    def trace(self) -> list[E]: ...
 
     @property
-    def driver(self) -> Any: ...
+    def driver(self) -> Driver[S, E, Fx]: ...
 
     @property
-    def pending_effects(self) -> list[Any]: ...
+    def pending_effects(self) -> list[Fx]: ...
 
     @property
-    def pending_events(self) -> list[Any]: ...
+    def pending_events(self) -> list[E]: ...
 
-    def step(self, event: Any) -> StepOutcome: ...
+    def step(self, event: E) -> StepOutcome[S, Fx]: ...
 
-    def preview(self, event: Any) -> Preview: ...
+    def preview(self, event: E) -> Preview[S, E, Fx]: ...
 
-    def commit(self, preview: Preview) -> None: ...
+    def commit(self, preview: Preview[S, E, Fx]) -> None: ...
 
-    def rollback(self, prev_state: Any) -> None: ...
+    def rollback(self, prev_state: S) -> None: ...
 
-    def validate(self, state: Any) -> None: ...
+    def validate(self, state: S) -> None: ...
 
-    async def run(self) -> Any: ...
+    async def run(self) -> S: ...
 
-    async def start(self) -> Any: ...
-
-    def __await__(self) -> Generator[Any, None, Any]: ...
+    def __await__(self) -> Generator[Any, None, S]: ...
 
 
-class AsyncioDriver:
+class AsyncioDriver(Generic[S, E, Fx]):
     """Asyncio state-machine driver with optional periodic tick events."""
 
     def __init__(
         self,
-        init: Any,
-        transition: TransitionFn | None = None,
+        init: S,
+        transition: TransitionFn[S, Fx] | None = None,
         *,
-        transitions: PhaseTransitions | None = None,
-        phase: Callable[[Any], Any] | None = None,
-        terminal: Callable[[Any], bool] | None = None,
-        is_terminal: Callable[[Any], bool] | None = None,
+        transitions: PhaseTransitions[S, Fx, Any] | None = None,
+        phase: Callable[[S], Any] | None = None,
+        terminal: Callable[[S], bool] | None = None,
         max_effect_steps: int = 1000,
     ) -> None: ...
 
     @property
-    def state(self) -> Any: ...
+    def state(self) -> S: ...
 
     @property
     def is_terminal(self) -> bool: ...
 
-    def dispatch(self, event: Any) -> list[Any]: ...
+    def step(self, event: E) -> StepOutcome[S, Fx]: ...
 
     def on_tick(
         self,
         interval_seconds: float,
-        make_event: Callable[[], Any],
-    ) -> AsyncioDriver: ...
+        make_event: Callable[[], E],
+    ) -> AsyncioDriver[S, E, Fx]: ...
 
     async def step_async(
         self,
-        event: Any,
-        handle_effect: Callable[[Any], Iterable[Any] | None | Awaitable[Iterable[Any] | None]],
+        event: E,
+        handle_effect: Callable[[Fx], Iterable[E] | None | Awaitable[Iterable[E] | None]],
     ) -> None: ...
 
     async def run(
         self,
-        queue: asyncio.Queue[Any],
-        handle_effect: Callable[[Any], Iterable[Any] | None | Awaitable[Iterable[Any] | None]],
-    ) -> Any: ...
+        queue: asyncio.Queue[E | None],
+        handle_effect: Callable[[Fx], Iterable[E] | None | Awaitable[Iterable[E] | None]],
+    ) -> S: ...
 
 
-class Machine:
+class Machine(Generic[S, E, Fx, Ctx, Phase]):
     """Reusable state machine model bundling initial state, transition, events, phase, and rules."""
 
-    def __init__(
-        self,
-        init: Any,
-        transition: TransitionFn | None = None,
-        events: Callable[[Any], Iterable[Any]] | Sequence[Any] | None = None,
+    @overload
+    def __new__(
+        cls,
+        init: S,
+        transition: Callable[[S, E], tuple[S, Iterable[Fx]] | None] | None = None,
+        events: Callable[[S], Iterable[E]] | Sequence[E] | None = None,
         *,
-        phase: Callable[[Any], Any] | None = None,
-        phases: Iterable[Any] | None = None,
-        terminal: Callable[[Any], bool] | Iterable[Any] | None = None,
-        ctx: Any = None,
-        state_key: Callable[[Any], Any] | None = None,
-        transitions: PhaseTransitions | None = None,
-    ) -> None: ...
+        phase: Callable[[S], Phase] | None = None,
+        phases: Iterable[Phase] | None = None,
+        terminal: Callable[[S], bool] | Iterable[Phase] | None = None,
+        ctx: None = None,
+        state_key: Callable[[S], Any] | None = None,
+        transitions: Mapping[Phase, Callable[[S, E], tuple[S, Iterable[Fx]] | None]]
+        | None = None,
+    ) -> Machine[S, E, Fx, None, Phase]: ...
+
+    @overload
+    def __new__(
+        cls,
+        init: S,
+        transition: Callable[[S, E, Ctx], tuple[S, Iterable[Fx]] | None]
+        | Callable[[S, E], tuple[S, Iterable[Fx]] | None]
+        | None = None,
+        events: Callable[[S], Iterable[E]] | Sequence[E] | None = None,
+        *,
+        phase: Callable[[S], Phase] | None = None,
+        phases: Iterable[Phase] | None = None,
+        terminal: Callable[[S], bool] | Iterable[Phase] | None = None,
+        ctx: Ctx,
+        state_key: Callable[[S], Any] | None = None,
+        transitions: Mapping[
+            Phase,
+            Callable[[S, E, Ctx], tuple[S, Iterable[Fx]] | None]
+            | Callable[[S, E], tuple[S, Iterable[Fx]] | None],
+        ]
+        | None = None,
+    ) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
     # Layer 0 primitives
 
-    def assume(self, name: str, fn: PreConditionFn) -> Machine: ...
+    def assume(self, name: str, fn: PreConditionFn[S, E]) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def invariant(self, name: str, fn: InvariantFn) -> Machine: ...
+    def invariant(self, name: str, fn: InvariantFn[S]) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def pre(self, name: str, fn: PreConditionFn) -> Machine: ...
+    def pre(self, name: str, fn: PreConditionFn[S, E]) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def post(self, name: str, fn: PostConditionFn) -> Machine:
+    def post(self, name: str, fn: PostConditionFn[S, E, Fx]) -> Machine[S, E, Fx, Ctx, Phase]:
         """Add a transition post-condition checked on both accepted and rejected (`None`) steps."""
         ...
 
-    def post_accepted(self, name: str, fn: PostConditionFn) -> Machine:
+    def post_accepted(
+        self, name: str, fn: PostConditionFn[S, E, Fx]
+    ) -> Machine[S, E, Fx, Ctx, Phase]:
         """Add a transition post-condition checked only on accepted transitions (skips rejected `None` steps)."""
         ...
 
-    def can_always_reach(self, name: str, pred: Callable[[Any], bool]) -> Machine: ...
+    def can_always_reach(
+        self, name: str, pred: Callable[[S], bool]
+    ) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
     def count_transitions(
         self,
         name: str,
-        pred: Callable[[Any, Any, Any, list[Any]], bool],
-    ) -> Machine: ...
+        pred: Callable[[S, E, S, list[Fx]], bool],
+    ) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def track_max(self, name: str, value: Callable[[Any], int]) -> Machine: ...
+    def track_max(
+        self, name: str, value: Callable[[S], int]
+    ) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def lint(self, name: str, fn: LintFn) -> Machine: ...
+    def lint(self, name: str, fn: LintFn[S, E, Fx]) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
     # Layer 1 helpers
 
-    def never(self, name: str, pred: Callable[[Any], bool]) -> Machine: ...
+    def never(self, name: str, pred: Callable[[S], bool]) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def in_phase(self, phase: Any, name: str, pred: InvariantFn) -> Machine: ...
+    def in_phase(
+        self, phase: Phase, name: str, pred: InvariantFn[S]
+    ) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def on_enter(self, phase: Any, name: str, pred: PostConditionFn) -> Machine: ...
+    def on_enter(
+        self, phase: Phase, name: str, pred: PostConditionFn[S, E, Fx]
+    ) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def on_exit(self, phase: Any, name: str, pred: PostConditionFn) -> Machine: ...
+    def on_exit(
+        self, phase: Phase, name: str, pred: PostConditionFn[S, E, Fx]
+    ) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
     def on_transition(
         self,
-        from_phase: Any,
-        to_phase: Any,
+        from_phase: Phase,
+        to_phase: Phase,
         name: str,
-        pred: PostConditionFn,
-    ) -> Machine: ...
+        pred: PostConditionFn[S, E, Fx],
+    ) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def forbid_phase(self, phase: Any) -> Machine: ...
+    def forbid_phase(self, phase: Phase) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def forbid_transition(self, from_phase: Any, to_phase: Any) -> Machine: ...
+    def forbid_transition(
+        self, from_phase: Phase, to_phase: Phase
+    ) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def no_effects_in(self, phase: Any) -> Machine: ...
+    def no_effects_in(self, phase: Phase) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
     def forbid_effect_in(
         self,
-        phase: Any,
+        phase: Phase,
         name: str,
-        is_effect: Callable[[Any], bool],
-    ) -> Machine: ...
+        is_effect: Callable[[Fx], bool],
+    ) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
     def effect_requires(
         self,
         name: str,
-        is_effect: Callable[[Any], bool],
-        allowed_when: Callable[[Any, Any, Any], RuleResult],
-    ) -> Machine: ...
+        is_effect: Callable[[Fx], bool],
+        allowed_when: Callable[[S, E, S], RuleResult],
+    ) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
     def allow_phase_transitions(
         self,
-        allowed: Callable[[Any, Any], bool]
-        | Mapping[Any, Iterable[Any]]
-        | Iterable[tuple[Any, Any]],
-    ) -> Machine: ...
+        allowed: Callable[[Phase, Phase], bool]
+        | Mapping[Phase, Iterable[Phase]]
+        | Iterable[tuple[Phase, Phase]],
+    ) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def can_always_reach_terminal(self) -> Machine: ...
+    def can_always_reach_terminal(self) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def terminal_immutable(self) -> Machine: ...
+    def terminal_immutable(self) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def require_phases(self, phases: Iterable[Any]) -> Machine: ...
+    def require_phases(self, phases: Iterable[Phase]) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def warn_vacuous_rules(self) -> Machine: ...
+    def warn_vacuous_rules(self) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def warn_high_branching(self, max_branching: int) -> Machine: ...
+    def warn_high_branching(self, max_branching: int) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def warn_dead_events(self, events: Iterable[Any] | None = None) -> Machine: ...
+    def warn_dead_events(
+        self, events: Iterable[E] | None = None
+    ) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def warn_dead_ends(self) -> Machine: ...
+    def warn_dead_ends(self) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
-    def state_key(self, fn: Callable[[Any], Any]) -> Machine: ...
+    def state_key(self, fn: Callable[[S], Any]) -> Machine[S, E, Fx, Ctx, Phase]: ...
 
     # Verification & runtime methods
 
@@ -480,42 +522,42 @@ class Machine:
         *,
         max_depth: int | None = None,
         fuzz: bool | FuzzOptions | None = False,
-        seeds: Iterable[Any] | None = None,
-    ) -> VerifyReport: ...
+        seeds: Iterable[S] | None = None,
+    ) -> VerifyReport[S, E, Fx]: ...
 
-    def graph(self, max_states: int = 10_000) -> PhaseGraph: ...
+    def graph(self, max_states: int = 10_000) -> PhaseGraph[Phase]: ...
 
     def replay(
         self,
-        trace: Iterable[Any],
+        trace: Iterable[E],
         *,
-        init: Any = None,
-    ) -> tuple[Any, list[Any]]: ...
+        init: S | None = None,
+    ) -> tuple[S, list[Fx]]: ...
 
     def actor(
         self,
-        driver: Driver | None = None,
+        driver: Driver[S, E, Fx] | None = None,
         *,
-        init: Any = None,
+        init: S | None = None,
         history_limit: int = 1024,
         check_rules: bool = True,
         max_effect_steps: int = 1000,
-    ) -> Actor: ...
+    ) -> Actor[S, E, Fx]: ...
 
     @property
-    def init(self) -> Any: ...
+    def init(self) -> S: ...
 
     @property
-    def ctx(self) -> Any: ...
+    def ctx(self) -> Ctx: ...
 
     @property
-    def transition(self) -> TransitionFn: ...
+    def transition(self) -> TransitionFn[S, Fx]: ...
 
     @property
-    def phase(self) -> Callable[[Any], Any]: ...
+    def phase(self) -> Callable[[S], Phase]: ...
 
     @property
-    def terminal(self) -> Callable[[Any], bool] | None: ...
+    def terminal(self) -> Callable[[S], bool] | None: ...
 
 
 class LockOrderReport:
@@ -537,15 +579,15 @@ class LockOrderReport:
 
 
 def check_lock_order(
-    init: Any,
-    transition: TransitionFn | None = None,
-    events: Callable[[Any], Iterable[Any]] | None = None,
-    phase: Callable[[Any], Any] | None = None,
-    held: Callable[[Any, Any], Iterable[str]] | None = None,
-    requested: Callable[[Any, Any], Iterable[str]] | None = None,
+    init: S,
+    transition: TransitionFn[S, Any] | None = None,
+    events: Callable[[S], Iterable[E]] | None = None,
+    phase: Callable[[S], Phase] | None = None,
+    held: Callable[[S, E], Iterable[str]] | None = None,
+    requested: Callable[[S, E], Iterable[str]] | None = None,
     *,
-    transitions: PhaseTransitions | None = None,
-    is_terminal: Callable[[Any], bool] | None = None,
+    transitions: PhaseTransitions[S, Any, Phase] | None = None,
+    terminal: Callable[[S], bool] | None = None,
     max_states: int = 10_000,
 ) -> LockOrderReport:
     """Verify resource acquisition order is acyclic and report exploration completeness."""

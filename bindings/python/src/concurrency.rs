@@ -75,7 +75,7 @@ impl PyLockOrderReport {
     requested=None,
     *,
     transitions=None,
-    is_terminal=None,
+    terminal=None,
     max_states=10_000,
 ))]
 pub(crate) fn check_lock_order(
@@ -87,7 +87,7 @@ pub(crate) fn check_lock_order(
     held: Option<Bound<'_, PyAny>>,
     requested: Option<Bound<'_, PyAny>>,
     transitions: Option<Bound<'_, PyAny>>,
-    is_terminal: Option<Bound<'_, PyAny>>,
+    terminal: Option<Bound<'_, PyAny>>,
     max_states: usize,
 ) -> PyResult<PyLockOrderReport> {
     let events = events.filter(|e| !e.is_none()).ok_or_else(|| {
@@ -107,7 +107,7 @@ pub(crate) fn check_lock_order(
         transition,
         transitions,
         &phase,
-        is_terminal.as_ref(),
+        terminal.as_ref(),
         None,
     )?;
     ensure_callable(&events, "events")?;

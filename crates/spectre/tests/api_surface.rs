@@ -63,12 +63,12 @@ fn job_events(_: &Job) -> Vec<Event> {
 
 #[test]
 fn readme_job_machine_and_phase_graph_mermaid() {
-    let verifier = Proof::new(Job::Running(0), job_events, job_rules());
+    let proof = Proof::new(Job::Running(0), job_events, job_rules());
 
-    let report = verifier.verify(100).assert_ok();
+    let report = proof.verify(100).assert_ok();
     assert!(report.exhaustive);
 
-    let mermaid = verifier.graph().to_mermaid();
+    let mermaid = proof.graph().to_mermaid();
     assert!(mermaid.contains("stateDiagram-v2"));
     assert!(mermaid.contains("Running"));
     assert!(mermaid.contains("Done"));
@@ -76,9 +76,9 @@ fn readme_job_machine_and_phase_graph_mermaid() {
 
 #[test]
 fn ruleset_works_with_verify_and_verify_parallel() {
-    let verifier = Proof::new(Job::Running(0), job_events, job_rules());
+    let proof = Proof::new(Job::Running(0), job_events, job_rules());
 
-    let seq = verifier.verify(100).expect("sequential verify must pass");
+    let seq = proof.verify(100).expect("sequential verify must pass");
     let par = verify_parallel(
         &[Job::Running(0)],
         &(),
@@ -205,6 +205,26 @@ fn check_lock_order_reports_exhaustiveness() {
 #[test]
 #[should_panic(expected = "verification explored 0 states (no initial seeds provided)")]
 fn empty_seeds_assert_ok_has_clear_panic_message() {
-    let verifier = Proof::new(Job::Running(0), job_events, RuleSet::<Job>::new());
-    let _ = verifier.verify_from_seeds(&[], 100).assert_ok();
+    let proof = Proof::new(Job::Running(0), job_events, RuleSet::<Job>::new());
+    let _ = proof.verify_from_seeds(&[], 100).assert_ok();
+}
+
+#[test]
+fn assert_ok_bounded_allows_non_exhaustive_fuzz_runs() {
+    let proof = Proof::new(Job::Running(0), job_events, RuleSet::<Job>::new());
+    let report = proof
+        .verify(VerifyConfig::fuzz(10, 4, 42))
+        .assert_ok_bounded();
+    assert!(!report.exhaustive);
+    assert!(report.states_explored > 0);
+}
+
+#[test]
+#[should_panic(expected = "verification failed with violation:")]
+fn assert_ok_bounded_panics_on_violation() {
+    let rules = RuleSet::<Job>::new().invariant("never_run", |s| !matches!(s, Job::Running(1)));
+    let proof = Proof::new(Job::Running(0), job_events, rules);
+    let _ = proof
+        .verify(VerifyConfig::fuzz(50, 4, 42))
+        .assert_ok_bounded();
 }
