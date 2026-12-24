@@ -6,7 +6,7 @@ Review the machine's decisions separately from the driver's I/O. A useful handof
 
 1. **Humans author or review the `Machine` and its proof.** Agree on the state, events, effects and rules. Check that the event generator includes failures and retries the real system can deliver. Review what the proof assumes, not just whether it passed.
 2. **The agent writes and iterates on the `Driver`.** Put socket reads, database calls and provider adapters here. Translate outcomes into events and execute only the effects the machine requests. Integration-test delivery, retries and recovery.
-3. **Run the pair as an `Actor`.** Use the same pure transition in production and verification. The actor does not check proof rules at runtime. A proof that the machine emits one charge cannot stop a driver from submitting it twice.
+3. **Run the pair as an `Actor`.** Use the same pure transition in production and verification. Rust's actor runs without rules. Python and TypeScript actors created by `machine.actor()` check safety rules by default, not reachability. A proof that the machine emits one charge cannot stop a driver from submitting it twice.
 
 For example, a timeout after sending a charge is not evidence that the provider rejected it. If the distinction affects whether another charge is allowed, model it explicitly. Ask the agent to bring that decision back for review rather than adding a retry inside the driver.
 
@@ -14,7 +14,7 @@ For example, a timeout after sending a charge is not evidence that the provider 
 
 > Implement the payment driver without changing the machine, event generator or rules. Preserve the idempotency key across retries. Test a timeout after the provider accepts a charge, duplicate callbacks and a restart with a pending charge. If an outcome has no matching event, describe the missing case before changing the model. Report the proof results and integration tests separately.
 
-In Rust, implement `Driver<M>`. Use `actor.run().await` if you need to inspect the actor after an error: state advances before effects run. In Python and TypeScript, use `await model.actor(driver)`. See the [runtime guide](guide.md#connect-the-machine-to-real-io) for examples.
+In Rust, implement `Driver<M>`. Use `actor.run().await` if you need to inspect the actor after an error: state advances before effects run. In Python and TypeScript, use `await machine.actor(driver)`. See the [runtime guide](guide.md#connect-the-machine-to-real-io) for examples.
 
 ## Review the proof
 
@@ -32,9 +32,9 @@ For a finite model, fail the test on a broken rule, an incomplete search, or any
 
 | Language | Require a clean run |
 | --- | --- |
-| Rust | `let report = model.verify(10_000).assert_ok();` |
-| Python | `report = model.verify(10_000).assert_ok()` |
-| TypeScript | `const report = model.verify(10_000).assertOk();` |
+| Rust | `let report = verifier.verify(10_000).assert_ok();` |
+| Python | `report = machine.verify(10_000).assert_ok()` |
+| TypeScript | `const report = machine.verify(10_000).assertOk();` |
 
 A generator that returns no events can finish immediately. Check [phase coverage and advisory lints](guide.md#inspect-traces-formatters-and-advisory-lints) to catch gaps in the model.
 
@@ -44,15 +44,15 @@ For lock-order checks, require both an acyclic result and an [exhaustive search]
 
 These settings sample 500 traces of up to 24 steps with seed 7:
 
-- Rust: `model.verify(VerifyConfig::fuzz(500, 24, 7))`
-- Python: `model.verify(max_states=0, fuzz=FuzzOptions(iterations=500, max_steps=24, rng_seed=7))`
-- TypeScript: `model.verify({ maxStates: 0, fuzz: { iterations: 500, maxSteps: 24, rngSeed: 7 } })`
+- Rust: `verifier.verify(VerifyConfig::fuzz(500, 24, 7))`
+- Python: `machine.verify(max_states=0, fuzz=FuzzOptions(iterations=500, max_steps=24, rng_seed=7))`
+- TypeScript: `machine.verify({ maxStates: 0, fuzz: { iterations: 500, maxSteps: 24, rngSeed: 7 } })`
 
 Record the seed, starting states and search limits. A passing fuzz test means no violation was found within that budget. Do not report it as an exhaustive proof.
 
 ## Diagnose a failure
 
-Read the failing rule, message and trace from Rust’s `Err` or `report.violation` in Python and TypeScript. An empty trace can mean the starting state already violates an invariant. [Replay the trace](guide.md#replay-a-failure-and-keep-it-as-a-test) from the failing seed, then use a runner to inspect each step. Check that each event is possible from the preceding state, especially after shrinking.
+Read the failing rule, message and trace from Rust’s `Err` or `report.violation` in Python and TypeScript. An empty trace can mean the starting state already violates an invariant. [Replay the trace](guide.md#replay-a-failure-and-keep-it-as-a-test) from the failing seed, then use an actor to inspect each step. Check that each event is possible from the preceding state, especially after shrinking.
 
 Suppose `no_second_refund` fails on a captured 100-cent payment:
 

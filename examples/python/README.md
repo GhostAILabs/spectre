@@ -1,6 +1,6 @@
 # Python Examples
 
-Runnable examples using the `spectre` Python bindings (`spectre.Model`, `verify`, `model.actor`, and `spectre.SmtProof`).
+Runnable examples using the `spectre` Python bindings (`spectre.Machine`, `machine.verify()`, `machine.actor()`, and `spectre.SmtProof`).
 
 | Example | Source | Guide |
 | --- | --- | --- |

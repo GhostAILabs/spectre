@@ -24,7 +24,7 @@ stateDiagram-v2
 
 ## What the model checks
 
-### Part 1 — Exhaustive BFS (`Model::verify`)
+### Part 1 — Exhaustive BFS (`Verifier::verify`)
 - Refunded amount never exceeds the captured amount.
 - Authorization attempts never exceed `MAX_ATTEMPTS`.
 - At most one `Charge` effect is emitted per transition, and only on `Submit` from `Draft` or `AuthFail` retry from `Authorizing`.

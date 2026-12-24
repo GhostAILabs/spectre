@@ -132,7 +132,7 @@ fn _check_unmutated(py: Python<'_>, state: &Bound<'_, PyAny>, expected_key: &str
 }
 
 /// Capture a canonical snapshot key of `state` before calling `transition(state, event)`
-/// so `Runner.step` / `Runner.preview` can detect in-place mutation.
+/// so `Actor.step` / `Actor.preview` can detect in-place mutation.
 /// Returns `Ok(None)` for immutable Python scalars or non-canonicalizable custom objects.
 pub(crate) fn snapshot_state_key(
     py: Python<'_>,

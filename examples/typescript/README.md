@@ -1,6 +1,6 @@
 # TypeScript Examples
 
-Runnable examples using the `spectre-fsm` TypeScript bindings (`Model`, `model.verify`, `model.actor`, and `SmtProof`).
+Runnable examples using the `spectre-fsm` TypeScript bindings (`Machine`, `machine.verify()`, `machine.actor()`, and `SmtProof`).
 
 | Example | Source | Guide |
 | --- | --- | --- |

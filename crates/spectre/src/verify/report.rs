@@ -773,7 +773,7 @@ where
 /// Extension methods on [`super::VerifyResult`] for ergonomic test assertions.
 ///
 /// Re-exported from both [`crate::verify`] and the crate root (`spectre::VerifyResultExt`),
-/// so `model.verify(10_000).assert_ok()` works automatically with `use spectre::*` or
+/// so `verifier.verify(10_000).assert_ok()` works automatically with `use spectre::*` or
 /// `use spectre::verify::*`.
 pub trait VerifyResultExt<M: Machine> {
     /// Unwrap a verification result, panicking with [`VerifyReport::format_pretty`] on any

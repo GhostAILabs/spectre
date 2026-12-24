@@ -1,14 +1,32 @@
-# Layer 0: verification primitives
+# Core primitives
+
+## Runtime
+
+| Name | Responsibility |
+| --- | --- |
+| `Machine` | Compute `(state, event, ctx) → (next_state, effects)` deterministically, or reject with `None` / `null`. No I/O. Rust's `HasPhase` supplies `phase` and `is_terminal` on the state; the bindings use `phase` and `terminal` callbacks. |
+| `Driver` | Own all I/O. Supply inbound events via `next_event(state)` (`nextEvent` in TypeScript), perform outbound effects via `handle(effect)` and return follow-up events. |
+| `Actor` | Hold the current state and connect a machine to an optional driver. Step synchronously without a driver, or await the same actor type with a driver. Rust provides `IntoFuture` for `Actor<M, D>` when `D: Driver<M>`; Python and TypeScript use `await actor`. |
+
+`actor.step(&event)` in Rust or `actor.step(event)` in the bindings returns a `StepOutcome`. Read `accepted`, not state equality: a self-loop can be accepted even without effects. Rejection leaves state unchanged and emits no effects.
+
+## Verification engines
+
+- **Explicit-state verifier:** `spectre::verify::Verifier` in Rust, `machine.verify()` in Python and TypeScript. Check concrete steps and paths using the rules below.
+- **Symbolic SMT prover:** `SmtProof` checks initial constraints and preservation of invariants under symbolic transitions with `BuiltIn`, `Z3` or `Cvc5`. It does not infer a symbolic transition from a `Machine`. See [proof obligations](guarantees.md#symbolic-integer-proofs-rust-smt-feature) and the [parameterized example](../guide.md#symbolic-proofs-with-smt).
+
+## Layer 0: verification primitives
 
 Use `invariant` for facts you can check from a snapshot. Use `post` when you need to know what changed or what the machine asked the driver to do. For example, a refund limit belongs in an invariant; “a duplicate request emits no second refund” needs a postcondition.
 
-Rust `RuleSet` methods and Python/TypeScript `Model` methods all chain with `(name, callback)` and return the updated rule set or model.
+Rust `RuleSet` methods and Python/TypeScript `Machine` methods below chain with `(name, callback)` and return the updated rule set or machine.
 
 | Rust | Python | TypeScript | Callback and meaning |
 | --- | --- | --- | --- |
 | `invariant` | `.invariant()` | `.invariant()` | `check(state)` must pass for every initial state and every checked successor. |
 | `pre` | `.pre()` | `.pre()` | `check(state, event)` must pass before the transition runs. Failure reports a violation; it does **not** filter out the event. |
-| `post` | `.post()` | `.post()` | `check(prev, event, next, effects)` must pass after the transition, even for a self-loop. |
+| `post` | `.post()` | `.post()` | `check(prev, event, next, effects)` must pass after the transition, even on rejection. |
+| `post_accepted` | `.post_accepted()` | `.postAccepted()` | Same arguments as `post`, but only for accepted steps, including accepted self-loops. |
 | `can_always_reach` | `.can_always_reach()` | `.canAlwaysReach()` | `target(state)` marks acceptable destinations. Every reachable state must have a path to one. |
 | `count_transitions` | `.count_transitions()` | `.countTransitions()` | `pred(prev, event, next, effects)` adds one to `report.counters[name]` when true. |
 | `track_max` | `.track_max()` | `.trackMax()` | `metric(state)` supplies a nonnegative integer (`u64` in Rust). `report.maxima[name]` holds the largest observed value. |
@@ -16,7 +34,7 @@ Rust `RuleSet` methods and Python/TypeScript `Model` methods all chain with `(na
 
 ## What runs on a step
 
-Rust checks `pre`, runs `Machine::transition` (returning `Option<(NextState, Vec<Effect>)>`), checks `post` (even when `transition` returns `None`, using `(state, event, state, &[])`), then checks the next state's invariants when `Some`. Checks stop at the first failure. The three safety callbacks take references (effects are a slice) and return a `RuleOutcome`:
+Rust checks `pre`, runs `Machine::transition` (returning `Option<(NextState, Vec<Effect>)>`), checks `post` (even when `transition` returns `None`, using `(state, event, state, &[])`), and includes `post_accepted` checks and successor invariants only for `Some`. Checks stop at the first failure. The safety callbacks take references (effects are a slice) and return a `RuleOutcome`:
 
 - `bool`: `true` passes; `false` uses the rule name as the failure message.
 - `Result<(), E>` where `E: Into<String>`: `Ok(())` passes; `Err(e)` supplies the message.
