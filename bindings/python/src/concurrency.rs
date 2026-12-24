@@ -102,14 +102,8 @@ pub(crate) fn check_lock_order(
     let requested = requested.filter(|r| !r.is_none()).ok_or_else(|| {
         PyTypeError::new_err("check_lock_order() missing required argument: 'requested'")
     })?;
-    let transition = resolve_transition_arg(
-        py,
-        transition,
-        transitions,
-        &phase,
-        terminal.as_ref(),
-        None,
-    )?;
+    let transition =
+        resolve_transition_arg(py, transition, transitions, &phase, terminal.as_ref(), None)?;
     ensure_callable(&events, "events")?;
     ensure_callable(&held, "held")?;
     ensure_callable(&requested, "requested")?;

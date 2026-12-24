@@ -822,15 +822,15 @@ pub trait VerifyResultExt<M: Machine> {
         MachinePhase<M>: fmt::Debug;
 
     /// Unwrap a bounded or fuzz verification result, panicking with [`VerifyReport::format_pretty`]
-    /// on any violation, zero explored states, or lint warning, while permitting `!report.exhaustive`.
+    /// on any violation or zero explored states, while permitting `!report.exhaustive` and
+    /// bounded-run advisory lints (such as skipped liveness checks).
     ///
     /// Use this for [`super::Mode::Fuzz`] or [`super::Mode::Auto`] fallback runs where exhaustive
     /// BFS saturation is not expected. For exhaustive proofs, prefer [`Self::assert_ok`].
     ///
     /// # Panics
     ///
-    /// Panics if verification found a counterexample, explored 0 states, or emitted any advisory
-    /// lint warning.
+    /// Panics if verification found a counterexample or explored 0 states.
     #[track_caller]
     fn assert_ok_bounded(self) -> VerifyReport<M>
     where
@@ -890,12 +890,6 @@ impl<M: Machine> VerifyResultExt<M> for super::VerifyResult<M> {
         assert!(
             report.states_explored > 0,
             "verification explored 0 states (no initial seeds provided)"
-        );
-        assert!(
-            report.lints.is_empty(),
-            "verification failed with {} lint warning(s):\n{}",
-            report.lints.len(),
-            report.format_pretty()
         );
         report
     }

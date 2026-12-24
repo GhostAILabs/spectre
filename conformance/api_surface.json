@@ -120,6 +120,7 @@
     "SmtVerifier",
     "assert_proved",
     "AsyncioDriver.dispatch",
+    "Actor.start",
     "verifier.replay",
     "verifier.verify",
     "verifier.state_key",

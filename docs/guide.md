@@ -147,7 +147,7 @@ assert first.accepted and first.effects == [{"type": "Charge", "cents": 100}]
 assert not second.accepted and second.effects == []
 ```
 
-The duplicate is an **accepted self-loop** in this Python example. Returning `None` instead would leave the same state and effects but set `StepOutcome.accepted` to false. Rust's `actor.step(&event)` returns `accepted` and `effects`; read `actor.state()` for the state. Python and TypeScript also include `state` in the result.
+The duplicate is a **rejected self-loop** in this Python example. Returning `None` leaves the same state and effects while setting `StepOutcome.accepted` to false. Rust's `actor.step(&event)` returns `accepted` and `effects`; read `actor.state()` for the state. Python and TypeScript also include `state` in the result.
 
 ### Preview a step in Python or TypeScript
 

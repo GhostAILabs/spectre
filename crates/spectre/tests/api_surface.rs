@@ -210,13 +210,18 @@ fn empty_seeds_assert_ok_has_clear_panic_message() {
 }
 
 #[test]
-fn assert_ok_bounded_allows_non_exhaustive_fuzz_runs() {
-    let proof = Proof::new(Job::Running(0), job_events, RuleSet::<Job>::new());
+fn assert_ok_bounded_allows_non_exhaustive_fuzz_runs_and_bounded_lints() {
+    let rules = RuleSet::<Job>::new().can_always_reach_terminal();
+    let proof = Proof::new(Job::Running(0), job_events, rules);
     let report = proof
         .verify(VerifyConfig::fuzz(10, 4, 42))
         .assert_ok_bounded();
     assert!(!report.exhaustive);
     assert!(report.states_explored > 0);
+    assert!(
+        report.has_lints(),
+        "bounded fuzz run with liveness rule emits advisory lint and must still pass assert_ok_bounded"
+    );
 }
 
 #[test]
