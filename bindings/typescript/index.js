@@ -3206,7 +3206,13 @@ function makeIntSubclass(typeName, bounds) {
       const c = asSmtBool(cond);
       if (!c.isSymbolic) {
         const chosen = c.get() ? thenVal : elseVal;
-        return chosen instanceof Sub ? chosen : new Sub(chosen);
+        if (chosen instanceof Sub) return chosen;
+        if (chosen instanceof SmtIntField) {
+          return chosen.isSymbolic
+            ? SmtIntField._make(Sub, null, chosen.asSym())
+            : new Sub(chosen.get());
+        }
+        return new Sub(chosen);
       }
       const toSym = (v) => v instanceof SmtIntField ? v.asSym() : SymInt.const(toBigIntStrict(v, `smt.${typeName}.ite`));
       return SmtIntField._make(Sub, null, SymInt.ite(c.asSym(), toSym(thenVal), toSym(elseVal)));
@@ -3232,6 +3238,11 @@ class SmtEnumClass extends SmtValue {
       throw new TypeError("smt.Enum(value, variants): variants must be a non-empty array");
     }
     const resolved = Object.freeze([...variants]);
+    if (new Set(resolved).size !== resolved.length) {
+      throw new RangeError(
+        `smt.Enum(value, variants): duplicate variants are not allowed in ${JSON.stringify(resolved)}`
+      );
+    }
     if (!resolved.includes(value)) {
       throw new RangeError(`smt.Enum value ${JSON.stringify(value)} not in variants ${JSON.stringify(resolved)}`);
     }

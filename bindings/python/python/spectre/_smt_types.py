@@ -608,10 +608,10 @@ def _contains_smt(val: Any, _seen: set[int] | None = None) -> bool:
 
 
 def _build_symbolic_event(
-    tr_name: str, template: Any
+    tr_name: str, template: Any, reserved: set[str] | None = None
 ) -> tuple[Any, list[tuple[str, tuple[int, int] | None]]]:
     params: list[tuple[str, tuple[int, int] | None]] = []
-    used: set[str] = set()
+    used: set[str] = set(reserved) if reserved else set()
     active: set[int] = set()
 
     def _fresh(path: str) -> str:
@@ -643,7 +643,10 @@ def _build_symbolic_event(
         active.add(obj_id)
         try:
             if isinstance(val, tuple):
-                return tuple(_convert(v, f"{path}_{i}" if path else str(i)) for i, v in enumerate(val))
+                items = tuple(_convert(v, f"{path}_{i}" if path else str(i)) for i, v in enumerate(val))
+                if hasattr(type(val), "_fields"):
+                    return type(val)(*items)
+                return items
             if isinstance(val, list):
                 return [_convert(v, f"{path}_{i}" if path else str(i)) for i, v in enumerate(val)]
             if isinstance(val, Mapping):
@@ -748,56 +751,64 @@ class SmtProof(_NativeSmtProof):
 
         if isinstance(init, Mapping):
             sym_state: Any = _SymStateDict(smt_fields, opaque_keys)
-        elif dataclasses.is_dataclass(init) and not isinstance(init, type):
+        else:
             opaque_frozen, base_cls = frozenset(opaque_keys), type(init)
+            is_dc = dataclasses.is_dataclass(init) and not isinstance(init, type)
 
-            class _SymDataclass(base_cls):  # type: ignore[valid-type, misc]
+            class _SymObject(base_cls):  # type: ignore[valid-type, misc]
                 def __getattribute__(self, name: str) -> Any:
                     if name in opaque_frozen:
-                        try:
-                            caller = sys._getframe(1).f_code
-                        except ValueError:
-                            caller = None
-                        if (
-                            caller is not None
-                            and caller.co_filename == dataclasses.__file__
-                            and caller.co_name in ("replace", "_replace")
-                        ):
-                            return _OpaqueField(name)
+                        if is_dc:
+                            try:
+                                caller = sys._getframe(1).f_code
+                            except ValueError:
+                                caller = None
+                            if (
+                                caller is not None
+                                and caller.co_filename == dataclasses.__file__
+                                and caller.co_name in ("replace", "_replace")
+                            ):
+                                return _OpaqueField(name)
                         raise _opaque_error(name)
                     return object.__getattribute__(self, name)
 
                 def _eq_fail(self, _other: object) -> bool:
                     raise TypeError(
-                        "cannot use Python ==/!= on symbolic dataclass state; "
+                        "cannot use Python ==/!= on symbolic state object; "
                         "compare smt.* fields with .eq() / .ne() instead"
                     )
 
                 __eq__ = __ne__ = _eq_fail  # type: ignore[assignment]
 
-            dc_sym = object.__new__(_SymDataclass)
+            obj_sym = object.__new__(_SymObject)
             for k, v in smt_fields.items():
-                object.__setattr__(dc_sym, k, v)
+                object.__setattr__(obj_sym, k, v)
             for k in opaque_keys:
-                object.__setattr__(dc_sym, k, _OpaqueField(k))
-            sym_state = dc_sym
-        else:
-            sym_state = _SymStateProxy(init, smt_fields, opaque_keys)
+                object.__setattr__(obj_sym, k, _OpaqueField(k))
+            sym_state = obj_sym
 
         step_fn = step if step is not None else machine.transition
         event_items = list(events.items()) if isinstance(events, Mapping) else list(events)
 
         token = _SYMBOLIC_MODE.set(True)
         try:
+            reserved_names = set(smt_fields)
             for tr_name, ev_template in event_items:
-                sym_ev, params = _build_symbolic_event(tr_name, ev_template)
+                sym_ev, params = _build_symbolic_event(tr_name, ev_template, reserved=reserved_names)
                 res = step_fn(sym_state, sym_ev)
                 if not isinstance(res, Step):
                     raise TypeError(
                         f"SmtProof.for_machine: transition/step for {tr_name!r} must return smt.Step "
                         "(use smt.when / smt.when_with / smt.run)"
                     )
-                live = [(g, nxt) for (g, nxt, _fx) in res._branches if g.is_symbolic or g.get()]
+                live: list[tuple[Bool, Any]] = []
+                for g, nxt, _fx in res._branches:
+                    if not g.is_symbolic:
+                        if g.get():
+                            live.append((g, nxt))
+                            break
+                        continue
+                    live.append((g, nxt))
                 multi = len(live) > 1
                 prior_neg: SymBool | None = None
 
@@ -812,12 +823,12 @@ class SmtProof(_NativeSmtProof):
                         if fname not in next_fields:
                             raise KeyError(f"SmtProof.for_machine: next_state missing SMT field {fname!r}")
                         nval = next_fields[fname]
-                        if not isinstance(nval, _SmtValue):
-                            raise TypeError(
-                                f"SmtProof.for_machine: next_state[{fname!r}] must be an smt.* value, "
-                                f"got {type(nval).__name__}"
-                            )
                         init_val = raw_fields[fname]
+                        if type(nval) is not type(init_val):
+                            raise TypeError(
+                                f"SmtProof.for_machine: next_state[{fname!r}] must have type "
+                                f"smt.{type(init_val).__name__}, got {type(nval).__name__}"
+                            )
                         if isinstance(init_val, Enum) and (
                             not isinstance(nval, Enum) or nval._variants != init_val._variants
                         ):

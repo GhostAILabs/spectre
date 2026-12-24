@@ -11,7 +11,7 @@ use std::ops::{Add, BitAnd, BitOr, Div, Mul, Neg, Not, Rem, Sub};
 use crate::Machine;
 
 use super::backend::SmtBackend;
-use super::expr::{BoolExpr, SymBool, SymInt};
+use super::expr::{SymBool, SymInt};
 use super::proof::{SmtConfig, SmtProof, SmtReport};
 
 /// Metadata for a single symbolic state field or event parameter.
@@ -108,11 +108,37 @@ where
 // Dual-Mode Bool
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Eq)]
 enum BoolRepr {
     Concrete(bool),
+    Err(&'static str),
     SymVar(String),
     Sym(SymBool),
+}
+
+impl std::hash::Hash for BoolRepr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Concrete(b) => {
+                0u8.hash(state);
+                b.hash(state);
+            }
+            Self::Err(msg) => panic!("{msg}"),
+            Self::SymVar(_) | Self::Sym(_) => {
+                panic!("cannot hash symbolic smt::Bool")
+            }
+        }
+    }
+}
+
+impl PartialEq for BoolRepr {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Concrete(a), Self::Concrete(b)) => a == b,
+            (Self::Err(msg), _) | (_, Self::Err(msg)) => panic!("{msg}"),
+            _ => panic!("cannot use Rust ==/!= on symbolic smt::Bool; use .eq() / .ne() instead"),
+        }
+    }
 }
 
 /// Dual-mode boolean (`bool` concretely; `{0, 1}` boolean formula symbolically).
@@ -139,35 +165,29 @@ impl Bool {
     pub fn as_concrete(&self) -> Option<bool> {
         match &self.0 {
             BoolRepr::Concrete(b) => Some(*b),
+            BoolRepr::Err(msg) => panic!("{msg}"),
             BoolRepr::SymVar(_) | BoolRepr::Sym(_) => None,
         }
     }
 
-    /// Unwrap the concrete `bool` value (panics if symbolic).
+    /// Unwrap the concrete `bool` value (panics if symbolic or deferred error).
     pub fn get(&self) -> bool {
-        self.as_concrete()
-            .expect("called `smt::Bool::get()` on a symbolic value")
+        match &self.0 {
+            BoolRepr::Concrete(b) => *b,
+            BoolRepr::Err(msg) => panic!("{msg}"),
+            BoolRepr::SymVar(_) | BoolRepr::Sym(_) => {
+                panic!("called `smt::Bool::get()` on a symbolic value")
+            }
+        }
     }
 
     /// Convert to a [`SymBool`] expression.
     pub fn as_sym(&self) -> SymBool {
         match &self.0 {
             BoolRepr::Concrete(b) => SymBool::constant(*b),
+            BoolRepr::Err(msg) => panic!("{msg}"),
             BoolRepr::SymVar(name) => SymBool::var(name.as_str()),
             BoolRepr::Sym(expr) => expr.clone(),
-        }
-    }
-
-    fn binop(
-        &self,
-        other: impl Into<Self>,
-        c_op: fn(bool, bool) -> bool,
-        s_op: impl FnOnce(SymBool, SymBool) -> SymBool,
-    ) -> Self {
-        let rhs = other.into();
-        match (&self.0, &rhs.0) {
-            (BoolRepr::Concrete(a), BoolRepr::Concrete(b)) => Self::new(c_op(*a, *b)),
-            _ => Self::from_sym(s_op(self.as_sym(), rhs.as_sym())),
         }
     }
 
@@ -175,32 +195,56 @@ impl Bool {
     pub fn not_expr(&self) -> Self {
         match &self.0 {
             BoolRepr::Concrete(b) => Self::new(!b),
+            BoolRepr::Err(msg) => Self(BoolRepr::Err(msg)),
             BoolRepr::SymVar(_) | BoolRepr::Sym(_) => Self::from_sym(self.as_sym().not()),
         }
     }
 
     /// Logical conjunction (`self && other`).
     pub fn and(&self, other: impl Into<Self>) -> Self {
-        self.binop(other, |a, b| a && b, |a, b| a.and(b))
+        let rhs = other.into();
+        match (&self.0, &rhs.0) {
+            (BoolRepr::Concrete(false), _) | (_, BoolRepr::Concrete(false)) => Self::new(false),
+            (BoolRepr::Concrete(true), BoolRepr::Concrete(b)) => Self::new(*b),
+            (BoolRepr::Err(msg), _) | (_, BoolRepr::Err(msg)) => Self(BoolRepr::Err(msg)),
+            _ => Self::from_sym(self.as_sym().and(rhs.as_sym())),
+        }
     }
 
     /// Logical disjunction (`self || other`).
     pub fn or(&self, other: impl Into<Self>) -> Self {
-        self.binop(other, |a, b| a || b, |a, b| a.or(b))
+        let rhs = other.into();
+        match (&self.0, &rhs.0) {
+            (BoolRepr::Concrete(true), _) | (_, BoolRepr::Concrete(true)) => Self::new(true),
+            (BoolRepr::Concrete(false), BoolRepr::Concrete(b)) => Self::new(*b),
+            (BoolRepr::Err(msg), _) | (_, BoolRepr::Err(msg)) => Self(BoolRepr::Err(msg)),
+            _ => Self::from_sym(self.as_sym().or(rhs.as_sym())),
+        }
     }
 
     /// Logical implication (`self => other`).
     pub fn implies(&self, other: impl Into<Self>) -> Self {
-        self.binop(other, |a, b| !a || b, |a, b| a.implies(b))
+        let rhs = other.into();
+        match (&self.0, &rhs.0) {
+            (BoolRepr::Concrete(false), _) | (_, BoolRepr::Concrete(true)) => Self::new(true),
+            (BoolRepr::Concrete(true), BoolRepr::Concrete(b)) => Self::new(*b),
+            (BoolRepr::Err(msg), _) | (_, BoolRepr::Err(msg)) => Self(BoolRepr::Err(msg)),
+            _ => Self::from_sym(self.as_sym().implies(rhs.as_sym())),
+        }
     }
 
     /// Boolean equality (`self == other`).
     pub fn eq(&self, other: impl Into<Self>) -> Self {
-        self.binop(
-            other,
-            |a, b| a == b,
-            |a, b| a.clone().implies(b.clone()).and(b.implies(a)),
-        )
+        let rhs = other.into();
+        match (&self.0, &rhs.0) {
+            (BoolRepr::Concrete(a), BoolRepr::Concrete(b)) => Self::new(*a == *b),
+            (BoolRepr::Err(msg), _) | (_, BoolRepr::Err(msg)) => Self(BoolRepr::Err(msg)),
+            _ => {
+                let a = self.as_sym();
+                let b = rhs.as_sym();
+                Self::from_sym(a.clone().implies(b.clone()).and(b.implies(a)))
+            }
+        }
     }
 
     /// Boolean inequality (`self != other`).
@@ -214,6 +258,7 @@ impl Bool {
         match &c.0 {
             BoolRepr::Concrete(true) => t,
             BoolRepr::Concrete(false) => e,
+            BoolRepr::Err(msg) => Self(BoolRepr::Err(msg)),
             _ => {
                 let cs = c.as_sym();
                 Self::from_sym(cs.clone().and(t.as_sym()).or(cs.not().and(e.as_sym())))
@@ -281,6 +326,7 @@ impl SmtField for Bool {
     fn smt_expr(&self) -> SymInt {
         match &self.0 {
             BoolRepr::Concrete(b) => SymInt::constant(i128::from(*b)),
+            BoolRepr::Err(msg) => panic!("{msg}"),
             BoolRepr::SymVar(name) => SymInt::var(name.as_str()),
             BoolRepr::Sym(expr) => SymInt::ite(expr.clone(), 1, 0),
         }
@@ -291,14 +337,153 @@ impl SmtField for Bool {
 // Dual-Mode Integer Types (I64, U64, I32, U32, Int)
 // ============================================================================
 
+/// 129-bit signed concrete integer (`-(2^128 - 1)..=(2^128 - 1)`) so intermediate
+/// products like `u64::MAX * u64::MAX` remain exact before a subsequent division.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SignedU128 {
+    neg: bool,
+    mag: u128,
+}
+
+impl SignedU128 {
+    fn new(neg: bool, mag: u128) -> Self {
+        Self {
+            neg: neg && mag != 0,
+            mag,
+        }
+    }
+
+    fn from_i128(v: i128) -> Self {
+        Self::new(v < 0, v.unsigned_abs())
+    }
+
+    fn to_i128(self) -> Option<i128> {
+        if !self.neg {
+            i128::try_from(self.mag).ok()
+        } else if self.mag == i128::MIN.unsigned_abs() {
+            Some(i128::MIN)
+        } else {
+            i128::try_from(self.mag).ok().map(|v| -v)
+        }
+    }
+
+    fn checked_neg(self) -> Option<Self> {
+        Some(Self::new(!self.neg, self.mag))
+    }
+
+    fn checked_add(self, rhs: Self) -> Option<Self> {
+        if self.neg == rhs.neg {
+            Some(Self::new(self.neg, self.mag.checked_add(rhs.mag)?))
+        } else if self.mag >= rhs.mag {
+            Some(Self::new(self.neg, self.mag - rhs.mag))
+        } else {
+            Some(Self::new(rhs.neg, rhs.mag - self.mag))
+        }
+    }
+
+    fn checked_sub(self, rhs: Self) -> Option<Self> {
+        self.checked_add(Self::new(!rhs.neg, rhs.mag))
+    }
+
+    fn checked_mul(self, rhs: Self) -> Option<Self> {
+        Some(Self::new(
+            self.neg != rhs.neg,
+            self.mag.checked_mul(rhs.mag)?,
+        ))
+    }
+
+    fn checked_div_euclid(self, rhs: Self) -> Option<Self> {
+        if rhs.mag == 0 {
+            return None;
+        }
+        let q_mag = self.mag / rhs.mag;
+        let r_mag = self.mag % rhs.mag;
+        if !self.neg || r_mag == 0 {
+            Some(Self::new(self.neg != rhs.neg, q_mag))
+        } else {
+            Some(Self::new(!rhs.neg, q_mag.checked_add(1)?))
+        }
+    }
+
+    fn checked_rem_euclid(self, rhs: Self) -> Option<Self> {
+        if rhs.mag == 0 {
+            return None;
+        }
+        let r_mag = self.mag % rhs.mag;
+        if !self.neg || r_mag == 0 {
+            Some(Self::new(false, r_mag))
+        } else {
+            Some(Self::new(false, rhs.mag - r_mag))
+        }
+    }
+}
+
+impl Ord for SignedU128 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self.neg, other.neg) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => self.mag.cmp(&other.mag),
+            (true, true) => other.mag.cmp(&self.mag),
+        }
+    }
+}
+
+impl PartialOrd for SignedU128 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for SignedU128 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.neg {
+            write!(f, "-{}", self.mag)
+        } else {
+            write!(f, "{}", self.mag)
+        }
+    }
+}
+
 /// Shared representation for dual-mode integers.
 /// `OutOfRange` defers concrete overflow/div-by-zero until `.get()` / `as_sym()` / comparison
 /// so eager evaluation of rejected `smt::when(false, ...)` branches never spuriously panics.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Eq)]
 enum IntVal<T> {
     Concrete(T),
-    OutOfRange(Option<i128>),
+    OutOfRange(Option<SignedU128>),
     Sym(SymInt),
+}
+
+impl<T: std::hash::Hash> std::hash::Hash for IntVal<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Concrete(v) => {
+                0u8.hash(state);
+                v.hash(state);
+            }
+            Self::OutOfRange(v) => {
+                1u8.hash(state);
+                v.hash(state);
+            }
+            Self::Sym(_) => panic!("cannot hash symbolic smt.* integer"),
+        }
+    }
+}
+
+impl<T: PartialEq> PartialEq for IntVal<T> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Concrete(a), Self::Concrete(b)) => a == b,
+            (Self::OutOfRange(a), Self::OutOfRange(b)) => a == b,
+            (Self::Concrete(_), Self::OutOfRange(_)) | (Self::OutOfRange(_), Self::Concrete(_)) => {
+                false
+            }
+            _ => {
+                panic!("cannot use Rust ==/!= on symbolic smt.* integer; use .eq() / .ne() instead")
+            }
+        }
+    }
 }
 
 impl<T: Copy + TryFrom<i128> + Into<i128> + fmt::Display> IntVal<T> {
@@ -316,7 +501,7 @@ impl<T: Copy + TryFrom<i128> + Into<i128> + fmt::Display> IntVal<T> {
                 "arithmetic overflow/underflow in smt::{name}: value {v} outside {min}..={max}"
             ),
             Self::OutOfRange(None) => {
-                panic!("arithmetic overflow/underflow in smt::{name}: intermediate i128 overflow")
+                panic!("arithmetic overflow/underflow or division by zero in smt::{name}")
             }
             Self::Sym(_) => panic!("called `smt::{name}::get()` on a symbolic value"),
         }
@@ -325,24 +510,32 @@ impl<T: Copy + TryFrom<i128> + Into<i128> + fmt::Display> IntVal<T> {
     fn as_sym(&self) -> SymInt {
         match self {
             Self::Concrete(v) => SymInt::constant((*v).into()),
-            Self::OutOfRange(Some(v)) => SymInt::constant(*v),
+            Self::OutOfRange(Some(v)) => SymInt::constant(
+                v.to_i128()
+                    .expect("cannot convert out-of-range concrete value to SymInt"),
+            ),
             Self::OutOfRange(None) => {
-                panic!("cannot convert overflowed i128 concrete value to SymInt")
+                panic!(
+                    "cannot convert invalid concrete SMT integer (overflow or div-by-zero) to SymInt"
+                )
             }
             Self::Sym(expr) => expr.clone(),
         }
     }
 
-    fn from_i128_opt(val: Option<i128>) -> Self {
+    fn from_wide_opt(val: Option<SignedU128>) -> Self {
         match val {
-            Some(v) => T::try_from(v).map_or(Self::OutOfRange(Some(v)), Self::Concrete),
+            Some(v) => v
+                .to_i128()
+                .and_then(|i| T::try_from(i).ok())
+                .map_or(Self::OutOfRange(Some(v)), Self::Concrete),
             None => Self::OutOfRange(None),
         }
     }
 
-    fn concrete_i128(&self) -> Option<Option<i128>> {
+    fn concrete_wide(&self) -> Option<Option<SignedU128>> {
         match self {
-            Self::Concrete(v) => Some(Some((*v).into())),
+            Self::Concrete(v) => Some(Some(SignedU128::from_i128((*v).into()))),
             Self::OutOfRange(v) => Some(*v),
             Self::Sym(_) => None,
         }
@@ -351,11 +544,11 @@ impl<T: Copy + TryFrom<i128> + Into<i128> + fmt::Display> IntVal<T> {
     fn binop(
         &self,
         rhs: &Self,
-        c_op: fn(i128, i128) -> Option<i128>,
+        c_op: fn(SignedU128, SignedU128) -> Option<SignedU128>,
         s_op: impl FnOnce(SymInt, SymInt) -> SymInt,
     ) -> Self {
-        match (self.concrete_i128(), rhs.concrete_i128()) {
-            (Some(Some(a)), Some(Some(b))) => Self::from_i128_opt(c_op(a, b)),
+        match (self.concrete_wide(), rhs.concrete_wide()) {
+            (Some(Some(a)), Some(Some(b))) => Self::from_wide_opt(c_op(a, b)),
             (Some(_), Some(_)) => Self::OutOfRange(None),
             _ => Self::Sym(s_op(self.as_sym(), rhs.as_sym())),
         }
@@ -364,19 +557,21 @@ impl<T: Copy + TryFrom<i128> + Into<i128> + fmt::Display> IntVal<T> {
     fn cmp(
         &self,
         rhs: &Self,
-        c_op: fn(i128, i128) -> bool,
+        c_op: fn(SignedU128, SignedU128) -> bool,
         s_op: impl FnOnce(SymInt, SymInt) -> SymBool,
     ) -> Bool {
-        match (self.concrete_i128(), rhs.concrete_i128()) {
+        match (self.concrete_wide(), rhs.concrete_wide()) {
             (Some(Some(a)), Some(Some(b))) => Bool::new(c_op(a, b)),
-            (Some(_), Some(_)) => panic!("comparison on overflowed i128 concrete SMT integer"),
+            (Some(_), Some(_)) => Bool(BoolRepr::Err(
+                "comparison on invalid concrete SMT integer (overflow or division by zero)",
+            )),
             _ => Bool::from_sym(s_op(self.as_sym(), rhs.as_sym())),
         }
     }
 
     fn neg(&self) -> Self {
-        match self.concrete_i128() {
-            Some(a) => Self::from_i128_opt(a.and_then(i128::checked_neg)),
+        match self.concrete_wide() {
+            Some(a) => Self::from_wide_opt(a.and_then(SignedU128::checked_neg)),
             None => Self::Sym(-self.as_sym()),
         }
     }
@@ -461,24 +656,24 @@ macro_rules! define_smt_int {
             /// Euclidean integer division (matching SMT-LIB2 `Ints` `div`).
             #[allow(clippy::should_implement_trait)]
             pub fn div(&self, rhs: impl Into<Self>) -> Self {
-                Self(self.0.binop(&rhs.into().0, |x, y| (y != 0).then(|| x.checked_div_euclid(y)).flatten(), |a, b| a.div(b)))
+                Self(self.0.binop(&rhs.into().0, SignedU128::checked_div_euclid, |a, b| a.div(b)))
             }
 
             /// Euclidean integer modulo (matching SMT-LIB2 `Ints` `mod`).
             #[allow(clippy::should_implement_trait)]
             pub fn rem(&self, rhs: impl Into<Self>) -> Self {
-                Self(self.0.binop(&rhs.into().0, |x, y| (y != 0).then(|| x.checked_rem_euclid(y)).flatten(), |a, b| a.rem(b)))
+                Self(self.0.binop(&rhs.into().0, SignedU128::checked_rem_euclid, |a, b| a.rem(b)))
             }
         }
 
         impl From<$Prim> for $Name { fn from(value: $Prim) -> Self { Self::new(value) } }
         impl From<&$Name> for $Name { fn from(value: &$Name) -> Self { value.clone() } }
 
-        impl_int_binop!($Name, Add, add, i128::checked_add, Add::add);
-        impl_int_binop!($Name, Sub, sub, i128::checked_sub, Sub::sub);
-        impl_int_binop!($Name, Mul, mul, i128::checked_mul, Mul::mul);
-        impl_int_binop!($Name, Div, div, |x, y| (y != 0).then(|| x.checked_div_euclid(y)).flatten(), |a, b| a.div(b));
-        impl_int_binop!($Name, Rem, rem, |x, y| (y != 0).then(|| x.checked_rem_euclid(y)).flatten(), |a, b| a.rem(b));
+        impl_int_binop!($Name, Add, add, SignedU128::checked_add, Add::add);
+        impl_int_binop!($Name, Sub, sub, SignedU128::checked_sub, Sub::sub);
+        impl_int_binop!($Name, Mul, mul, SignedU128::checked_mul, Mul::mul);
+        impl_int_binop!($Name, Div, div, SignedU128::checked_div_euclid, |a, b| a.div(b));
+        impl_int_binop!($Name, Rem, rem, SignedU128::checked_rem_euclid, |a, b| a.rem(b));
 
         impl SmtField for $Name {
             fn smt_bounds() -> Option<(i128, i128)> { $bounds }
@@ -539,10 +734,33 @@ impl From<i64> for Int {
 // Dual-Mode Enum<T>
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Eq)]
 enum EnumRepr<T> {
     Concrete(T),
     Sym(SymInt),
+}
+
+impl<T: std::hash::Hash> std::hash::Hash for EnumRepr<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Concrete(v) => {
+                0u8.hash(state);
+                v.hash(state);
+            }
+            Self::Sym(_) => panic!("cannot hash symbolic smt::Enum"),
+        }
+    }
+}
+
+impl<T: PartialEq> PartialEq for EnumRepr<T> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Concrete(a), Self::Concrete(b)) => a == b,
+            _ => panic!(
+                "cannot use Rust ==/!= on symbolic smt::Enum; use .eq() / .ne() / .is() instead"
+            ),
+        }
+    }
 }
 
 /// Dual-mode unit enum (`T` concretely; integer discriminant `0..T::COUNT` symbolically).
@@ -739,11 +957,17 @@ where
 
         let sym_state = M::State::symbolic();
         for sym_ev in M::Event::symbolic_events() {
-            let live: Vec<_> = M::step(&sym_state, &sym_ev.event)
-                .branches
-                .into_iter()
-                .filter(|b| !matches!(b.guard.as_sym().0, BoolExpr::Const(false)))
-                .collect();
+            let mut live = Vec::new();
+            for b in M::step(&sym_state, &sym_ev.event).branches {
+                match b.guard.as_concrete() {
+                    Some(false) => continue,
+                    Some(true) => {
+                        live.push(b);
+                        break;
+                    }
+                    None => live.push(b),
+                }
+            }
             let multi = live.len() > 1;
             let params: Vec<_> = sym_ev
                 .params
