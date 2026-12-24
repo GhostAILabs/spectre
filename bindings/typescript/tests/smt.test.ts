@@ -207,6 +207,26 @@ describe("SMT BuiltIn backend", () => {
 
     expect(() => proof.verify("bogus" as unknown as SmtBackend)).toThrow();
     expect(() => SymInt.const(1.5)).toThrow();
+    expect(() =>
+      new SmtProof()
+        .var("x", 0, 10)
+        .transition("bad_map", true, new Map([["x", 1]]) as unknown as Record<string, number>)
+    ).toThrow(TypeError);
+  });
+
+  test("preserves __proto__ variable name in counterexample", () => {
+    const p = SymInt.var("__proto__");
+    const report = new SmtProof()
+      .var("__proto__", 0, 10)
+      .init(p.eq(0))
+      .invariant("non_negative", p.ge(0))
+      .transition("dec", true, { ["__proto__"]: p.sub(1) })
+      .verify(new BuiltIn());
+
+    expect(report.isCounterexample).toBe(true);
+    expect(report.counterexample).not.toBeNull();
+    expect(Object.prototype.hasOwnProperty.call(report.counterexample, "__proto__")).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(report.counterexample, "__proto__")?.value).toBe(0);
   });
 });
 

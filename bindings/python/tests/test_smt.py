@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+from types import MappingProxyType
 import unittest
 
 from spectre import (
@@ -210,6 +211,48 @@ class TestSmtBuiltIn(unittest.TestCase):
             proof.verify("bogus")  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
             proof.verify(123)  # type: ignore[arg-type]
+
+    def test_non_dict_mapping_updates_and_symbolic_equality(self) -> None:
+        x = SymInt.var("x")
+        active = SymBool.var("active")
+        proxy = MappingProxyType({"x": x + 1, "active": True})
+        report = (
+            SmtProof()
+            .var("x", 0, 10)
+            .bool_var("active")
+            .init((x == 0) & (active == False))
+            .invariant("ok", (x >= 0) & (x <= 10))
+            .transition("step", (active != True) & (x < 10), proxy)
+            .verify(BuiltIn())
+            .assert_proved()
+        )
+        self.assertTrue(report.is_proved)
+
+        with self.assertRaises(TypeError):
+            _ = x == True  # type: ignore[operator]
+        with self.assertRaises(TypeError):
+            _ = x != "foo"  # type: ignore[operator]
+        with self.assertRaises(TypeError):
+            _ = active == 1  # type: ignore[operator]
+
+    def test_deep_expression_repr_and_smtlib2_depth_guard(self) -> None:
+        expr = SymInt.var("x")
+        for _ in range(300):
+            expr = expr + 1
+        self.assertIn("deep expression", repr(expr))
+        deep_bool = expr == 0
+        self.assertIn("deep expression", repr(deep_bool))
+        proof = (
+            SmtProof()
+            .var("x", 0, 10)
+            .init(SymInt.var("x") == 0)
+            .invariant("deep", deep_bool)
+            .transition("t", SymBool.const(True), {"x": expr})
+        )
+        with self.assertRaises(ValueError):
+            proof.to_smtlib2_base()
+        with self.assertRaises(ValueError):
+            proof.to_smtlib2_step(0)
 
 
 class TestSmtExternalBackends(unittest.TestCase):

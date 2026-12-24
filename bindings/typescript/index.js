@@ -2299,7 +2299,12 @@ class SmtReport {
     if (Array.isArray(raw.counterexample)) {
       const cex = {};
       for (const entry of raw.counterexample) {
-        cex[entry.name] = parseCounterexampleValue(entry.value);
+        Object.defineProperty(cex, entry.name, {
+          value: parseCounterexampleValue(entry.value),
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
       }
       this.counterexample = cex;
     } else {
@@ -2420,7 +2425,16 @@ class SmtProof {
       throw new TypeError("SmtProof.transition(name, guard, updates): name must be a string");
     }
     const guardNode = toSymBoolNode(guard, "SmtProof.transition(guard)");
-    if (updates === null || typeof updates !== "object" || Array.isArray(updates)) {
+    const proto =
+      updates !== null && typeof updates === "object"
+        ? Object.getPrototypeOf(updates)
+        : undefined;
+    if (
+      updates === null ||
+      typeof updates !== "object" ||
+      Array.isArray(updates) ||
+      (proto !== Object.prototype && proto !== null)
+    ) {
       throw new TypeError("SmtProof.transition(updates) must be a plain object mapping variable names to expressions");
     }
     const updateList = [];

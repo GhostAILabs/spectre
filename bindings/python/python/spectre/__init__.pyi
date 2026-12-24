@@ -633,6 +633,10 @@ class SymBool:
 
     def __invert__(self) -> SymBool: ...
 
+    def __eq__(self, other: SymBool | bool) -> SymBool: ...  # type: ignore[override]
+
+    def __ne__(self, other: SymBool | bool) -> SymBool: ...  # type: ignore[override]
+
     def __repr__(self) -> str: ...
 
 

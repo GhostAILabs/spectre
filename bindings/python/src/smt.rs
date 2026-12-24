@@ -7,6 +7,13 @@ use pyo3::types::{PyBool, PyDict, PyIterator, PyString};
 use spectre::smt::backend::{BuiltIn, Cvc5, SmtBackend, Z3};
 use spectre::smt::{SmtConfig, SmtOutcome, SmtProof, SmtReport, SymBool, SymInt};
 
+/// Maximum expression depth formatted recursively in `__repr__`.
+const MAX_REPR_DEPTH: usize = 64;
+
+/// Maximum expression depth allowed in `to_smtlib2_base` / `to_smtlib2_step`
+/// (matching Rust `spectre::smt`'s `MAX_EXPR_DEPTH`).
+const MAX_SMTLIB_DEPTH: usize = 256;
+
 fn extract_i128(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<i128> {
     if obj.is_instance_of::<PyBool>() {
         return Err(PyTypeError::new_err(format!(
@@ -17,81 +24,103 @@ fn extract_i128(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<i128> {
         .map_err(|_| PyTypeError::new_err(format!("{name} must be an int within i128 range")))
 }
 
-fn try_extract_sym_int(obj: &Bound<'_, PyAny>) -> Option<SymInt> {
+fn try_extract_sym_int(obj: &Bound<'_, PyAny>) -> Option<(SymInt, usize)> {
     if let Ok(sym) = obj.extract::<PyRef<'_, PySymInt>>() {
-        return Some(sym.inner.clone());
+        return Some((sym.inner.clone(), sym.depth));
     }
     if obj.is_instance_of::<PyBool>() {
         return None;
     }
-    obj.extract::<i128>().ok().map(SymInt::constant)
+    obj.extract::<i128>().ok().map(|v| (SymInt::constant(v), 1))
 }
 
-fn extract_sym_int(obj: &Bound<'_, PyAny>, context: &str) -> PyResult<SymInt> {
+fn extract_sym_int(obj: &Bound<'_, PyAny>, context: &str) -> PyResult<(SymInt, usize)> {
     try_extract_sym_int(obj)
         .ok_or_else(|| PyTypeError::new_err(format!("{context}: expected SymInt or int")))
 }
 
-fn try_extract_sym_bool(obj: &Bound<'_, PyAny>) -> Option<SymBool> {
+fn try_extract_sym_bool(obj: &Bound<'_, PyAny>) -> Option<(SymBool, usize)> {
     if let Ok(sym) = obj.extract::<PyRef<'_, PySymBool>>() {
-        return Some(sym.inner.clone());
+        return Some((sym.inner.clone(), sym.depth));
     }
     if obj.is_instance_of::<PyBool>() {
-        return obj.extract::<bool>().ok().map(SymBool::constant);
+        return obj
+            .extract::<bool>()
+            .ok()
+            .map(|b| (SymBool::constant(b), 1));
     }
     None
 }
 
-fn extract_sym_bool(obj: &Bound<'_, PyAny>, context: &str) -> PyResult<SymBool> {
+fn extract_sym_bool(obj: &Bound<'_, PyAny>, context: &str) -> PyResult<(SymBool, usize)> {
     try_extract_sym_bool(obj)
         .ok_or_else(|| PyTypeError::new_err(format!("{context}: expected SymBool or bool")))
 }
 
-fn extract_update_expr(obj: &Bound<'_, PyAny>) -> PyResult<SymInt> {
+fn extract_update_expr(obj: &Bound<'_, PyAny>) -> PyResult<(SymInt, usize)> {
     if let Ok(sym) = obj.extract::<PyRef<'_, PySymInt>>() {
-        return Ok(sym.inner.clone());
+        return Ok((sym.inner.clone(), sym.depth));
     }
     if let Ok(sym_b) = obj.extract::<PyRef<'_, PySymBool>>() {
-        return Ok(SymInt::ite(sym_b.inner.clone(), 1, 0));
+        return Ok((
+            SymInt::ite(sym_b.inner.clone(), 1, 0),
+            sym_b.depth.saturating_add(1),
+        ));
     }
     if obj.is_instance_of::<PyBool>() {
         let b = obj.extract::<bool>()?;
-        return Ok(SymInt::constant(if b { 1 } else { 0 }));
+        return Ok((SymInt::constant(if b { 1 } else { 0 }), 1));
     }
     if let Ok(val) = obj.extract::<i128>() {
-        return Ok(SymInt::constant(val));
+        return Ok((SymInt::constant(val), 1));
     }
     Err(PyTypeError::new_err(
         "transition update value must be SymInt, SymBool, int, or bool",
     ))
 }
 
-fn extract_updates(updates: &Bound<'_, PyAny>) -> PyResult<Vec<(String, SymInt)>> {
+fn extract_updates(
+    py: Python<'_>,
+    updates: &Bound<'_, PyAny>,
+) -> PyResult<(Vec<(String, SymInt)>, usize)> {
     if let Ok(dict) = updates.cast::<PyDict>() {
         let mut out = Vec::with_capacity(dict.len());
+        let mut max_depth = 0usize;
         for (k, v) in dict.iter() {
             let key: String = k
                 .extract()
                 .map_err(|_| PyTypeError::new_err("transition update keys must be str"))?;
-            let expr = extract_update_expr(&v)?;
+            let (expr, depth) = extract_update_expr(&v)?;
+            max_depth = max_depth.max(depth);
             out.push((key, expr));
         }
-        return Ok(out);
+        return Ok((out, max_depth));
     }
 
-    let iter = PyIterator::from_object(updates).map_err(|_| {
-        PyTypeError::new_err("transition updates must be a dict or iterable of (str, expr) pairs")
+    let mapping_abc = py.import("collections.abc")?.getattr("Mapping")?;
+    let source = if updates.is_instance(&mapping_abc)? {
+        updates.call_method0("items")?
+    } else {
+        updates.clone()
+    };
+
+    let iter = PyIterator::from_object(&source).map_err(|_| {
+        PyTypeError::new_err(
+            "transition updates must be a mapping or iterable of (str, expr) pairs",
+        )
     })?;
     let mut out = Vec::new();
+    let mut max_depth = 0usize;
     for item in iter {
         let item = item?;
         let (k, v): (String, Bound<'_, PyAny>) = item.extract().map_err(|_| {
             PyTypeError::new_err("each transition update entry must be a (str, expr) pair")
         })?;
-        let expr = extract_update_expr(&v)?;
+        let (expr, depth) = extract_update_expr(&v)?;
+        max_depth = max_depth.max(depth);
         out.push((k, expr));
     }
-    Ok(out)
+    Ok((out, max_depth))
 }
 
 /// Symbolic integer expression over unbounded mathematical integers (`Int`).
@@ -99,6 +128,7 @@ fn extract_updates(updates: &Bound<'_, PyAny>) -> PyResult<Vec<(String, SymInt)>
 #[derive(Clone)]
 pub struct PySymInt {
     pub(crate) inner: SymInt,
+    pub(crate) depth: usize,
 }
 
 #[pymethods]
@@ -108,6 +138,7 @@ impl PySymInt {
     fn var(name: String) -> Self {
         Self {
             inner: SymInt::var(name),
+            depth: 1,
         }
     }
 
@@ -117,6 +148,7 @@ impl PySymInt {
         let v = extract_i128(val, "val")?;
         Ok(Self {
             inner: SymInt::constant(v),
+            depth: 1,
         })
     }
 
@@ -133,176 +165,195 @@ impl PySymInt {
         then_expr: &Bound<'_, PyAny>,
         else_expr: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
-        let c = extract_sym_bool(cond, "SymInt.ite(cond)")?;
-        let t = extract_sym_int(then_expr, "SymInt.ite(then_expr)")?;
-        let e = extract_sym_int(else_expr, "SymInt.ite(else_expr)")?;
+        let (c, cd) = extract_sym_bool(cond, "SymInt.ite(cond)")?;
+        let (t, td) = extract_sym_int(then_expr, "SymInt.ite(then_expr)")?;
+        let (e, ed) = extract_sym_int(else_expr, "SymInt.ite(else_expr)")?;
         Ok(Self {
             inner: SymInt::ite(c, t, e),
+            depth: cd.max(td).max(ed).saturating_add(1),
         })
     }
 
     /// Minimum of two symbolic integers.
     #[staticmethod]
     fn min(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let lhs = extract_sym_int(a, "SymInt.min(a)")?;
-        let rhs = extract_sym_int(b, "SymInt.min(b)")?;
+        let (lhs, ld) = extract_sym_int(a, "SymInt.min(a)")?;
+        let (rhs, rd) = extract_sym_int(b, "SymInt.min(b)")?;
         Ok(Self {
             inner: SymInt::min(lhs, rhs),
+            depth: ld.max(rd).saturating_add(1),
         })
     }
 
     /// Maximum of two symbolic integers.
     #[staticmethod]
     fn max(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let lhs = extract_sym_int(a, "SymInt.max(a)")?;
-        let rhs = extract_sym_int(b, "SymInt.max(b)")?;
+        let (lhs, ld) = extract_sym_int(a, "SymInt.max(a)")?;
+        let (rhs, rd) = extract_sym_int(b, "SymInt.max(b)")?;
         Ok(Self {
             inner: SymInt::max(lhs, rhs),
+            depth: ld.max(rd).saturating_add(1),
         })
     }
 
     fn add(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let rhs = extract_sym_int(other, "SymInt.add")?;
+        let (rhs, rd) = extract_sym_int(other, "SymInt.add")?;
         Ok(Self {
             inner: &self.inner + rhs,
+            depth: self.depth.max(rd).saturating_add(1),
         })
     }
 
     fn sub(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let rhs = extract_sym_int(other, "SymInt.sub")?;
+        let (rhs, rd) = extract_sym_int(other, "SymInt.sub")?;
         Ok(Self {
             inner: &self.inner - rhs,
+            depth: self.depth.max(rd).saturating_add(1),
         })
     }
 
     fn mul(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let rhs = extract_sym_int(other, "SymInt.mul")?;
+        let (rhs, rd) = extract_sym_int(other, "SymInt.mul")?;
         Ok(Self {
             inner: &self.inner * rhs,
+            depth: self.depth.max(rd).saturating_add(1),
         })
     }
 
     fn neg(&self) -> Self {
         Self {
             inner: -&self.inner,
+            depth: self.depth.saturating_add(1),
         }
     }
 
     fn eq(&self, other: &Bound<'_, PyAny>) -> PyResult<PySymBool> {
-        let rhs = extract_sym_int(other, "SymInt.eq")?;
+        let (rhs, rd) = extract_sym_int(other, "SymInt.eq")?;
         Ok(PySymBool {
             inner: self.inner.eq(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
         })
     }
 
     fn ne(&self, other: &Bound<'_, PyAny>) -> PyResult<PySymBool> {
-        let rhs = extract_sym_int(other, "SymInt.ne")?;
+        let (rhs, rd) = extract_sym_int(other, "SymInt.ne")?;
         Ok(PySymBool {
             inner: self.inner.ne(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
         })
     }
 
     fn lt(&self, other: &Bound<'_, PyAny>) -> PyResult<PySymBool> {
-        let rhs = extract_sym_int(other, "SymInt.lt")?;
+        let (rhs, rd) = extract_sym_int(other, "SymInt.lt")?;
         Ok(PySymBool {
             inner: self.inner.lt(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
         })
     }
 
     fn le(&self, other: &Bound<'_, PyAny>) -> PyResult<PySymBool> {
-        let rhs = extract_sym_int(other, "SymInt.le")?;
+        let (rhs, rd) = extract_sym_int(other, "SymInt.le")?;
         Ok(PySymBool {
             inner: self.inner.le(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
         })
     }
 
     fn gt(&self, other: &Bound<'_, PyAny>) -> PyResult<PySymBool> {
-        let rhs = extract_sym_int(other, "SymInt.gt")?;
+        let (rhs, rd) = extract_sym_int(other, "SymInt.gt")?;
         Ok(PySymBool {
             inner: self.inner.gt(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
         })
     }
 
     fn ge(&self, other: &Bound<'_, PyAny>) -> PyResult<PySymBool> {
-        let rhs = extract_sym_int(other, "SymInt.ge")?;
+        let (rhs, rd) = extract_sym_int(other, "SymInt.ge")?;
         Ok(PySymBool {
             inner: self.inner.ge(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
         })
     }
 
     fn __add__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let Some(rhs) = try_extract_sym_int(other) else {
+        let Some((rhs, rd)) = try_extract_sym_int(other) else {
             return Ok(py.NotImplemented());
         };
         Ok(Py::new(
             py,
             Self {
                 inner: &self.inner + rhs,
+                depth: self.depth.max(rd).saturating_add(1),
             },
         )?
         .into_any())
     }
 
     fn __radd__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let Some(lhs) = try_extract_sym_int(other) else {
+        let Some((lhs, ld)) = try_extract_sym_int(other) else {
             return Ok(py.NotImplemented());
         };
         Ok(Py::new(
             py,
             Self {
                 inner: lhs + &self.inner,
+                depth: self.depth.max(ld).saturating_add(1),
             },
         )?
         .into_any())
     }
 
     fn __sub__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let Some(rhs) = try_extract_sym_int(other) else {
+        let Some((rhs, rd)) = try_extract_sym_int(other) else {
             return Ok(py.NotImplemented());
         };
         Ok(Py::new(
             py,
             Self {
                 inner: &self.inner - rhs,
+                depth: self.depth.max(rd).saturating_add(1),
             },
         )?
         .into_any())
     }
 
     fn __rsub__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let Some(lhs) = try_extract_sym_int(other) else {
+        let Some((lhs, ld)) = try_extract_sym_int(other) else {
             return Ok(py.NotImplemented());
         };
         Ok(Py::new(
             py,
             Self {
                 inner: lhs - &self.inner,
+                depth: self.depth.max(ld).saturating_add(1),
             },
         )?
         .into_any())
     }
 
     fn __mul__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let Some(rhs) = try_extract_sym_int(other) else {
+        let Some((rhs, rd)) = try_extract_sym_int(other) else {
             return Ok(py.NotImplemented());
         };
         Ok(Py::new(
             py,
             Self {
                 inner: &self.inner * rhs,
+                depth: self.depth.max(rd).saturating_add(1),
             },
         )?
         .into_any())
     }
 
     fn __rmul__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let Some(lhs) = try_extract_sym_int(other) else {
+        let Some((lhs, ld)) = try_extract_sym_int(other) else {
             return Ok(py.NotImplemented());
         };
         Ok(Py::new(
             py,
             Self {
                 inner: lhs * &self.inner,
+                depth: self.depth.max(ld).saturating_add(1),
             },
         )?
         .into_any())
@@ -311,6 +362,7 @@ impl PySymInt {
     fn __neg__(&self) -> Self {
         Self {
             inner: -&self.inner,
+            depth: self.depth.saturating_add(1),
         }
     }
 
@@ -320,8 +372,10 @@ impl PySymInt {
         other: &Bound<'_, PyAny>,
         op: CompareOp,
     ) -> PyResult<Py<PyAny>> {
-        let Some(rhs) = try_extract_sym_int(other) else {
-            return Ok(py.NotImplemented());
+        let Some((rhs, rd)) = try_extract_sym_int(other) else {
+            return Err(PyTypeError::new_err(
+                "SymInt comparisons require SymInt or int (not bool or other types)",
+            ));
         };
         let b = match op {
             CompareOp::Eq => self.inner.eq(rhs),
@@ -331,10 +385,20 @@ impl PySymInt {
             CompareOp::Gt => self.inner.gt(rhs),
             CompareOp::Ge => self.inner.ge(rhs),
         };
-        Ok(Py::new(py, PySymBool { inner: b })?.into_any())
+        Ok(Py::new(
+            py,
+            PySymBool {
+                inner: b,
+                depth: self.depth.max(rd).saturating_add(1),
+            },
+        )?
+        .into_any())
     }
 
     fn __repr__(&self) -> String {
+        if self.depth > MAX_REPR_DEPTH {
+            return format!("SymInt(<deep expression, depth={}>)", self.depth);
+        }
         format!("{:?}", self.inner)
     }
 }
@@ -344,6 +408,7 @@ impl PySymInt {
 #[derive(Clone)]
 pub struct PySymBool {
     pub(crate) inner: SymBool,
+    pub(crate) depth: usize,
 }
 
 #[pymethods]
@@ -353,6 +418,7 @@ impl PySymBool {
     fn r#const(val: bool) -> Self {
         Self {
             inner: SymBool::constant(val),
+            depth: 1,
         }
     }
 
@@ -361,6 +427,7 @@ impl PySymBool {
     fn constant(val: bool) -> Self {
         Self {
             inner: SymBool::constant(val),
+            depth: 1,
         }
     }
 
@@ -369,83 +436,92 @@ impl PySymBool {
     fn var(name: String) -> Self {
         Self {
             inner: SymInt::var(name).eq(1),
+            depth: 2,
         }
     }
 
     fn and_(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let rhs = extract_sym_bool(other, "SymBool.and_")?;
+        let (rhs, rd) = extract_sym_bool(other, "SymBool.and_")?;
         Ok(Self {
             inner: self.inner.and(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
         })
     }
 
     fn or_(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let rhs = extract_sym_bool(other, "SymBool.or_")?;
+        let (rhs, rd) = extract_sym_bool(other, "SymBool.or_")?;
         Ok(Self {
             inner: self.inner.or(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
         })
     }
 
     fn not_(&self) -> Self {
         Self {
             inner: self.inner.not(),
+            depth: self.depth.saturating_add(1),
         }
     }
 
     fn implies(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let rhs = extract_sym_bool(other, "SymBool.implies")?;
+        let (rhs, rd) = extract_sym_bool(other, "SymBool.implies")?;
         Ok(Self {
             inner: self.inner.implies(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
         })
     }
 
     fn __and__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let Some(rhs) = try_extract_sym_bool(other) else {
+        let Some((rhs, rd)) = try_extract_sym_bool(other) else {
             return Ok(py.NotImplemented());
         };
         Ok(Py::new(
             py,
             Self {
                 inner: self.inner.and(rhs),
+                depth: self.depth.max(rd).saturating_add(1),
             },
         )?
         .into_any())
     }
 
     fn __rand__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let Some(lhs) = try_extract_sym_bool(other) else {
+        let Some((lhs, ld)) = try_extract_sym_bool(other) else {
             return Ok(py.NotImplemented());
         };
         Ok(Py::new(
             py,
             Self {
                 inner: lhs.and(&self.inner),
+                depth: self.depth.max(ld).saturating_add(1),
             },
         )?
         .into_any())
     }
 
     fn __or__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let Some(rhs) = try_extract_sym_bool(other) else {
+        let Some((rhs, rd)) = try_extract_sym_bool(other) else {
             return Ok(py.NotImplemented());
         };
         Ok(Py::new(
             py,
             Self {
                 inner: self.inner.or(rhs),
+                depth: self.depth.max(rd).saturating_add(1),
             },
         )?
         .into_any())
     }
 
     fn __ror__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let Some(lhs) = try_extract_sym_bool(other) else {
+        let Some((lhs, ld)) = try_extract_sym_bool(other) else {
             return Ok(py.NotImplemented());
         };
         Ok(Py::new(
             py,
             Self {
                 inner: lhs.or(&self.inner),
+                depth: self.depth.max(ld).saturating_add(1),
             },
         )?
         .into_any())
@@ -454,7 +530,39 @@ impl PySymBool {
     fn __invert__(&self) -> Self {
         Self {
             inner: self.inner.not(),
+            depth: self.depth.saturating_add(1),
         }
+    }
+
+    fn __richcmp__(
+        &self,
+        py: Python<'_>,
+        other: &Bound<'_, PyAny>,
+        op: CompareOp,
+    ) -> PyResult<Py<PyAny>> {
+        let Some((rhs, rd)) = try_extract_sym_bool(other) else {
+            return Err(PyTypeError::new_err(
+                "SymBool comparisons require SymBool or bool",
+            ));
+        };
+        let (expr, depth) = match op {
+            CompareOp::Eq => {
+                // a <=> b  ===  (a => b) && (b => a)
+                let iff = self.inner.implies(&rhs).and(rhs.implies(&self.inner));
+                (iff, self.depth.max(rd).saturating_add(2))
+            }
+            CompareOp::Ne => {
+                // a != b  ===  !((a => b) && (b => a))
+                let xor = self.inner.implies(&rhs).and(rhs.implies(&self.inner)).not();
+                (xor, self.depth.max(rd).saturating_add(3))
+            }
+            _ => {
+                return Err(PyTypeError::new_err(
+                    "SymBool only supports == and != comparisons",
+                ));
+            }
+        };
+        Ok(Py::new(py, Self { inner: expr, depth })?.into_any())
     }
 
     fn __bool__(&self) -> PyResult<bool> {
@@ -464,6 +572,9 @@ impl PySymBool {
     }
 
     fn __repr__(&self) -> String {
+        if self.depth > MAX_REPR_DEPTH {
+            return format!("SymBool(<deep expression, depth={}>)", self.depth);
+        }
         format!("{:?}", self.inner)
     }
 }
@@ -823,6 +934,7 @@ fn resolve_backend(backend: Option<&Bound<'_, PyAny>>) -> PyResult<ResolvedBacke
 pub struct PySmtProof {
     inner: SmtProof,
     transition_count: usize,
+    max_expr_depth: usize,
 }
 
 #[pymethods]
@@ -832,6 +944,7 @@ impl PySmtProof {
         Self {
             inner: SmtProof::new(),
             transition_count: 0,
+            max_expr_depth: 0,
         }
     }
 
@@ -859,6 +972,7 @@ impl PySmtProof {
         let v = SymInt::var(&name);
         let domain = v.ge(0).and(v.le(1));
         slf.inner = std::mem::take(&mut slf.inner).var(name, 0, 1).init(domain);
+        slf.max_expr_depth = slf.max_expr_depth.max(3);
         slf
     }
 
@@ -867,8 +981,9 @@ impl PySmtProof {
         mut slf: PyRefMut<'py, Self>,
         expr: &Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let cond = extract_sym_bool(expr, "SmtProof.init")?;
+        let (cond, depth) = extract_sym_bool(expr, "SmtProof.init")?;
         slf.inner = std::mem::take(&mut slf.inner).init(cond);
+        slf.max_expr_depth = slf.max_expr_depth.max(depth);
         Ok(slf)
     }
 
@@ -878,40 +993,51 @@ impl PySmtProof {
         name: String,
         expr: &Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let cond = extract_sym_bool(expr, "SmtProof.invariant")?;
+        let (cond, depth) = extract_sym_bool(expr, "SmtProof.invariant")?;
         slf.inner = std::mem::take(&mut slf.inner).invariant(name, cond);
+        slf.max_expr_depth = slf.max_expr_depth.max(depth);
         Ok(slf)
     }
 
     /// Add a named symbolic transition with a guard and variable updates.
     fn transition<'py>(
         mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         name: String,
         guard: &Bound<'py, PyAny>,
         updates: &Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let g = extract_sym_bool(guard, "SmtProof.transition(guard)")?;
-        let ups = extract_updates(updates)?;
+        let (g, g_depth) = extract_sym_bool(guard, "SmtProof.transition(guard)")?;
+        let (ups, up_depth) = extract_updates(py, updates)?;
         slf.inner = std::mem::take(&mut slf.inner).transition(name, g, ups);
         slf.transition_count += 1;
+        slf.max_expr_depth = slf.max_expr_depth.max(g_depth).max(up_depth);
         Ok(slf)
     }
 
     /// Add an unguarded named symbolic transition (`guard = True`).
     fn transition_always<'py>(
         mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         name: String,
         updates: &Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let ups = extract_updates(updates)?;
+        let (ups, up_depth) = extract_updates(py, updates)?;
         slf.inner = std::mem::take(&mut slf.inner).transition_always(name, ups);
         slf.transition_count += 1;
+        slf.max_expr_depth = slf.max_expr_depth.max(up_depth);
         Ok(slf)
     }
 
     /// Emit a standalone SMT-LIB2 script checking the base case.
-    fn to_smtlib2_base(&self) -> String {
-        self.inner.to_smtlib2_base()
+    fn to_smtlib2_base(&self) -> PyResult<String> {
+        if self.max_expr_depth > MAX_SMTLIB_DEPTH {
+            return Err(PyValueError::new_err(format!(
+                "expression depth ({}) exceeded maximum ({MAX_SMTLIB_DEPTH})",
+                self.max_expr_depth
+            )));
+        }
+        Ok(self.inner.to_smtlib2_base())
     }
 
     /// Emit a standalone SMT-LIB2 script checking the inductive step for `transition_idx`.
@@ -920,6 +1046,12 @@ impl PySmtProof {
             return Err(PyIndexError::new_err(format!(
                 "transition_idx {transition_idx} out of range (have {} transitions)",
                 self.transition_count
+            )));
+        }
+        if self.max_expr_depth > MAX_SMTLIB_DEPTH {
+            return Err(PyValueError::new_err(format!(
+                "expression depth ({}) exceeded maximum ({MAX_SMTLIB_DEPTH})",
+                self.max_expr_depth
             )));
         }
         Ok(self.inner.to_smtlib2_step(transition_idx as usize))
