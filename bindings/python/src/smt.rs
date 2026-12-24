@@ -191,7 +191,7 @@ fn extract_params(
 }
 
 /// Symbolic integer expression over unbounded mathematical integers (`Int`).
-#[pyclass(name = "SymInt", module = "spectre", frozen)]
+#[pyclass(name = "SymInt", module = "spectre", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PySymInt {
     pub(crate) inner: SymInt,
@@ -549,7 +549,7 @@ impl PySymInt {
 }
 
 /// Symbolic boolean formula over [`SymInt`] expressions.
-#[pyclass(name = "SymBool", module = "spectre", frozen)]
+#[pyclass(name = "SymBool", module = "spectre", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PySymBool {
     pub(crate) inner: SymBool,
@@ -725,7 +725,7 @@ impl PySymBool {
 }
 
 /// Pure-Rust, zero-dependency SMT solver backend.
-#[pyclass(name = "BuiltIn", module = "spectre", frozen)]
+#[pyclass(name = "BuiltIn", module = "spectre", frozen, from_py_object)]
 #[derive(Clone, Default)]
 pub struct PyBuiltIn;
 
@@ -747,7 +747,7 @@ impl PyBuiltIn {
 }
 
 /// External Z3 solver backend (`z3 -in -smt2`).
-#[pyclass(name = "Z3", module = "spectre", frozen)]
+#[pyclass(name = "Z3", module = "spectre", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PyZ3 {
     pub(crate) inner: Z3,
@@ -801,7 +801,7 @@ impl PyZ3 {
 }
 
 /// External cvc5 solver backend (`cvc5 --lang smt2 --produce-models`).
-#[pyclass(name = "Cvc5", module = "spectre", frozen)]
+#[pyclass(name = "Cvc5", module = "spectre", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PyCvc5 {
     pub(crate) inner: Cvc5,
@@ -855,7 +855,7 @@ impl PyCvc5 {
 }
 
 /// Configuration for [`SmtProof::verify`].
-#[pyclass(name = "SmtConfig", module = "spectre")]
+#[pyclass(name = "SmtConfig", module = "spectre", from_py_object)]
 #[derive(Clone)]
 pub struct PySmtConfig {
     #[pyo3(get, set)]
@@ -896,7 +896,7 @@ impl PySmtConfig {
 }
 
 /// Summary report returned by [`SmtProof::verify`].
-#[pyclass(name = "SmtReport", module = "spectre", frozen)]
+#[pyclass(name = "SmtReport", module = "spectre", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PySmtReport {
     inner: SmtReport,
@@ -1084,7 +1084,7 @@ fn resolve_backend(backend: Option<&Bound<'_, PyAny>>) -> PyResult<ResolvedBacke
 }
 
 /// Inductive safety proof builder over symbolic integer and boolean variables.
-#[pyclass(name = "SmtProof", module = "spectre", subclass)]
+#[pyclass(name = "SmtProof", module = "spectre", subclass, from_py_object)]
 #[derive(Clone, Default)]
 pub struct PySmtProof {
     inner: SmtProof,
