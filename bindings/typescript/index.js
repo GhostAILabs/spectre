@@ -3690,17 +3690,41 @@ function buildSymbolicEvent(trName, template) {
         }
         return out;
       }
-      for (const k of Object.keys(val)) {
-        const v = val[k];
-        if (v instanceof SmtValue || (v !== null && v !== undefined && v[SMT_CTOR_META])) {
-          throw new TypeError(
-            `SmtProof.forMachine: non-plain event object for ${JSON.stringify(trName)} contains smt.* field ${JSON.stringify(k)}; ` +
-              "use plain objects or arrays for event templates"
-          );
-        }
+      if (containsSmtValue(val)) {
+        throw new TypeError(
+          `SmtProof.forMachine: non-plain event object for ${JSON.stringify(trName)} contains smt.* values; ` +
+            "use plain objects or arrays for event templates"
+        );
       }
     }
     return val;
+  }
+
+  function containsSmtValue(val, seen = new Set()) {
+    if (val instanceof SmtValue) return true;
+    if (val !== null && val !== undefined && val[SMT_CTOR_META]) return true;
+    if (val === null || typeof val !== "object") return false;
+    if (seen.has(val)) return false;
+    seen.add(val);
+    if (Array.isArray(val)) {
+      return val.some((item) => containsSmtValue(item, seen));
+    }
+    if (val instanceof Map) {
+      for (const [k, v] of val.entries()) {
+        if (containsSmtValue(k, seen) || containsSmtValue(v, seen)) return true;
+      }
+      return false;
+    }
+    if (val instanceof Set) {
+      for (const item of val.values()) {
+        if (containsSmtValue(item, seen)) return true;
+      }
+      return false;
+    }
+    for (const k of Object.keys(val)) {
+      if (containsSmtValue(val[k], seen)) return true;
+    }
+    return false;
   }
 
   const symEvent = convert(template, "");

@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 import contextvars
 import dataclasses
 import enum as _enum
+import sys
 from typing import Any, Generic, TypeVar
 
 from ._native import (
@@ -867,7 +868,7 @@ def _extract_state_fields(state: Any) -> dict[str, Any]:
     if isinstance(state, Mapping):
         return dict(state)
     if dataclasses.is_dataclass(state) and not isinstance(state, type):
-        return {f.name: getattr(state, f.name) for f in dataclasses.fields(state)}
+        return {f.name: object.__getattribute__(state, f.name) for f in dataclasses.fields(state)}
     if hasattr(state, "__dict__"):
         return dict(vars(state))
     raise TypeError(
@@ -917,23 +918,52 @@ def _build_symbolic_event(
                 if f.init
             }
             return type(val)(**kwargs)
-        if not isinstance(val, type) and hasattr(val, "__dict__"):
-            attrs = vars(val)
-            if any(
-                isinstance(v, _SmtValue)
-                or (isinstance(v, type) and issubclass(v, _SmtValue))
-                for v in attrs.values()
-            ):
-                cloned = object.__new__(type(val))
-                for k, v in attrs.items():
-                    object.__setattr__(
-                        cloned, k, _convert(v, f"{path}_{k}" if path else str(k))
-                    )
-                return cloned
+        if not isinstance(val, type):
+            if _contains_smt(val):
+                if hasattr(val, "__dict__"):
+                    attrs = vars(val)
+                    cloned = object.__new__(type(val))
+                    for k, v in attrs.items():
+                        object.__setattr__(
+                            cloned, k, _convert(v, f"{path}_{k}" if path else str(k))
+                        )
+                    return cloned
+                raise TypeError(
+                    f"SmtProof.for_machine: event object of type {type(val).__name__} contains "
+                    "smt.* values but cannot be reconstructed symbolically; use a dict, tuple, or dataclass"
+                )
         return val
 
     sym_event = _convert(template, "")
     return sym_event, params
+
+
+def _contains_smt(val: Any, _seen: set[int] | None = None) -> bool:
+    if isinstance(val, _SmtValue) or (isinstance(val, type) and issubclass(val, _SmtValue)):
+        return True
+    if isinstance(val, (str, bytes, int, float, bool, type(None), type)):
+        return False
+    seen = _seen if _seen is not None else set()
+    obj_id = id(val)
+    if obj_id in seen:
+        return False
+    seen.add(obj_id)
+    if isinstance(val, Mapping):
+        return any(_contains_smt(v, seen) for v in val.values())
+    if isinstance(val, (tuple, list, set, frozenset)):
+        return any(_contains_smt(v, seen) for v in val)
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        return any(_contains_smt(getattr(val, f.name), seen) for f in dataclasses.fields(val))
+    if hasattr(val, "__dict__"):
+        if any(_contains_smt(v, seen) for v in vars(val).values()):
+            return True
+    slots = getattr(type(val), "__slots__", ())
+    if isinstance(slots, str):
+        slots = (slots,)
+    for slot in slots:
+        if hasattr(val, slot) and _contains_smt(getattr(val, slot), seen):
+            return True
+    return False
 
 
 class SmtProofBuilder:
@@ -1022,7 +1052,29 @@ class SmtProof(_NativeSmtProof):
         if isinstance(init, Mapping):
             sym_state: Any = _SymStateDict(smt_fields, opaque_keys)
         elif dataclasses.is_dataclass(init) and not isinstance(init, type):
-            dc_sym = object.__new__(type(init))
+            opaque_frozen = frozenset(opaque_keys)
+            base_cls = type(init)
+
+            class _SymDataclass(base_cls):  # type: ignore[valid-type, misc]
+                def __getattribute__(self, name: str) -> Any:
+                    if name in opaque_frozen:
+                        try:
+                            caller = sys._getframe(1).f_code
+                        except ValueError:
+                            caller = None
+                        if (
+                            caller is not None
+                            and caller.co_filename == dataclasses.__file__
+                            and caller.co_name in ("replace", "_replace")
+                        ):
+                            return _OpaqueField(name)
+                        raise TypeError(
+                            f"Non-SMT field {name!r} cannot be accessed during symbolic SMT extraction; "
+                            "use an smt.* type (smt.I64, smt.U64, smt.I32, smt.U32, smt.Int, smt.Bool, smt.Enum)"
+                        )
+                    return object.__getattribute__(self, name)
+
+            dc_sym = object.__new__(_SymDataclass)
             for k, v in smt_fields.items():
                 object.__setattr__(dc_sym, k, v)
             for k in opaque_keys:
