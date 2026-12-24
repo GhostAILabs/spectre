@@ -238,7 +238,7 @@ impl<'a> ConformanceChecker<'a> {
         };
 
         let env =
-            check_vars_and_bounds(&self.proof.vars, vars, "state variable").map_err(&make_err)?;
+            check_vars_and_bounds(&self.proof.vars, vars, "state variable").map_err(make_err)?;
 
         for init_cond in &self.proof.inits {
             match eval_bool_concrete(init_cond, &env) {
@@ -324,7 +324,7 @@ impl<'a> ConformanceChecker<'a> {
         };
 
         let mut step_env = check_vars_and_bounds(&self.proof.vars, pre_vars, "state variable")
-            .map_err(&make_err)?;
+            .map_err(make_err)?;
 
         for assumption in &self.proof.assumptions {
             match eval_bool_concrete(&assumption.cond, &step_env) {
@@ -345,7 +345,7 @@ impl<'a> ConformanceChecker<'a> {
         }
 
         let param_env =
-            check_vars_and_bounds(&tx.params, params, "transition parameter").map_err(&make_err)?;
+            check_vars_and_bounds(&tx.params, params, "transition parameter").map_err(make_err)?;
         step_env.extend(param_env);
 
         match eval_bool_concrete(&tx.guard, &step_env) {
@@ -363,7 +363,7 @@ impl<'a> ConformanceChecker<'a> {
         }
 
         let post_env = check_vars_and_bounds(&self.proof.vars, post_vars, "post-state variable")
-            .map_err(&make_err)?;
+            .map_err(make_err)?;
 
         for (var_name, expr) in &tx.updates {
             let Some(expected) = eval_int_concrete(expr, &step_env) else {
@@ -417,9 +417,9 @@ impl<'a> ConformanceChecker<'a> {
         };
 
         let pre_env = check_vars_and_bounds(&self.proof.vars, pre_vars, "state variable")
-            .map_err(&make_err)?;
+            .map_err(make_err)?;
         let post_env = check_vars_and_bounds(&self.proof.vars, post_vars, "post-state variable")
-            .map_err(&make_err)?;
+            .map_err(make_err)?;
 
         for decl in &self.proof.vars {
             let before = pre_env[&decl.name];
