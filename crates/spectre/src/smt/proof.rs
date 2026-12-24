@@ -998,19 +998,35 @@ impl SmtProof {
                     "timed out during exhaustive initial-state enumeration".to_string(),
                 );
             };
+            let mut saw_unknown = false;
             for env in &all_points {
-                if self
-                    .inits
-                    .iter()
-                    .all(|cond| eval_bool_concrete(cond, env) == Some(true))
-                {
+                let mut all_true = true;
+                let mut any_false = false;
+                for cond in &self.inits {
+                    match eval_bool_concrete(cond, env) {
+                        Some(true) => {}
+                        Some(false) => {
+                            any_false = true;
+                            break;
+                        }
+                        None => {
+                            all_true = false;
+                        }
+                    }
+                }
+                if !any_false && all_true {
                     return InitSatResult::Satisfiable;
                 }
+                if !any_false && !all_true {
+                    saw_unknown = true;
+                }
             }
-            return InitSatResult::Vacuous(
-                "exhaustive enumeration over finite init domain found no satisfying state"
-                    .to_string(),
-            );
+            if !saw_unknown {
+                return InitSatResult::Vacuous(
+                    "exhaustive enumeration over finite init domain found no satisfying state"
+                        .to_string(),
+                );
+            }
         }
 
         // 2b. Concrete witness probing guided by refined `init_env` intervals and AST constants.

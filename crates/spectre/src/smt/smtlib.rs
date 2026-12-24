@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -215,16 +215,21 @@ pub(super) enum ExternalResult {
     Unknown(String),
 }
 
+type StdinWriteReq = (Vec<u8>, Option<mpsc::Sender<std::io::Result<()>>>);
+
 /// Persistent incremental SMT-LIB2 solver subprocess reused across multiple
 /// proof obligations via `(push 1) ... (check-sat) (get-value ...) (pop 1)`.
 ///
-/// Guarantees clean teardown and zero zombie processes on drop.
+/// Uses a dedicated writer thread for stdin so writes never block past the
+/// wall-clock deadline (or during `Drop`), drains stderr reliably on early exit,
+/// and guarantees clean kill-and-reap teardown with zero zombie processes.
 pub(super) struct PersistentSolverSession {
     program: String,
     child: Child,
-    stdin: Option<ChildStdin>,
+    stdin_tx: Option<mpsc::Sender<StdinWriteReq>>,
     stdout_rx: mpsc::Receiver<std::io::Result<String>>,
     stderr_buf: Arc<Mutex<String>>,
+    stderr_done_rx: mpsc::Receiver<String>,
     alive: bool,
 }
 
@@ -248,7 +253,7 @@ impl PersistentSolverSession {
             .spawn()
             .map_err(|e| format_spawn_error(program, &e))?;
 
-        let mut stdin = child
+        let stdin = child
             .stdin
             .take()
             .ok_or_else(|| format!("failed to open stdin for solver '{program}'"))?;
@@ -257,6 +262,21 @@ impl PersistentSolverSession {
             .take()
             .ok_or_else(|| format!("failed to open stdout for solver '{program}'"))?;
         let stderr = child.stderr.take();
+
+        let (stdin_tx, stdin_rx) = mpsc::channel::<StdinWriteReq>();
+        thread::spawn(move || {
+            let mut stdin = stdin;
+            while let Ok((bytes, ack)) = stdin_rx.recv() {
+                let res = stdin.write_all(&bytes).and_then(|()| stdin.flush());
+                let ok = res.is_ok();
+                if let Some(tx) = ack {
+                    let _ = tx.send(res);
+                }
+                if !ok {
+                    break;
+                }
+            }
+        });
 
         let (stdout_tx, stdout_rx) = mpsc::channel();
         thread::spawn(move || {
@@ -280,6 +300,7 @@ impl PersistentSolverSession {
 
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         let stderr_buf_clone = Arc::clone(&stderr_buf);
+        let (stderr_done_tx, stderr_done_rx) = mpsc::channel();
         thread::spawn(move || {
             const MAX_STDERR_BYTES: usize = 8192;
             if let Some(mut err) = stderr {
@@ -299,26 +320,29 @@ impl PersistentSolverSession {
                     }
                 }
             }
+            let final_stderr = stderr_buf_clone
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let _ = stderr_done_tx.send(final_stderr);
         });
 
-        let header = format!("(set-option :produce-models true)\n(set-logic {logic})\n");
-        if let Err(e) = stdin
-            .write_all(header.as_bytes())
-            .and_then(|()| stdin.flush())
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("failed to initialize solver '{program}': {e}"));
-        }
-
-        Ok(Self {
+        let mut session = Self {
             program: program.to_string(),
             child,
-            stdin: Some(stdin),
+            stdin_tx: Some(stdin_tx),
             stdout_rx,
             stderr_buf,
+            stderr_done_rx,
             alive: true,
-        })
+        };
+
+        let header = format!("(set-option :produce-models true)\n(set-logic {logic})\n");
+        if let Err(reason) = session.write_and_flush(&header, deadline) {
+            return Err(format!("failed to initialize solver '{program}': {reason}"));
+        }
+
+        Ok(session)
     }
 
     fn stderr_snapshot(&self) -> String {
@@ -328,19 +352,79 @@ impl PersistentSolverSession {
             .clone()
     }
 
-    fn write_and_flush(&mut self, data: &str) -> Result<(), String> {
-        let Some(stdin) = self.stdin.as_mut() else {
+    fn stderr_drained(&self, deadline: Instant) -> String {
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(200));
+        match self.stderr_done_rx.recv_timeout(wait) {
+            Ok(full) => full,
+            Err(_) => self.stderr_snapshot(),
+        }
+    }
+
+    fn write_and_flush(&mut self, data: &str, deadline: Instant) -> Result<(), String> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.alive = false;
+            self.stdin_tx = None;
+            return Err(format!(
+                "timed out waiting for external solver '{}'",
+                self.program
+            ));
+        }
+        let Some(stdin_tx) = self.stdin_tx.as_ref() else {
             self.alive = false;
             return Err(format!("solver '{}' stdin closed", self.program));
         };
-        if let Err(e) = stdin
-            .write_all(data.as_bytes())
-            .and_then(|()| stdin.flush())
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if stdin_tx
+            .send((data.as_bytes().to_vec(), Some(ack_tx)))
+            .is_err()
         {
             self.alive = false;
-            return Err(format!("failed writing to solver '{}': {e}", self.program));
+            self.stdin_tx = None;
+            let stderr = self.stderr_drained(deadline);
+            return Err(if stderr.trim().is_empty() {
+                format!("solver '{}' stdin writer closed unexpectedly", self.program)
+            } else {
+                format!("solver '{}' failed: {}", self.program, stderr.trim())
+            });
         }
-        Ok(())
+        match ack_rx.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.alive = false;
+                self.stdin_tx = None;
+                let stderr = self.stderr_drained(deadline);
+                Err(if stderr.trim().is_empty() {
+                    format!("failed writing to solver '{}': {e}", self.program)
+                } else {
+                    format!(
+                        "failed writing to solver '{}': {e} (stderr: {})",
+                        self.program,
+                        stderr.trim()
+                    )
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.alive = false;
+                self.stdin_tx = None;
+                Err(format!(
+                    "timed out waiting for external solver '{}'",
+                    self.program
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.alive = false;
+                self.stdin_tx = None;
+                let stderr = self.stderr_drained(deadline);
+                Err(if stderr.trim().is_empty() {
+                    format!("solver '{}' closed stdin unexpectedly", self.program)
+                } else {
+                    format!("solver '{}' failed: {}", self.program, stderr.trim())
+                })
+            }
+        }
     }
 
     fn recv_line_until(&mut self, deadline: Instant) -> Result<Option<String>, String> {
@@ -408,7 +492,7 @@ impl PersistentSolverSession {
         }
         payload.push_str("(check-sat)\n");
 
-        if let Err(reason) = self.write_and_flush(&payload) {
+        if let Err(reason) = self.write_and_flush(&payload, deadline) {
             return ExternalResult::Unknown(reason);
         }
 
@@ -423,7 +507,7 @@ impl PersistentSolverSession {
                     break trimmed.to_string();
                 }
                 Ok(None) => {
-                    let stderr = self.stderr_snapshot();
+                    let stderr = self.stderr_drained(deadline);
                     let detail = if stderr.trim().is_empty() {
                         "solver produced empty output".to_string()
                     } else {
@@ -438,13 +522,13 @@ impl PersistentSolverSession {
         let status_token = status_line.split_whitespace().next().unwrap_or("");
         match status_token {
             "unsat" => {
-                if let Err(reason) = self.write_and_flush("(pop 1)\n") {
+                if let Err(reason) = self.write_and_flush("(pop 1)\n", deadline) {
                     return ExternalResult::Unknown(reason);
                 }
                 ExternalResult::Unsat
             }
             "unknown" => {
-                let _ = self.write_and_flush("(pop 1)\n");
+                let _ = self.write_and_flush("(pop 1)\n", deadline);
                 ExternalResult::Unknown("solver returned unknown".to_string())
             }
             "sat" => {
@@ -459,7 +543,7 @@ impl PersistentSolverSession {
                         get_val.push_str(&quote_smt_ident(var));
                     }
                     get_val.push_str("))\n");
-                    if let Err(reason) = self.write_and_flush(&get_val) {
+                    if let Err(reason) = self.write_and_flush(&get_val, deadline) {
                         return ExternalResult::Unknown(reason);
                     }
                     match self.read_balanced_sexp(deadline) {
@@ -467,12 +551,12 @@ impl PersistentSolverSession {
                         Err(reason) => return ExternalResult::Unknown(reason),
                     }
                 };
-                let _ = self.write_and_flush("(pop 1)\n");
+                let _ = self.write_and_flush("(pop 1)\n", deadline);
                 ExternalResult::Sat(values)
             }
             _ => {
                 self.alive = false;
-                let stderr = self.stderr_snapshot();
+                let stderr = self.stderr_drained(deadline);
                 let detail = if stderr.trim().is_empty() {
                     format!("unexpected solver output: {status_line}")
                 } else {
@@ -547,31 +631,39 @@ impl PersistentSolverSession {
 
 impl Drop for PersistentSolverSession {
     fn drop(&mut self) {
-        if let Some(mut stdin) = self.stdin.take() {
-            let _ = stdin.write_all(b"(exit)\n");
-            let _ = stdin.flush();
-            // `stdin` drops here, closing EOF to the child.
-        }
-        // Give the solver a brief grace window to exit cleanly on `(exit)` / EOF,
-        // then forcibly kill & reap so zero zombie processes remain.
-        let grace_deadline = Instant::now() + Duration::from_millis(50);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => {
-                    if Instant::now() >= grace_deadline {
+        if self.alive {
+            if let Some(stdin_tx) = self.stdin_tx.take() {
+                // Non-blocking send to the writer thread so Drop can never stall
+                // on a full stdin pipe; dropping `stdin_tx` closes the channel.
+                let _ = stdin_tx.send((b"(exit)\n".to_vec(), None));
+            }
+            // Give a healthy solver a brief grace window to exit cleanly on `(exit)` / EOF,
+            // then forcibly kill & reap so zero zombie processes remain.
+            let grace_deadline = Instant::now() + Duration::from_millis(50);
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => {
+                        if Instant::now() >= grace_deadline {
+                            let _ = self.child.kill();
+                            let _ = self.child.wait();
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => {
                         let _ = self.child.kill();
                         let _ = self.child.wait();
                         return;
                     }
-                    thread::sleep(Duration::from_millis(2));
-                }
-                Err(_) => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    return;
                 }
             }
+        } else {
+            // Session already timed out or errored: immediately drop stdin channel
+            // and kill & reap the child (which also unblocks any stalled writer thread).
+            self.stdin_tx = None;
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 }

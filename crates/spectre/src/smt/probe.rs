@@ -259,11 +259,30 @@ pub(super) fn eval_bool_concrete(expr: &BoolExpr, env: &BTreeMap<String, i128>) 
     match expr {
         BoolExpr::Const(b) => Some(*b),
         BoolExpr::Not(a) => Some(!eval_bool_concrete(a, env)?),
-        BoolExpr::And(a, b) => Some(eval_bool_concrete(a, env)? && eval_bool_concrete(b, env)?),
-        BoolExpr::Or(a, b) => Some(eval_bool_concrete(a, env)? || eval_bool_concrete(b, env)?),
-        BoolExpr::Implies(a, b) => {
-            Some(!eval_bool_concrete(a, env)? || eval_bool_concrete(b, env)?)
-        }
+        BoolExpr::And(a, b) => match eval_bool_concrete(a, env) {
+            Some(false) => Some(false),
+            Some(true) => eval_bool_concrete(b, env),
+            None => match eval_bool_concrete(b, env) {
+                Some(false) => Some(false),
+                _ => None,
+            },
+        },
+        BoolExpr::Or(a, b) => match eval_bool_concrete(a, env) {
+            Some(true) => Some(true),
+            Some(false) => eval_bool_concrete(b, env),
+            None => match eval_bool_concrete(b, env) {
+                Some(true) => Some(true),
+                _ => None,
+            },
+        },
+        BoolExpr::Implies(a, b) => match eval_bool_concrete(a, env) {
+            Some(false) => Some(true),
+            Some(true) => eval_bool_concrete(b, env),
+            None => match eval_bool_concrete(b, env) {
+                Some(true) => Some(true),
+                _ => None,
+            },
+        },
         BoolExpr::Cmp(op, a, b) => {
             let va = eval_int_concrete(a, env)?;
             let vb = eval_int_concrete(b, env)?;

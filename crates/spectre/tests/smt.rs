@@ -1190,3 +1190,90 @@ done"#,
         .verify_with(&cvc5, SmtConfig::default())
         .assert_proved();
 }
+
+#[test]
+fn div_by_zero_in_init_is_not_falsely_vacuous() {
+    let x = SymInt::var("x");
+
+    // 1. Short-circuiting Or over div-by-zero in a finite init domain must
+    //    evaluate to Some(true), passing init-sat and proving cleanly.
+    let or_init = SmtProof::new()
+        .var("x", 0, 1)
+        .init(x.ge(0).and(x.le(1)))
+        .init(x.eq(0).or(x.div(0).eq(0)))
+        .invariant("non_neg", x.ge(0));
+    let report = or_init.verify::<BuiltIn>();
+    assert!(
+        !report.is_vacuous(),
+        "satisfiable Or with div-by-zero arm must not be Vacuous: {report:?}"
+    );
+    report.assert_proved();
+
+    // 2. Pure div-by-zero init over a small finite domain must NOT be falsely
+    //    declared Vacuous by exhaustive enumeration (must preserve None as Unknown).
+    let div_zero_init = SmtProof::new()
+        .var("x", 0, 1)
+        .init(x.ge(0).and(x.le(1)))
+        .init(x.div(0).eq(0))
+        .invariant("non_neg", x.ge(0));
+    let builtin_rep = div_zero_init.verify::<BuiltIn>();
+    assert!(
+        !builtin_rep.is_vacuous(),
+        "div-by-zero init must not be falsely declared Vacuous: {builtin_rep:?}"
+    );
+    assert!(
+        builtin_rep.is_unknown(),
+        "expected Unknown under BuiltIn for uninterpreted div-by-zero init, got {builtin_rep:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn persistent_solver_drains_stderr_on_early_exit_and_enforces_timeout() {
+    let a = SymInt::var("a");
+    let b = SymInt::var("b");
+    // 2 transitions × 1 relational invariant = 2 unresolved obligations -> persistent session.
+    let multi_proof = SmtProof::new()
+        .var("a", 0, 100)
+        .var("b", 0, 100)
+        .init(a.eq(100).and(b.eq(0)))
+        .invariant("conserved", (&a + &b).eq(100))
+        .transition("ab", a.gt(0), [("a", &a - 1), ("b", &b + 1)])
+        .transition("ba", b.gt(0), [("b", &b - 1), ("a", &a + 1)]);
+
+    // 1. Solver exits immediately with stderr diagnostic -> must surface stderr.
+    let early_exit = MockSolverScript::new(
+        "early_exit_stderr",
+        r#"echo "synthetic persistent stderr failure" >&2; exit 1"#,
+    );
+    let rep = multi_proof.verify_with(
+        &Z3::with_binary(early_exit.path_str()),
+        SmtConfig::default().with_timeout_ms(2_000),
+    );
+    match &rep.outcome {
+        SmtOutcome::Unknown { reason, .. } => {
+            assert!(
+                reason.contains("synthetic persistent stderr failure"),
+                "expected drained stderr in diagnostic, got: {reason}"
+            );
+        }
+        other => panic!("expected Unknown with stderr diagnostic, got {other:?}"),
+    }
+
+    // 2. Non-reading stalled solver -> must time out promptly and never hang in Drop.
+    let stalled = MockSolverScript::new("stalled_solver", "sleep 30");
+    let start = std::time::Instant::now();
+    let timeout_rep = multi_proof.verify_with(
+        &Z3::with_binary(stalled.path_str()),
+        SmtConfig::default().with_timeout_ms(150),
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        timeout_rep.is_unknown(),
+        "expected Unknown timeout on stalled persistent solver, got {timeout_rep:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "stalled persistent solver exceeded deadline / blocked in Drop: {elapsed:?}"
+    );
+}
