@@ -1456,178 +1456,273 @@ fn bool_var_and_symbool_var_across_builtin_and_smtlib2() {
 }
 
 #[test]
-fn check_conformance_passes_and_catches_concrete_bugs() {
-    use spectre::smt::SymBool;
-    use spectre::{HasPhase, Machine};
-    use std::collections::BTreeMap;
+fn smt_machine_types_work_in_actor_bfs_fuzz_system_and_smt_proof() {
+    use spectre::smt::{self, SmtEnum, SmtEvent, SmtState, Symbolic};
+    use spectre::verify::{Proof, RuleSet, VerifyConfig};
+    use spectre::{Actor, HasPhase, Machine, Network, System, SystemContext, VerifyResultExt};
 
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    struct LedgerState {
-        balance: i64,
-        fees: i64,
-        active: bool,
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SmtEnum)]
+    enum OrderPhase {
+        Draft,
+        Open,
+        Closed,
     }
 
-    impl HasPhase for LedgerState {
-        type Phase = bool;
-        fn phase(&self) -> bool {
-            self.active
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, SmtState)]
+    struct OrderState {
+        phase: smt::Enum<OrderPhase>,
+        balance: smt::U64,
+        reserved: smt::U64,
+        frozen: smt::Bool,
+    }
+
+    impl HasPhase for OrderState {
+        type Phase = OrderPhase;
+
+        fn phase(&self) -> OrderPhase {
+            self.phase.get()
+        }
+
+        fn is_terminal(&self) -> bool {
+            self.phase.get() == OrderPhase::Closed
         }
     }
 
-    #[derive(Clone, Debug)]
-    enum LedgerEvent {
-        Activate,
-        Deposit(i64),
-        Withdraw(i64),
-        Noop,
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, SmtEvent)]
+    enum OrderEvent {
+        Open,
+        Deposit { amount: smt::U64 },
+        Reserve { amount: smt::U64 },
+        Freeze,
+        Close,
     }
 
-    struct GoodLedger;
-    impl Machine for GoodLedger {
-        type State = LedgerState;
-        type Event = LedgerEvent;
-        type Effect = ();
-        type Ctx = i64; // fee per withdrawal
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum OrderEffect {
+        Opened,
+        Deposited,
+        Closed,
+    }
+
+    const MAX_BALANCE: u64 = 1_000_000;
+
+    struct OrderMachine;
+
+    impl smt::Symbolic for OrderMachine {
+        fn step(s: &Self::State, e: &Self::Event) -> smt::Step<Self::State, Self::Effect> {
+            match e {
+                OrderEvent::Open => smt::when_with(
+                    s.phase.is(OrderPhase::Draft),
+                    OrderState {
+                        phase: smt::Enum::new(OrderPhase::Open),
+                        ..s.clone()
+                    },
+                    vec![OrderEffect::Opened],
+                ),
+                OrderEvent::Deposit { amount } => smt::when_with(
+                    s.phase.is(OrderPhase::Open)
+                        & !&s.frozen
+                        & amount.gt(0)
+                        & amount.le(MAX_BALANCE / 2)
+                        & s.balance.le(MAX_BALANCE / 2),
+                    OrderState {
+                        balance: &s.balance + amount,
+                        ..s.clone()
+                    },
+                    vec![OrderEffect::Deposited],
+                ),
+                OrderEvent::Reserve { amount } => smt::when(
+                    s.phase.is(OrderPhase::Open)
+                        & !&s.frozen
+                        & amount.gt(0)
+                        & amount.le(10)
+                        & s.balance.ge(10)
+                        & s.reserved.le(MAX_BALANCE / 2),
+                    OrderState {
+                        balance: &s.balance - amount,
+                        reserved: &s.reserved + amount,
+                        ..s.clone()
+                    },
+                ),
+                OrderEvent::Freeze => smt::when(
+                    s.phase.is(OrderPhase::Open) & !&s.frozen,
+                    OrderState {
+                        frozen: smt::Bool::new(true),
+                        ..s.clone()
+                    },
+                ),
+                OrderEvent::Close => smt::when_with(
+                    s.phase.is(OrderPhase::Open) & s.balance.eq(0) & s.reserved.eq(0),
+                    OrderState {
+                        phase: smt::Enum::new(OrderPhase::Closed),
+                        ..s.clone()
+                    },
+                    vec![OrderEffect::Closed],
+                ),
+            }
+        }
+    }
+
+    impl Machine for OrderMachine {
+        type State = OrderState;
+        type Event = OrderEvent;
+        type Effect = OrderEffect;
+        type Ctx = ();
 
         fn transition(
-            s: &Self::State,
-            e: &Self::Event,
-            fee: &Self::Ctx,
+            state: &Self::State,
+            event: &Self::Event,
+            _ctx: &(),
         ) -> Option<(Self::State, Vec<Self::Effect>)> {
+            smt::run(Self::step(state, event))
+        }
+    }
+
+    let init = OrderState {
+        phase: smt::Enum::new(OrderPhase::Draft),
+        balance: smt::U64::new(0),
+        reserved: smt::U64::new(0),
+        frozen: smt::Bool::new(false),
+    };
+
+    // 1. Production Actor execution (including rejected branch with potential underflow:
+    //    balance=0, Reserve{amount: 50} must NOT panic on eager `s.balance - amount`).
+    let mut actor = Actor::<OrderMachine>::standalone(init.clone(), ());
+    let r1 = actor.step(&OrderEvent::Open);
+    assert!(r1.accepted);
+    assert_eq!(r1.effects, vec![OrderEffect::Opened]);
+    let r_underflow_rejected = actor.step(&OrderEvent::Reserve {
+        amount: smt::U64::new(50),
+    });
+    assert!(!r_underflow_rejected.accepted);
+    assert_eq!(actor.state().balance.get(), 0);
+    let r2 = actor.step(&OrderEvent::Deposit {
+        amount: smt::U64::new(100),
+    });
+    assert!(r2.accepted);
+    assert_eq!(actor.state().balance.get(), 100);
+    let r3 = actor.step(&OrderEvent::Reserve {
+        amount: smt::U64::new(10),
+    });
+    assert!(r3.accepted);
+    assert_eq!(actor.state().balance.get(), 90);
+    assert_eq!(actor.state().reserved.get(), 10);
+
+    // 2. Concrete BFS Proof works identically on the same Machine.
+    let bfs_events = |_s: &OrderState| {
+        vec![
+            OrderEvent::Open,
+            OrderEvent::Deposit {
+                amount: smt::U64::new(10),
+            },
+            OrderEvent::Reserve {
+                amount: smt::U64::new(10),
+            },
+            OrderEvent::Freeze,
+            OrderEvent::Close,
+        ]
+    };
+    let bfs_rules = RuleSet::<OrderMachine>::new().invariant("total_bounded", |s| {
+        s.balance.get() + s.reserved.get() <= MAX_BALANCE
+    });
+    let bfs_report = Proof::<OrderMachine, _>::new(init.clone(), bfs_events, bfs_rules)
+        .verify(VerifyConfig::exhaustive(50))
+        .assert_ok_bounded();
+    assert!(bfs_report.states_explored > 1);
+
+    // 3. Fuzz mode works identically.
+    let fuzz_rules = RuleSet::<OrderMachine>::new()
+        .invariant("balance_bounded", |s| s.balance.get() <= MAX_BALANCE);
+    let fuzz_report = Proof::<OrderMachine, _>::new(init.clone(), bfs_events, fuzz_rules)
+        .verify(VerifyConfig::fuzz(10, 20, 42))
+        .assert_ok_bounded();
+    assert!(fuzz_report.states_explored >= 1);
+
+    // 4. System composer works with OrderMachine.
+    let sys_init = System::<OrderMachine>::init_state([("a", init.clone()), ("b", init.clone())]);
+    let sys_ctx = SystemContext::<OrderMachine>::new((), Network::fifo(2), |_from, _fx| vec![]);
+    let sys_rules = RuleSet::<System<OrderMachine>>::new().invariant("nodes_bounded", |st| {
+        st.nodes
+            .values()
+            .all(|n| n.state.balance.get() <= MAX_BALANCE)
+    });
+    let sys_report = Proof::<System<OrderMachine>, _>::with_ctx(
+        sys_init,
+        sys_ctx.clone(),
+        |st| {
+            System::<OrderMachine>::events_for(
+                st,
+                &sys_ctx,
+                &[
+                    ("a".to_string(), OrderEvent::Open),
+                    (
+                        "a".to_string(),
+                        OrderEvent::Deposit {
+                            amount: smt::U64::new(5),
+                        },
+                    ),
+                ],
+            )
+        },
+        sys_rules,
+    )
+    .verify(VerifyConfig::exhaustive(20))
+    .assert_ok_bounded();
+    assert!(sys_report.states_explored >= 1);
+
+    // 5. Symbolic inductive proof via SmtProof::for_machine::<OrderMachine>(&init).
+    let smt_report = SmtProof::for_machine::<OrderMachine>(&init)
+        .invariant("balance_bounded", |s| s.balance.le(MAX_BALANCE))
+        .invariant("reserved_bounded", |s| s.reserved.le(MAX_BALANCE))
+        .invariant("closed_empty", |s| {
+            s.phase
+                .is(OrderPhase::Closed)
+                .implies(s.balance.eq(0) & s.reserved.eq(0))
+        })
+        .verify::<BuiltIn>()
+        .assert_ok();
+    assert!(smt_report.is_proved());
+}
+
+#[test]
+fn smt_machine_types_automatically_catch_u64_overflow() {
+    use spectre::smt::{self, SmtEvent, SmtState, Symbolic};
+    use spectre::{HasPhase, Machine};
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, SmtState)]
+    struct CounterState {
+        count: smt::U64,
+    }
+
+    impl HasPhase for CounterState {
+        type Phase = ();
+        fn phase(&self) {}
+    }
+
+    #[derive(Clone, Debug, SmtEvent)]
+    enum CounterEvent {
+        // Missing overflow guard on `count + delta`!
+        Add { delta: smt::U64 },
+    }
+
+    struct LeakyCounter;
+
+    impl smt::Symbolic for LeakyCounter {
+        fn step(s: &Self::State, e: &Self::Event) -> smt::Step<Self::State> {
             match e {
-                LedgerEvent::Activate if !s.active => {
-                    Some((LedgerState { active: true, ..*s }, vec![]))
-                }
-                LedgerEvent::Deposit(amt)
-                    if s.active && *amt >= 1 && *amt <= 5 && s.balance <= 5 =>
-                {
-                    Some((
-                        LedgerState {
-                            balance: s.balance + *amt,
-                            ..*s
-                        },
-                        vec![],
-                    ))
-                }
-                LedgerEvent::Withdraw(amt)
-                    if s.active && *amt >= 1 && *amt <= 5 && s.balance >= 6 && s.fees <= 9 =>
-                {
-                    Some((
-                        LedgerState {
-                            balance: s.balance - *amt - *fee,
-                            fees: s.fees + *fee,
-                            ..*s
-                        },
-                        vec![],
-                    ))
-                }
-                _ => None,
+                CounterEvent::Add { delta } => smt::when(
+                    delta.gt(0),
+                    CounterState {
+                        count: &s.count + delta,
+                    },
+                ),
             }
         }
     }
 
-    let balance = SymInt::var("balance");
-    let fees = SymInt::var("fees");
-    let active = SymBool::var("active");
-    let amt = SymInt::var("amt");
-
-    let proof = SmtProof::new()
-        .var("balance", 0, 10)
-        .var("fees", 0, 10)
-        .bool_var("active")
-        .init(balance.eq(0).and(fees.eq(0)).and(active.not()))
-        .assume("fees_non_neg", fees.ge(0))
-        .invariant("balance_non_neg", balance.ge(0))
-        .transition("activate", active.not(), [("active", SymInt::constant(1))])
-        .transition_with_params(
-            "deposit",
-            [("amt", Some((1, 5)))],
-            active.and(balance.le(5)),
-            [("balance", &balance + &amt)],
-        )
-        .transition_with_params(
-            "withdraw",
-            [("amt", Some((1, 5)))],
-            active.and(balance.ge(6)).and(fees.le(9)),
-            [("balance", &balance - &amt - 1), ("fees", &fees + 1)],
-        );
-
-    proof.verify::<BuiltIn>().assert_ok();
-
-    let extract = |s: &LedgerState| {
-        BTreeMap::from([
-            ("balance".to_string(), s.balance),
-            ("fees".to_string(), s.fees),
-            ("active".to_string(), i64::from(s.active)),
-        ])
-    };
-    let map_event = |e: &LedgerEvent| match e {
-        LedgerEvent::Activate => Some(("activate".to_string(), BTreeMap::new())),
-        LedgerEvent::Deposit(a) => Some((
-            "deposit".to_string(),
-            BTreeMap::from([("amt".to_string(), *a)]),
-        )),
-        LedgerEvent::Withdraw(a) => Some((
-            "withdraw".to_string(),
-            BTreeMap::from([("amt".to_string(), *a)]),
-        )),
-        LedgerEvent::Noop => None,
-    };
-
-    let init = LedgerState {
-        balance: 0,
-        fees: 0,
-        active: false,
-    };
-    let events = vec![
-        LedgerEvent::Activate,
-        LedgerEvent::Deposit(3),
-        LedgerEvent::Deposit(5),
-        LedgerEvent::Withdraw(2),
-        LedgerEvent::Noop,
-    ];
-
-    // 1. Sound concrete Machine passes exhaustive conformance check.
-    let ok_report = proof.check_conformance::<GoodLedger, _, _>(
-        init.clone(),
-        1,
-        &events,
-        extract,
-        map_event,
-        1_000,
-    );
-    ok_report.assert_ok();
-    assert!(ok_report.ok);
-    assert!(ok_report.exhaustive);
-    assert!(ok_report.states_checked > 1);
-    assert!(ok_report.transitions_checked > 0);
-    assert!(ok_report.mismatch.is_none());
-    assert!(ok_report.format_pretty().contains("ok[smt-conformance]"));
-
-    // 2. Concrete update bug (off-by-1 fee: ctx = 2 instead of 1) is caught!
-    let fee_bug = proof.check_conformance::<GoodLedger, _, _>(
-        init.clone(),
-        2,
-        &events,
-        extract,
-        map_event,
-        1_000,
-    );
-    assert!(!fee_bug.ok);
-    let m = fee_bug.mismatch.as_ref().expect("expected mismatch");
-    assert_eq!(m.transition.as_deref(), Some("withdraw"));
-    assert!(
-        m.reason.contains("expected SMT value"),
-        "unexpected reason: {}",
-        m.reason
-    );
-
-    // 3. Frame condition bug (unmentioned state var mutated during deposit) is caught!
-    struct FrameBugLedger;
-    impl Machine for FrameBugLedger {
-        type State = LedgerState;
-        type Event = LedgerEvent;
+    impl Machine for LeakyCounter {
+        type State = CounterState;
+        type Event = CounterEvent;
         type Effect = ();
         type Ctx = ();
 
@@ -1636,45 +1731,78 @@ fn check_conformance_passes_and_catches_concrete_bugs() {
             e: &Self::Event,
             _ctx: &(),
         ) -> Option<(Self::State, Vec<()>)> {
+            smt::run(Self::step(s, e))
+        }
+    }
+
+    let init = CounterState {
+        count: smt::U64::new(0),
+    };
+    let report = SmtProof::for_machine::<LeakyCounter>(&init)
+        .invariant("non_neg", |s| s.count.ge(0))
+        .verify::<BuiltIn>();
+    assert!(
+        report.is_counterexample(),
+        "expected automatic U64 upper-bound overflow counterexample, got: {}",
+        report.format_pretty()
+    );
+}
+
+#[test]
+fn smt_machine_types_all_integer_widths_and_step_or() {
+    use spectre::smt::{self, SmtEvent, SmtState, Symbolic};
+    use spectre::{HasPhase, Machine};
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, SmtState)]
+    struct WideState {
+        a: smt::I32,
+        b: smt::U32,
+        c: smt::I64,
+        d: smt::Int,
+    }
+
+    impl HasPhase for WideState {
+        type Phase = ();
+        fn phase(&self) {}
+    }
+
+    #[derive(Clone, Debug, SmtEvent)]
+    enum WideEvent {
+        Bump,
+        Reset,
+    }
+
+    struct WideMachine;
+
+    impl smt::Symbolic for WideMachine {
+        fn step(s: &Self::State, e: &Self::Event) -> smt::Step<Self::State> {
             match e {
-                LedgerEvent::Activate if !s.active => {
-                    Some((LedgerState { active: true, ..*s }, vec![]))
-                }
-                LedgerEvent::Deposit(amt) if s.active && s.balance + *amt <= 10 => Some((
-                    LedgerState {
-                        balance: s.balance + *amt,
-                        fees: s.fees + 1, // BUG: fees not in SMT deposit updates!
-                        ..*s
+                WideEvent::Bump => smt::when(
+                    s.a.lt(100) & s.b.lt(100) & s.c.lt(100),
+                    WideState {
+                        a: &s.a + 1,
+                        b: &s.b + 1,
+                        c: &s.c + 1,
+                        d: &s.d + 1,
                     },
-                    vec![],
+                )
+                .or(smt::when(
+                    s.a.ge(100),
+                    WideState {
+                        a: smt::I32::new(0),
+                        b: smt::U32::new(0),
+                        c: smt::I64::new(0),
+                        d: &s.d + 1,
+                    },
                 )),
-                _ => None,
+                WideEvent::Reset => smt::Step::reject(),
             }
         }
     }
 
-    let frame_bug = proof.check_conformance::<FrameBugLedger, _, _>(
-        init.clone(),
-        (),
-        &events,
-        extract,
-        map_event,
-        1_000,
-    );
-    assert!(!frame_bug.ok);
-    let fm = frame_bug.mismatch.as_ref().expect("expected mismatch");
-    assert_eq!(fm.transition.as_deref(), Some("deposit"));
-    assert!(
-        fm.reason.contains("frame condition violated"),
-        "unexpected reason: {}",
-        fm.reason
-    );
-
-    // 4. Guard bug (concrete accepts deposit when !active, violating SMT guard) is caught!
-    struct GuardBugLedger;
-    impl Machine for GuardBugLedger {
-        type State = LedgerState;
-        type Event = LedgerEvent;
+    impl Machine for WideMachine {
+        type State = WideState;
+        type Event = WideEvent;
         type Effect = ();
         type Ctx = ();
 
@@ -1683,83 +1811,23 @@ fn check_conformance_passes_and_catches_concrete_bugs() {
             e: &Self::Event,
             _ctx: &(),
         ) -> Option<(Self::State, Vec<()>)> {
-            match e {
-                LedgerEvent::Deposit(amt) if s.balance + *amt <= 10 => Some((
-                    LedgerState {
-                        balance: s.balance + *amt,
-                        ..*s
-                    },
-                    vec![],
-                )),
-                _ => None,
-            }
+            smt::run(Self::step(s, e))
         }
     }
 
-    let guard_bug = proof.check_conformance::<GuardBugLedger, _, _>(
-        init.clone(),
-        (),
-        &events,
-        extract,
-        map_event,
-        1_000,
-    );
-    assert!(!guard_bug.ok);
-    let gm = guard_bug.mismatch.as_ref().expect("expected mismatch");
-    assert_eq!(gm.transition.as_deref(), Some("deposit"));
-    assert!(
-        gm.reason.contains("SMT guard is false"),
-        "unexpected reason: {}",
-        gm.reason
-    );
+    let init = WideState {
+        a: smt::I32::new(0),
+        b: smt::U32::new(0),
+        c: smt::I64::new(0),
+        d: smt::Int::new(0),
+    };
 
-    // 5. Vacuous 0-transition conformance fails closed on both assert_ok() and assert_ok_bounded().
-    let vacuous = proof.check_conformance::<GoodLedger, _, _>(
-        init.clone(),
-        1,
-        &[LedgerEvent::Noop],
-        extract,
-        map_event,
-        1_000,
-    );
-    assert!(vacuous.ok);
-    assert_eq!(vacuous.transitions_checked, 0);
-    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        vacuous.assert_ok();
-    }));
-    assert!(
-        panic_res.is_err(),
-        "expected assert_ok() to panic on vacuous 0-transition conformance"
-    );
-    let bounded_vacuous_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        vacuous.assert_ok_bounded();
-    }));
-    assert!(
-        bounded_vacuous_res.is_err(),
-        "expected assert_ok_bounded() to panic on vacuous 0-transition conformance"
-    );
-
-    // 6. Truncated (!exhaustive) conformance fails closed on assert_ok() but passes assert_ok_bounded().
-    let truncated =
-        proof.check_conformance::<GoodLedger, _, _>(init, 1, &events, extract, map_event, 2);
-    assert!(truncated.ok);
-    assert!(!truncated.exhaustive);
-    assert!(truncated.transitions_checked > 0);
-    let truncated_strict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        truncated.assert_ok();
-    }));
-    assert!(
-        truncated_strict.is_err(),
-        "expected assert_ok() to panic when conformance BFS is truncated (!exhaustive)"
-    );
-    truncated.assert_ok_bounded();
-
-    // assert_ok_bounded() still panics on an actual mismatch.
-    let bounded_mismatch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        fee_bug.assert_ok_bounded();
-    }));
-    assert!(
-        bounded_mismatch.is_err(),
-        "expected assert_ok_bounded() to panic on conformance mismatch"
-    );
+    let report = SmtProof::for_machine::<WideMachine>(&init)
+        .invariant("a_range", |s| s.a.ge(0) & s.a.le(100))
+        .invariant("b_range", |s| s.b.le(100))
+        .invariant("c_range", |s| s.c.ge(0) & s.c.le(100))
+        .invariant("d_non_neg", |s| s.d.ge(0))
+        .verify::<BuiltIn>()
+        .assert_ok();
+    assert!(report.is_proved());
 }

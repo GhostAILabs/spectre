@@ -5,12 +5,14 @@ import { spawnSync } from "node:child_process";
 import {
   BuiltIn,
   Cvc5,
+  Machine,
   SmtBackend,
   SmtProof,
   SmtReport,
   SymBool,
   SymInt,
   Z3,
+  smt,
 } from "../index";
 
 function hasLocalSolver(
@@ -389,167 +391,165 @@ describe("SMT external backends (Z3 & cvc5)", () => {
     expect(vacuousRep.formatPretty()).toContain("Assumptions: contradicts_init");
   });
 
-  test("checkConformance passes on sound Machine and catches update/frame/guard/vacuous bugs", () => {
-    const { ConformanceReport, Machine } = require("../index");
+  test("SmtProof.forMachine runs OrderMachine in Actor, BFS, and SMT from one transition", () => {
+    const PHASES = ["open", "filled", "cancelled"] as const;
+    type OrderPhase = (typeof PHASES)[number];
+    interface OrderState {
+      phase: smt.Enum<OrderPhase>;
+      target: smt.U64;
+      filled: smt.U64;
+      orderId: string; // opaque non-SMT metadata
+    }
+    type OrderEvent = { kind: "fill"; qty: smt.U64 } | { kind: "cancel" };
 
-    type LedgerState = { balance: number; fees: number; active: boolean };
-    type LedgerEvent =
-      | { kind: "activate" }
-      | { kind: "deposit"; amt: number }
-      | { kind: "withdraw"; amt: number }
-      | { kind: "noop" };
-
-    const balance = SymInt.var("balance");
-    const fees = SymInt.var("fees");
-    const active = SymBool.var("active");
-    const amt = SymInt.var("amt");
-
-    const proof = new SmtProof()
-      .var("balance", 0, 10)
-      .var("fees", 0, 10)
-      .boolVar("active")
-      .init(balance.eq(0).and(fees.eq(0)).and(active.not()))
-      .assume("fees_non_neg", fees.ge(0))
-      .invariant("balance_non_neg", balance.ge(0))
-      .transition("activate", active.not(), { active: true })
-      .transition(
-        "deposit",
-        active.and(balance.le(5)),
-        { balance: balance.add(amt) },
-        { amt: [1, 5] }
-      )
-      .transition(
-        "withdraw",
-        active.and(balance.ge(6)).and(fees.le(9)),
-        { balance: balance.sub(amt).sub(1), fees: fees.add(1) },
-        { amt: [1, 5] }
+    const cap = 1_000_000n;
+    const orderTransition = (s: OrderState, ev: OrderEvent) => {
+      if (ev.kind === "fill") {
+        const canFill = s.phase
+          .is("open")
+          .and(ev.qty.gt(0))
+          .and(s.filled.add(ev.qty).le(s.target));
+        const done = s.filled.add(ev.qty).eq(s.target);
+        return smt.run(
+          smt
+            .whenWith(
+              canFill.and(done),
+              {
+                ...s,
+                phase: smt.Enum("filled", PHASES),
+                filled: s.filled.add(ev.qty),
+              },
+              ["order_filled"] as const
+            )
+            .orElse(
+              smt.whenWith(
+                canFill.and(done.not()),
+                {
+                  ...s,
+                  filled: s.filled.add(ev.qty),
+                },
+                ["partial_fill"] as const
+              )
+            )
+        );
+      }
+      return smt.run(
+        smt.whenWith(
+          s.phase.is("open"),
+          { ...s, phase: smt.Enum("cancelled", PHASES) },
+          ["order_cancelled"] as const
+        )
       );
-    proof.verify(new BuiltIn()).assertOk();
-
-    const events: LedgerEvent[] = [
-      { kind: "activate" },
-      { kind: "deposit", amt: 3 },
-      { kind: "deposit", amt: 5 },
-      { kind: "withdraw", amt: 2 },
-      { kind: "noop" },
-    ];
-    const init: LedgerState = { balance: 0, fees: 0, active: false };
-    const extract = (s: LedgerState) => ({
-      balance: s.balance,
-      fees: s.fees,
-      active: s.active,
-    });
-    const mapEvent = (ev: LedgerEvent): [string, Record<string, number>] | null => {
-      if (ev.kind === "activate") return ["activate", {}];
-      if (ev.kind === "deposit") return ["deposit", { amt: ev.amt }];
-      if (ev.kind === "withdraw") return ["withdraw", { amt: ev.amt }];
-      return null;
     };
 
-    const goodTransition = (s: LedgerState, ev: LedgerEvent, fee: number) => {
-      if (ev.kind === "activate" && !s.active) {
-        return [{ ...s, active: true }, []] as const;
-      }
-      if (ev.kind === "deposit" && s.active && ev.amt >= 1 && ev.amt <= 5 && s.balance <= 5) {
-        return [{ ...s, balance: s.balance + ev.amt }, []] as const;
-      }
-      if (
-        ev.kind === "withdraw" &&
-        s.active &&
-        ev.amt >= 1 &&
-        ev.amt <= 5 &&
-        s.balance >= 6 &&
-        s.fees <= 9
-      ) {
-        return [{ ...s, balance: s.balance - ev.amt - fee, fees: s.fees + fee }, []] as const;
-      }
-      return null;
-    };
+    const machine = new Machine<OrderState, OrderEvent, string>({
+      init: {
+        phase: smt.Enum("open", PHASES),
+        target: smt.U64(10),
+        filled: smt.U64(0),
+        orderId: "ord-42",
+      },
+      events: () => [
+        { kind: "fill", qty: smt.U64(4) },
+        { kind: "fill", qty: smt.U64(6) },
+        { kind: "cancel" },
+      ],
+      transition: orderTransition,
+      phase: (s) => s.phase.get(),
+      terminal: (s) => s.phase.get() !== "open",
+    }).invariant("filled_le_target", (s) => s.filled.le(s.target).get());
 
-    // 1. Sound Machine passes exhaustively
-    const goodMachine = new Machine({
-      init,
-      ctx: 1,
-      events,
-      transition: goodTransition,
+    // 1. Concrete Actor execution
+    const actor = machine.actor();
+    const out1 = actor.step({ kind: "fill", qty: smt.U64(4) });
+    expect(out1.accepted).toBe(true);
+    expect(out1.effects).toEqual(["partial_fill"]);
+    expect(out1.state.filled.get()).toBe(4n);
+    const out2 = actor.step({ kind: "fill", qty: smt.U64(6) });
+    expect(out2.accepted).toBe(true);
+    expect(out2.effects).toEqual(["order_filled"]);
+    expect(out2.state.phase.get()).toBe("filled");
+    expect(actor.isTerminal).toBe(true);
+
+    // 2. Concrete BFS verification
+    const bfsRep = machine.verify(1_000).assertOk();
+    expect(bfsRep.exhaustive).toBe(true);
+    expect(bfsRep.statesExplored).toBeGreaterThanOrEqual(3);
+
+    // 3. Symbolic SMT verification derived from the same Machine
+    const builder = SmtProof.forMachine(machine, {
+      events: {
+        fill: { kind: "fill", qty: smt.U64 },
+        cancel: { kind: "cancel" },
+      },
+    })
+      .assume("target_bounded", (s) => s.target.le(cap))
+      .invariant("filled_le_target", (s) => s.filled.le(s.target))
+      .invariant("filled_phase_complete", (s) =>
+        s.phase.is("filled").implies(s.filled.eq(s.target))
+      );
+
+    expect(builder.toSmtlib2Base()).toContain("(check-sat)");
+    expect(builder.toSmtlib2Step(0)).toContain("(check-sat)");
+
+    if (hasLocalSolver("SPECTRE_Z3_BIN", "z3", Z3.cachedBinaryPath())) {
+      builder.verify(new Z3()).assertOk();
+    }
+    if (hasLocalSolver("SPECTRE_CVC5_BIN", "cvc5", Cvc5.cachedBinaryPath())) {
+      builder.verify(new Cvc5()).assertOk();
+    }
+
+    // Non-relational bounded counter proves under BuiltIn!
+    const counterMachine = new Machine<{ n: smt.U64 }, "inc" | "dec">({
+      init: { n: smt.U64(0) },
+      events: () => ["inc", "dec"],
+      transition: (s, ev) =>
+        ev === "inc"
+          ? smt.run(smt.when(s.n.lt(1_000_000), { n: s.n.add(1) }))
+          : smt.run(smt.when(s.n.gt(0), { n: s.n.sub(1) })),
     });
-    const okRep = proof.checkConformance(goodMachine, { extract, mapEvent, maxStates: 1_000 });
-    expect(okRep).toBeInstanceOf(ConformanceReport);
-    okRep.assertOk();
-    expect(okRep.ok).toBe(true);
-    expect(okRep.exhaustive).toBe(true);
-    expect(okRep.statesChecked).toBeGreaterThan(1);
-    expect(okRep.transitionsChecked).toBeGreaterThan(0);
-    expect(okRep.mismatch).toBeNull();
-    expect(okRep.formatPretty()).toContain("ok[smt-conformance]");
+    const counterRep = SmtProof.forMachine(counterMachine, {
+      events: { inc: "inc", dec: "dec" },
+    })
+      .invariant("bounded", (s) => s.n.le(1_000_000))
+      .verify(new BuiltIn())
+      .assertOk();
+    expect(counterRep.isProved).toBe(true);
+  });
 
-    // 2. Off-by-1 fee update bug caught
-    const feeBugMachine = new Machine({
-      init,
-      ctx: 2,
-      events,
-      transition: goodTransition,
-    });
-    const feeRep = proof.checkConformance(feeBugMachine, { extract, mapEvent });
-    expect(feeRep.ok).toBe(false);
-    expect(feeRep.mismatch?.transition).toBe("withdraw");
-    expect(feeRep.mismatch?.reason).toContain("expected SMT value");
-
-    // 3. Frame condition bug caught
-    const frameBugMachine = new Machine({
-      init,
-      events,
-      transition: (s: LedgerState, ev: LedgerEvent) => {
-        if (ev.kind === "activate" && !s.active) return [{ ...s, active: true }, []];
-        if (ev.kind === "deposit" && s.active && s.balance + ev.amt <= 10) {
-          return [{ ...s, balance: s.balance + ev.amt, fees: s.fees + 1 }, []];
-        }
-        return null;
+  test("SmtProof.forMachine Proxy sentinel rejects non-SMT field access immediately", () => {
+    const leakyMachine = new Machine<{ n: smt.U64; secretTag: string }, "step">({
+      init: { n: smt.U64(0), secretTag: "abc" },
+      events: () => ["step"],
+      transition: (s, _ev) => {
+        void s.secretTag; // non-SMT field access during symbolic extraction!
+        return smt.run(smt.when(true, { ...s, n: s.n.add(1) }));
       },
     });
-    const frameRep = proof.checkConformance(frameBugMachine, { extract, mapEvent });
-    expect(frameRep.ok).toBe(false);
-    expect(frameRep.mismatch?.transition).toBe("deposit");
-    expect(frameRep.mismatch?.reason).toContain("frame condition violated");
 
-    // 4. Concrete-accepts-when-SMT-guard-false bug caught
-    const guardBugMachine = new Machine({
-      init,
-      events,
-      transition: (s: LedgerState, ev: LedgerEvent) => {
-        if (ev.kind === "deposit" && s.balance + ev.amt <= 10) {
-          return [{ ...s, balance: s.balance + ev.amt }, []];
-        }
-        return null;
-      },
+    expect(() =>
+      SmtProof.forMachine(leakyMachine, { events: { step: "step" } })
+    ).toThrow(/Non-SMT field "secretTag"/);
+  });
+
+  test("SmtProof.forMachine catches U64 overflow automatically", () => {
+    const buggyMachine = new Machine<{ n: smt.U64 }, "inc">({
+      init: { n: smt.U64(0) },
+      events: () => ["inc"],
+      transition: (s, _ev) => smt.run(smt.when(true, { n: s.n.add(1) })),
     });
-    const guardRep = proof.checkConformance(guardBugMachine, { extract, mapEvent });
-    expect(guardRep.ok).toBe(false);
-    expect(guardRep.mismatch?.transition).toBe("deposit");
-    expect(guardRep.mismatch?.reason).toContain("SMT guard is false");
 
-    // 5. Vacuous 0-transition conformance fails closed on both assertOk() and assertOkBounded()
-    const vacuousMachine = new Machine({
-      init,
-      ctx: 1,
-      events: [{ kind: "noop" } as LedgerEvent],
-      transition: goodTransition,
-    });
-    const vacuousRep = proof.checkConformance(vacuousMachine, { extract, mapEvent });
-    expect(vacuousRep.ok).toBe(true);
-    expect(vacuousRep.transitionsChecked).toBe(0);
-    expect(() => vacuousRep.assertOk()).toThrow(/vacuous conformance/);
-    expect(() => vacuousRep.assertOkBounded()).toThrow(/vacuous conformance/);
+    const rep = SmtProof.forMachine(buggyMachine, { events: { inc: "inc" } })
+      .invariant("non_neg", (s) => s.n.ge(0))
+      .verify(new BuiltIn());
 
-    // 6. Truncated (!exhaustive) conformance fails closed on assertOk() but passes assertOkBounded()
-    const truncatedRep = proof.checkConformance(goodMachine, { extract, mapEvent, maxStates: 2 });
-    expect(truncatedRep.ok).toBe(true);
-    expect(truncatedRep.exhaustive).toBe(false);
-    expect(truncatedRep.transitionsChecked).toBeGreaterThan(0);
-    expect(() => truncatedRep.assertOk()).toThrow(/did not exhaust state space/);
-    expect(truncatedRep.assertOkBounded()).toBe(truncatedRep);
+    expect(rep.isCounterexample).toBe(true);
+    expect(rep.phase).toBe("step:inc");
+    expect(rep.invariant).toBe("bounds:n");
+    expect(rep.counterexample?.n).toBe((1n << 64n) - 1n);
 
-    // assertOkBounded() still throws on an actual mismatch
-    expect(() => feeRep.assertOkBounded()).toThrow(/SMT conformance check failed/);
+    // Concrete U64 overflow throws RangeError on .get()
+    const overflowed = smt.U64((1n << 64n) - 1n).add(1n);
+    expect(() => overflowed.get()).toThrow(RangeError);
   });
 });

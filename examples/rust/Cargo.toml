@@ -35,3 +35,8 @@ required-features = ["smt"]
 [[bin]]
 name = "multi-service-world"
 path = "multi_service_world/multi_service_world.rs"
+
+[[bin]]
+name = "smt-ledger"
+path = "smt_ledger/smt_ledger.rs"
+required-features = ["smt"]

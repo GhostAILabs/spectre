@@ -8,8 +8,6 @@ from typing import Any, Literal, Protocol, Union
 
 from ._native import (
     BuiltIn,
-    ConformanceMismatch,
-    ConformanceReport,
     Cvc5,
     FuzzOptions,
     LintWarning,
@@ -18,7 +16,6 @@ from ._native import (
     PhaseGraph,
     Preview,
     SmtConfig,
-    SmtProof,
     SmtReport,
     StepOutcome,
     SymBool,
@@ -29,6 +26,21 @@ from ._native import (
     Z3,
     check_lock_order,
 )
+from ._smt_types import (
+    Bool as _SmtBool,
+    Enum as _SmtEnum,
+    I32 as _SmtI32,
+    I64 as _SmtI64,
+    Int as _SmtInt,
+    SmtProof,
+    SmtProofBuilder,
+    Step as _SmtStep,
+    U32 as _SmtU32,
+    U64 as _SmtU64,
+    run as _smt_run,
+    when as _smt_when,
+    when_with as _smt_when_with,
+)
 
 RuleResult = Union[bool, str]
 TransitionFn = Callable[..., Union[tuple[Any, Iterable[Any]], None]]
@@ -37,15 +49,25 @@ SmtStatus = Literal["proved", "counterexample", "vacuous", "unknown"]
 
 
 class smt:
-    """Namespace grouping Spectre's SMT symbolic inductive prover types and backends."""
+    """Namespace grouping Spectre's SMT dual-mode types, proof builders, and backends."""
 
+    I64 = _SmtI64
+    U64 = _SmtU64
+    I32 = _SmtI32
+    U32 = _SmtU32
+    Int = _SmtInt
+    Bool = _SmtBool
+    Enum = _SmtEnum
+    Step = _SmtStep
+    when = staticmethod(_smt_when)
+    when_with = staticmethod(_smt_when_with)
+    run = staticmethod(_smt_run)
+    SmtProofBuilder = SmtProofBuilder
     SymInt = SymInt
     SymBool = SymBool
     SmtProof = SmtProof
     SmtReport = SmtReport
     SmtConfig = SmtConfig
-    ConformanceReport = ConformanceReport
-    ConformanceMismatch = ConformanceMismatch
     BuiltIn = BuiltIn
     Z3 = Z3
     Cvc5 = Cvc5
@@ -1026,8 +1048,6 @@ __all__ = [
     "Actor",
     "AsyncioDriver",
     "BuiltIn",
-    "ConformanceMismatch",
-    "ConformanceReport",
     "Cvc5",
     "Driver",
     "FuzzOptions",
@@ -1040,6 +1060,7 @@ __all__ = [
     "RuleResult",
     "SmtConfig",
     "SmtProof",
+    "SmtProofBuilder",
     "SmtReport",
     "SmtStatus",
     "StepOutcome",

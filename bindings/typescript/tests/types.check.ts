@@ -6,19 +6,19 @@
 import {
   Actor,
   BuiltIn,
-  ConformanceReport,
   Cvc5,
   Machine,
   Network,
   SmtBackend,
   SmtProof,
+  SmtProofBuilder,
   SmtReport,
   SymBool,
   SymInt,
   System,
   Z3,
   checkLockOrder,
-  type ConformanceMismatch,
+  smt,
   type Driver,
   type LintReport,
   type NarrowState,
@@ -524,30 +524,18 @@ void (null as unknown as _CompatReport);
   const bfsAssumptions: string[] = assumedMachine.verify(10).assumptions;
   void bfsAssumptions;
 
-  const confReport: ConformanceReport = new SmtProof()
-    .var("count", 0, 10)
-    .init(count.eq(0))
-    .invariant("non_negative", count.ge(0))
-    .transition("inc", count.lt(10), { count: count.add(1) })
-    .checkConformance(assumedMachine, {
-      extract: (s) => ({ count: s }),
-      mapEvent: (ev) => (ev === 1 ? ["inc", {}] : null),
-      maxStates: 100,
-    });
-  const confOk: boolean = confReport.ok;
-  const confBounded: ConformanceReport = confReport.assertOkBounded();
-  const confStates: number = confReport.statesChecked;
-  const confTxs: number = confReport.transitionsChecked;
-  const confExh: boolean = confReport.exhaustive;
-  const confMm: ConformanceMismatch | null = confReport.mismatch;
-  const confPretty: string = confReport.formatPretty();
-  void confOk;
-  void confBounded;
-  void confStates;
-  void confTxs;
-  void confExh;
-  void confMm;
-  void confPretty;
+  const smtMachine = new Machine<{ n: smt.U64; flag: smt.Bool }, "inc">({
+    init: { n: smt.U64(0), flag: smt.Bool(false) },
+    events: () => ["inc"],
+    transition: (s, _ev) => smt.run(smt.when(s.n.lt(100), { ...s, n: s.n.add(1) })),
+  });
+  const builder: SmtProofBuilder<{ n: smt.U64; flag: smt.Bool }> = SmtProof.forMachine(
+    smtMachine,
+    { events: { inc: "inc" } }
+  ).invariant("bounded", (s) => s.n.le(100));
+  const builderRep: SmtReport = builder.verify(new BuiltIn()).assertOk();
+  void builder;
+  void builderRep;
 
   const net: Network = Network.fifo(4).withCrash(true).withPartition(true);
   const unrel: Network = Network.unreliable(4)

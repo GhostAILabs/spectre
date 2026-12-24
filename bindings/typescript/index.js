@@ -243,6 +243,9 @@ function canonicalize(value) {
     return `#typed(${ctorName},[${Array.from(bytes).join(",")}])`;
   }
   if (t === "object") {
+    if (value instanceof SmtValue) {
+      return `#smt(${value._typeName},${canonicalize(value.get())})`;
+    }
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) {
       const ctorName =
@@ -2608,57 +2611,6 @@ function serializeVarMap(obj, context) {
   return entries;
 }
 
-class ConformanceReport {
-  constructor(raw) {
-    this.ok = raw.ok;
-    this.statesChecked = raw.statesChecked;
-    this.transitionsChecked = raw.transitionsChecked;
-    this.exhaustive = raw.exhaustive;
-    if (raw.mismatch) {
-      this.mismatch = {
-        reason: raw.mismatch.reason,
-        transition: raw.mismatch.transition ?? null,
-        concreteState: raw.mismatch.concreteState,
-        concreteEvent: raw.mismatch.concreteEvent ?? null,
-        preVars: buildVarRecord(raw.mismatch.preVars),
-        postVars: Array.isArray(raw.mismatch.postVars)
-          ? buildVarRecord(raw.mismatch.postVars)
-          : null,
-      };
-    } else {
-      this.mismatch = null;
-    }
-    this._pretty = raw.pretty;
-  }
-
-  assertOk() {
-    if (!this.ok || this.transitionsChecked === 0) {
-      throw new Error(`SMT conformance check failed:\n${this._pretty}`);
-    }
-    if (!this.exhaustive) {
-      throw new Error(
-        `SMT conformance check did not exhaust state space (increase maxStates or use assertOkBounded):\n${this._pretty}`
-      );
-    }
-    return this;
-  }
-
-  assertOkBounded() {
-    if (!this.ok || this.transitionsChecked === 0) {
-      throw new Error(`SMT conformance check failed:\n${this._pretty}`);
-    }
-    return this;
-  }
-
-  formatPretty() {
-    return this._pretty;
-  }
-
-  toString() {
-    return this._pretty;
-  }
-}
-
 function resolveSmtBackend(backend) {
   if (backend === undefined || backend === null || backend instanceof BuiltIn) {
     return { kind: "builtin", binary: undefined };
@@ -2890,190 +2842,813 @@ class SmtProof {
     return new SmtReport(raw);
   }
 
-  checkConformance(machine, opts) {
+  static forMachine(machine, opts) {
     if (!(machine instanceof Machine)) {
-      throw new TypeError("SmtProof.checkConformance(machine, opts): machine must be a Machine");
+      throw new TypeError("SmtProof.forMachine(machine, opts): machine must be a Machine");
     }
-    if (!opts || typeof opts !== "object") {
+    if (!opts || typeof opts !== "object" || opts.events === undefined) {
       throw new TypeError(
-        "SmtProof.checkConformance(machine, opts): opts must be an object with { extract, mapEvent, maxStates? }"
+        "SmtProof.forMachine(machine, opts): opts must be an object with { events, step? }"
       );
     }
-    const { extract, mapEvent, maxStates = 10_000 } = opts;
-    if (typeof extract !== "function") {
-      throw new TypeError("SmtProof.checkConformance: opts.extract must be a function");
-    }
-    if (typeof mapEvent !== "function") {
-      throw new TypeError("SmtProof.checkConformance: opts.mapEvent must be a function");
-    }
-    if (
-      typeof maxStates !== "number" ||
-      !Number.isInteger(maxStates) ||
-      maxStates < 0 ||
-      maxStates > 0xffffffff
-    ) {
+    const init = machine._init;
+    if (init === null || typeof init !== "object" || Array.isArray(init)) {
       throw new TypeError(
-        "SmtProof.checkConformance: opts.maxStates must be a non-negative 32-bit integer"
+        "SmtProof.forMachine requires machine.init to be a plain object with smt.* fields"
       );
     }
-    if (typeof machine._events !== "function") {
-      throw new TypeError("SmtProof.checkConformance: machine must define `events`");
-    }
 
-    const keyOf = (state) => {
-      const k = machine._stateKey ? machine._stateKey(state) : state;
-      return canonicalize(k);
-    };
-    const describeVal = (val) => {
-      try {
-        return canonicalize(val);
-      } catch {
-        return String(val);
-      }
-    };
+    const proof = new SmtProof();
+    const smtFields = Object.create(null);
+    const opaqueKeys = new Set();
 
-    const initDesc = describeVal(machine._init);
-    const native = getNative();
-    const spec = this._buildSpec();
-
-    const v0 = serializeVarMap(extract(machine._init), "extract(init)");
-    const initErr = native.smtConformanceCheckInitRaw(spec, initDesc, v0);
-    if (initErr) {
-      return new ConformanceReport(initErr);
-    }
-
-    if (maxStates === 0) {
-      return new ConformanceReport(native.smtConformanceFinishOkRaw(0, 0, false));
-    }
-
-    const assumptions =
-      Array.isArray(machine._assumptions) && machine._assumptions.length > 0
-        ? machine._assumptions
-        : null;
-
-    const visited = new Set([keyOf(machine._init)]);
-    const queue = [{ state: machine._init, vars: v0 }];
-    let qHead = 0;
-    let statesChecked = 1;
-    let transitionsChecked = 0;
-    let hitLimit = false;
-
-    while (qHead < queue.length) {
-      const entry = queue[qHead++];
-      const state = entry.state;
-      let cachedVars = entry.vars;
-      const events = machine._events(state);
-      if (!Array.isArray(events)) {
-        throw new TypeError("events(state) must return an array");
-      }
-
-      for (const ev of events) {
-        if (assumptions) {
-          let assumed = true;
-          for (const rule of assumptions) {
-            const out = rule.check(state, ev);
-            if (out === false || typeof out === "string") {
-              assumed = false;
-              break;
-            }
-            if (out !== true) {
-              throw new TypeError(
-                `assume rule '${rule.name}' must return a boolean or failure string`
-              );
-            }
-          }
-          if (!assumed) {
-            continue;
-          }
-        }
-
-        const beforeKey = canonicalize(state);
-        const res = machine._transition(state, ev, machine._ctx);
-        if (canonicalize(state) !== beforeKey) {
-          throw new TypeError(
-            "transition mutated input state in place; return a new state instead"
-          );
-        }
-        if (res === null || res === undefined) {
-          continue;
-        }
-        if (!Array.isArray(res) || res.length < 1 || res.length > 2) {
-          throw new TypeError(
-            "transition(state, event, ctx) must return null/undefined or [nextState, effects?]"
-          );
-        }
-        const nextState = res[0];
-        if (!cachedVars) {
-          cachedVars = serializeVarMap(extract(state), "extract(state)");
-        }
-        const nextVars = serializeVarMap(extract(nextState), "extract(nextState)");
-        const preDesc = describeVal(state);
-        const eventDesc = describeVal(ev);
-
-        const mapped = mapEvent(ev);
-        if (mapped === null || mapped === undefined) {
-          const stutterErr = native.smtConformanceCheckStutterRaw(
-            spec,
-            preDesc,
-            eventDesc,
-            cachedVars,
-            nextVars,
-            statesChecked,
-            transitionsChecked
-          );
-          if (stutterErr) {
-            return new ConformanceReport(stutterErr);
-          }
+    for (const key of Object.keys(init)) {
+      const val = init[key];
+      if (val instanceof SmtValue) {
+        const bounds = val._smtBounds();
+        if (bounds === null) {
+          proof.unboundedVar(key);
         } else {
-          if (!Array.isArray(mapped) || mapped.length !== 2 || typeof mapped[0] !== "string") {
+          proof.var(key, bounds[0], bounds[1]);
+        }
+        proof.init(SymInt.var(key).eq(val._smtConcrete()));
+        smtFields[key] = val._smtMakeSym(key);
+      } else {
+        opaqueKeys.add(key);
+      }
+    }
+
+    const smtFieldNames = Object.keys(smtFields);
+    if (smtFieldNames.length === 0) {
+      throw new Error(
+        "SmtProof.forMachine requires at least one smt.* field on machine.init"
+      );
+    }
+
+    const symState = new Proxy(smtFields, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && opaqueKeys.has(prop)) {
+          throw new TypeError(
+            `Non-SMT field ${JSON.stringify(prop)} cannot be accessed during symbolic SMT extraction; ` +
+              "use an smt.* type (smt.I64, smt.U64, smt.I32, smt.U32, smt.Int, smt.Bool, smt.Enum)"
+          );
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+      ownKeys(target) {
+        return Reflect.ownKeys(target);
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    });
+
+    const stepFn = opts.step !== undefined ? opts.step : machine._transition;
+    if (typeof stepFn !== "function") {
+      throw new TypeError("SmtProof.forMachine: step/transition must be a function");
+    }
+
+    const eventEntries = Array.isArray(opts.events)
+      ? opts.events
+      : Object.entries(opts.events);
+
+    const prevMode = smtSymbolicMode;
+    smtSymbolicMode = true;
+    try {
+      for (const entry of eventEntries) {
+        if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string") {
+          throw new TypeError(
+            "SmtProof.forMachine: events must be a Record<string, template> or [name, template][]"
+          );
+        }
+        const [trName, evTemplate] = entry;
+        const { symEvent, params } = buildSymbolicEvent(trName, evTemplate);
+        const res = stepFn(symState, symEvent, machine._ctx);
+        if (!(res instanceof SmtStep)) {
+          throw new TypeError(
+            `SmtProof.forMachine: transition/step for ${JSON.stringify(trName)} must return smt.Step ` +
+              "(use smt.when / smt.whenWith / smt.run)"
+          );
+        }
+
+        const liveBranches = res._branches.filter(
+          (b) => !(!b.guard.isSymbolic && !b.guard.get())
+        );
+        const multi = liveBranches.length > 1;
+        let priorNeg = null;
+
+        for (let idx = 0; idx < liveBranches.length; idx++) {
+          const branch = liveBranches[idx];
+          const rawGuard = branch.guard.asSym();
+          const effGuard = priorNeg === null ? rawGuard : priorNeg.and(rawGuard);
+          const branchName = multi ? `${trName}#${idx}` : trName;
+
+          const nextState = branch.nextState;
+          if (nextState === null || typeof nextState !== "object") {
             throw new TypeError(
-              "mapEvent(event) must return null/undefined or [transitionName, params]"
+              `SmtProof.forMachine: nextState for ${JSON.stringify(branchName)} must be an object`
             );
           }
-          const [txName, paramsObj] = mapped;
-          const params =
-            paramsObj === null || paramsObj === undefined
-              ? []
-              : serializeVarMap(paramsObj, "mapEvent params");
-          const stepErr = native.smtConformanceCheckStepRaw(
-            spec,
-            preDesc,
-            eventDesc,
-            txName,
-            params,
-            cachedVars,
-            nextVars,
-            statesChecked,
-            transitionsChecked
-          );
-          if (stepErr) {
-            return new ConformanceReport(stepErr);
-          }
-          transitionsChecked += 1;
-        }
 
-        const nextKey = keyOf(nextState);
-        if (!visited.has(nextKey)) {
-          if (visited.size < maxStates) {
-            visited.add(nextKey);
-            statesChecked += 1;
-            queue.push({ state: nextState, vars: nextVars });
-          } else {
-            hitLimit = true;
+          const updates = Object.create(null);
+          for (const fname of smtFieldNames) {
+            if (!Object.prototype.hasOwnProperty.call(nextState, fname)) {
+              throw new TypeError(
+                `SmtProof.forMachine: nextState missing SMT field ${JSON.stringify(fname)}`
+              );
+            }
+            const nval = nextState[fname];
+            if (!(nval instanceof SmtValue)) {
+              throw new TypeError(
+                `SmtProof.forMachine: nextState[${JSON.stringify(fname)}] must be an smt.* value`
+              );
+            }
+            updates[fname] = nval._smtExpr();
           }
+
+          if (Object.keys(params).length > 0) {
+            proof.transition(branchName, effGuard, updates, params);
+          } else {
+            proof.transition(branchName, effGuard, updates);
+          }
+
+          const neg = rawGuard.not();
+          priorNeg = priorNeg === null ? neg : priorNeg.and(neg);
         }
       }
+    } finally {
+      smtSymbolicMode = prevMode;
     }
 
-    return new ConformanceReport(
-      native.smtConformanceFinishOkRaw(
-        statesChecked,
-        transitionsChecked,
-        !hitLimit && qHead === queue.length
-      )
-    );
+    return new SmtProofBuilder(proof, symState);
   }
 }
+
+// ============================================================================
+// Dual-Mode SMT Machine Types (`smt.I64`, `smt.U64`, `smt.Bool`, `smt.Enum`, ...)
+// ============================================================================
+
+const I32_MIN = -(1n << 31n);
+const I32_MAX = (1n << 31n) - 1n;
+const U32_MAX = (1n << 32n) - 1n;
+const I64_MIN = -(1n << 63n);
+const I64_MAX = (1n << 63n) - 1n;
+const U64_MAX = (1n << 64n) - 1n;
+
+const SMT_CTOR_META = Symbol("spectre.smtCtorMeta");
+let smtSymbolicMode = false;
+
+function toBigIntStrict(val, label) {
+  if (typeof val === "bigint") return val;
+  if (typeof val === "number" && Number.isInteger(val)) {
+    if (!Number.isSafeInteger(val)) {
+      throw new RangeError(`${label}: unsafe integer ${val}; pass a bigint instead`);
+    }
+    return BigInt(val);
+  }
+  throw new TypeError(`${label}: expected integer number or bigint, got ${typeof val}`);
+}
+
+class SmtValue {
+  _smtBounds() {
+    throw new Error("not implemented");
+  }
+  _smtConcrete() {
+    throw new Error("not implemented");
+  }
+  _smtExpr() {
+    throw new Error("not implemented");
+  }
+  _smtMakeSym(_name) {
+    throw new Error("not implemented");
+  }
+}
+
+function asSmtBool(val) {
+  if (val instanceof SmtBoolClass) return val;
+  if (typeof val === "boolean") return new SmtBoolClass(val);
+  if (val instanceof SymBool) return SmtBoolClass._fromSym(val);
+  throw new TypeError(`expected smt.Bool or boolean, got ${typeof val}`);
+}
+
+class SmtBoolClass extends SmtValue {
+  constructor(value) {
+    super();
+    if (typeof value !== "boolean") {
+      throw new TypeError(`smt.Bool expects boolean, got ${typeof value}`);
+    }
+    this._typeName = "Bool";
+    this._value = value;
+    this._sym = null;
+    this._symVar = null;
+  }
+
+  static _fromSym(expr) {
+    const obj = Object.create(SmtBoolClass.prototype);
+    obj._typeName = "Bool";
+    obj._value = null;
+    obj._sym = expr;
+    obj._symVar = null;
+    return obj;
+  }
+
+  static _fromSymVar(name) {
+    const obj = Object.create(SmtBoolClass.prototype);
+    obj._typeName = "Bool";
+    obj._value = null;
+    obj._sym = SymBool.var(name);
+    obj._symVar = name;
+    return obj;
+  }
+
+  get isSymbolic() {
+    return this._sym !== null;
+  }
+
+  get() {
+    if (this._value === null) {
+      throw new TypeError("cannot call .get() on a symbolic smt.Bool");
+    }
+    return this._value;
+  }
+
+  asSym() {
+    if (this._sym !== null) return this._sym;
+    return SymBool.const(this._value);
+  }
+
+  _smtBounds() {
+    return [0n, 1n];
+  }
+
+  _smtConcrete() {
+    return this.get() ? 1n : 0n;
+  }
+
+  _smtExpr() {
+    if (this._value !== null) return SymInt.const(this._value ? 1n : 0n);
+    if (this._symVar !== null) return SymInt.var(this._symVar);
+    return SymInt.ite(this._sym, 1n, 0n);
+  }
+
+  _smtMakeSym(name) {
+    return SmtBoolClass._fromSymVar(name);
+  }
+
+  and(other) {
+    const rhs = asSmtBool(other);
+    if (this._value !== null && rhs._value !== null) {
+      return new SmtBoolClass(this._value && rhs._value);
+    }
+    return SmtBoolClass._fromSym(this.asSym().and(rhs.asSym()));
+  }
+
+  or(other) {
+    const rhs = asSmtBool(other);
+    if (this._value !== null && rhs._value !== null) {
+      return new SmtBoolClass(this._value || rhs._value);
+    }
+    return SmtBoolClass._fromSym(this.asSym().or(rhs.asSym()));
+  }
+
+  not() {
+    if (this._value !== null) {
+      return new SmtBoolClass(!this._value);
+    }
+    return SmtBoolClass._fromSym(this.asSym().not());
+  }
+
+  implies(other) {
+    const rhs = asSmtBool(other);
+    if (this._value !== null && rhs._value !== null) {
+      return new SmtBoolClass(!this._value || rhs._value);
+    }
+    return SmtBoolClass._fromSym(this.asSym().implies(rhs.asSym()));
+  }
+
+  eq(other) {
+    const rhs = asSmtBool(other);
+    if (this._value !== null && rhs._value !== null) {
+      return new SmtBoolClass(this._value === rhs._value);
+    }
+    const a = this.asSym();
+    const b = rhs.asSym();
+    return SmtBoolClass._fromSym(a.implies(b).and(b.implies(a)));
+  }
+
+  ne(other) {
+    return this.eq(other).not();
+  }
+}
+
+SmtBoolClass[SMT_CTOR_META] = {
+  bounds: [0n, 1n],
+  makeSym: (name) => SmtBoolClass._fromSymVar(name),
+};
+
+class SmtIntField extends SmtValue {
+  constructor(value, typeName, bounds) {
+    super();
+    const v = toBigIntStrict(value, `smt.${typeName}`);
+    if (bounds !== null) {
+      const [lo, hi] = bounds;
+      if (v < lo || v > hi) {
+        throw new RangeError(
+          `smt.${typeName} value ${v} outside bounds [${lo}, ${hi}]`
+        );
+      }
+    }
+    this._typeName = typeName;
+    this._bounds = bounds;
+    this._value = v;
+    this._sym = null;
+  }
+
+  static _fromRaw(cls, value) {
+    const obj = Object.create(cls.prototype);
+    obj._typeName = cls._TYPE_NAME;
+    obj._bounds = cls._BOUNDS;
+    obj._value = value;
+    obj._sym = null;
+    return obj;
+  }
+
+  static _fromSym(cls, expr) {
+    const obj = Object.create(cls.prototype);
+    obj._typeName = cls._TYPE_NAME;
+    obj._bounds = cls._BOUNDS;
+    obj._value = null;
+    obj._sym = expr;
+    return obj;
+  }
+
+  get isSymbolic() {
+    return this._sym !== null;
+  }
+
+  get() {
+    if (this._value === null) {
+      throw new TypeError(`cannot call .get() on a symbolic smt.${this._typeName}`);
+    }
+    if (this._bounds !== null) {
+      const [lo, hi] = this._bounds;
+      if (this._value < lo || this._value > hi) {
+        throw new RangeError(
+          `arithmetic overflow/underflow in smt.${this._typeName}: ` +
+            `value ${this._value} outside [${lo}, ${hi}]`
+        );
+      }
+    }
+    return this._value;
+  }
+
+  asSym() {
+    if (this._sym !== null) return this._sym;
+    return SymInt.const(this._value);
+  }
+
+  _smtBounds() {
+    return this._bounds;
+  }
+
+  _smtConcrete() {
+    return this.get();
+  }
+
+  _smtExpr() {
+    return this.asSym();
+  }
+
+  _smtMakeSym(name) {
+    return SmtIntField._fromSym(this.constructor, SymInt.var(name));
+  }
+
+  _coerce(other) {
+    if (other instanceof SmtIntField) {
+      return { val: other._value, sym: other._sym };
+    }
+    if (other instanceof SymInt) {
+      return { val: null, sym: other };
+    }
+    if (typeof other === "bigint" || (typeof other === "number" && Number.isInteger(other))) {
+      return { val: toBigIntStrict(other, `smt.${this._typeName}`), sym: null };
+    }
+    throw new TypeError(
+      `unsupported operand type for smt.${this._typeName}: ${typeof other}`
+    );
+  }
+
+  add(other) {
+    const { val, sym } = this._coerce(other);
+    if (this._value !== null && val !== null) {
+      return SmtIntField._fromRaw(this.constructor, this._value + val);
+    }
+    const rhs = sym !== null ? sym : SymInt.const(val);
+    return SmtIntField._fromSym(this.constructor, this.asSym().add(rhs));
+  }
+
+  sub(other) {
+    const { val, sym } = this._coerce(other);
+    if (this._value !== null && val !== null) {
+      return SmtIntField._fromRaw(this.constructor, this._value - val);
+    }
+    const rhs = sym !== null ? sym : SymInt.const(val);
+    return SmtIntField._fromSym(this.constructor, this.asSym().sub(rhs));
+  }
+
+  mul(other) {
+    const { val, sym } = this._coerce(other);
+    if (this._value !== null && val !== null) {
+      return SmtIntField._fromRaw(this.constructor, this._value * val);
+    }
+    const rhs = sym !== null ? sym : SymInt.const(val);
+    return SmtIntField._fromSym(this.constructor, this.asSym().mul(rhs));
+  }
+
+  div(other) {
+    const { val, sym } = this._coerce(other);
+    if (this._value !== null && val !== null) {
+      if (val === 0n) throw new RangeError("division by zero");
+      // Euclidean division matching SMT-LIB2 `div`
+      let q = this._value / val;
+      let r = this._value % val;
+      if (r < 0n) {
+        q += val > 0n ? -1n : 1n;
+      }
+      return SmtIntField._fromRaw(this.constructor, q);
+    }
+    const rhs = sym !== null ? sym : SymInt.const(val);
+    return SmtIntField._fromSym(this.constructor, this.asSym().div(rhs));
+  }
+
+  mod(other) {
+    const { val, sym } = this._coerce(other);
+    if (this._value !== null && val !== null) {
+      if (val === 0n) throw new RangeError("modulo by zero");
+      let r = this._value % val;
+      if (r < 0n) {
+        r += val > 0n ? val : -val;
+      }
+      return SmtIntField._fromRaw(this.constructor, r);
+    }
+    const rhs = sym !== null ? sym : SymInt.const(val);
+    return SmtIntField._fromSym(this.constructor, this.asSym().mod(rhs));
+  }
+
+  neg() {
+    if (this._value !== null) {
+      return SmtIntField._fromRaw(this.constructor, -this._value);
+    }
+    return SmtIntField._fromSym(this.constructor, this.asSym().neg());
+  }
+
+  eq(other) {
+    const { val, sym } = this._coerce(other);
+    if (this._value !== null && val !== null) {
+      return new SmtBoolClass(this._value === val);
+    }
+    const rhs = sym !== null ? sym : SymInt.const(val);
+    return SmtBoolClass._fromSym(this.asSym().eq(rhs));
+  }
+
+  ne(other) {
+    const { val, sym } = this._coerce(other);
+    if (this._value !== null && val !== null) {
+      return new SmtBoolClass(this._value !== val);
+    }
+    const rhs = sym !== null ? sym : SymInt.const(val);
+    return SmtBoolClass._fromSym(this.asSym().ne(rhs));
+  }
+
+  lt(other) {
+    const { val, sym } = this._coerce(other);
+    if (this._value !== null && val !== null) {
+      return new SmtBoolClass(this._value < val);
+    }
+    const rhs = sym !== null ? sym : SymInt.const(val);
+    return SmtBoolClass._fromSym(this.asSym().lt(rhs));
+  }
+
+  le(other) {
+    const { val, sym } = this._coerce(other);
+    if (this._value !== null && val !== null) {
+      return new SmtBoolClass(this._value <= val);
+    }
+    const rhs = sym !== null ? sym : SymInt.const(val);
+    return SmtBoolClass._fromSym(this.asSym().le(rhs));
+  }
+
+  gt(other) {
+    const { val, sym } = this._coerce(other);
+    if (this._value !== null && val !== null) {
+      return new SmtBoolClass(this._value > val);
+    }
+    const rhs = sym !== null ? sym : SymInt.const(val);
+    return SmtBoolClass._fromSym(this.asSym().gt(rhs));
+  }
+
+  ge(other) {
+    const { val, sym } = this._coerce(other);
+    if (this._value !== null && val !== null) {
+      return new SmtBoolClass(this._value >= val);
+    }
+    const rhs = sym !== null ? sym : SymInt.const(val);
+    return SmtBoolClass._fromSym(this.asSym().ge(rhs));
+  }
+}
+
+function makeIntSubclass(typeName, bounds) {
+  class Sub extends SmtIntField {
+    constructor(value) {
+      super(value, typeName, bounds);
+    }
+    static ite(cond, thenVal, elseVal) {
+      const c = asSmtBool(cond);
+      if (!c.isSymbolic) {
+        const chosen = c.get() ? thenVal : elseVal;
+        return chosen instanceof Sub ? chosen : new Sub(chosen);
+      }
+      const t = thenVal instanceof SmtIntField ? thenVal.asSym() : SymInt.const(toBigIntStrict(thenVal, `smt.${typeName}.ite`));
+      const e = elseVal instanceof SmtIntField ? elseVal.asSym() : SymInt.const(toBigIntStrict(elseVal, `smt.${typeName}.ite`));
+      return SmtIntField._fromSym(Sub, SymInt.ite(c.asSym(), t, e));
+    }
+  }
+  Sub._TYPE_NAME = typeName;
+  Sub._BOUNDS = bounds;
+  Sub[SMT_CTOR_META] = {
+    bounds,
+    makeSym: (name) => SmtIntField._fromSym(Sub, SymInt.var(name)),
+  };
+  return new Proxy(Sub, {
+    apply(target, _thisArg, args) {
+      return new target(...args);
+    },
+  });
+}
+
+const SmtI64 = makeIntSubclass("I64", [I64_MIN, I64_MAX]);
+const SmtU64 = makeIntSubclass("U64", [0n, U64_MAX]);
+const SmtI32 = makeIntSubclass("I32", [I32_MIN, I32_MAX]);
+const SmtU32 = makeIntSubclass("U32", [0n, U32_MAX]);
+const SmtInt = makeIntSubclass("Int", null);
+
+const SmtBool = new Proxy(SmtBoolClass, {
+  apply(target, _thisArg, args) {
+    return new target(...args);
+  },
+});
+
+class SmtEnumClass extends SmtValue {
+  constructor(value, variants) {
+    super();
+    if (!Array.isArray(variants) || variants.length === 0) {
+      throw new TypeError("smt.Enum(value, variants): variants must be a non-empty array");
+    }
+    const resolved = Object.freeze([...variants]);
+    if (!resolved.includes(value)) {
+      throw new RangeError(
+        `smt.Enum value ${JSON.stringify(value)} not in variants ${JSON.stringify(resolved)}`
+      );
+    }
+    this._typeName = "Enum";
+    this._variants = resolved;
+    this._value = value;
+    this._sym = null;
+  }
+
+  static _fromSym(expr, variants) {
+    const obj = Object.create(SmtEnumClass.prototype);
+    obj._typeName = "Enum";
+    obj._variants = variants;
+    obj._value = null;
+    obj._sym = expr;
+    return obj;
+  }
+
+  get isSymbolic() {
+    return this._sym !== null;
+  }
+
+  get variants() {
+    return this._variants;
+  }
+
+  get() {
+    if (this._sym !== null) {
+      throw new TypeError("cannot call .get() on a symbolic smt.Enum");
+    }
+    return this._value;
+  }
+
+  asSym() {
+    if (this._sym !== null) return this._sym;
+    return SymInt.const(this._variants.indexOf(this._value));
+  }
+
+  _smtBounds() {
+    return [0n, BigInt(this._variants.length - 1)];
+  }
+
+  _smtConcrete() {
+    return BigInt(this._variants.indexOf(this.get()));
+  }
+
+  _smtExpr() {
+    return this.asSym();
+  }
+
+  _smtMakeSym(name) {
+    return SmtEnumClass._fromSym(SymInt.var(name), this._variants);
+  }
+
+  _coerceOther(other) {
+    if (other instanceof SmtEnumClass) {
+      if (
+        other._variants.length !== this._variants.length ||
+        other._variants.some((v, i) => v !== this._variants[i])
+      ) {
+        throw new TypeError("cannot compare smt.Enum values with different variant sets");
+      }
+      return { val: other._value, sym: other._sym };
+    }
+    if (this._variants.includes(other)) {
+      return { val: other, sym: null };
+    }
+    throw new RangeError(
+      `${JSON.stringify(other)} is not a valid variant of ${JSON.stringify(this._variants)}`
+    );
+  }
+
+  eq(other) {
+    const { val, sym } = this._coerceOther(other);
+    if (this._sym === null && sym === null) {
+      return new SmtBoolClass(this._value === val);
+    }
+    const rhs = sym !== null ? sym : SymInt.const(this._variants.indexOf(val));
+    return SmtBoolClass._fromSym(this.asSym().eq(rhs));
+  }
+
+  ne(other) {
+    const { val, sym } = this._coerceOther(other);
+    if (this._sym === null && sym === null) {
+      return new SmtBoolClass(this._value !== val);
+    }
+    const rhs = sym !== null ? sym : SymInt.const(this._variants.indexOf(val));
+    return SmtBoolClass._fromSym(this.asSym().ne(rhs));
+  }
+
+  is(variant) {
+    return this.eq(variant);
+  }
+}
+
+const SmtEnum = new Proxy(SmtEnumClass, {
+  apply(target, _thisArg, args) {
+    return new target(...args);
+  },
+});
+
+class SmtStep {
+  constructor(branches = []) {
+    this._branches = branches;
+  }
+
+  static reject() {
+    return new SmtStep([]);
+  }
+
+  orElse(other) {
+    if (!(other instanceof SmtStep)) {
+      throw new TypeError("Step.orElse expects an smt.Step");
+    }
+    return new SmtStep([...this._branches, ...other._branches]);
+  }
+}
+
+function smtWhen(cond, nextState) {
+  return new SmtStep([{ guard: asSmtBool(cond), nextState, effects: [] }]);
+}
+
+function smtWhenWith(cond, nextState, effects) {
+  const fx = Array.isArray(effects) ? effects : Array.from(effects);
+  return new SmtStep([{ guard: asSmtBool(cond), nextState, effects: fx }]);
+}
+
+function smtRun(step) {
+  if (!(step instanceof SmtStep)) {
+    throw new TypeError("smt.run expects an smt.Step");
+  }
+  if (smtSymbolicMode) {
+    return step;
+  }
+  for (const branch of step._branches) {
+    if (branch.guard.isSymbolic) {
+      throw new TypeError(
+        "smt.run called with a symbolic guard outside SmtProof.forMachine"
+      );
+    }
+    if (branch.guard.get()) {
+      return [branch.nextState, branch.effects];
+    }
+  }
+  return null;
+}
+
+function buildSymbolicEvent(trName, template) {
+  const params = Object.create(null);
+
+  function convert(val, path) {
+    if (val !== null && val !== undefined && val[SMT_CTOR_META]) {
+      const meta = val[SMT_CTOR_META];
+      const paramName = path ? `${trName}__${path}` : `${trName}__arg`;
+      params[paramName] = meta.bounds;
+      return meta.makeSym(paramName);
+    }
+    if (val instanceof SmtValue) {
+      const paramName = path ? `${trName}__${path}` : `${trName}__arg`;
+      params[paramName] = val._smtBounds();
+      return val._smtMakeSym(paramName);
+    }
+    if (Array.isArray(val)) {
+      return val.map((item, idx) => convert(item, path ? `${path}_${idx}` : String(idx)));
+    }
+    if (val !== null && typeof val === "object") {
+      const proto = Object.getPrototypeOf(val);
+      if (proto === Object.prototype || proto === null) {
+        const out = {};
+        for (const k of Object.keys(val)) {
+          out[k] = convert(val[k], path ? `${path}_${k}` : k);
+        }
+        return out;
+      }
+    }
+    return val;
+  }
+
+  const symEvent = convert(template, "");
+  return { symEvent, params };
+}
+
+class SmtProofBuilder {
+  constructor(proof, symState) {
+    this._proof = proof;
+    this._symState = symState;
+  }
+
+  invariant(name, pred) {
+    const cond = asSmtBool(pred(this._symState));
+    this._proof.invariant(name, cond.asSym());
+    return this;
+  }
+
+  assume(name, pred) {
+    const cond = asSmtBool(pred(this._symState));
+    this._proof.assume(name, cond.asSym());
+    return this;
+  }
+
+  toSmtlib2Base() {
+    return this._proof.toSmtlib2Base();
+  }
+
+  toSmtlib2Step(transitionIdx) {
+    return this._proof.toSmtlib2Step(transitionIdx);
+  }
+
+  verify(backend, config) {
+    return this._proof.verify(backend, config);
+  }
+
+  asProof() {
+    return this._proof;
+  }
+
+  intoProof() {
+    return this._proof;
+  }
+}
+
+const smt = Object.freeze({
+  I64: SmtI64,
+  U64: SmtU64,
+  I32: SmtI32,
+  U32: SmtU32,
+  Int: SmtInt,
+  Bool: SmtBool,
+  Enum: SmtEnum,
+  Step: SmtStep,
+  when: smtWhen,
+  whenWith: smtWhenWith,
+  run: smtRun,
+  SmtProofBuilder,
+  SymInt,
+  SymBool,
+  SmtProof,
+  SmtReport,
+  BuiltIn,
+  Z3,
+  Cvc5,
+});
 
 function canonicalPair(a, b) {
   return a <= b ? [a, b] : [b, a];
@@ -3602,12 +4177,13 @@ module.exports = {
   SymInt,
   SymBool,
   SmtProof,
+  SmtProofBuilder,
   SmtReport,
-  ConformanceReport,
   SmtBackend,
   BuiltIn,
   Z3,
   Cvc5,
+  smt,
 };
 
 Object.defineProperty(module.exports, Symbol.for("spectre.internal.native"), {

@@ -270,13 +270,13 @@ proof.verify().assert_ok()
 
 Use `.assume(name, expr)` on `SmtProof` to state named environment assumptions once rather than repeating them in every transition guard: assumptions are conjoined into both the initial-state query (`init ∧ assumptions` — reporting `Vacuous` if unsatisfiable) and every transition's pre-state query, and are recorded in `report.assumptions()` (Rust) / `report.assumptions` (Python & TypeScript) and `format_pretty()`.
 
-### Linking a concrete `Machine` to `SmtProof` (`check_conformance`)
+### Deriving an `SmtProof` directly from your `Machine` (`SmtProof::for_machine`)
 
-An inductive `SmtProof` proves properties of the symbolic model; to check that your concrete `Machine` actually refines that symbolic model, call `proof.check_conformance(...)` (Rust / Python) or `proof.checkConformance(machine, { extract, mapEvent, maxStates })` (TypeScript):
+Instead of maintaining a separate symbolic model alongside your concrete `Machine`, write your state and transition once using Spectre's dual-mode `smt.*` types (`I64`, `U64`, `I32`, `U32`, `Int`, `Bool`, `Enum`) and guarded step combinators (`smt::when` / `smt::when_with` / `smt::run`):
 
-- Verifies the concrete initial state satisfies declared bounds, `init`, `assume`, and `invariant` constraints.
-- Explores reachable concrete states via BFS up to `max_states` and, for every accepted transition mapped by `map_event(event) -> Some((tx_name, params))`, verifies parameter bounds, the SMT guard, every symbolic update, the frame condition (unmentioned state variables remain unchanged), and post-state bounds.
-- Call `.assert_ok()` / `.assertOk()` on the returned `ConformanceReport` — it fails closed on any mismatch, vacuous 0-transition conformance, or non-exhaustive truncation (use `.assert_ok_bounded()` / `.assertOkBounded()` for bounded prefixes).
+- **One source of truth:** the exact same `Machine` runs concretely in `Actor`, explores reachable states via explicit-state BFS (`Proof` / `machine.verify()`), and extracts an inductive `SmtProof` via `SmtProof::for_machine(...)` (Python: `SmtProof.for_machine(machine, events=...)`, TypeScript: `SmtProof.forMachine(machine, { events })`).
+- **Automatic integer bounds & overflow detection:** `smt::U64` enforces `[0, 2^64 - 1]` (and `I64`, `I32`, `U32` enforce their exact bit-width ranges) as implicit SMT invariants, catching arithmetic overflow/underflow automatically.
+- **Opaque non-SMT field protection:** in Rust `#[derive(SmtState)]` enforces at compile time that all state fields are `smt::*` types, and in Python & TypeScript an opaque sentinel / `Proxy` keeps metadata fields (like `order_id: str`) out of the symbolic model and throws `TypeError` immediately if a transition reads a non-SMT field during symbolic extraction.
 
 `report.is_inductive_step()` in Rust, `report.is_inductive_step` in Python and `report.isInductiveStep` in TypeScript identify a counterexample to the induction step. A failed induction step can start in an unreachable state. Check reachability before treating it as a production bug. `SmtOutcome::Vacuous` (`report.is_vacuous()` in Rust) is not a proof. Check for contradictory initial constraints or a missing invariant. `report.is_unknown()` means the prover couldn't decide.
 

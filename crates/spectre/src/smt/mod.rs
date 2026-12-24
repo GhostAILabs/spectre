@@ -32,19 +32,20 @@
 //! [`SmtOutcome::Unknown`].
 
 pub mod backend;
-#[cfg(feature = "verify")]
-mod conformance;
 mod expr;
 mod interval;
 mod probe;
 mod proof;
 mod smtlib;
+mod types;
 
 pub use backend::SmtBackend;
-#[cfg(feature = "verify")]
-#[doc(hidden)]
-pub use conformance::ConformanceChecker;
-#[cfg(feature = "verify")]
-pub use conformance::{ConformanceMismatch, ConformanceReport};
 pub use expr::{SymBool, SymInt};
 pub use proof::{SmtConfig, SmtOutcome, SmtProof, SmtReport};
+pub use types::{
+    Bool, Enum, I32, I64, Int, SmtEnum, SmtEvent, SmtField, SmtFieldSpec, SmtProofBuilder,
+    SmtState, Step, Symbolic, SymbolicEvent, U32, U64, run, when, when_with,
+};
+
+#[cfg(feature = "derive")]
+pub use spectre_macros::{SmtEnum, SmtEvent, SmtState};

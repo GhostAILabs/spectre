@@ -696,44 +696,33 @@ export declare class SmtReport {
   toString(): string;
 }
 
-/** Concrete mismatch witnessed by `SmtProof.checkConformance`. */
-export interface ConformanceMismatch {
-  readonly reason: string;
-  readonly transition: string | null;
-  readonly concreteState: string;
-  readonly concreteEvent: string | null;
-  readonly preVars: Record<string, number | bigint>;
-  readonly postVars: Record<string, number | bigint> | null;
+/** Options for `SmtProof.forMachine`. */
+export interface ForMachineOptions<S, E, Fx = unknown, Ctx = undefined> {
+  events: Record<string, unknown> | readonly (readonly [string, unknown])[];
+  step?: (state: S, event: E, ctx: Ctx) => smt.Step<S, Fx>;
 }
 
-/** Summary report returned by `SmtProof.checkConformance`. */
-export declare class ConformanceReport {
+/** Typed inductive proof builder derived from a `Machine` using `smt.*` types. */
+export declare class SmtProofBuilder<S> {
   private constructor();
 
-  readonly ok: boolean;
-  readonly statesChecked: number;
-  readonly transitionsChecked: number;
-  readonly exhaustive: boolean;
-  readonly mismatch: ConformanceMismatch | null;
-
-  assertOk(): this;
-  assertOkBounded(): this;
-  formatPretty(): string;
-  toString(): string;
-}
-
-/** Options for `SmtProof.checkConformance`. */
-export interface CheckConformanceOptions<S, E> {
-  extract: (state: S) => Record<string, number | bigint | boolean>;
-  mapEvent: (
-    event: E
-  ) => [string, Record<string, number | bigint | boolean>] | null | undefined;
-  maxStates?: number;
+  invariant(name: string, pred: (state: S) => smt.Bool | boolean): this;
+  assume(name: string, pred: (state: S) => smt.Bool | boolean): this;
+  toSmtlib2Base(): string;
+  toSmtlib2Step(transitionIdx: number): string;
+  verify(backend?: SmtBackend, config?: SmtConfig): SmtReport;
+  asProof(): SmtProof;
+  intoProof(): SmtProof;
 }
 
 /** Inductive safety proof builder over symbolic integer and boolean variables. */
 export declare class SmtProof {
   constructor();
+
+  static forMachine<S, E, Fx = unknown, Ctx = undefined, Phase = unknown>(
+    machine: Machine<S, E, Fx, Ctx, Phase>,
+    options: ForMachineOptions<S, E, Fx, Ctx>
+  ): SmtProofBuilder<S>;
 
   var(name: string, min: number | bigint, max: number | bigint): this;
   unboundedVar(name: string): this;
@@ -756,10 +745,105 @@ export declare class SmtProof {
   toSmtlib2Base(): string;
   toSmtlib2Step(transitionIdx: number): string;
   verify(backend?: SmtBackend, config?: SmtConfig): SmtReport;
-  checkConformance<S, E, Fx = unknown, Ctx = undefined, Phase = unknown>(
-    machine: Machine<S, E, Fx, Ctx, Phase>,
-    options: CheckConformanceOptions<S, E>
-  ): ConformanceReport;
+}
+
+export interface SmtIntValue<Self extends SmtIntValue<Self>> {
+  readonly isSymbolic: boolean;
+  get(): bigint;
+  asSym(): SymInt;
+  add(other: SmtIntValue<any> | number | bigint | SymInt): Self;
+  sub(other: SmtIntValue<any> | number | bigint | SymInt): Self;
+  mul(other: SmtIntValue<any> | number | bigint | SymInt): Self;
+  div(other: SmtIntValue<any> | number | bigint | SymInt): Self;
+  mod(other: SmtIntValue<any> | number | bigint | SymInt): Self;
+  neg(): Self;
+  eq(other: SmtIntValue<any> | number | bigint | SymInt): smt.Bool;
+  ne(other: SmtIntValue<any> | number | bigint | SymInt): smt.Bool;
+  lt(other: SmtIntValue<any> | number | bigint | SymInt): smt.Bool;
+  le(other: SmtIntValue<any> | number | bigint | SymInt): smt.Bool;
+  gt(other: SmtIntValue<any> | number | bigint | SymInt): smt.Bool;
+  ge(other: SmtIntValue<any> | number | bigint | SymInt): smt.Bool;
+}
+
+export interface SmtIntConstructor<T extends SmtIntValue<T>> {
+  new (value: number | bigint): T;
+  (value: number | bigint): T;
+  ite(
+    cond: smt.Bool | boolean,
+    thenVal: T | number | bigint,
+    elseVal: T | number | bigint
+  ): T;
+}
+
+export declare namespace smt {
+  export interface Bool {
+    readonly isSymbolic: boolean;
+    get(): boolean;
+    asSym(): SymBool;
+    and(other: Bool | boolean | SymBool): Bool;
+    or(other: Bool | boolean | SymBool): Bool;
+    not(): Bool;
+    implies(other: Bool | boolean | SymBool): Bool;
+    eq(other: Bool | boolean | SymBool): Bool;
+    ne(other: Bool | boolean | SymBool): Bool;
+  }
+  export const Bool: {
+    new (value: boolean): Bool;
+    (value: boolean): Bool;
+  };
+
+  export interface I64 extends SmtIntValue<I64> {}
+  export const I64: SmtIntConstructor<I64>;
+
+  export interface U64 extends SmtIntValue<U64> {}
+  export const U64: SmtIntConstructor<U64>;
+
+  export interface I32 extends SmtIntValue<I32> {}
+  export const I32: SmtIntConstructor<I32>;
+
+  export interface U32 extends SmtIntValue<U32> {}
+  export const U32: SmtIntConstructor<U32>;
+
+  export interface Int extends SmtIntValue<Int> {}
+  export const Int: SmtIntConstructor<Int>;
+
+  export interface Enum<T extends string | number = string> {
+    readonly isSymbolic: boolean;
+    readonly variants: readonly T[];
+    get(): T;
+    asSym(): SymInt;
+    eq(other: Enum<T> | T): Bool;
+    ne(other: Enum<T> | T): Bool;
+    is(variant: T): Bool;
+  }
+  export const Enum: {
+    new <T extends string | number>(value: T, variants: readonly T[]): Enum<T>;
+    <T extends string | number>(value: T, variants: readonly T[]): Enum<T>;
+  };
+
+  export class Step<S, Fx = never> {
+    static reject<S = never, Fx = never>(): Step<S, Fx>;
+    orElse(other: Step<S, Fx>): Step<S, Fx>;
+  }
+
+  export function when<S, Fx = never>(cond: Bool | boolean, nextState: S): Step<S, Fx>;
+  export function whenWith<S, Fx>(
+    cond: Bool | boolean,
+    nextState: S,
+    effects: readonly Fx[]
+  ): Step<S, Fx>;
+  export function run<S, Fx = never>(step: Step<S, Fx>): [S, Fx[]] | null;
+
+  export {
+    SmtProofBuilder,
+    SymInt,
+    SymBool,
+    SmtProof,
+    SmtReport,
+    BuiltIn,
+    Z3,
+    Cvc5,
+  };
 }
 
 /** Options configuring a `Network` fault model and capacity bound. */

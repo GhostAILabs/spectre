@@ -398,154 +398,200 @@ class TestSmtExternalBackends(unittest.TestCase):
         self.assertEqual(vacuous_rep.assumptions, ["contradicts_init"])
         self.assertIn("Assumptions: contradicts_init", vacuous_rep.format_pretty())
 
-    def test_check_conformance_passes_and_catches_bugs(self) -> None:
-        from spectre import ConformanceReport, Machine
+    def test_for_machine_order_actor_bfs_and_smt(self) -> None:
+        import enum
+        from spectre import Machine
 
-        balance = SymInt.var("balance")
-        fees = SymInt.var("fees")
-        active = SymBool.var("active")
-        amt = SymInt.var("amt")
+        class OrderPhase(enum.Enum):
+            OPEN = "open"
+            FILLED = "filled"
+            CANCELLED = "cancelled"
 
-        proof = (
-            SmtProof()
-            .var("balance", 0, 10)
-            .var("fees", 0, 10)
-            .bool_var("active")
-            .init((balance == 0) & (fees == 0) & (~active))
-            .assume("fees_non_neg", fees >= 0)
-            .invariant("balance_non_neg", balance >= 0)
-            .transition("activate", ~active, {"active": True})
-            .transition(
-                "deposit",
-                active & (balance <= 5),
-                {"balance": balance + amt},
-                params={"amt": (1, 5)},
-            )
-            .transition(
-                "withdraw",
-                active & (balance >= 6) & (fees <= 9),
-                {"balance": balance - amt - 1, "fees": fees + 1},
-                params={"amt": (1, 5)},
-            )
-        )
-        proof.verify(BuiltIn()).assert_ok()
+        cap = 1_000_000
 
-        def good_tx(s: dict[str, int | bool], ev: tuple[str, int], fee: int):
-            kind, a = ev
-            if kind == "activate" and not s["active"]:
-                return ({**s, "active": True}, [])
-            if kind == "deposit" and s["active"] and 1 <= a <= 5 and int(s["balance"]) <= 5:
-                return ({**s, "balance": int(s["balance"]) + a}, [])
-            if (
-                kind == "withdraw"
-                and s["active"]
-                and 1 <= a <= 5
-                and int(s["balance"]) >= 6
-                and int(s["fees"]) <= 9
-            ):
-                return (
-                    {**s, "balance": int(s["balance"]) - a - fee, "fees": int(s["fees"]) + fee},
-                    [],
+        def order_transition(s: dict[str, object], ev: tuple[str, object]):
+            kind, qty = ev
+            if kind == "fill":
+                assert isinstance(qty, smt.U64)
+                can_fill = (
+                    s["phase"].is_variant(OrderPhase.OPEN)  # type: ignore[union-attr]
+                    & (qty > 0)
+                    & (s["filled"] + qty <= s["target"])  # type: ignore[operator]
                 )
-            return None
+                done = (s["filled"] + qty).eq(s["target"])  # type: ignore[operator]
+                return smt.run(
+                    smt.when_with(
+                        can_fill & done,
+                        {
+                            **s,
+                            "phase": smt.Enum(OrderPhase.FILLED),
+                            "filled": s["filled"] + qty,  # type: ignore[operator]
+                        },
+                        ["order_filled"],
+                    ).or_else(
+                        smt.when_with(
+                            can_fill & (~done),
+                            {
+                                **s,
+                                "filled": s["filled"] + qty,  # type: ignore[operator]
+                            },
+                            ["partial_fill"],
+                        )
+                    )
+                )
+            if kind == "cancel":
+                return smt.run(
+                    smt.when_with(
+                        s["phase"].is_variant(OrderPhase.OPEN),  # type: ignore[union-attr]
+                        {**s, "phase": smt.Enum(OrderPhase.CANCELLED)},
+                        ["order_cancelled"],
+                    )
+                )
+            return smt.run(smt.Step.reject())
 
-        events = [("activate", 0), ("deposit", 3), ("deposit", 5), ("withdraw", 2), ("noop", 0)]
-        init_state = {"balance": 0, "fees": 0, "active": False}
+        init_state = {
+            "phase": smt.Enum(OrderPhase.OPEN),
+            "target": smt.U64(10),
+            "filled": smt.U64(0),
+            "order_id": "ord-42",  # opaque non-SMT metadata
+        }
 
-        def extract(s: dict[str, int | bool]) -> dict[str, int]:
-            return {
-                "balance": int(s["balance"]),
-                "fees": int(s["fees"]),
-                "active": 1 if s["active"] else 0,
-            }
-
-        def map_event(ev: tuple[str, int]):
-            kind, a = ev
-            if kind == "activate":
-                return ("activate", {})
-            if kind in ("deposit", "withdraw"):
-                return (kind, {"amt": a})
-            return None
-
-        # 1. Passing conformance proof
-        good_machine = Machine(init=init_state, transition=good_tx, events=events, ctx=1)
-        rep = proof.check_conformance(
-            good_machine, extract=extract, map_event=map_event, max_states=1_000
+        machine = (
+            Machine(
+                init=init_state,
+                transition=order_transition,
+                events=[("fill", smt.U64(4)), ("fill", smt.U64(6)), ("cancel", None)],
+                phase=lambda s: s["phase"].get(),  # type: ignore[union-attr]
+                terminal=lambda s: s["phase"].get() != OrderPhase.OPEN,  # type: ignore[union-attr]
+            )
+            .invariant("filled_le_target", lambda s: bool(s["filled"] <= s["target"]))  # type: ignore[operator]
         )
-        self.assertIsInstance(rep, ConformanceReport)
-        rep.assert_ok()
-        self.assertTrue(rep.ok)
-        self.assertTrue(rep.exhaustive)
-        self.assertGreater(rep.states_checked, 1)
-        self.assertGreater(rep.transitions_checked, 0)
-        self.assertIsNone(rep.mismatch)
-        self.assertIn("ok[smt-conformance]", rep.format_pretty())
 
-        # 2. Concrete off-by-1 fee bug caught
-        fee_bug_machine = Machine(init=init_state, transition=good_tx, events=events, ctx=2)
-        fee_rep = proof.check_conformance(fee_bug_machine, extract=extract, map_event=map_event)
-        self.assertFalse(fee_rep.ok)
-        self.assertIsNotNone(fee_rep.mismatch)
-        assert fee_rep.mismatch is not None
-        self.assertEqual(fee_rep.mismatch.transition, "withdraw")
-        self.assertIn("expected SMT value", fee_rep.mismatch.reason)
+        # 1. Run concretely via Actor
+        actor = machine.actor()
+        out1 = actor.step(("fill", smt.U64(4)))
+        self.assertTrue(out1.accepted)
+        self.assertEqual(out1.effects, ["partial_fill"])
+        self.assertEqual(out1.state["filled"].get(), 4)  # type: ignore[union-attr]
+        out2 = actor.step(("fill", smt.U64(6)))
+        self.assertTrue(out2.accepted)
+        self.assertEqual(out2.effects, ["order_filled"])
+        self.assertEqual(out2.state["phase"].get(), OrderPhase.FILLED)  # type: ignore[union-attr]
+        self.assertTrue(actor.is_terminal)
 
-        # 3. Frame condition bug caught
-        def frame_bug_tx(s: dict[str, int | bool], ev: tuple[str, int]):
-            kind, a = ev
-            if kind == "activate" and not s["active"]:
-                return ({**s, "active": True}, [])
-            if kind == "deposit" and s["active"] and int(s["balance"]) + a <= 10:
-                return ({**s, "balance": int(s["balance"]) + a, "fees": int(s["fees"]) + 1}, [])
-            return None
+        # 2. Verify concretely via BFS Proof
+        bfs_rep = machine.verify(max_states=1_000).assert_ok()
+        self.assertTrue(bfs_rep.exhaustive)
+        self.assertGreaterEqual(bfs_rep.states_explored, 3)
 
-        frame_machine = Machine(init=init_state, transition=frame_bug_tx, events=events)
-        frame_rep = proof.check_conformance(frame_machine, extract=extract, map_event=map_event)
-        self.assertFalse(frame_rep.ok)
-        assert frame_rep.mismatch is not None
-        self.assertEqual(frame_rep.mismatch.transition, "deposit")
-        self.assertIn("frame condition violated", frame_rep.mismatch.reason)
-
-        # 4. Concrete-accepts-when-SMT-guard-false bug caught
-        def guard_bug_tx(s: dict[str, int | bool], ev: tuple[str, int]):
-            kind, a = ev
-            if kind == "deposit" and int(s["balance"]) + a <= 10:
-                return ({**s, "balance": int(s["balance"]) + a}, [])
-            return None
-
-        guard_machine = Machine(init=init_state, transition=guard_bug_tx, events=events)
-        guard_rep = proof.check_conformance(guard_machine, extract=extract, map_event=map_event)
-        self.assertFalse(guard_rep.ok)
-        assert guard_rep.mismatch is not None
-        self.assertEqual(guard_rep.mismatch.transition, "deposit")
-        self.assertIn("SMT guard is false", guard_rep.mismatch.reason)
-
-        # 5. Vacuous 0-transition conformance fails both assert_ok() and assert_ok_bounded()
-        vacuous_machine = Machine(init=init_state, transition=good_tx, events=[("noop", 0)], ctx=1)
-        vacuous_rep = proof.check_conformance(
-            vacuous_machine, extract=extract, map_event=map_event
+        # 3. Verify symbolically via SmtProof.for_machine (same transition!)
+        smt_builder = (
+            SmtProof.for_machine(
+                machine,
+                events=[
+                    ("fill", ("fill", smt.U64)),
+                    ("cancel", ("cancel", None)),
+                ],
+            )
+            .assume("target_bounded", lambda s: s["target"] <= cap)
+            .invariant("filled_le_target", lambda s: s["filled"] <= s["target"])
+            .invariant(
+                "filled_phase_complete",
+                lambda s: s["phase"].is_variant(OrderPhase.FILLED).implies(
+                    s["filled"].eq(s["target"])
+                ),
+            )
         )
-        self.assertTrue(vacuous_rep.ok)
-        self.assertEqual(vacuous_rep.transitions_checked, 0)
-        with self.assertRaises(AssertionError):
-            vacuous_rep.assert_ok()
-        with self.assertRaises(AssertionError):
-            vacuous_rep.assert_ok_bounded()
+        self.assertIn("(check-sat)", smt_builder.to_smtlib2_base())
+        self.assertIn("(check-sat)", smt_builder.to_smtlib2_step(0))
 
-        # 6. Truncated (!exhaustive) conformance fails assert_ok() but passes assert_ok_bounded()
-        truncated_rep = proof.check_conformance(
-            good_machine, extract=extract, map_event=map_event, max_states=2
+        # Check with Z3 or cvc5 if available, and also verify simpler non-relational proof with BuiltIn.
+        for env_var, bin_name, cls in [
+            ("SPECTRE_Z3_BIN", "z3", Z3),
+            ("SPECTRE_CVC5_BIN", "cvc5", Cvc5),
+        ]:
+            if _has_local_solver(env_var, bin_name, cls.cached_binary_path()):
+                smt_builder.verify(cls()).assert_ok()
+
+        # Non-relational bounded counter via SmtProof.for_machine proves under BuiltIn!
+        def counter_tx(s: dict[str, smt.U64], ev: str):
+            if ev == "inc":
+                return smt.run(smt.when(s["n"] < 1_000_000, {"n": s["n"] + 1}))
+            return smt.run(smt.when(s["n"] > 0, {"n": s["n"] - 1}))
+
+        counter_m = Machine(
+            init={"n": smt.U64(0)},
+            transition=counter_tx,
+            events=["inc", "dec"],
         )
-        self.assertTrue(truncated_rep.ok)
-        self.assertFalse(truncated_rep.exhaustive)
-        self.assertGreater(truncated_rep.transitions_checked, 0)
-        with self.assertRaises(AssertionError):
-            truncated_rep.assert_ok()
-        truncated_rep.assert_ok_bounded()
+        counter_rep = (
+            SmtProof.for_machine(counter_m, events={"inc": "inc", "dec": "dec"})
+            .invariant("bounded", lambda s: s["n"] <= 1_000_000)
+            .verify(BuiltIn())
+            .assert_ok()
+        )
+        self.assertTrue(counter_rep.is_proved)
 
-        # assert_ok_bounded() still fails on mismatch
-        with self.assertRaises(AssertionError):
-            fee_rep.assert_ok_bounded()
+    def test_for_machine_opaque_sentinel_rejects_non_smt_field_access(self) -> None:
+        from dataclasses import dataclass
+        from spectre import Machine
+
+        # 1. Dict state: accessing opaque non-SMT field raises TypeError immediately
+        def leaky_dict_tx(s: dict[str, object], _ev: str):
+            _ = s["secret_tag"]  # non-SMT string field!
+            return smt.run(smt.when(True, {**s, "n": s["n"] + 1}))  # type: ignore[operator]
+
+        m_dict = Machine(
+            init={"n": smt.U64(0), "secret_tag": "abc"},
+            transition=leaky_dict_tx,
+            events=["step"],
+        )
+        with self.assertRaises(TypeError) as ctx:
+            SmtProof.for_machine(m_dict, events={"step": "step"})
+        self.assertIn("Non-SMT field 'secret_tag'", str(ctx.exception))
+
+        # 2. Dataclass state: accessing opaque non-SMT attribute raises TypeError immediately
+        @dataclass
+        class LeakyState:
+            n: smt.U64
+            label: str
+
+        def leaky_dc_tx(s: LeakyState, _ev: str):
+            _ = s.label
+            return smt.run(smt.when(True, LeakyState(n=s.n + 1, label="ok")))
+
+        m_dc = Machine(
+            init=LeakyState(n=smt.U64(0), label="init"),
+            transition=leaky_dc_tx,
+            events=["step"],
+        )
+        with self.assertRaises(TypeError) as ctx2:
+            SmtProof.for_machine(m_dc, events={"step": "step"})
+        self.assertIn("Non-SMT field 'label'", str(ctx2.exception))
+
+    def test_for_machine_catches_u64_overflow(self) -> None:
+        from spectre import Machine
+
+        # Unguarded increment on U64 overflows at u64::MAX (2^64 - 1) -> implicit bounds:n violation
+        def buggy_inc(s: dict[str, smt.U64], _ev: str):
+            return smt.run(smt.when(True, {"n": s["n"] + 1}))
+
+        m = Machine(init={"n": smt.U64(0)}, transition=buggy_inc, events=["inc"])
+        rep = (
+            SmtProof.for_machine(m, events={"inc": "inc"})
+            .invariant("non_neg", lambda s: s["n"] >= 0)
+            .verify(BuiltIn())
+        )
+        self.assertTrue(rep.is_counterexample)
+        self.assertEqual(rep.phase, "step:inc")
+        self.assertEqual(rep.invariant, "bounds:n")
+        assert rep.counterexample is not None
+        self.assertEqual(rep.counterexample["n"], (1 << 64) - 1)
+
+        # Concrete U64 overflow also raises OverflowError on .get()
+        overflowed = smt.U64((1 << 64) - 1) + 1
+        with self.assertRaises(OverflowError):
+            overflowed.get()
 
 
 if __name__ == "__main__":

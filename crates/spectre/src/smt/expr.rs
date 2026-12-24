@@ -9,10 +9,10 @@ pub(super) const MAX_EXPR_DEPTH: usize = 256;
 // ============================================================================
 
 /// Symbolic integer expression over unbounded mathematical integers (`Int`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SymInt(pub(super) IntExpr);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) enum IntExpr {
     Var(String),
     Const(i128),
@@ -28,10 +28,10 @@ pub(super) enum IntExpr {
 }
 
 /// Symbolic boolean formula over [`SymInt`] expressions.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SymBool(pub(super) BoolExpr);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) enum BoolExpr {
     Const(bool),
     Not(Box<BoolExpr>),
@@ -41,7 +41,7 @@ pub(super) enum BoolExpr {
     Cmp(CmpOp, Box<IntExpr>, Box<IntExpr>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum CmpOp {
     Eq,
     Ne,

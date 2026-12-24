@@ -112,18 +112,19 @@ describe("spectre-fsm", () => {
     expect(exportedKeys).toEqual([
       "Actor",
       "BuiltIn",
-      "ConformanceReport",
       "Cvc5",
       "Machine",
       "Network",
       "SmtBackend",
       "SmtProof",
+      "SmtProofBuilder",
       "SmtReport",
       "SymBool",
       "SymInt",
       "System",
       "Z3",
       "checkLockOrder",
+      "smt",
     ]);
   });
 
