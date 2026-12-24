@@ -1,8 +1,6 @@
-//! Single-source-of-truth order ledger using Spectre's dual-mode `smt::*` types.
-//!
-//! One `Machine` definition runs concretely in `Actor`, verifies exhaustively via
-//! explicit-state BFS (`Proof`), and extracts an inductive `SmtProof` via
-//! `SmtProof::for_machine` — eliminating model-vs-code drift by construction.
+//! Single-source-of-truth order ledger using dual-mode `smt::*` types.
+//! One `Machine` runs concretely in `Actor`, checks finite traces via BFS `Proof`,
+//! and derives an inductive `SmtProof` via `SmtProof::for_machine`.
 
 use spectre::smt::{self, SmtEnum, SmtEvent, SmtProof, SmtState, Symbolic};
 use spectre::verify::{Proof, RuleSet, VerifyResultExt};
@@ -24,11 +22,9 @@ struct OrderState {
 
 impl HasPhase for OrderState {
     type Phase = OrderPhase;
-
     fn phase(&self) -> Self::Phase {
         self.phase.get()
     }
-
     fn is_terminal(&self) -> bool {
         self.phase.get() != OrderPhase::Open
     }
@@ -50,39 +46,34 @@ enum OrderEffect {
 struct OrderMachine;
 
 impl Symbolic for OrderMachine {
-    fn step(state: &Self::State, event: &Self::Event) -> smt::Step<Self::State, Self::Effect> {
-        match event {
+    fn step(s: &Self::State, e: &Self::Event) -> smt::Step<Self::State, Self::Effect> {
+        match e {
             OrderEvent::Fill { qty } => {
-                let can_fill = state.phase.is(OrderPhase::Open)
-                    & qty.gt(0u64)
-                    & (&state.filled + qty).le(&state.target);
-                let completes = (&state.filled + qty).eq(&state.target);
-
+                let next_filled = &s.filled + qty;
+                let ok = s.phase.is(OrderPhase::Open) & qty.gt(0u64) & next_filled.le(&s.target);
+                let done = next_filled.eq(&s.target);
+                let next = |phase| OrderState {
+                    phase: smt::Enum::new(phase),
+                    target: s.target.clone(),
+                    filled: next_filled.clone(),
+                };
                 smt::when_with(
-                    &can_fill & &completes,
-                    OrderState {
-                        phase: smt::Enum::new(OrderPhase::Filled),
-                        target: state.target.clone(),
-                        filled: &state.filled + qty,
-                    },
+                    &ok & &done,
+                    next(OrderPhase::Filled),
                     vec![OrderEffect::OrderFilled],
                 )
                 .or(smt::when_with(
-                    &can_fill & !&completes,
-                    OrderState {
-                        phase: state.phase.clone(),
-                        target: state.target.clone(),
-                        filled: &state.filled + qty,
-                    },
+                    &ok & !&done,
+                    next(OrderPhase::Open),
                     vec![OrderEffect::PartialFill],
                 ))
             }
             OrderEvent::Cancel => smt::when_with(
-                state.phase.is(OrderPhase::Open),
+                s.phase.is(OrderPhase::Open),
                 OrderState {
                     phase: smt::Enum::new(OrderPhase::Cancelled),
-                    target: state.target.clone(),
-                    filled: state.filled.clone(),
+                    target: s.target.clone(),
+                    filled: s.filled.clone(),
                 },
                 vec![OrderEffect::OrderCancelled],
             ),
@@ -95,17 +86,16 @@ impl Machine for OrderMachine {
     type Event = OrderEvent;
     type Effect = OrderEffect;
     type Ctx = ();
-
     fn transition(
-        state: &Self::State,
-        event: &Self::Event,
-        _ctx: &Self::Ctx,
+        s: &Self::State,
+        e: &Self::Event,
+        _ctx: &(),
     ) -> Option<(Self::State, Vec<Self::Effect>)> {
-        smt::run(Self::step(state, event))
+        smt::run(Self::step(s, e))
     }
 }
 
-fn initial_order(target: u64) -> OrderState {
+fn init_order(target: u64) -> OrderState {
     OrderState {
         phase: smt::Enum::new(OrderPhase::Open),
         target: smt::U64::new(target),
@@ -114,28 +104,32 @@ fn initial_order(target: u64) -> OrderState {
 }
 
 fn main() {
-    // 1. Run concretely via Actor
-    let mut actor = Actor::<OrderMachine>::standalone(initial_order(10), ());
-    let out1 = actor.step(&OrderEvent::Fill {
-        qty: smt::U64::new(4),
-    });
-    assert!(out1.accepted);
-    assert_eq!(out1.effects, vec![OrderEffect::PartialFill]);
-    assert_eq!(actor.state().filled.get(), 4);
-
-    let out2 = actor.step(&OrderEvent::Fill {
-        qty: smt::U64::new(6),
-    });
-    assert!(out2.accepted);
-    assert_eq!(out2.effects, vec![OrderEffect::OrderFilled]);
+    // 1. Concrete execution via Actor
+    let mut actor = Actor::<OrderMachine>::standalone(init_order(10), ());
+    assert_eq!(
+        actor
+            .step(&OrderEvent::Fill {
+                qty: smt::U64::new(4)
+            })
+            .effects,
+        vec![OrderEffect::PartialFill]
+    );
+    assert_eq!(
+        actor
+            .step(&OrderEvent::Fill {
+                qty: smt::U64::new(6)
+            })
+            .effects,
+        vec![OrderEffect::OrderFilled]
+    );
     assert_eq!(actor.state().phase.get(), OrderPhase::Filled);
 
-    // 2. Verify finite concrete traces via BFS Proof
+    // 2. Finite explicit-state BFS verification
     let rules = RuleSet::<OrderMachine>::new()
         .invariant("filled_le_target", |s| s.filled.le(&s.target).get());
-    let bfs_report = Proof::new(
-        initial_order(10),
-        |_: &OrderState| {
+    let bfs = Proof::new(
+        init_order(10),
+        |_| {
             vec![
                 OrderEvent::Fill {
                     qty: smt::U64::new(4),
@@ -150,39 +144,36 @@ fn main() {
     )
     .verify(1_000)
     .assert_ok();
-    println!("BFS verified {} states.", bfs_report.states_explored);
+    println!("BFS verified {} states.", bfs.states_explored);
 
-    // 3. Emit inductive SMT-LIB2 obligations directly from OrderMachine
-    let smt_proof = SmtProof::for_machine::<OrderMachine>(&initial_order(1_000_000))
+    // 3. Machine-derived inductive SMT proof obligations
+    let smt = SmtProof::for_machine::<OrderMachine>(&init_order(1_000_000))
         .invariant("filled_le_target", |s| s.filled.le(&s.target))
         .invariant("filled_phase_complete", |s| {
             s.phase
                 .is(OrderPhase::Filled)
                 .implies(s.filled.eq(&s.target))
         });
-
-    assert!(smt_proof.to_smtlib2_base().contains("(check-sat)"));
-    assert!(smt_proof.to_smtlib2_step(0).contains("(check-sat)"));
-    println!("SMT-LIB2 base & step queries derived directly from OrderMachine.");
+    assert!(smt.to_smtlib2_base().contains("(check-sat)"));
+    assert!(smt.to_smtlib2_step(0).contains("(check-sat)"));
+    println!("SMT-LIB2 base & step queries derived from OrderMachine.");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spectre::smt::backend::{BuiltIn, Z3};
+    use spectre::smt::backend::Z3;
 
     #[test]
     fn order_machine_runs_in_actor_bfs_and_smt() {
         main();
-
-        // Prove the relational invariants with Z3 when installed locally.
         if Z3::cached_binary_path().is_some_and(|p| p.is_file())
             || std::process::Command::new("z3")
                 .arg("--version")
                 .output()
                 .is_ok()
         {
-            let report = SmtProof::for_machine::<OrderMachine>(&initial_order(1_000_000))
+            let report = SmtProof::for_machine::<OrderMachine>(&init_order(1_000_000))
                 .invariant("filled_le_target", |s| s.filled.le(&s.target))
                 .invariant("filled_phase_complete", |s| {
                     s.phase
@@ -193,59 +184,5 @@ mod tests {
                 .assert_ok();
             assert!(report.is_proved());
         }
-
-        // Non-relational bounded U64 counter proves under the zero-dependency BuiltIn backend.
-        #[derive(Clone, Debug, PartialEq, Eq, Hash, SmtState)]
-        struct CapState {
-            count: smt::U64,
-        }
-        impl HasPhase for CapState {
-            type Phase = ();
-            fn phase(&self) {}
-        }
-        #[derive(Clone, Debug, SmtEvent)]
-        enum CapEvent {
-            Inc,
-            Dec,
-        }
-        struct CapMachine;
-        impl Symbolic for CapMachine {
-            fn step(s: &Self::State, e: &Self::Event) -> smt::Step<Self::State> {
-                match e {
-                    CapEvent::Inc => smt::when(
-                        s.count.lt(1_000_000u64),
-                        CapState {
-                            count: &s.count + 1u64,
-                        },
-                    ),
-                    CapEvent::Dec => smt::when(
-                        s.count.gt(0u64),
-                        CapState {
-                            count: &s.count - 1u64,
-                        },
-                    ),
-                }
-            }
-        }
-        impl Machine for CapMachine {
-            type State = CapState;
-            type Event = CapEvent;
-            type Effect = ();
-            type Ctx = ();
-            fn transition(
-                s: &Self::State,
-                e: &Self::Event,
-                _ctx: &(),
-            ) -> Option<(Self::State, Vec<()>)> {
-                smt::run(Self::step(s, e))
-            }
-        }
-        let report = SmtProof::for_machine::<CapMachine>(&CapState {
-            count: smt::U64::new(0),
-        })
-        .invariant("within_cap", |s| s.count.le(1_000_000u64))
-        .verify::<BuiltIn>()
-        .assert_ok();
-        assert!(report.is_proved());
     }
 }

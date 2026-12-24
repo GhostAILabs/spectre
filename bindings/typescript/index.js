@@ -2894,37 +2894,19 @@ class SmtProof {
       );
     }
 
+    const checkOpaque = (prop) => {
+      if (typeof prop === "string" && opaqueKeys.has(prop)) {
+        throw new TypeError(
+          `Non-SMT field ${JSON.stringify(prop)} cannot be accessed during symbolic SMT extraction; ` +
+            "use an smt.* type (smt.I64, smt.U64, smt.I32, smt.U32, smt.Int, smt.Bool, smt.Enum)"
+        );
+      }
+    };
     const symState = new Proxy(smtFields, {
-      get(target, prop, receiver) {
-        if (typeof prop === "string" && opaqueKeys.has(prop)) {
-          throw new TypeError(
-            `Non-SMT field ${JSON.stringify(prop)} cannot be accessed during symbolic SMT extraction; ` +
-              "use an smt.* type (smt.I64, smt.U64, smt.I32, smt.U32, smt.Int, smt.Bool, smt.Enum)"
-          );
-        }
-        return Reflect.get(target, prop, receiver);
-      },
-      has(target, prop) {
-        if (typeof prop === "string" && opaqueKeys.has(prop)) {
-          throw new TypeError(
-            `Non-SMT field ${JSON.stringify(prop)} cannot be accessed during symbolic SMT extraction; ` +
-              "use an smt.* type (smt.I64, smt.U64, smt.I32, smt.U32, smt.Int, smt.Bool, smt.Enum)"
-          );
-        }
-        return Reflect.has(target, prop);
-      },
-      ownKeys(target) {
-        return Reflect.ownKeys(target);
-      },
-      getOwnPropertyDescriptor(target, prop) {
-        if (typeof prop === "string" && opaqueKeys.has(prop)) {
-          throw new TypeError(
-            `Non-SMT field ${JSON.stringify(prop)} cannot be accessed during symbolic SMT extraction; ` +
-              "use an smt.* type (smt.I64, smt.U64, smt.I32, smt.U32, smt.Int, smt.Bool, smt.Enum)"
-          );
-        }
-        return Reflect.getOwnPropertyDescriptor(target, prop);
-      },
+      get(target, prop, receiver) { checkOpaque(prop); return Reflect.get(target, prop, receiver); },
+      has(target, prop) { checkOpaque(prop); return Reflect.has(target, prop); },
+      ownKeys(target) { return Reflect.ownKeys(target); },
+      getOwnPropertyDescriptor(target, prop) { checkOpaque(prop); return Reflect.getOwnPropertyDescriptor(target, prop); },
     });
 
     const stepFn = opts.step !== undefined ? opts.step : machine._transition;
@@ -3020,19 +3002,13 @@ class SmtProof {
   }
 }
 
-// ============================================================================
 // Dual-Mode SMT Machine Types (`smt.I64`, `smt.U64`, `smt.Bool`, `smt.Enum`, ...)
-// ============================================================================
-
-const I32_MIN = -(1n << 31n);
-const I32_MAX = (1n << 31n) - 1n;
-const U32_MAX = (1n << 32n) - 1n;
-const I64_MIN = -(1n << 63n);
-const I64_MAX = (1n << 63n) - 1n;
-const U64_MAX = (1n << 64n) - 1n;
-
+const I32_MIN = -(1n << 31n), I32_MAX = (1n << 31n) - 1n, U32_MAX = (1n << 32n) - 1n;
+const I64_MIN = -(1n << 63n), I64_MAX = (1n << 63n) - 1n, U64_MAX = (1n << 64n) - 1n;
 const SMT_CTOR_META = Symbol("spectre.smtCtorMeta");
 let smtSymbolicMode = false;
+
+const callableCtor = (cls) => new Proxy(cls, { apply: (target, _thisArg, args) => new target(...args) });
 
 function toBigIntStrict(val, label) {
   if (typeof val === "bigint") return val;
@@ -3045,20 +3021,7 @@ function toBigIntStrict(val, label) {
   throw new TypeError(`${label}: expected integer number or bigint, got ${typeof val}`);
 }
 
-class SmtValue {
-  _smtBounds() {
-    throw new Error("not implemented");
-  }
-  _smtConcrete() {
-    throw new Error("not implemented");
-  }
-  _smtExpr() {
-    throw new Error("not implemented");
-  }
-  _smtMakeSym(_name) {
-    throw new Error("not implemented");
-  }
-}
+class SmtValue {}
 
 function asSmtBool(val) {
   if (val instanceof SmtBoolClass) return val;
@@ -3070,129 +3033,61 @@ function asSmtBool(val) {
 class SmtBoolClass extends SmtValue {
   constructor(value) {
     super();
-    if (typeof value !== "boolean") {
-      throw new TypeError(`smt.Bool expects boolean, got ${typeof value}`);
-    }
+    if (typeof value !== "boolean") throw new TypeError(`smt.Bool expects boolean, got ${typeof value}`);
     this._typeName = "Bool";
     this._value = value;
     this._sym = null;
     this._symVar = null;
   }
 
-  static _fromSym(expr) {
+  static _make(sym, symVar = null) {
     const obj = Object.create(SmtBoolClass.prototype);
     obj._typeName = "Bool";
     obj._value = null;
-    obj._sym = expr;
-    obj._symVar = null;
+    obj._sym = sym;
+    obj._symVar = symVar;
     return obj;
   }
 
-  static _fromSymVar(name) {
-    const obj = Object.create(SmtBoolClass.prototype);
-    obj._typeName = "Bool";
-    obj._value = null;
-    obj._sym = SymBool.var(name);
-    obj._symVar = name;
-    return obj;
-  }
+  static _fromSym(expr) { return SmtBoolClass._make(expr); }
+  static _fromSymVar(name) { return SmtBoolClass._make(SymBool.var(name), name); }
 
-  get isSymbolic() {
-    return this._sym !== null;
-  }
-
+  get isSymbolic() { return this._sym !== null; }
   get() {
-    if (this._value === null) {
-      throw new TypeError("cannot call .get() on a symbolic smt.Bool");
-    }
+    if (this._value === null) throw new TypeError("cannot call .get() on a symbolic smt.Bool");
     return this._value;
   }
-
-  asSym() {
-    if (this._sym !== null) return this._sym;
-    return SymBool.const(this._value);
-  }
-
-  _smtBounds() {
-    return [0n, 1n];
-  }
-
-  _smtConcrete() {
-    return this.get() ? 1n : 0n;
-  }
-
+  asSym() { return this._sym !== null ? this._sym : SymBool.const(this._value); }
+  _smtBounds() { return [0n, 1n]; }
+  _smtConcrete() { return this.get() ? 1n : 0n; }
   _smtExpr() {
     if (this._value !== null) return SymInt.const(this._value ? 1n : 0n);
-    if (this._symVar !== null) return SymInt.var(this._symVar);
-    return SymInt.ite(this._sym, 1n, 0n);
+    return this._symVar !== null ? SymInt.var(this._symVar) : SymInt.ite(this._sym, 1n, 0n);
   }
+  _smtMakeSym(name) { return SmtBoolClass._fromSymVar(name); }
 
-  _smtMakeSym(name) {
-    return SmtBoolClass._fromSymVar(name);
-  }
-
-  and(other) {
+  _binop(other, cOp, sOp) {
     const rhs = asSmtBool(other);
-    if (this._value !== null && rhs._value !== null) {
-      return new SmtBoolClass(this._value && rhs._value);
-    }
-    return SmtBoolClass._fromSym(this.asSym().and(rhs.asSym()));
+    if (this._value !== null && rhs._value !== null) return new SmtBoolClass(cOp(this._value, rhs._value));
+    return SmtBoolClass._fromSym(sOp(this.asSym(), rhs.asSym()));
   }
 
-  or(other) {
-    const rhs = asSmtBool(other);
-    if (this._value !== null && rhs._value !== null) {
-      return new SmtBoolClass(this._value || rhs._value);
-    }
-    return SmtBoolClass._fromSym(this.asSym().or(rhs.asSym()));
-  }
-
-  not() {
-    if (this._value !== null) {
-      return new SmtBoolClass(!this._value);
-    }
-    return SmtBoolClass._fromSym(this.asSym().not());
-  }
-
-  implies(other) {
-    const rhs = asSmtBool(other);
-    if (this._value !== null && rhs._value !== null) {
-      return new SmtBoolClass(!this._value || rhs._value);
-    }
-    return SmtBoolClass._fromSym(this.asSym().implies(rhs.asSym()));
-  }
-
-  eq(other) {
-    const rhs = asSmtBool(other);
-    if (this._value !== null && rhs._value !== null) {
-      return new SmtBoolClass(this._value === rhs._value);
-    }
-    const a = this.asSym();
-    const b = rhs.asSym();
-    return SmtBoolClass._fromSym(a.implies(b).and(b.implies(a)));
-  }
-
-  ne(other) {
-    return this.eq(other).not();
-  }
+  and(other) { return this._binop(other, (a, b) => a && b, (a, b) => a.and(b)); }
+  or(other) { return this._binop(other, (a, b) => a || b, (a, b) => a.or(b)); }
+  not() { return this._value !== null ? new SmtBoolClass(!this._value) : SmtBoolClass._fromSym(this.asSym().not()); }
+  implies(other) { return this._binop(other, (a, b) => !a || b, (a, b) => a.implies(b)); }
+  eq(other) { return this._binop(other, (a, b) => a === b, (a, b) => a.implies(b).and(b.implies(a))); }
+  ne(other) { return this.eq(other).not(); }
 }
 
-SmtBoolClass[SMT_CTOR_META] = {
-  bounds: [0n, 1n],
-  makeSym: (name) => SmtBoolClass._fromSymVar(name),
-};
+SmtBoolClass[SMT_CTOR_META] = { bounds: [0n, 1n], makeSym: (name) => SmtBoolClass._fromSymVar(name) };
 
 class SmtIntField extends SmtValue {
   constructor(value, typeName, bounds) {
     super();
     const v = toBigIntStrict(value, `smt.${typeName}`);
-    if (bounds !== null) {
-      const [lo, hi] = bounds;
-      if (v < lo || v > hi) {
-        throw new RangeError(
-          `smt.${typeName} value ${v} outside bounds [${lo}, ${hi}]`
-        );
-      }
+    if (bounds !== null && (v < bounds[0] || v > bounds[1])) {
+      throw new RangeError(`smt.${typeName} value ${v} outside bounds [${bounds[0]}, ${bounds[1]}]`);
     }
     this._typeName = typeName;
     this._bounds = bounds;
@@ -3201,287 +3096,126 @@ class SmtIntField extends SmtValue {
     this._deferredError = null;
   }
 
-  static _fromRaw(cls, value) {
+  static _make(cls, value, sym = null, err = null) {
     const obj = Object.create(cls.prototype);
     obj._typeName = cls._TYPE_NAME;
     obj._bounds = cls._BOUNDS;
     obj._value = value;
-    obj._sym = null;
-    obj._deferredError = null;
-    return obj;
-  }
-
-  static _fromDeferredError(cls, err) {
-    const obj = Object.create(cls.prototype);
-    obj._typeName = cls._TYPE_NAME;
-    obj._bounds = cls._BOUNDS;
-    obj._value = 0n;
-    obj._sym = null;
+    obj._sym = sym;
     obj._deferredError = err;
     return obj;
   }
 
-  static _fromSym(cls, expr) {
-    const obj = Object.create(cls.prototype);
-    obj._typeName = cls._TYPE_NAME;
-    obj._bounds = cls._BOUNDS;
-    obj._value = null;
-    obj._sym = expr;
-    obj._deferredError = null;
-    return obj;
-  }
-
-  get isSymbolic() {
-    return this._sym !== null;
-  }
+  get isSymbolic() { return this._sym !== null; }
 
   get() {
-    if (this._value === null) {
-      throw new TypeError(`cannot call .get() on a symbolic smt.${this._typeName}`);
-    }
-    if (this._deferredError !== null) {
-      throw this._deferredError;
-    }
-    if (this._bounds !== null) {
-      const [lo, hi] = this._bounds;
-      if (this._value < lo || this._value > hi) {
-        throw new RangeError(
-          `arithmetic overflow/underflow in smt.${this._typeName}: ` +
-            `value ${this._value} outside [${lo}, ${hi}]`
-        );
-      }
+    if (this._value === null) throw new TypeError(`cannot call .get() on a symbolic smt.${this._typeName}`);
+    if (this._deferredError !== null) throw this._deferredError;
+    if (this._bounds !== null && (this._value < this._bounds[0] || this._value > this._bounds[1])) {
+      throw new RangeError(
+        `arithmetic overflow/underflow in smt.${this._typeName}: ` +
+          `value ${this._value} outside [${this._bounds[0]}, ${this._bounds[1]}]`
+      );
     }
     return this._value;
   }
 
   asSym() {
-    if (this._deferredError !== null) {
-      throw this._deferredError;
-    }
-    if (this._sym !== null) return this._sym;
-    return SymInt.const(this._value);
+    if (this._deferredError !== null) throw this._deferredError;
+    return this._sym !== null ? this._sym : SymInt.const(this._value);
   }
 
   _firstDeferredError(other) {
     if (this._deferredError !== null) return this._deferredError;
-    if (other instanceof SmtIntField && other._deferredError !== null) {
-      return other._deferredError;
-    }
-    return null;
+    return other instanceof SmtIntField ? other._deferredError : null;
   }
 
-  _smtBounds() {
-    return this._bounds;
-  }
-
-  _smtConcrete() {
-    return this.get();
-  }
-
-  _smtExpr() {
-    return this.asSym();
-  }
-
-  _smtMakeSym(name) {
-    return SmtIntField._fromSym(this.constructor, SymInt.var(name));
-  }
+  _smtBounds() { return this._bounds; }
+  _smtConcrete() { return this.get(); }
+  _smtExpr() { return this.asSym(); }
+  _smtMakeSym(name) { return SmtIntField._make(this.constructor, null, SymInt.var(name)); }
 
   _coerce(other) {
-    if (other instanceof SmtIntField) {
-      return { val: other._value, sym: other._sym };
-    }
-    if (other instanceof SymInt) {
-      return { val: null, sym: other };
-    }
+    if (other instanceof SmtIntField) return { val: other._value, sym: other._sym };
+    if (other instanceof SymInt) return { val: null, sym: other };
     if (typeof other === "bigint" || (typeof other === "number" && Number.isInteger(other))) {
       return { val: toBigIntStrict(other, `smt.${this._typeName}`), sym: null };
     }
-    throw new TypeError(
-      `unsupported operand type for smt.${this._typeName}: ${typeof other}`
+    throw new TypeError(`unsupported operand type for smt.${this._typeName}: ${typeof other}`);
+  }
+
+  _binop(other, cOp, sOp, divErr = null) {
+    const err = this._firstDeferredError(other);
+    if (err !== null) return SmtIntField._make(this.constructor, 0n, null, err);
+    const { val, sym } = this._coerce(other);
+    if (this._value !== null && val !== null) {
+      if (divErr !== null && val === 0n) {
+        return SmtIntField._make(this.constructor, 0n, null, new RangeError(divErr));
+      }
+      return SmtIntField._make(this.constructor, cOp(this._value, val));
+    }
+    return SmtIntField._make(this.constructor, null, sOp(this.asSym(), sym !== null ? sym : SymInt.const(val)));
+  }
+
+  _cmp(other, cOp, sOp) {
+    const err = this._firstDeferredError(other);
+    if (err !== null) throw err;
+    const { val, sym } = this._coerce(other);
+    if (this._value !== null && val !== null) return new SmtBoolClass(cOp(this._value, val));
+    return SmtBoolClass._fromSym(sOp(this.asSym(), sym !== null ? sym : SymInt.const(val)));
+  }
+
+  add(other) { return this._binop(other, (a, b) => a + b, (a, b) => a.add(b)); }
+  sub(other) { return this._binop(other, (a, b) => a - b, (a, b) => a.sub(b)); }
+  mul(other) { return this._binop(other, (a, b) => a * b, (a, b) => a.mul(b)); }
+  div(other) {
+    return this._binop(
+      other,
+      (a, b) => { let q = a / b; if (a % b < 0n) q += b > 0n ? -1n : 1n; return q; },
+      (a, b) => a.div(b),
+      "division by zero"
     );
   }
-
-  add(other) {
-    const err = this._firstDeferredError(other);
-    if (err !== null) return SmtIntField._fromDeferredError(this.constructor, err);
-    const { val, sym } = this._coerce(other);
-    if (this._value !== null && val !== null) {
-      return SmtIntField._fromRaw(this.constructor, this._value + val);
-    }
-    const rhs = sym !== null ? sym : SymInt.const(val);
-    return SmtIntField._fromSym(this.constructor, this.asSym().add(rhs));
-  }
-
-  sub(other) {
-    const err = this._firstDeferredError(other);
-    if (err !== null) return SmtIntField._fromDeferredError(this.constructor, err);
-    const { val, sym } = this._coerce(other);
-    if (this._value !== null && val !== null) {
-      return SmtIntField._fromRaw(this.constructor, this._value - val);
-    }
-    const rhs = sym !== null ? sym : SymInt.const(val);
-    return SmtIntField._fromSym(this.constructor, this.asSym().sub(rhs));
-  }
-
-  mul(other) {
-    const err = this._firstDeferredError(other);
-    if (err !== null) return SmtIntField._fromDeferredError(this.constructor, err);
-    const { val, sym } = this._coerce(other);
-    if (this._value !== null && val !== null) {
-      return SmtIntField._fromRaw(this.constructor, this._value * val);
-    }
-    const rhs = sym !== null ? sym : SymInt.const(val);
-    return SmtIntField._fromSym(this.constructor, this.asSym().mul(rhs));
-  }
-
-  div(other) {
-    const err = this._firstDeferredError(other);
-    if (err !== null) return SmtIntField._fromDeferredError(this.constructor, err);
-    const { val, sym } = this._coerce(other);
-    if (this._value !== null && val !== null) {
-      if (val === 0n) {
-        return SmtIntField._fromDeferredError(
-          this.constructor,
-          new RangeError("division by zero")
-        );
-      }
-      // Euclidean division matching SMT-LIB2 `div`
-      let q = this._value / val;
-      let r = this._value % val;
-      if (r < 0n) {
-        q += val > 0n ? -1n : 1n;
-      }
-      return SmtIntField._fromRaw(this.constructor, q);
-    }
-    const rhs = sym !== null ? sym : SymInt.const(val);
-    return SmtIntField._fromSym(this.constructor, this.asSym().div(rhs));
-  }
-
   mod(other) {
-    const err = this._firstDeferredError(other);
-    if (err !== null) return SmtIntField._fromDeferredError(this.constructor, err);
-    const { val, sym } = this._coerce(other);
-    if (this._value !== null && val !== null) {
-      if (val === 0n) {
-        return SmtIntField._fromDeferredError(
-          this.constructor,
-          new RangeError("modulo by zero")
-        );
-      }
-      let r = this._value % val;
-      if (r < 0n) {
-        r += val > 0n ? val : -val;
-      }
-      return SmtIntField._fromRaw(this.constructor, r);
-    }
-    const rhs = sym !== null ? sym : SymInt.const(val);
-    return SmtIntField._fromSym(this.constructor, this.asSym().mod(rhs));
+    return this._binop(
+      other,
+      (a, b) => { let r = a % b; if (r < 0n) r += b > 0n ? b : -b; return r; },
+      (a, b) => a.mod(b),
+      "modulo by zero"
+    );
   }
-
   neg() {
-    if (this._deferredError !== null) {
-      return SmtIntField._fromDeferredError(this.constructor, this._deferredError);
-    }
-    if (this._value !== null) {
-      return SmtIntField._fromRaw(this.constructor, -this._value);
-    }
-    return SmtIntField._fromSym(this.constructor, this.asSym().neg());
+    if (this._deferredError !== null) return SmtIntField._make(this.constructor, 0n, null, this._deferredError);
+    return this._value !== null
+      ? SmtIntField._make(this.constructor, -this._value)
+      : SmtIntField._make(this.constructor, null, this.asSym().neg());
   }
 
-  eq(other) {
-    const err = this._firstDeferredError(other);
-    if (err !== null) throw err;
-    const { val, sym } = this._coerce(other);
-    if (this._value !== null && val !== null) {
-      return new SmtBoolClass(this._value === val);
-    }
-    const rhs = sym !== null ? sym : SymInt.const(val);
-    return SmtBoolClass._fromSym(this.asSym().eq(rhs));
-  }
-
-  ne(other) {
-    const err = this._firstDeferredError(other);
-    if (err !== null) throw err;
-    const { val, sym } = this._coerce(other);
-    if (this._value !== null && val !== null) {
-      return new SmtBoolClass(this._value !== val);
-    }
-    const rhs = sym !== null ? sym : SymInt.const(val);
-    return SmtBoolClass._fromSym(this.asSym().ne(rhs));
-  }
-
-  lt(other) {
-    const err = this._firstDeferredError(other);
-    if (err !== null) throw err;
-    const { val, sym } = this._coerce(other);
-    if (this._value !== null && val !== null) {
-      return new SmtBoolClass(this._value < val);
-    }
-    const rhs = sym !== null ? sym : SymInt.const(val);
-    return SmtBoolClass._fromSym(this.asSym().lt(rhs));
-  }
-
-  le(other) {
-    const err = this._firstDeferredError(other);
-    if (err !== null) throw err;
-    const { val, sym } = this._coerce(other);
-    if (this._value !== null && val !== null) {
-      return new SmtBoolClass(this._value <= val);
-    }
-    const rhs = sym !== null ? sym : SymInt.const(val);
-    return SmtBoolClass._fromSym(this.asSym().le(rhs));
-  }
-
-  gt(other) {
-    const err = this._firstDeferredError(other);
-    if (err !== null) throw err;
-    const { val, sym } = this._coerce(other);
-    if (this._value !== null && val !== null) {
-      return new SmtBoolClass(this._value > val);
-    }
-    const rhs = sym !== null ? sym : SymInt.const(val);
-    return SmtBoolClass._fromSym(this.asSym().gt(rhs));
-  }
-
-  ge(other) {
-    const err = this._firstDeferredError(other);
-    if (err !== null) throw err;
-    const { val, sym } = this._coerce(other);
-    if (this._value !== null && val !== null) {
-      return new SmtBoolClass(this._value >= val);
-    }
-    const rhs = sym !== null ? sym : SymInt.const(val);
-    return SmtBoolClass._fromSym(this.asSym().ge(rhs));
-  }
+  eq(other) { return this._cmp(other, (a, b) => a === b, (a, b) => a.eq(b)); }
+  ne(other) { return this._cmp(other, (a, b) => a !== b, (a, b) => a.ne(b)); }
+  lt(other) { return this._cmp(other, (a, b) => a < b, (a, b) => a.lt(b)); }
+  le(other) { return this._cmp(other, (a, b) => a <= b, (a, b) => a.le(b)); }
+  gt(other) { return this._cmp(other, (a, b) => a > b, (a, b) => a.gt(b)); }
+  ge(other) { return this._cmp(other, (a, b) => a >= b, (a, b) => a.ge(b)); }
 }
 
 function makeIntSubclass(typeName, bounds) {
   class Sub extends SmtIntField {
-    constructor(value) {
-      super(value, typeName, bounds);
-    }
+    constructor(value) { super(value, typeName, bounds); }
     static ite(cond, thenVal, elseVal) {
       const c = asSmtBool(cond);
       if (!c.isSymbolic) {
         const chosen = c.get() ? thenVal : elseVal;
         return chosen instanceof Sub ? chosen : new Sub(chosen);
       }
-      const t = thenVal instanceof SmtIntField ? thenVal.asSym() : SymInt.const(toBigIntStrict(thenVal, `smt.${typeName}.ite`));
-      const e = elseVal instanceof SmtIntField ? elseVal.asSym() : SymInt.const(toBigIntStrict(elseVal, `smt.${typeName}.ite`));
-      return SmtIntField._fromSym(Sub, SymInt.ite(c.asSym(), t, e));
+      const toSym = (v) => v instanceof SmtIntField ? v.asSym() : SymInt.const(toBigIntStrict(v, `smt.${typeName}.ite`));
+      return SmtIntField._make(Sub, null, SymInt.ite(c.asSym(), toSym(thenVal), toSym(elseVal)));
     }
   }
   Sub._TYPE_NAME = typeName;
   Sub._BOUNDS = bounds;
-  Sub[SMT_CTOR_META] = {
-    bounds,
-    makeSym: (name) => SmtIntField._fromSym(Sub, SymInt.var(name)),
-  };
-  return new Proxy(Sub, {
-    apply(target, _thisArg, args) {
-      return new target(...args);
-    },
-  });
+  Sub[SMT_CTOR_META] = { bounds, makeSym: (name) => SmtIntField._make(Sub, null, SymInt.var(name)) };
+  return callableCtor(Sub);
 }
 
 const SmtI64 = makeIntSubclass("I64", [I64_MIN, I64_MAX]);
@@ -3489,12 +3223,7 @@ const SmtU64 = makeIntSubclass("U64", [0n, U64_MAX]);
 const SmtI32 = makeIntSubclass("I32", [I32_MIN, I32_MAX]);
 const SmtU32 = makeIntSubclass("U32", [0n, U32_MAX]);
 const SmtInt = makeIntSubclass("Int", null);
-
-const SmtBool = new Proxy(SmtBoolClass, {
-  apply(target, _thisArg, args) {
-    return new target(...args);
-  },
-});
+const SmtBool = callableCtor(SmtBoolClass);
 
 class SmtEnumClass extends SmtValue {
   constructor(value, variants) {
@@ -3504,9 +3233,7 @@ class SmtEnumClass extends SmtValue {
     }
     const resolved = Object.freeze([...variants]);
     if (!resolved.includes(value)) {
-      throw new RangeError(
-        `smt.Enum value ${JSON.stringify(value)} not in variants ${JSON.stringify(resolved)}`
-      );
+      throw new RangeError(`smt.Enum value ${JSON.stringify(value)} not in variants ${JSON.stringify(resolved)}`);
     }
     this._typeName = "Enum";
     this._variants = resolved;
@@ -3523,131 +3250,63 @@ class SmtEnumClass extends SmtValue {
     return obj;
   }
 
-  get isSymbolic() {
-    return this._sym !== null;
-  }
-
-  get variants() {
-    return this._variants;
-  }
-
+  get isSymbolic() { return this._sym !== null; }
+  get variants() { return this._variants; }
   get() {
-    if (this._sym !== null) {
-      throw new TypeError("cannot call .get() on a symbolic smt.Enum");
-    }
+    if (this._sym !== null) throw new TypeError("cannot call .get() on a symbolic smt.Enum");
     return this._value;
   }
-
-  asSym() {
-    if (this._sym !== null) return this._sym;
-    return SymInt.const(this._variants.indexOf(this._value));
-  }
-
-  _smtBounds() {
-    return [0n, BigInt(this._variants.length - 1)];
-  }
-
-  _smtConcrete() {
-    return BigInt(this._variants.indexOf(this.get()));
-  }
-
-  _smtExpr() {
-    return this.asSym();
-  }
-
-  _smtMakeSym(name) {
-    return SmtEnumClass._fromSym(SymInt.var(name), this._variants);
-  }
+  asSym() { return this._sym !== null ? this._sym : SymInt.const(this._variants.indexOf(this._value)); }
+  _smtBounds() { return [0n, BigInt(this._variants.length - 1)]; }
+  _smtConcrete() { return BigInt(this._variants.indexOf(this.get())); }
+  _smtExpr() { return this.asSym(); }
+  _smtMakeSym(name) { return SmtEnumClass._fromSym(SymInt.var(name), this._variants); }
 
   _coerceOther(other) {
     if (other instanceof SmtEnumClass) {
-      if (
-        other._variants.length !== this._variants.length ||
-        other._variants.some((v, i) => v !== this._variants[i])
-      ) {
+      if (other._variants.length !== this._variants.length || other._variants.some((v, i) => v !== this._variants[i])) {
         throw new TypeError("cannot compare smt.Enum values with different variant sets");
       }
       return { val: other._value, sym: other._sym };
     }
-    if (this._variants.includes(other)) {
-      return { val: other, sym: null };
-    }
-    throw new RangeError(
-      `${JSON.stringify(other)} is not a valid variant of ${JSON.stringify(this._variants)}`
-    );
+    if (this._variants.includes(other)) return { val: other, sym: null };
+    throw new RangeError(`${JSON.stringify(other)} is not a valid variant of ${JSON.stringify(this._variants)}`);
   }
 
-  eq(other) {
+  _cmp(other, cOp, sOp) {
     const { val, sym } = this._coerceOther(other);
-    if (this._sym === null && sym === null) {
-      return new SmtBoolClass(this._value === val);
-    }
-    const rhs = sym !== null ? sym : SymInt.const(this._variants.indexOf(val));
-    return SmtBoolClass._fromSym(this.asSym().eq(rhs));
+    if (this._sym === null && sym === null) return new SmtBoolClass(cOp(this._value, val));
+    return SmtBoolClass._fromSym(sOp(this.asSym(), sym !== null ? sym : SymInt.const(this._variants.indexOf(val))));
   }
 
-  ne(other) {
-    const { val, sym } = this._coerceOther(other);
-    if (this._sym === null && sym === null) {
-      return new SmtBoolClass(this._value !== val);
-    }
-    const rhs = sym !== null ? sym : SymInt.const(this._variants.indexOf(val));
-    return SmtBoolClass._fromSym(this.asSym().ne(rhs));
-  }
-
-  is(variant) {
-    return this.eq(variant);
-  }
+  eq(other) { return this._cmp(other, (a, b) => a === b, (a, b) => a.eq(b)); }
+  ne(other) { return this._cmp(other, (a, b) => a !== b, (a, b) => a.ne(b)); }
+  is(variant) { return this.eq(variant); }
 }
 
-const SmtEnum = new Proxy(SmtEnumClass, {
-  apply(target, _thisArg, args) {
-    return new target(...args);
-  },
-});
+const SmtEnum = callableCtor(SmtEnumClass);
 
 class SmtStep {
-  constructor(branches = []) {
-    this._branches = branches;
-  }
-
-  static reject() {
-    return new SmtStep([]);
-  }
-
+  constructor(branches = []) { this._branches = branches; }
+  static reject() { return new SmtStep([]); }
   orElse(other) {
-    if (!(other instanceof SmtStep)) {
-      throw new TypeError("Step.orElse expects an smt.Step");
-    }
+    if (!(other instanceof SmtStep)) throw new TypeError("Step.orElse expects an smt.Step");
     return new SmtStep([...this._branches, ...other._branches]);
   }
 }
 
-function smtWhen(cond, nextState) {
-  return new SmtStep([{ guard: asSmtBool(cond), nextState, effects: [] }]);
-}
-
-function smtWhenWith(cond, nextState, effects) {
-  const fx = Array.isArray(effects) ? effects : Array.from(effects);
-  return new SmtStep([{ guard: asSmtBool(cond), nextState, effects: fx }]);
-}
+const smtWhen = (cond, nextState) => new SmtStep([{ guard: asSmtBool(cond), nextState, effects: [] }]);
+const smtWhenWith = (cond, nextState, effects) =>
+  new SmtStep([{ guard: asSmtBool(cond), nextState, effects: Array.isArray(effects) ? effects : Array.from(effects) }]);
 
 function smtRun(step) {
-  if (!(step instanceof SmtStep)) {
-    throw new TypeError("smt.run expects an smt.Step");
-  }
-  if (smtSymbolicMode) {
-    return step;
-  }
+  if (!(step instanceof SmtStep)) throw new TypeError("smt.run expects an smt.Step");
+  if (smtSymbolicMode) return step;
   for (const branch of step._branches) {
     if (branch.guard.isSymbolic) {
-      throw new TypeError(
-        "smt.run called with a symbolic guard outside SmtProof.forMachine"
-      );
+      throw new TypeError("smt.run called with a symbolic guard outside SmtProof.forMachine");
     }
-    if (branch.guard.get()) {
-      return [branch.nextState, branch.effects];
-    }
+    if (branch.guard.get()) return [branch.nextState, branch.effects];
   }
   return null;
 }
@@ -3657,19 +3316,16 @@ function buildSymbolicEvent(trName, template) {
 
   function freshName(path) {
     const base = path ? `${trName}__${path}` : `${trName}__arg`;
-    let name = base;
-    let suffix = 1;
+    let name = base, suffix = 1;
     while (Object.prototype.hasOwnProperty.call(params, name)) {
-      name = `${base}_${suffix}`;
-      suffix += 1;
+      name = `${base}_${suffix++}`;
     }
     return name;
   }
 
   function convert(val, path) {
     if (val !== null && val !== undefined && val[SMT_CTOR_META]) {
-      const meta = val[SMT_CTOR_META];
-      const paramName = freshName(path);
+      const meta = val[SMT_CTOR_META], paramName = freshName(path);
       params[paramName] = meta.bounds;
       return meta.makeSym(paramName);
     }
@@ -3678,16 +3334,12 @@ function buildSymbolicEvent(trName, template) {
       params[paramName] = val._smtBounds();
       return val._smtMakeSym(paramName);
     }
-    if (Array.isArray(val)) {
-      return val.map((item, idx) => convert(item, path ? `${path}_${idx}` : String(idx)));
-    }
+    if (Array.isArray(val)) return val.map((item, idx) => convert(item, path ? `${path}_${idx}` : String(idx)));
     if (val !== null && typeof val === "object") {
       const proto = Object.getPrototypeOf(val);
       if (proto === Object.prototype || proto === null) {
         const out = {};
-        for (const k of Object.keys(val)) {
-          out[k] = convert(val[k], path ? `${path}_${k}` : k);
-        }
+        for (const k of Object.keys(val)) out[k] = convert(val[k], path ? `${path}_${k}` : k);
         return out;
       }
       if (containsSmtValue(val)) {
@@ -3701,34 +3353,22 @@ function buildSymbolicEvent(trName, template) {
   }
 
   function containsSmtValue(val, seen = new Set()) {
-    if (val instanceof SmtValue) return true;
-    if (val !== null && val !== undefined && val[SMT_CTOR_META]) return true;
-    if (val === null || typeof val !== "object") return false;
-    if (seen.has(val)) return false;
+    if (val instanceof SmtValue || (val !== null && val !== undefined && val[SMT_CTOR_META])) return true;
+    if (val === null || typeof val !== "object" || seen.has(val)) return false;
     seen.add(val);
-    if (Array.isArray(val)) {
-      return val.some((item) => containsSmtValue(item, seen));
-    }
+    if (Array.isArray(val)) return val.some((item) => containsSmtValue(item, seen));
     if (val instanceof Map) {
-      for (const [k, v] of val.entries()) {
-        if (containsSmtValue(k, seen) || containsSmtValue(v, seen)) return true;
-      }
+      for (const [k, v] of val.entries()) if (containsSmtValue(k, seen) || containsSmtValue(v, seen)) return true;
       return false;
     }
     if (val instanceof Set) {
-      for (const item of val.values()) {
-        if (containsSmtValue(item, seen)) return true;
-      }
+      for (const item of val.values()) if (containsSmtValue(item, seen)) return true;
       return false;
     }
-    for (const k of Object.keys(val)) {
-      if (containsSmtValue(val[k], seen)) return true;
-    }
-    return false;
+    return Object.keys(val).some((k) => containsSmtValue(val[k], seen));
   }
 
-  const symEvent = convert(template, "");
-  return { symEvent, params };
+  return { symEvent: convert(template, ""), params };
 }
 
 class SmtProofBuilder {
@@ -3736,38 +3376,13 @@ class SmtProofBuilder {
     this._proof = proof;
     this._symState = symState;
   }
-
-  invariant(name, pred) {
-    const cond = asSmtBool(pred(this._symState));
-    this._proof.invariant(name, cond.asSym());
-    return this;
-  }
-
-  assume(name, pred) {
-    const cond = asSmtBool(pred(this._symState));
-    this._proof.assume(name, cond.asSym());
-    return this;
-  }
-
-  toSmtlib2Base() {
-    return this._proof.toSmtlib2Base();
-  }
-
-  toSmtlib2Step(transitionIdx) {
-    return this._proof.toSmtlib2Step(transitionIdx);
-  }
-
-  verify(backend, config) {
-    return this._proof.verify(backend, config);
-  }
-
-  asProof() {
-    return this._proof;
-  }
-
-  intoProof() {
-    return this._proof;
-  }
+  invariant(name, pred) { this._proof.invariant(name, asSmtBool(pred(this._symState)).asSym()); return this; }
+  assume(name, pred) { this._proof.assume(name, asSmtBool(pred(this._symState)).asSym()); return this; }
+  toSmtlib2Base() { return this._proof.toSmtlib2Base(); }
+  toSmtlib2Step(transitionIdx) { return this._proof.toSmtlib2Step(transitionIdx); }
+  verify(backend, config) { return this._proof.verify(backend, config); }
+  asProof() { return this._proof; }
+  intoProof() { return this._proof; }
 }
 
 const smt = Object.freeze({
