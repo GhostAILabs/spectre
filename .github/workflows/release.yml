@@ -229,6 +229,20 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Free disk space on Linux runner
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Build sdist
+        if: matrix.sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: bindings/python
+          command: sdist
+          args: --out ${{ runner.temp }}/spectre-sdist
+
       - name: Build wheel (${{ matrix.artifact_name }})
         uses: PyO3/maturin-action@v1
         with:
@@ -237,13 +251,9 @@ jobs:
           args: --release --out dist
           manylinux: ${{ matrix.manylinux }}
 
-      - name: Build sdist
-        if: matrix.sdist
-        uses: PyO3/maturin-action@v1
-        with:
-          working-directory: bindings/python
-          command: sdist
-          args: --out dist-sdist
+      - name: Clean Rust build artifacts
+        if: runner.os == 'Linux'
+        run: sudo rm -rf target bindings/python/target
 
       - name: Smoke-test built Python wheel
         run: |
@@ -273,7 +283,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: pypi-dist-sdist
-          path: bindings/python/dist-sdist/*.tar.gz
+          path: ${{ runner.temp }}/spectre-sdist/*.tar.gz
+          if-no-files-found: error
 
   publish-pypi:
     name: Publish to PyPI
@@ -298,14 +309,14 @@ jobs:
           test -n "$(find dist -maxdepth 1 -name '*macosx*arm64*.whl' -print -quit)"
           test -n "$(find dist -maxdepth 1 -name '*.tar.gz' -print -quit)"
 
-      - name: Publish to PyPI
+      - name: Publish to PyPI (skip existing files)
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
         run: |
           python3 -m pip install --upgrade twine
           twine check dist/*
-          twine upload --non-interactive dist/*
+          twine upload --non-interactive --skip-existing dist/*
 
   build-npm-native:
     name: Build npm native addon (${{ matrix.platform_arch }})
@@ -385,9 +396,15 @@ jobs:
           rm -f "/tmp/${TARBALL}"
           node -e "const { Model } = require('./index.js'); const r = new Model({ init: 0, transition: (s, ev) => [s + ev, []], events: (s) => s < 2 ? [1] : [], phase: String, terminal: (s) => s === 2 }).invariant('bounded', (s) => s <= 2).verify(100).assertOk(); if (!r.exhaustive || r.statesExplored !== 3) process.exit(1);"
 
-      - name: Publish npm package
+      - name: Publish npm package (skip if already published)
         working-directory: bindings/typescript
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          CARGO_VERSION: ${{ needs.preflight.outputs.cargo_version }}
           NPM_TAG: ${{ needs.preflight.outputs.npm_tag }}
-        run: npm publish --access public --tag "${NPM_TAG}"
+        run: |
+          if [ "$(npm view "spectre-fsm@${CARGO_VERSION}" version 2>/dev/null || true)" = "${CARGO_VERSION}" ]; then
+            echo "spectre-fsm@${CARGO_VERSION} is already published on npm; skipping."
+          else
+            npm publish --access public --tag "${NPM_TAG}"
+          fi
