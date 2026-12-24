@@ -195,7 +195,9 @@ def check_smt() -> SmtReport:
         max_states=100,
     )
     _conf_ok: bool = _conf_rep.ok
-    _conf_bounded: ConformanceReport = _conf_rep.assert_ok_bounded()
+    _conf_bounded: ConformanceReport = (
+        _conf_rep.assert_ok_bounded() if _conf_rep.ok else _conf_rep
+    )
     _conf_states: int = _conf_rep.states_checked
     _conf_txs: int = _conf_rep.transitions_checked
     _conf_exh: bool = _conf_rep.exhaustive
