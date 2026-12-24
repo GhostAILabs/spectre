@@ -552,6 +552,11 @@ export type SymBoolInput = SymBool | boolean;
 
 export type SmtUpdateValue = SymInt | SymBool | number | bigint | boolean;
 
+export type SmtTransitionParams = Record<
+  string,
+  readonly [number | bigint, number | bigint] | null
+>;
+
 export interface SmtConfig {
   /** Overall wall-clock timeout in milliseconds (default: 5000). */
   timeoutMs?: number;
@@ -590,6 +595,8 @@ export declare class SymInt {
   add(other: SymIntInput): SymInt;
   sub(other: SymIntInput): SymInt;
   mul(other: SymIntInput): SymInt;
+  div(other: SymIntInput): SymInt;
+  mod(other: SymIntInput): SymInt;
   neg(): SymInt;
 
   eq(other: SymIntInput): SymBool;
@@ -660,6 +667,7 @@ export declare class SmtReport {
   readonly status: SmtStatus;
   readonly isProved: boolean;
   readonly isCounterexample: boolean;
+  readonly isInductiveStep: boolean;
   readonly isVacuous: boolean;
   readonly isUnknown: boolean;
   readonly method: string | null;
@@ -689,11 +697,13 @@ export declare class SmtProof {
   transition(
     name: string,
     guard: SymBoolInput,
-    updates: Record<string, SmtUpdateValue>
+    updates: Record<string, SmtUpdateValue>,
+    params?: SmtTransitionParams
   ): this;
   transitionAlways(
     name: string,
-    updates: Record<string, SmtUpdateValue>
+    updates: Record<string, SmtUpdateValue>,
+    params?: SmtTransitionParams
   ): this;
 
   toSmtlib2Base(): string;

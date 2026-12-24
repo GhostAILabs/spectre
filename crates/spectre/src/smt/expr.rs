@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::ops::{Add, Mul, Neg, Sub};
+use std::ops::{Add, Div, Mul, Neg, Rem, Sub};
 
 /// Maximum permitted expression AST depth to prevent stack overflow on pathological inputs.
 pub(super) const MAX_EXPR_DEPTH: usize = 256;
@@ -20,6 +20,8 @@ pub(super) enum IntExpr {
     Add(Box<IntExpr>, Box<IntExpr>),
     Sub(Box<IntExpr>, Box<IntExpr>),
     Mul(Box<IntExpr>, Box<IntExpr>),
+    Div(Box<IntExpr>, Box<IntExpr>),
+    Mod(Box<IntExpr>, Box<IntExpr>),
     Min(Box<IntExpr>, Box<IntExpr>),
     Max(Box<IntExpr>, Box<IntExpr>),
     Ite(Box<BoolExpr>, Box<IntExpr>, Box<IntExpr>),
@@ -105,6 +107,29 @@ impl SymInt {
     /// Maximum of two symbolic integers.
     pub fn max(a: impl Into<SymInt>, b: impl Into<SymInt>) -> Self {
         Self(IntExpr::Max(Box::new(a.into().0), Box::new(b.into().0)))
+    }
+
+    /// Euclidean integer division (`(div self rhs)` in SMT-LIB2 `Ints` theory).
+    ///
+    /// For `rhs != 0`, satisfies `self = rhs * div(self, rhs) + rem(self, rhs)`
+    /// with `0 <= rem(self, rhs) < |rhs|`.
+    #[allow(clippy::should_implement_trait)]
+    pub fn div(&self, rhs: impl Into<SymInt>) -> Self {
+        Self(IntExpr::Div(
+            Box::new(self.0.clone()),
+            Box::new(rhs.into().0),
+        ))
+    }
+
+    /// Euclidean integer modulo (`(mod self rhs)` in SMT-LIB2 `Ints` theory).
+    ///
+    /// For `rhs != 0`, always satisfies `0 <= rem(self, rhs) < |rhs|`.
+    #[allow(clippy::should_implement_trait)]
+    pub fn rem(&self, rhs: impl Into<SymInt>) -> Self {
+        Self(IntExpr::Mod(
+            Box::new(self.0.clone()),
+            Box::new(rhs.into().0),
+        ))
     }
 
     /// Symbolic equality (`self == other`).
@@ -243,6 +268,44 @@ impl<R: Into<SymInt>> Mul<R> for &SymInt {
     }
 }
 
+impl<R: Into<SymInt>> Div<R> for SymInt {
+    type Output = SymInt;
+
+    fn div(self, rhs: R) -> SymInt {
+        SymInt(IntExpr::Div(Box::new(self.0), Box::new(rhs.into().0)))
+    }
+}
+
+impl<R: Into<SymInt>> Div<R> for &SymInt {
+    type Output = SymInt;
+
+    fn div(self, rhs: R) -> SymInt {
+        SymInt(IntExpr::Div(
+            Box::new(self.0.clone()),
+            Box::new(rhs.into().0),
+        ))
+    }
+}
+
+impl<R: Into<SymInt>> Rem<R> for SymInt {
+    type Output = SymInt;
+
+    fn rem(self, rhs: R) -> SymInt {
+        SymInt(IntExpr::Mod(Box::new(self.0), Box::new(rhs.into().0)))
+    }
+}
+
+impl<R: Into<SymInt>> Rem<R> for &SymInt {
+    type Output = SymInt;
+
+    fn rem(self, rhs: R) -> SymInt {
+        SymInt(IntExpr::Mod(
+            Box::new(self.0.clone()),
+            Box::new(rhs.into().0),
+        ))
+    }
+}
+
 impl Neg for SymInt {
     type Output = SymInt;
 
@@ -272,6 +335,8 @@ fn drain_int_children(
         IntExpr::Add(a, b)
         | IntExpr::Sub(a, b)
         | IntExpr::Mul(a, b)
+        | IntExpr::Div(a, b)
+        | IntExpr::Mod(a, b)
         | IntExpr::Min(a, b)
         | IntExpr::Max(a, b) => {
             int_stack.push(std::mem::replace(a.as_mut(), IntExpr::Const(0)));
@@ -342,6 +407,8 @@ enum CloneTask<'a> {
     BuildAdd,
     BuildSub,
     BuildMul,
+    BuildDiv,
+    BuildMod,
     BuildMin,
     BuildMax,
     BuildIte,
@@ -378,6 +445,16 @@ fn run_clone_tasks(
                 }
                 IntExpr::Mul(a, b) => {
                     tasks.push(CloneTask::BuildMul);
+                    tasks.push(CloneTask::EvalInt(b));
+                    tasks.push(CloneTask::EvalInt(a));
+                }
+                IntExpr::Div(a, b) => {
+                    tasks.push(CloneTask::BuildDiv);
+                    tasks.push(CloneTask::EvalInt(b));
+                    tasks.push(CloneTask::EvalInt(a));
+                }
+                IntExpr::Mod(a, b) => {
+                    tasks.push(CloneTask::BuildMod);
                     tasks.push(CloneTask::EvalInt(b));
                     tasks.push(CloneTask::EvalInt(a));
                 }
@@ -443,6 +520,16 @@ fn run_clone_tasks(
                 let b = int_vals.pop().expect("clone stack underflow");
                 let a = int_vals.pop().expect("clone stack underflow");
                 int_vals.push(IntExpr::Mul(Box::new(a), Box::new(b)));
+            }
+            CloneTask::BuildDiv => {
+                let b = int_vals.pop().expect("clone stack underflow");
+                let a = int_vals.pop().expect("clone stack underflow");
+                int_vals.push(IntExpr::Div(Box::new(a), Box::new(b)));
+            }
+            CloneTask::BuildMod => {
+                let b = int_vals.pop().expect("clone stack underflow");
+                let a = int_vals.pop().expect("clone stack underflow");
+                int_vals.push(IntExpr::Mod(Box::new(a), Box::new(b)));
             }
             CloneTask::BuildMin => {
                 let b = int_vals.pop().expect("clone stack underflow");
@@ -588,6 +675,8 @@ fn check_expr_depth(root: ExprRef<'_>, max_depth: usize) -> Result<(), String> {
                 IntExpr::Add(a, b)
                 | IntExpr::Sub(a, b)
                 | IntExpr::Mul(a, b)
+                | IntExpr::Div(a, b)
+                | IntExpr::Mod(a, b)
                 | IntExpr::Min(a, b)
                 | IntExpr::Max(a, b) => {
                     stack.push((ExprRef::Int(a), next_depth));
@@ -634,6 +723,8 @@ pub(super) fn collect_vars_int(expr: &IntExpr, out: &mut BTreeSet<String>) {
         IntExpr::Add(a, b)
         | IntExpr::Sub(a, b)
         | IntExpr::Mul(a, b)
+        | IntExpr::Div(a, b)
+        | IntExpr::Mod(a, b)
         | IntExpr::Min(a, b)
         | IntExpr::Max(a, b) => {
             collect_vars_int(a, out);
@@ -672,6 +763,8 @@ pub(super) fn collect_consts_int(expr: &IntExpr, out: &mut BTreeSet<i128>) {
         IntExpr::Add(a, b)
         | IntExpr::Sub(a, b)
         | IntExpr::Mul(a, b)
+        | IntExpr::Div(a, b)
+        | IntExpr::Mod(a, b)
         | IntExpr::Min(a, b)
         | IntExpr::Max(a, b) => {
             collect_consts_int(a, out);
@@ -707,6 +800,8 @@ pub(super) fn eval_const_int(expr: &IntExpr) -> Option<i128> {
         IntExpr::Add(a, b) => eval_const_int(a)?.checked_add(eval_const_int(b)?),
         IntExpr::Sub(a, b) => eval_const_int(a)?.checked_sub(eval_const_int(b)?),
         IntExpr::Mul(a, b) => eval_const_int(a)?.checked_mul(eval_const_int(b)?),
+        IntExpr::Div(a, b) => eval_const_int(a)?.checked_div_euclid(eval_const_int(b)?),
+        IntExpr::Mod(a, b) => eval_const_int(a)?.checked_rem_euclid(eval_const_int(b)?),
         IntExpr::Min(a, b) => Some(eval_const_int(a)?.min(eval_const_int(b)?)),
         IntExpr::Max(a, b) => Some(eval_const_int(a)?.max(eval_const_int(b)?)),
         IntExpr::Var(_) | IntExpr::Ite(_, _, _) => None,
@@ -724,6 +819,10 @@ pub(super) fn has_nonlinear_int(expr: &IntExpr) -> bool {
         IntExpr::Mul(a, b) => {
             (!is_const_int(a) && !is_const_int(b)) || has_nonlinear_int(a) || has_nonlinear_int(b)
         }
+        IntExpr::Div(a, b) | IntExpr::Mod(a, b) => match eval_const_int(b) {
+            Some(c) if c > 0 => has_nonlinear_int(a),
+            _ => true,
+        },
         IntExpr::Add(a, b) | IntExpr::Sub(a, b) | IntExpr::Min(a, b) | IntExpr::Max(a, b) => {
             has_nonlinear_int(a) || has_nonlinear_int(b)
         }

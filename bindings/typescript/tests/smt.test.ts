@@ -288,11 +288,67 @@ describe("SMT external backends (Z3 & cvc5)", () => {
 
     const refuted = buggyConservationProof().verify(backend);
     expect(refuted.isCounterexample).toBe(true);
+    expect(refuted.isInductiveStep).toBe(true);
+    expect(refuted.formatPretty()).toContain("inductive step failed");
     expect(refuted.phase).toBe("step:mint_bug");
     expect(refuted.invariant).toBe("conservation");
     expect(refuted.counterexample).not.toBeNull();
     const a = Number(refuted.counterexample!.a);
     const b = Number(refuted.counterexample!.b);
     expect(a + b).toBe(1_000);
+  });
+
+  test("div, mod, and per-transition params work with BuiltIn, Z3, and cvc5", () => {
+    const bucket = SymInt.var("bucket");
+    const bucketProof = new SmtProof()
+      .var("bucket", 0, 7)
+      .init(bucket.eq(0))
+      .invariant("in_range", bucket.ge(0).and(bucket.lt(8)))
+      .invariant("div_zero", bucket.div(8).eq(0))
+      .transition("advance", SymBool.const(true), {
+        bucket: bucket.add(3).mod(8),
+      });
+    const bRep = bucketProof.verify(new BuiltIn()).assertProved();
+    expect(bRep.isInductiveStep).toBe(false);
+
+    const sender = SymInt.var("sender");
+    const recipient = SymInt.var("recipient");
+    const treasury = SymInt.var("treasury");
+    const amt = SymInt.var("amt");
+    const fee = amt.mul(30).div(10_000);
+    const net = amt.sub(fee);
+
+    const feeProof = new SmtProof()
+      .var("sender", 0, 1_000_000)
+      .var("recipient", 0, 1_000_000)
+      .var("treasury", 0, 1_000_000)
+      .init(sender.eq(1_000_000).and(recipient.eq(0)).and(treasury.eq(0)))
+      .invariant(
+        "conserved",
+        sender.add(recipient).add(treasury).eq(1_000_000)
+      )
+      .transition(
+        "pay_with_fee",
+        sender.ge(amt),
+        {
+          sender: sender.sub(amt),
+          recipient: recipient.add(net),
+          treasury: treasury.add(fee),
+        },
+        { amt: [1, 1_000_000] }
+      );
+
+    expect(feeProof.toSmtlib2Base()).not.toContain("|amt|");
+    expect(feeProof.toSmtlib2Step(0)).toContain("(declare-const |amt| Int)");
+    expect(feeProof.toSmtlib2Step(0)).toContain("(div ");
+
+    if (hasLocalSolver("SPECTRE_Z3_BIN", "z3", Z3.cachedBinaryPath())) {
+      const z3Rep = feeProof.verify(new Z3()).assertProved();
+      expect(z3Rep.method).toBe("z3");
+    }
+    if (hasLocalSolver("SPECTRE_CVC5_BIN", "cvc5", Cvc5.cachedBinaryPath())) {
+      const cvc5Rep = feeProof.verify(new Cvc5()).assertProved();
+      expect(cvc5Rep.method).toBe("cvc5");
+    }
   });
 });

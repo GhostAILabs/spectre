@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::{Read, Write};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -113,6 +113,16 @@ fn fmt_smt_int_expr_inner(
             fmt_smt_int_expr_inner(a, rename, temp_prefix, next_temp),
             fmt_smt_int_expr_inner(b, rename, temp_prefix, next_temp)
         ),
+        IntExpr::Div(a, b) => format!(
+            "(div {} {})",
+            fmt_smt_int_expr_inner(a, rename, temp_prefix, next_temp),
+            fmt_smt_int_expr_inner(b, rename, temp_prefix, next_temp)
+        ),
+        IntExpr::Mod(a, b) => format!(
+            "(mod {} {})",
+            fmt_smt_int_expr_inner(a, rename, temp_prefix, next_temp),
+            fmt_smt_int_expr_inner(b, rename, temp_prefix, next_temp)
+        ),
         IntExpr::Min(a, b) => fmt_smt_min_max("<=", a, b, rename, temp_prefix, next_temp),
         IntExpr::Max(a, b) => fmt_smt_min_max(">=", a, b, rename, temp_prefix, next_temp),
         IntExpr::Ite(c, t, e) => format!(
@@ -205,6 +215,471 @@ pub(super) enum ExternalResult {
     Unknown(String),
 }
 
+type StdinWriteReq = (Vec<u8>, Option<mpsc::Sender<std::io::Result<()>>>);
+
+/// Persistent incremental SMT-LIB2 solver subprocess reused across multiple
+/// proof obligations via `(push 1) ... (check-sat) (get-value ...) (pop 1)`.
+///
+/// Uses a dedicated writer thread for stdin so writes never block past the
+/// wall-clock deadline (or during `Drop`), drains stderr reliably on early exit,
+/// and guarantees clean kill-and-reap teardown with zero zombie processes.
+pub(super) struct PersistentSolverSession {
+    program: String,
+    child: Child,
+    stdin_tx: Option<mpsc::Sender<StdinWriteReq>>,
+    stdout_rx: mpsc::Receiver<std::io::Result<String>>,
+    stderr_buf: Arc<Mutex<String>>,
+    stderr_done_rx: mpsc::Receiver<String>,
+    alive: bool,
+}
+
+impl PersistentSolverSession {
+    /// Spawn a persistent SMT-LIB2 solver and initialize its logic and options.
+    pub(super) fn spawn(
+        program: &str,
+        args: &[&str],
+        logic: &str,
+        deadline: Instant,
+    ) -> Result<Self, String> {
+        if Instant::now() >= deadline {
+            return Err("timed out before launching external solver".to_string());
+        }
+
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format_spawn_error(program, &e))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("failed to open stdin for solver '{program}'"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| format!("failed to open stdout for solver '{program}'"))?;
+        let stderr = child.stderr.take();
+
+        let (stdin_tx, stdin_rx) = mpsc::channel::<StdinWriteReq>();
+        thread::spawn(move || {
+            let mut stdin = stdin;
+            while let Ok((bytes, ack)) = stdin_rx.recv() {
+                let res = stdin.write_all(&bytes).and_then(|()| stdin.flush());
+                let ok = res.is_ok();
+                if let Some(tx) = ack {
+                    let _ = tx.send(res);
+                }
+                if !ok {
+                    break;
+                }
+            }
+        });
+
+        let (stdout_tx, stdout_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if stdout_tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = stdout_tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_buf_clone = Arc::clone(&stderr_buf);
+        let (stderr_done_tx, stderr_done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            const MAX_STDERR_BYTES: usize = 8192;
+            if let Some(mut err) = stderr {
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match err.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut guard =
+                                stderr_buf_clone.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.len() < MAX_STDERR_BYTES {
+                                let remaining = MAX_STDERR_BYTES - guard.len();
+                                let text = String::from_utf8_lossy(&chunk[..n.min(remaining)]);
+                                guard.push_str(&text);
+                            }
+                        }
+                    }
+                }
+            }
+            let final_stderr = stderr_buf_clone
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let _ = stderr_done_tx.send(final_stderr);
+        });
+
+        let mut session = Self {
+            program: program.to_string(),
+            child,
+            stdin_tx: Some(stdin_tx),
+            stdout_rx,
+            stderr_buf,
+            stderr_done_rx,
+            alive: true,
+        };
+
+        let header = format!("(set-option :produce-models true)\n(set-logic {logic})\n");
+        if let Err(reason) = session.write_and_flush(&header, deadline) {
+            return Err(format!("failed to initialize solver '{program}': {reason}"));
+        }
+
+        Ok(session)
+    }
+
+    fn stderr_snapshot(&self) -> String {
+        self.stderr_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn stderr_drained(&self, deadline: Instant) -> String {
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(200));
+        match self.stderr_done_rx.recv_timeout(wait) {
+            Ok(full) => full,
+            Err(_) => self.stderr_snapshot(),
+        }
+    }
+
+    fn write_and_flush(&mut self, data: &str, deadline: Instant) -> Result<(), String> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.alive = false;
+            self.stdin_tx = None;
+            return Err(format!(
+                "timed out waiting for external solver '{}'",
+                self.program
+            ));
+        }
+        let Some(stdin_tx) = self.stdin_tx.as_ref() else {
+            self.alive = false;
+            return Err(format!("solver '{}' stdin closed", self.program));
+        };
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if stdin_tx
+            .send((data.as_bytes().to_vec(), Some(ack_tx)))
+            .is_err()
+        {
+            self.alive = false;
+            self.stdin_tx = None;
+            let stderr = self.stderr_drained(deadline);
+            return Err(if stderr.trim().is_empty() {
+                format!("solver '{}' stdin writer closed unexpectedly", self.program)
+            } else {
+                format!("solver '{}' failed: {}", self.program, stderr.trim())
+            });
+        }
+        match ack_rx.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.alive = false;
+                self.stdin_tx = None;
+                let stderr = self.stderr_drained(deadline);
+                Err(if stderr.trim().is_empty() {
+                    format!("failed writing to solver '{}': {e}", self.program)
+                } else {
+                    format!(
+                        "failed writing to solver '{}': {e} (stderr: {})",
+                        self.program,
+                        stderr.trim()
+                    )
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.alive = false;
+                self.stdin_tx = None;
+                Err(format!(
+                    "timed out waiting for external solver '{}'",
+                    self.program
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.alive = false;
+                self.stdin_tx = None;
+                let stderr = self.stderr_drained(deadline);
+                Err(if stderr.trim().is_empty() {
+                    format!("solver '{}' closed stdin unexpectedly", self.program)
+                } else {
+                    format!("solver '{}' failed: {}", self.program, stderr.trim())
+                })
+            }
+        }
+    }
+
+    fn recv_line_until(&mut self, deadline: Instant) -> Result<Option<String>, String> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.alive = false;
+            return Err(format!(
+                "timed out waiting for external solver '{}'",
+                self.program
+            ));
+        }
+        match self.stdout_rx.recv_timeout(remaining) {
+            Ok(Ok(line)) => Ok(Some(line)),
+            Ok(Err(e)) => {
+                self.alive = false;
+                Err(format!(
+                    "error reading stdout from solver '{}': {e}",
+                    self.program
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.alive = false;
+                Err(format!(
+                    "timed out waiting for external solver '{}'",
+                    self.program
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.alive = false;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Execute a single proof obligation inside `(push 1) ... (check-sat)` /
+    /// `(get-value (...))` / `(pop 1)`.
+    ///
+    /// `body` must contain only `(declare-const ...)` and `(assert ...)`
+    /// commands (no `(set-logic ...)`, `(check-sat)`, or `(get-model)`).
+    pub(super) fn check_obligation(
+        &mut self,
+        body: &str,
+        declared_vars: &BTreeSet<String>,
+        deadline: Instant,
+    ) -> ExternalResult {
+        if !self.alive {
+            return ExternalResult::Unknown(format!(
+                "persistent solver session '{}' is no longer active",
+                self.program
+            ));
+        }
+        if Instant::now() >= deadline {
+            self.alive = false;
+            return ExternalResult::Unknown(format!(
+                "timed out waiting for external solver '{}'",
+                self.program
+            ));
+        }
+
+        let mut payload = String::with_capacity(body.len() + 32);
+        payload.push_str("(push 1)\n");
+        payload.push_str(body);
+        if !payload.ends_with('\n') {
+            payload.push('\n');
+        }
+        payload.push_str("(check-sat)\n");
+
+        if let Err(reason) = self.write_and_flush(&payload, deadline) {
+            return ExternalResult::Unknown(reason);
+        }
+
+        // Read until we get the first non-empty, non-comment status line.
+        let status_line = loop {
+            match self.recv_line_until(deadline) {
+                Ok(Some(line)) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with(';') {
+                        continue;
+                    }
+                    break trimmed.to_string();
+                }
+                Ok(None) => {
+                    let stderr = self.stderr_drained(deadline);
+                    let detail = if stderr.trim().is_empty() {
+                        "solver produced empty output".to_string()
+                    } else {
+                        format!("solver failed: {}", stderr.trim())
+                    };
+                    return ExternalResult::Unknown(detail);
+                }
+                Err(reason) => return ExternalResult::Unknown(reason),
+            }
+        };
+
+        let status_token = status_line.split_whitespace().next().unwrap_or("");
+        match status_token {
+            "unsat" => {
+                if let Err(reason) = self.write_and_flush("(pop 1)\n", deadline) {
+                    return ExternalResult::Unknown(reason);
+                }
+                ExternalResult::Unsat
+            }
+            "unknown" => {
+                let _ = self.write_and_flush("(pop 1)\n", deadline);
+                ExternalResult::Unknown("solver returned unknown".to_string())
+            }
+            "sat" => {
+                let values = if declared_vars.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    let mut get_val = String::from("(get-value (");
+                    for (idx, var) in declared_vars.iter().enumerate() {
+                        if idx > 0 {
+                            get_val.push(' ');
+                        }
+                        get_val.push_str(&quote_smt_ident(var));
+                    }
+                    get_val.push_str("))\n");
+                    if let Err(reason) = self.write_and_flush(&get_val, deadline) {
+                        return ExternalResult::Unknown(reason);
+                    }
+                    match self.read_balanced_sexp(deadline) {
+                        Ok(sexp) => parse_smtlib2_get_value(&sexp, declared_vars),
+                        Err(reason) => return ExternalResult::Unknown(reason),
+                    }
+                };
+                let _ = self.write_and_flush("(pop 1)\n", deadline);
+                ExternalResult::Sat(values)
+            }
+            _ => {
+                self.alive = false;
+                let stderr = self.stderr_drained(deadline);
+                let detail = if stderr.trim().is_empty() {
+                    format!("unexpected solver output: {status_line}")
+                } else {
+                    format!(
+                        "unexpected solver output: {status_line} (stderr: {})",
+                        stderr.trim()
+                    )
+                };
+                ExternalResult::Unknown(detail)
+            }
+        }
+    }
+
+    fn read_balanced_sexp(&mut self, deadline: Instant) -> Result<String, String> {
+        let mut buf = String::new();
+        let mut depth: i32 = 0;
+        let mut seen_open = false;
+        let mut in_quoted = false;
+        let mut in_string = false;
+
+        loop {
+            let Some(line) = self.recv_line_until(deadline)? else {
+                if seen_open && depth == 0 {
+                    return Ok(buf);
+                }
+                return Err(format!(
+                    "solver '{}' closed stdout while reading model",
+                    self.program
+                ));
+            };
+
+            let mut chars = line.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if in_quoted {
+                    if ch == '|' {
+                        in_quoted = false;
+                    }
+                    continue;
+                }
+                if in_string {
+                    if ch == '"' {
+                        if chars.peek() == Some(&'"') {
+                            let _ = chars.next();
+                        } else {
+                            in_string = false;
+                        }
+                    }
+                    continue;
+                }
+                match ch {
+                    ';' => break,
+                    '|' => in_quoted = true,
+                    '"' => in_string = true,
+                    '(' => {
+                        seen_open = true;
+                        depth += 1;
+                    }
+                    ')' => {
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+
+            buf.push_str(&line);
+            if seen_open && depth <= 0 {
+                return Ok(buf);
+            }
+        }
+    }
+}
+
+impl Drop for PersistentSolverSession {
+    fn drop(&mut self) {
+        if self.alive {
+            if let Some(stdin_tx) = self.stdin_tx.take() {
+                // Non-blocking send to the writer thread so Drop can never stall
+                // on a full stdin pipe; dropping `stdin_tx` closes the channel.
+                let _ = stdin_tx.send((b"(exit)\n".to_vec(), None));
+            }
+            // Give a healthy solver a brief grace window to exit cleanly on `(exit)` / EOF,
+            // then forcibly kill & reap so zero zombie processes remain.
+            let grace_deadline = Instant::now() + Duration::from_millis(50);
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => {
+                        if Instant::now() >= grace_deadline {
+                            let _ = self.child.kill();
+                            let _ = self.child.wait();
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => {
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                        return;
+                    }
+                }
+            }
+        } else {
+            // Session already timed out or errored: immediately drop stdin channel
+            // and kill & reap the child (which also unblocks any stalled writer thread).
+            self.stdin_tx = None;
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn format_spawn_error(program: &str, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound && program == "z3" {
+        return "z3 not found on PATH; call `Z3::ensure_installed()`, install z3 (e.g. `brew install z3` or `apt install z3`), or fall back to VerifyConfig::fuzz(...)"
+            .to_string();
+    }
+    if e.kind() == std::io::ErrorKind::NotFound && program == "cvc5" {
+        return "cvc5 not found on PATH; call `Cvc5::ensure_installed()`, install cvc5 (e.g. `brew install cvc5`), or fall back to VerifyConfig::fuzz(...)"
+            .to_string();
+    }
+    format!("failed to spawn solver '{program}': {e}")
+}
+
 pub(super) fn run_external_solver(
     program: &str,
     args: &[&str],
@@ -225,19 +700,7 @@ pub(super) fn run_external_solver(
     {
         Ok(c) => c,
         Err(e) => {
-            if e.kind() == std::io::ErrorKind::NotFound && program == "z3" {
-                return ExternalResult::Unknown(
-                    "z3 not found on PATH; call `Z3::ensure_installed()`, install z3 (e.g. `brew install z3` or `apt install z3`), or fall back to VerifyConfig::fuzz(...)"
-                        .to_string(),
-                );
-            }
-            if e.kind() == std::io::ErrorKind::NotFound && program == "cvc5" {
-                return ExternalResult::Unknown(
-                    "cvc5 not found on PATH; call `Cvc5::ensure_installed()`, install cvc5 (e.g. `brew install cvc5`), or fall back to VerifyConfig::fuzz(...)"
-                        .to_string(),
-                );
-            }
-            return ExternalResult::Unknown(format!("failed to spawn solver '{program}': {e}"));
+            return ExternalResult::Unknown(format_spawn_error(program, &e));
         }
     };
 
@@ -380,6 +843,41 @@ fn parse_solver_output(
             ExternalResult::Unknown(detail)
         }
     }
+}
+
+/// Parse `((<name> <val>) ...)` pairs from SMT-LIB2 `(get-value (...))` output.
+pub(super) fn parse_smtlib2_get_value(
+    text: &str,
+    declared_vars: &BTreeSet<String>,
+) -> BTreeMap<String, i128> {
+    let tokens = tokenize_sexp(text);
+    let mut values = BTreeMap::new();
+    let mut i = 0;
+    // Expect outer `(`
+    if tokens.first().map(String::as_str) == Some("(") {
+        i = 1;
+    }
+    while i < tokens.len() {
+        if tokens[i] == "(" && i + 2 < tokens.len() {
+            let raw_name = &tokens[i + 1];
+            let name = raw_name
+                .strip_prefix('|')
+                .and_then(|s| s.strip_suffix('|'))
+                .unwrap_or(raw_name);
+            if let Some((val, consumed)) = parse_int_tokens(&tokens[i + 2..]) {
+                let close_idx = i + 2 + consumed;
+                if close_idx < tokens.len() && tokens[close_idx] == ")" {
+                    if declared_vars.contains(name) {
+                        values.insert(name.to_string(), val);
+                    }
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    values
 }
 
 /// Parse `(define-fun <name> () Int <value>)` entries from SMT-LIB2 `(get-model)` output.

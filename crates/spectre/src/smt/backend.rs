@@ -50,13 +50,14 @@ const INSTALL_LOCK_STALE_SECS: u64 = 120;
 /// Maximum time to wait for a peer process holding the install lockfile.
 const INSTALL_LOCK_TIMEOUT_SECS: u64 = 180;
 
-/// Internal descriptor passed from [`solve_via_smtlib_command`] into the
-/// verification pipeline.
+/// Internal descriptor passed from [`solve_via_smtlib_command`] or
+/// [`solve_via_incremental_smtlib_command`] into the verification pipeline.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ExternalSolverSpec<'a> {
     pub(super) name: &'static str,
     pub(super) bin: &'a str,
     pub(super) args: &'a [&'a str],
+    pub(super) incremental: bool,
 }
 
 /// Pluggable solver backend for [`SmtProof::verify`] and [`SmtProof::verify_with`].
@@ -175,7 +176,13 @@ impl SmtBackend for Z3 {
     }
 
     fn solve(&self, proof: &SmtProof, config: &SmtConfig) -> SmtReport {
-        solve_via_smtlib_command(self.name(), &self.bin, &["-in", "-smt2"], proof, config)
+        solve_via_incremental_smtlib_command(
+            self.name(),
+            &self.bin,
+            &["-in", "-smt2"],
+            proof,
+            config,
+        )
     }
 }
 
@@ -266,10 +273,10 @@ impl SmtBackend for Cvc5 {
     }
 
     fn solve(&self, proof: &SmtProof, config: &SmtConfig) -> SmtReport {
-        solve_via_smtlib_command(
+        solve_via_incremental_smtlib_command(
             self.name(),
             &self.bin,
-            &["--lang", "smt2", "--produce-models"],
+            &["--lang", "smt2", "--produce-models", "--incremental"],
             proof,
             config,
         )
@@ -306,7 +313,40 @@ pub fn solve_via_smtlib_command(
     proof: &SmtProof,
     config: &SmtConfig,
 ) -> SmtReport {
-    proof.run_pipeline(config, Some(ExternalSolverSpec { name, bin, args }))
+    proof.run_pipeline(
+        config,
+        Some(ExternalSolverSpec {
+            name,
+            bin,
+            args,
+            incremental: false,
+        }),
+    )
+}
+
+/// Run the inductive verification pipeline using a persistent incremental
+/// SMT-LIB2 solver subprocess (`(push 1) ... (check-sat) (get-value ...) (pop 1)`)
+/// when multiple obligations require external solving.
+///
+/// The solver command must accept interactive SMT-LIB2 commands over stdin and
+/// support `(push 1)` / `(pop 1)` / `(get-value ...)` (for example `z3 -in -smt2`
+/// or `cvc5 --lang smt2 --produce-models --incremental`).
+pub fn solve_via_incremental_smtlib_command(
+    name: &'static str,
+    bin: &str,
+    args: &[&str],
+    proof: &SmtProof,
+    config: &SmtConfig,
+) -> SmtReport {
+    proof.run_pipeline(
+        config,
+        Some(ExternalSolverSpec {
+            name,
+            bin,
+            args,
+            incremental: true,
+        }),
+    )
 }
 
 // ============================================================================

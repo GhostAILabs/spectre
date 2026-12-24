@@ -2211,6 +2211,14 @@ class SymInt {
     return new SymInt({ op: "mul", a: this._node, b: toSymIntNode(other, "SymInt.mul") });
   }
 
+  div(other) {
+    return new SymInt({ op: "div", a: this._node, b: toSymIntNode(other, "SymInt.div") });
+  }
+
+  mod(other) {
+    return new SymInt({ op: "mod", a: this._node, b: toSymIntNode(other, "SymInt.mod") });
+  }
+
   neg() {
     return new SymInt({ op: "neg", a: this._node });
   }
@@ -2373,6 +2381,7 @@ class SmtReport {
     this.status = raw.status;
     this.isProved = raw.isProved;
     this.isCounterexample = raw.isCounterexample;
+    this.isInductiveStep = raw.isInductiveStep;
     this.isVacuous = raw.isVacuous;
     this.isUnknown = raw.isUnknown;
     this.method = raw.method ?? null;
@@ -2503,7 +2512,7 @@ class SmtProof {
     return this;
   }
 
-  transition(name, guard, updates) {
+  transition(name, guard, updates, params) {
     if (typeof name !== "string") {
       throw new TypeError("SmtProof.transition(name, guard, updates): name must be a string");
     }
@@ -2527,16 +2536,43 @@ class SmtProof {
         expr: toUpdateNode(v, `SmtProof.transition update '${k}'`),
       });
     }
+    const paramList = [];
+    if (params !== undefined && params !== null) {
+      const pProto = typeof params === "object" ? Object.getPrototypeOf(params) : undefined;
+      if (
+        typeof params !== "object" ||
+        Array.isArray(params) ||
+        (pProto !== Object.prototype && pProto !== null)
+      ) {
+        throw new TypeError("SmtProof.transition(params) must be a plain object mapping parameter names to [min, max] or null");
+      }
+      for (const [k, bounds] of Object.entries(params)) {
+        if (bounds === null) {
+          paramList.push({ name: k });
+        } else if (Array.isArray(bounds) && bounds.length === 2) {
+          paramList.push({
+            name: k,
+            min: formatI128(bounds[0], `SmtProof.transition param '${k}' min`),
+            max: formatI128(bounds[1], `SmtProof.transition param '${k}' max`),
+          });
+        } else {
+          throw new TypeError(
+            `SmtProof.transition param '${k}' bounds must be a [min, max] tuple or null`
+          );
+        }
+      }
+    }
     this._transitions.push({
       name,
       guard: guardNode,
       updates: updateList,
+      params: paramList,
     });
     return this;
   }
 
-  transitionAlways(name, updates) {
-    return this.transition(name, SymBool.const(true), updates);
+  transitionAlways(name, updates, params) {
+    return this.transition(name, SymBool.const(true), updates, params);
   }
 
   _buildSpec() {

@@ -123,6 +123,72 @@ fn extract_updates(
     Ok((out, max_depth))
 }
 
+fn extract_param_bounds(
+    obj: &Bound<'_, PyAny>,
+    param_name: &str,
+) -> PyResult<Option<(i128, i128)>> {
+    if obj.is_none() {
+        return Ok(None);
+    }
+    let items: Vec<Bound<'_, PyAny>> = obj.extract().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "transition parameter '{param_name}' bounds must be a (min, max) tuple or None"
+        ))
+    })?;
+    if items.len() != 2 {
+        return Err(PyTypeError::new_err(format!(
+            "transition parameter '{param_name}' bounds must be a 2-tuple (min, max) or None"
+        )));
+    }
+    let lo = extract_i128(&items[0], &format!("param '{param_name}' min"))?;
+    let hi = extract_i128(&items[1], &format!("param '{param_name}' max"))?;
+    Ok(Some((lo, hi)))
+}
+
+type TransitionParamSpec = (String, Option<(i128, i128)>);
+
+fn extract_params(
+    py: Python<'_>,
+    params: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Vec<TransitionParamSpec>> {
+    let Some(obj) = params else {
+        return Ok(Vec::new());
+    };
+    if obj.is_none() {
+        return Ok(Vec::new());
+    }
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        let mut out = Vec::with_capacity(dict.len());
+        for (k, v) in dict.iter() {
+            let key: String = k
+                .extract()
+                .map_err(|_| PyTypeError::new_err("transition parameter names must be str"))?;
+            let bounds = extract_param_bounds(&v, &key)?;
+            out.push((key, bounds));
+        }
+        return Ok(out);
+    }
+
+    let mapping_abc = py.import("collections.abc")?.getattr("Mapping")?;
+    if !obj.is_instance(&mapping_abc)? {
+        return Err(PyTypeError::new_err(
+            "transition params must be a mapping of parameter name to (min, max) or None",
+        ));
+    }
+    let items = obj.call_method0("items")?;
+    let iter = PyIterator::from_object(&items)?;
+    let mut out = Vec::new();
+    for item in iter {
+        let item = item?;
+        let (k, v): (String, Bound<'_, PyAny>) = item.extract().map_err(|_| {
+            PyTypeError::new_err("each transition param entry must be a (str, bounds) pair")
+        })?;
+        let bounds = extract_param_bounds(&v, &k)?;
+        out.push((k, bounds));
+    }
+    Ok(out)
+}
+
 /// Symbolic integer expression over unbounded mathematical integers (`Int`).
 #[pyclass(name = "SymInt", module = "spectre", frozen)]
 #[derive(Clone)]
@@ -216,6 +282,22 @@ impl PySymInt {
         let (rhs, rd) = extract_sym_int(other, "SymInt.mul")?;
         Ok(Self {
             inner: &self.inner * rhs,
+            depth: self.depth.max(rd).saturating_add(1),
+        })
+    }
+
+    fn div(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (rhs, rd) = extract_sym_int(other, "SymInt.div")?;
+        Ok(Self {
+            inner: self.inner.div(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
+        })
+    }
+
+    fn r#mod(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (rhs, rd) = extract_sym_int(other, "SymInt.mod")?;
+        Ok(Self {
+            inner: self.inner.rem(rhs),
             depth: self.depth.max(rd).saturating_add(1),
         })
     }
@@ -353,6 +435,62 @@ impl PySymInt {
             py,
             Self {
                 inner: lhs * &self.inner,
+                depth: self.depth.max(ld).saturating_add(1),
+            },
+        )?
+        .into_any())
+    }
+
+    fn __floordiv__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some((rhs, rd)) = try_extract_sym_int(other) else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(Py::new(
+            py,
+            Self {
+                inner: self.inner.div(rhs),
+                depth: self.depth.max(rd).saturating_add(1),
+            },
+        )?
+        .into_any())
+    }
+
+    fn __rfloordiv__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some((lhs, ld)) = try_extract_sym_int(other) else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(Py::new(
+            py,
+            Self {
+                inner: lhs.div(&self.inner),
+                depth: self.depth.max(ld).saturating_add(1),
+            },
+        )?
+        .into_any())
+    }
+
+    fn __mod__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some((rhs, rd)) = try_extract_sym_int(other) else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(Py::new(
+            py,
+            Self {
+                inner: self.inner.rem(rhs),
+                depth: self.depth.max(rd).saturating_add(1),
+            },
+        )?
+        .into_any())
+    }
+
+    fn __rmod__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some((lhs, ld)) = try_extract_sym_int(other) else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(Py::new(
+            py,
+            Self {
+                inner: lhs.rem(&self.inner),
                 depth: self.depth.max(ld).saturating_add(1),
             },
         )?
@@ -787,6 +925,11 @@ impl PySmtReport {
     }
 
     #[getter]
+    fn is_inductive_step(&self) -> bool {
+        self.inner.is_inductive_step()
+    }
+
+    #[getter]
     fn is_vacuous(&self) -> bool {
         self.inner.is_vacuous()
     }
@@ -1005,31 +1148,45 @@ impl PySmtProof {
         Ok(slf)
     }
 
-    /// Add a named symbolic transition with a guard and variable updates.
+    /// Add a named symbolic transition with a guard, variable updates, and optional
+    /// per-transition event parameters (`params: Mapping[str, tuple[int, int] | None]`).
+    #[pyo3(signature = (name, guard, updates, params=None))]
     fn transition<'py>(
         mut slf: PyRefMut<'py, Self>,
         py: Python<'py>,
         name: String,
         guard: &Bound<'py, PyAny>,
         updates: &Bound<'py, PyAny>,
+        params: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<PyRefMut<'py, Self>> {
         let (g, g_depth) = extract_sym_bool(guard, "SmtProof.transition(guard)")?;
         let (ups, up_depth) = extract_updates(py, updates)?;
-        slf.inner = std::mem::take(&mut slf.inner).transition(name, g, ups);
+        let parsed_params = extract_params(py, params)?;
+        slf.inner =
+            std::mem::take(&mut slf.inner).transition_with_params(name, parsed_params, g, ups);
         slf.transition_count += 1;
         slf.max_expr_depth = slf.max_expr_depth.max(g_depth).max(up_depth);
         Ok(slf)
     }
 
-    /// Add an unguarded named symbolic transition (`guard = True`).
+    /// Add an unguarded named symbolic transition (`guard = True`) with optional
+    /// per-transition event parameters.
+    #[pyo3(signature = (name, updates, params=None))]
     fn transition_always<'py>(
         mut slf: PyRefMut<'py, Self>,
         py: Python<'py>,
         name: String,
         updates: &Bound<'py, PyAny>,
+        params: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<PyRefMut<'py, Self>> {
         let (ups, up_depth) = extract_updates(py, updates)?;
-        slf.inner = std::mem::take(&mut slf.inner).transition_always(name, ups);
+        let parsed_params = extract_params(py, params)?;
+        slf.inner = std::mem::take(&mut slf.inner).transition_with_params(
+            name,
+            parsed_params,
+            SymBool::constant(true),
+            ups,
+        );
         slf.transition_count += 1;
         slf.max_expr_depth = slf.max_expr_depth.max(up_depth);
         Ok(slf)

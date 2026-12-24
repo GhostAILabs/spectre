@@ -22,6 +22,13 @@ impl Interval {
         hi: Some(0),
     };
 
+    pub(super) fn from_bounds(lo: i128, hi: i128) -> Self {
+        Self {
+            lo: Some(lo),
+            hi: Some(hi),
+        }
+    }
+
     fn point(c: i128) -> Self {
         Self {
             lo: Some(c),
@@ -132,6 +139,60 @@ impl Interval {
         if let (Some(c), Some(c2)) = (other.lo, other.hi) {
             if c == c2 {
                 return scale_interval(self, c);
+            }
+        }
+        Self::TOP
+    }
+
+    fn div_euclid(self, other: Self) -> Self {
+        if self.is_empty() || other.is_empty() {
+            return Self::EMPTY;
+        }
+        // Sound exact Euclidean division for positive constant divisors:
+        // `x -> x.div_euclid(c)` is monotonically non-decreasing for `c > 0`.
+        if let (Some(c1), Some(c2)) = (other.lo, other.hi) {
+            if c1 == c2 && c1 > 0 {
+                return Self {
+                    lo: self.lo.and_then(|a| a.checked_div_euclid(c1)),
+                    hi: self.hi.and_then(|a| a.checked_div_euclid(c1)),
+                };
+            }
+        }
+        Self::TOP
+    }
+
+    fn rem_euclid(self, other: Self) -> Self {
+        if self.is_empty() || other.is_empty() {
+            return Self::EMPTY;
+        }
+        // Sound Euclidean modulo for positive constant divisors:
+        // `0 <= x.rem_euclid(c) <= c - 1`, and if `lo` and `hi` share the same
+        // quotient block, the remainder is strictly increasing on `[lo, hi]`.
+        if let (Some(c1), Some(c2)) = (other.lo, other.hi) {
+            if c1 == c2 && c1 > 0 {
+                if let (Some(lo), Some(hi)) = (self.lo, self.hi) {
+                    if lo == hi {
+                        return lo.checked_rem_euclid(c1).map_or(Self::TOP, Self::point);
+                    }
+                    if let (Some(q_lo), Some(q_hi)) =
+                        (lo.checked_div_euclid(c1), hi.checked_div_euclid(c1))
+                    {
+                        if q_lo == q_hi {
+                            if let (Some(r_lo), Some(r_hi)) =
+                                (lo.checked_rem_euclid(c1), hi.checked_rem_euclid(c1))
+                            {
+                                return Self {
+                                    lo: Some(r_lo),
+                                    hi: Some(r_hi),
+                                };
+                            }
+                        }
+                    }
+                }
+                return Self {
+                    lo: Some(0),
+                    hi: Some(c1 - 1),
+                };
             }
         }
         Self::TOP
@@ -469,6 +530,20 @@ pub(super) fn eval_int_interval(
                 return Interval::TOP;
             }
             va.mul(eval_int_interval(b, env, budget))
+        }
+        IntExpr::Div(a, b) => {
+            let va = eval_int_interval(a, env, budget);
+            if budget.is_exhausted() {
+                return Interval::TOP;
+            }
+            va.div_euclid(eval_int_interval(b, env, budget))
+        }
+        IntExpr::Mod(a, b) => {
+            let va = eval_int_interval(a, env, budget);
+            if budget.is_exhausted() {
+                return Interval::TOP;
+            }
+            va.rem_euclid(eval_int_interval(b, env, budget))
         }
         IntExpr::Min(a, b) => {
             let va = eval_int_interval(a, env, budget);
