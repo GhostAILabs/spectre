@@ -194,6 +194,145 @@ fn variant_pattern(var_ident: &Ident, fields: &Fields) -> TokenStream2 {
     }
 }
 
+#[proc_macro_derive(SmtEnum)]
+pub fn derive_smt_enum(input: TokenStream) -> TokenStream {
+    expand_derive_smt_enum(parse_macro_input!(input as DeriveInput))
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+fn expand_derive_smt_enum(input: DeriveInput) -> syn::Result<TokenStream2> {
+    let Data::Enum(data_enum) = &input.data else {
+        return Err(syn::Error::new_spanned(
+            &input.ident,
+            "#[derive(SmtEnum)] can only be derived for unit enums",
+        ));
+    };
+    if data_enum.variants.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &input.ident,
+            "#[derive(SmtEnum)] requires at least one variant",
+        ));
+    }
+    let (mut to_arms, mut from_arms) = (Vec::new(), Vec::new());
+    for (idx, variant) in data_enum.variants.iter().enumerate() {
+        if !matches!(variant.fields, Fields::Unit) {
+            return Err(syn::Error::new_spanned(
+                variant,
+                "#[derive(SmtEnum)] only supports unit variants without fields",
+            ));
+        }
+        let v = &variant.ident;
+        to_arms.push(quote! { Self::#v => #idx, });
+        from_arms.push(quote! { #idx => ::core::option::Option::Some(Self::#v), });
+    }
+    let (count, ident) = (data_enum.variants.len(), &input.ident);
+    let (ig, tg, wc) = input.generics.split_for_impl();
+    Ok(quote! {
+        impl #ig ::spectre::smt::SmtEnum for #ident #tg #wc {
+            const COUNT: usize = #count;
+            fn to_discriminant(self) -> usize { match self { #(#to_arms)* } }
+            fn from_discriminant(d: usize) -> ::core::option::Option<Self> { match d { #(#from_arms)* _ => ::core::option::Option::None } }
+        }
+    })
+}
+
+#[proc_macro_derive(SmtState)]
+pub fn derive_smt_state(input: TokenStream) -> TokenStream {
+    expand_derive_smt_state(parse_macro_input!(input as DeriveInput))
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+fn expand_derive_smt_state(input: DeriveInput) -> syn::Result<TokenStream2> {
+    let Data::Struct(syn::DataStruct {
+        fields: Fields::Named(named),
+        ..
+    }) = &input.data
+    else {
+        return Err(syn::Error::new_spanned(
+            &input.ident,
+            "#[derive(SmtState)] requires a struct with named fields",
+        ));
+    };
+    if named.named.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &input.ident,
+            "#[derive(SmtState)] requires at least one field",
+        ));
+    }
+    let (mut schema, mut concrete, mut sym_inits, mut sym_ex) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for field in &named.named {
+        let f = field.ident.as_ref().expect("named field");
+        let (name, ty) = (f.to_string(), &field.ty);
+        schema.push(quote! { ::spectre::smt::SmtFieldSpec { name: ::std::string::String::from(#name), bounds: <#ty as ::spectre::smt::SmtField>::smt_bounds() } });
+        concrete
+            .push(quote! { (#name, <#ty as ::spectre::smt::SmtField>::smt_concrete(&self.#f)) });
+        sym_inits.push(quote! { #f: <#ty as ::spectre::smt::SmtField>::smt_sym(#name) });
+        sym_ex.push(quote! { (#name, <#ty as ::spectre::smt::SmtField>::smt_expr(&self.#f)) });
+    }
+    let ident = &input.ident;
+    let (ig, tg, wc) = input.generics.split_for_impl();
+    Ok(quote! {
+        impl #ig ::spectre::smt::SmtState for #ident #tg #wc {
+            fn field_schema() -> ::std::vec::Vec<::spectre::smt::SmtFieldSpec> { ::std::vec![#(#schema),*] }
+            fn extract_concrete(&self) -> ::std::vec::Vec<(&'static str, i128)> { ::std::vec![#(#concrete),*] }
+            fn symbolic() -> Self { Self { #(#sym_inits,)* } }
+            fn extract_symbolic(&self) -> ::std::vec::Vec<(&'static str, ::spectre::smt::__internal::SymInt)> { ::std::vec![#(#sym_ex),*] }
+        }
+    })
+}
+
+#[proc_macro_derive(SmtEvent)]
+pub fn derive_smt_event(input: TokenStream) -> TokenStream {
+    expand_derive_smt_event(parse_macro_input!(input as DeriveInput))
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+fn expand_derive_smt_event(input: DeriveInput) -> syn::Result<TokenStream2> {
+    let Data::Enum(data_enum) = &input.data else {
+        return Err(syn::Error::new_spanned(
+            &input.ident,
+            "#[derive(SmtEvent)] can only be derived for enums",
+        ));
+    };
+    let mut items = Vec::with_capacity(data_enum.variants.len());
+    for variant in &data_enum.variants {
+        let (v, vname) = (&variant.ident, variant.ident.to_string());
+        let (mut params, mut inits) = (Vec::new(), Vec::new());
+        let event = match &variant.fields {
+            Fields::Unit => quote! { Self::#v },
+            Fields::Named(named) => {
+                for field in &named.named {
+                    let f = field.ident.as_ref().expect("named field");
+                    let (p, ty) = (format!("__smt_ev_{vname}__{f}"), &field.ty);
+                    params.push(quote! { ::spectre::smt::SmtFieldSpec { name: ::std::string::String::from(#p), bounds: <#ty as ::spectre::smt::SmtField>::smt_bounds() } });
+                    inits.push(quote! { #f: <#ty as ::spectre::smt::SmtField>::smt_sym(#p) });
+                }
+                quote! { Self::#v { #(#inits,)* } }
+            }
+            Fields::Unnamed(unnamed) => {
+                for (i, field) in unnamed.unnamed.iter().enumerate() {
+                    let (p, ty) = (format!("__smt_ev_{vname}__{i}"), &field.ty);
+                    params.push(quote! { ::spectre::smt::SmtFieldSpec { name: ::std::string::String::from(#p), bounds: <#ty as ::spectre::smt::SmtField>::smt_bounds() } });
+                    inits.push(quote! { <#ty as ::spectre::smt::SmtField>::smt_sym(#p) });
+                }
+                quote! { Self::#v(#(#inits),*) }
+            }
+        };
+        items.push(quote! { ::spectre::smt::SymbolicEvent { name: ::std::string::String::from(#vname), params: ::std::vec![#(#params),*], event: #event } });
+    }
+    let ident = &input.ident;
+    let (ig, tg, wc) = input.generics.split_for_impl();
+    Ok(quote! {
+        impl #ig ::spectre::smt::SmtEvent for #ident #tg #wc {
+            fn symbolic_events() -> ::std::vec::Vec<::spectre::smt::SymbolicEvent<Self>> { ::std::vec![#(#items),*] }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use quote::quote;

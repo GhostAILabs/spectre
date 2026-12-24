@@ -17,6 +17,7 @@
     "README.md",
     "index.js",
     "index.d.ts",
+    "smt_types.js",
     "spectre_js.node",
     "spectre_js.*.node"
   ],

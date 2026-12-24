@@ -17,7 +17,7 @@ Install **`spectre-fsm`** on crates.io, PyPI or npm. The `spectre` packages are 
 
 - **Runtime:** `Machine` computes the next state and effects without I/O. `Driver` supplies events and handles effects. `Actor` pairs the machine with an optional driver. `System` + `Network` compose multiple named machines over a deterministic network (FIFO or unreliable, with optional drops, duplicates, reordering, crashes, and partitions). Step synchronously and inspect `StepOutcome.accepted`, or attach a driver and await the actor.
 - **Explicit-state verification:** Rust's `spectre::verify::Proof` and the bindings' `machine.verify()` check concrete states and steps.
-- **Symbolic verification:** `SmtProof` checks induction over symbolic transitions. The Rust `smt` feature includes `verify`.
+- **Symbolic verification:** `SmtProof::for_machine` (`SmtProof.for_machine` in Python, `SmtProof.forMachine` in TypeScript) derives inductive proofs directly from your dual-mode `Machine` (`smt::*` types) with no duplicated transition logic. The Rust `smt` feature includes `verify`.
 
 ## The job that retried three times
 
@@ -104,7 +104,7 @@ In production, a `Driver` supplies events and performs effects. An `Actor` runs 
 | HTTP Server | [Rust](examples/rust/http_server/http_server.rs) | [Python](examples/python/http_server/http_server.py) | [TypeScript](examples/typescript/http_server/http_server.ts) |
 | Inventory Management | [Rust (`smt`)](examples/rust/inventory_management/inventory_management.rs) | [Python](examples/python/inventory_management/inventory_management.py) | [TypeScript](examples/typescript/inventory_management/inventory_management.ts) |
 
-**Exhaustive BFS + Symbolic SMT (Rust, Python & TypeScript):** Explicit-state BFS (`verify`) checks protocol control flow, effect contracts, terminal immutability, lock order, and liveness across concrete reachable states. When a domain involves large numeric state spaces (such as ledger balances up to $10B), pair it with `SmtProof` (Rust `features = ["smt"]`, Python, and TypeScript) to prove invariants inductively for unbounded execution lengths: `BuiltIn` proves per-variable bounds with zero dependencies, while `Z3` and `Cvc5` prove relational invariants such as `available + reserved + settled == total_deposited` (with SHA-256-verified `ensure_installed()` / `ensureInstalled()` auto-install, or implement `SmtBackend` in Rust for another SMT-LIB2 solver).
+**Exhaustive BFS + Symbolic SMT (Rust, Python & TypeScript):** Explicit-state BFS (`verify`) checks protocol control flow, effect contracts, terminal immutability, lock order, and liveness across concrete reachable states. When a domain involves large numeric state spaces (such as ledger balances up to $10B), derive an inductive proof directly from the same machine with `SmtProof::for_machine` (Rust `features = ["smt"]`, `SmtProof.for_machine` in Python, `SmtProof.forMachine` in TypeScript) for unbounded execution lengths: `BuiltIn` proves per-variable bounds with zero dependencies, while `Z3` and `Cvc5` prove relational invariants such as `available + reserved + settled == total_deposited` (with SHA-256-verified `ensure_installed()` / `ensureInstalled()` auto-install, or implement `SmtBackend` in Rust for another SMT-LIB2 solver).
 
 `PhaseGraph::to_mermaid()` turns the Rust payments example into this diagram:
 

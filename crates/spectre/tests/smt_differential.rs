@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::process::Command;
 
+use spectre::smt::__internal::{RawSmtProof as SmtProof, SymBool, SymInt};
 use spectre::smt::backend::{BuiltIn, Cvc5, Z3};
-use spectre::smt::{SmtConfig, SmtOutcome, SmtProof, SymBool, SymInt};
+use spectre::smt::{SmtConfig, SmtOutcome};
 
 // ============================================================================
 // Deterministic SplitMix64 PRNG & Mirror Expression AST for Ground-Truth Eval

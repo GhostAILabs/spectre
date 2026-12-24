@@ -22,10 +22,11 @@ import {
   Cvc5,
   Machine,
   SmtProof,
-  SymInt,
   Z3,
+  smt,
   type Driver,
   type PhaseTransitions,
+  type SmtProofBuilder,
 } from "../../../bindings/typescript";
 
 const MAX_CENTS = 1_000_000_000_000; // $10,000,000,000.00 in integer cents
@@ -196,99 +197,97 @@ assert.equal(effects.length, 3);
 console.log(`Actor finished: ${finalState.status} (${effects.length} effects)`);
 
 // ============================================================================
-// Part 2: Unbounded-Length SMT Inductive Proofs ($10B Ledger Conservation)
+// Part 2: Machine-Derived SMT Inductive Proofs ($10B Ledger Conservation)
 // ============================================================================
 
-function paymentBalanceBoundsProof(): SmtProof {
-  const balance = SymInt.var("balance");
-  return new SmtProof()
-    .var("balance", 0, MAX_CENTS)
-    .init(balance.eq(0))
-    .invariant("balance stays within 0..=$10B", balance.ge(0).and(balance.le(MAX_CENTS)))
-    .transition("credit_dollar", balance.le(MAX_CENTS - 100), { balance: balance.add(100) })
-    .transition("debit_dollar", balance.ge(100), { balance: balance.sub(100) });
+const escrowMachine = new Machine<{ balance: smt.U64 }, "credit_dollar" | "debit_dollar">({
+  init: { balance: smt.U64(0) },
+  transition: (s, ev) =>
+    smt.run(
+      ev === "credit_dollar"
+        ? smt.when(s.balance.le(MAX_CENTS - 100), { balance: s.balance.add(100) })
+        : smt.when(s.balance.ge(100), { balance: s.balance.sub(100) }),
+    ),
+});
+
+interface LedgerState {
+  available: smt.U64;
+  reserved: smt.U64;
+  settled: smt.U64;
+  total_deposited: smt.U64;
+}
+type LedgerEvent = { type: string; amount: smt.U64 };
+
+const ledgerMachine = new Machine<LedgerState, LedgerEvent>({
+  init: {
+    available: smt.U64(0),
+    reserved: smt.U64(0),
+    settled: smt.U64(0),
+    total_deposited: smt.U64(0),
+  },
+  transition: (s, ev) =>
+    smt.run(
+      ev.type === "deposit"
+        ? smt.when(ev.amount.ge(1).and(s.total_deposited.add(ev.amount).le(MAX_CENTS)), {
+            ...s,
+            available: s.available.add(ev.amount),
+            total_deposited: s.total_deposited.add(ev.amount),
+          })
+        : ev.type === "place_hold"
+          ? smt.when(ev.amount.ge(1).and(s.available.ge(ev.amount)), {
+              ...s,
+              available: s.available.sub(ev.amount),
+              reserved: s.reserved.add(ev.amount),
+            })
+          : ev.type === "settle_hold"
+            ? smt.when(ev.amount.ge(1).and(s.reserved.ge(ev.amount)), {
+                ...s,
+                reserved: s.reserved.sub(ev.amount),
+                settled: s.settled.add(ev.amount),
+              })
+            : ev.type === "release_hold"
+              ? smt.when(ev.amount.ge(1).and(s.reserved.ge(ev.amount)), {
+                  ...s,
+                  reserved: s.reserved.sub(ev.amount),
+                  available: s.available.add(ev.amount),
+                })
+              : // BUG: omits `reserved >= amount` guard before debiting `reserved`!
+                smt.when(
+                  s.available
+                    .ge(100)
+                    .and(s.available.le(MAX_CENTS - 100))
+                    .and(ev.amount.ge(1))
+                    .and(s.settled.add(ev.amount).le(MAX_CENTS)),
+                  { ...s, reserved: s.reserved.sub(ev.amount), settled: s.settled.add(ev.amount) },
+                ),
+    ),
+});
+
+function paymentBalanceBoundsProof(): SmtProofBuilder<{ balance: smt.U64 }> {
+  return SmtProof.forMachine(escrowMachine, {
+    events: { credit_dollar: "credit_dollar", debit_dollar: "debit_dollar" },
+  }).invariant("balance stays within 0..=$10B", (s) => s.balance.le(MAX_CENTS));
 }
 
-function paymentLedgerConservationProof(): SmtProof {
-  const available = SymInt.var("available");
-  const reserved = SymInt.var("reserved");
-  const settled = SymInt.var("settled");
-  const totalDeposited = SymInt.var("total_deposited");
-  const amount = SymInt.var("amount");
-  return new SmtProof()
-    .var("available", 0, MAX_CENTS)
-    .var("reserved", 0, MAX_CENTS)
-    .var("settled", 0, MAX_CENTS)
-    .var("total_deposited", 0, MAX_CENTS)
-    .var("amount", 1, MAX_CENTS)
-    .init(
-      available
-        .eq(0)
-        .and(reserved.eq(0))
-        .and(settled.eq(0))
-        .and(totalDeposited.eq(0))
-        .and(amount.ge(1))
-        .and(amount.le(MAX_CENTS)),
-    )
-    .invariant(
-      "ledger conservation: available + reserved + settled == total_deposited",
-      available.add(reserved).add(settled).eq(totalDeposited),
-    )
-    .transition("deposit", totalDeposited.add(amount).le(MAX_CENTS), {
-      available: available.add(amount),
-      total_deposited: totalDeposited.add(amount),
-    })
-    .transition("place_hold", available.ge(amount), {
-      available: available.sub(amount),
-      reserved: reserved.add(amount),
-    })
-    .transition("settle_hold", reserved.ge(amount), {
-      reserved: reserved.sub(amount),
-      settled: settled.add(amount),
-    })
-    .transition("release_hold", reserved.ge(amount), {
-      reserved: reserved.sub(amount),
-      available: available.add(amount),
-    });
+function paymentLedgerConservationProof(): SmtProofBuilder<LedgerState> {
+  return SmtProof.forMachine(ledgerMachine, {
+    events: {
+      deposit: { type: "deposit", amount: smt.U64 },
+      place_hold: { type: "place_hold", amount: smt.U64 },
+      settle_hold: { type: "settle_hold", amount: smt.U64 },
+      release_hold: { type: "release_hold", amount: smt.U64 },
+    },
+  }).invariant("ledger conservation: available + reserved + settled == total_deposited", (s) =>
+    s.available.add(s.reserved).add(s.settled).eq(s.total_deposited),
+  );
 }
 
-function buggyPaymentSettleProof(): SmtProof {
-  const available = SymInt.var("available");
-  const reserved = SymInt.var("reserved");
-  const settled = SymInt.var("settled");
-  const totalDeposited = SymInt.var("total_deposited");
-  const amount = SymInt.var("amount");
-  return new SmtProof()
-    .var("available", 0, MAX_CENTS)
-    .var("reserved", 0, MAX_CENTS)
-    .var("settled", 0, MAX_CENTS)
-    .var("total_deposited", 0, MAX_CENTS)
-    .var("amount", 1, MAX_CENTS)
-    .init(
-      available
-        .eq(0)
-        .and(reserved.eq(0))
-        .and(settled.eq(0))
-        .and(totalDeposited.eq(0))
-        .and(amount.ge(1))
-        .and(amount.le(MAX_CENTS)),
-    )
-    .invariant(
-      "ledger conservation: available + reserved + settled == total_deposited",
-      available.add(reserved).add(settled).eq(totalDeposited),
-    )
-    // BUG: omits `reserved >= amount` guard before debiting `reserved`!
-    .transition(
-      "settle_unguarded",
-      available
-        .ge(100)
-        .and(available.le(MAX_CENTS - 100))
-        .and(settled.add(amount).le(MAX_CENTS)),
-      {
-        reserved: reserved.sub(amount),
-        settled: settled.add(amount),
-      },
-    );
+function buggyPaymentSettleProof(): SmtProofBuilder<LedgerState> {
+  return SmtProof.forMachine(ledgerMachine, {
+    events: { settle_unguarded: { type: "settle_unguarded", amount: smt.U64 } },
+  }).invariant("ledger conservation: available + reserved + settled == total_deposited", (s) =>
+    s.available.add(s.reserved).add(s.settled).eq(s.total_deposited),
+  );
 }
 
 function isRunnable(binary: string): boolean {
@@ -308,8 +307,9 @@ function verifyRelationalBackend(backend: Z3 | Cvc5, expectedMethod: "z3" | "cvc
   assert.equal(refuted.isCounterexample, true);
   assert.equal(refuted.phase, "step:settle_unguarded");
   assert.notEqual(refuted.counterexample, null);
+  const amtKey = Object.keys(refuted.counterexample!).find((k) => k.endsWith("amount"))!;
   assert.ok(
-    Number(refuted.counterexample!.reserved) < Number(refuted.counterexample!.amount),
+    Number(refuted.counterexample!.reserved) < Number(refuted.counterexample![amtKey]),
     `${expectedMethod} counterexample must violate reserved >= amount`,
   );
   console.log(`PASS [SMT ${expectedMethod} bug refutation]: ${refuted.formatCompact()}`);

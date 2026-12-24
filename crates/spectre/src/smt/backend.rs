@@ -60,7 +60,7 @@ pub(super) struct ExternalSolverSpec<'a> {
     pub(super) incremental: bool,
 }
 
-/// Pluggable solver backend for [`SmtProof::verify`] and [`SmtProof::verify_with`].
+/// Pluggable solver backend for [`super::SmtProofBuilder::verify`] and [`super::SmtProofBuilder::verify_with`].
 pub trait SmtBackend {
     /// Human-readable backend identifier (for example `"built-in"` or `"z3"`).
     fn name(&self) -> &'static str;

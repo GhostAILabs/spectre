@@ -13,12 +13,9 @@
       "LintWarning",
       "PhaseGraph",
       "SmtProof",
+      "SmtProofBuilder",
       "SmtReport",
       "SmtConfig",
-      "ConformanceReport",
-      "ConformanceMismatch",
-      "SymInt",
-      "SymBool",
       "BuiltIn",
       "Z3",
       "Cvc5"
@@ -73,30 +70,17 @@
     "format_json"
   ],
   "smt_proof_methods": [
-    "var",
-    "unbounded_var",
-    "bool_var",
-    "init",
-    "assume",
-    "invariant",
-    "transition",
-    "transition_always",
-    "to_smtlib2_base",
-    "to_smtlib2_step",
-    "verify",
-    "check_conformance"
+    "for_machine"
   ],
-  "conformance_report_fields": [
-    "ok",
-    "states_checked",
-    "transitions_checked",
-    "exhaustive",
-    "mismatch"
-  ],
-  "conformance_report_methods": [
-    "assert_ok",
-    "assert_ok_bounded",
-    "format_pretty"
+  "smt_types": [
+    "I64",
+    "U64",
+    "I32",
+    "U32",
+    "Int",
+    "Bool",
+    "Enum",
+    "Step"
   ],
   "network_methods": [
     "fifo",

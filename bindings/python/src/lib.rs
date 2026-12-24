@@ -18,18 +18,13 @@ use report::{
     PyFuzzOptions, PyLintWarning, PyPhaseGraph, PyTraceStep, PyVerifyReport, PyViolation,
 };
 use runner::{PyActorCore, PyPreview, PyStepOutcome};
-use smt::{
-    PyBuiltIn, PyConformanceMismatch, PyConformanceReport, PyCvc5, PySmtConfig, PySmtProof,
-    PySmtReport, PySymBool, PySymInt, PyZ3,
-};
+use smt::{PyBuiltIn, PyCvc5, PySmtConfig, PySmtProof, PySmtReport, PySymBool, PySymInt, PyZ3};
 
 /// Native Python extension module exposing `spectre::verify` and `spectre::smt` in-process.
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyActorCore>()?;
     m.add_class::<PyBuiltIn>()?;
-    m.add_class::<PyConformanceMismatch>()?;
-    m.add_class::<PyConformanceReport>()?;
     m.add_class::<PyCvc5>()?;
     m.add_class::<PyFuzzOptions>()?;
     m.add_class::<PyLintWarning>()?;

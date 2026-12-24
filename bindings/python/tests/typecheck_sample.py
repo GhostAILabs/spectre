@@ -16,8 +16,6 @@ from spectre import (
     Actor,
     AsyncioDriver,
     BuiltIn,
-    ConformanceMismatch,
-    ConformanceReport,
     Cvc5,
     Driver,
     FuzzOptions,
@@ -26,11 +24,10 @@ from spectre import (
     RuleResult,
     SmtConfig,
     SmtProof,
+    SmtProofBuilder,
     SmtReport,
     SmtStatus,
     StepOutcome,
-    SymBool,
-    SymInt,
     System,
     TransitionFn,
     VerifyReport,
@@ -165,20 +162,20 @@ async def check_actor(model: CounterMachine) -> CounterState:
 
 
 def check_smt() -> SmtReport:
-    count: SymInt = SymInt.var("count")
-    active: SymBool = SymBool.var("active")
     cfg = SmtConfig(timeout_ms=2_000)
-    proof = (
-        SmtProof()
-        .var("count", 0, 1_000)
-        .bool_var("active")
-        .init((count == 0) & (~active))
-        .assume("count_bounded", count <= 1_000)
-        .invariant("non_negative", count >= 0)
-        .transition("activate", ~active, {"active": True})
-        .transition("inc", active & (count < 1_000), {"count": count + 1})
+    _u64 = smt.U64(0)
+    _flag = smt.Bool(False)
+    _smt_machine: Machine[dict[str, smt.U64], str, None, None, str] = Machine(
+        {"n": _u64},
+        transition=lambda s, _ev: smt.run(smt.when(s["n"] < 100, {"n": s["n"] + 1})),
+        events=["inc"],
     )
-    report: SmtReport = proof.verify(BuiltIn(), config=cfg).assert_ok()
+    _builder: SmtProofBuilder[dict[str, smt.U64]] = (
+        SmtProof.for_machine(_smt_machine, events={"inc": "inc"})
+        .assume("n_bounded", lambda s: s["n"] <= 100)
+        .invariant("bounded", lambda s: s["n"] <= 100)
+    )
+    report: SmtReport = _builder.verify(BuiltIn(), config=cfg).assert_ok()
     _status: SmtStatus = report.status
     _assumptions: list[str] = report.assumptions
     _cex: dict[str, int] | None = report.counterexample
@@ -186,24 +183,7 @@ def check_smt() -> SmtReport:
     _z3_bin: str = Z3().binary
     _cvc5_bin: str = Cvc5().binary
     _ns_proof: type[SmtProof] = smt.SmtProof
-    _ns_conf: type[ConformanceReport] = smt.ConformanceReport
-    _conf_machine = build_model()
-    _conf_rep: ConformanceReport = proof.check_conformance(
-        _conf_machine,
-        extract=lambda s: {"count": s["count"], "active": 0 if s["done"] else 1},
-        map_event=lambda ev: ("inc", {}) if ev == "inc" else None,
-        max_states=100,
-    )
-    _conf_ok: bool = _conf_rep.ok
-    _conf_bounded: ConformanceReport = (
-        _conf_rep.assert_ok_bounded() if _conf_rep.ok else _conf_rep
-    )
-    _conf_states: int = _conf_rep.states_checked
-    _conf_txs: int = _conf_rep.transitions_checked
-    _conf_exh: bool = _conf_rep.exhaustive
-    _conf_mm: ConformanceMismatch | None = _conf_rep.mismatch
-    _conf_pretty: str = _conf_rep.format_pretty()
-    _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ = (
+    _, _, _, _, _, _, _, _ = (
         _status,
         _assumptions,
         _cex,
@@ -211,14 +191,7 @@ def check_smt() -> SmtReport:
         _z3_bin,
         _cvc5_bin,
         _ns_proof,
-        _ns_conf,
-        _conf_ok,
-        _conf_bounded,
-        _conf_states,
-        _conf_txs,
-        _conf_exh,
-        _conf_mm,
-        _conf_pretty,
+        _flag,
     )
     return report
 

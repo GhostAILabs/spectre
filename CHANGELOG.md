@@ -12,7 +12,7 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 - **Proof assumptions** (#16): add `.assume(name, ...)` and `report.assumptions` across explicit-state BFS and SMT proofs.
 - **Cross-language API parity & PEP 484 generics** (#17): add full generic typing in Python (`__init__.pyi`), lock cross-language API surface parity in `conformance/api_surface.json`, and enforce it in CI via `scripts/check_api_parity.py`.
-- **Concrete-to-symbolic conformance** (#18): add `SmtProof::check_conformance` (`ConformanceReport::assert_ok` / `assert_ok_bounded`) across Rust, Python, and TypeScript.
+- **Dual-mode SMT machine types & `SmtProof::for_machine`**: add `smt::{I64, U64, I32, U32, Int, Bool, Enum, Step, when, when_with, run}`, `#[derive(SmtEnum, SmtState, SmtEvent)]` (Rust), and `SmtProof::for_machine` / `SmtProof.forMachine` across Rust, Python, and TypeScript so one `Machine` runs in `Actor`, BFS `Proof`, and inductive `SmtProof` without a separate symbolic mirror (replacing `check_conformance`).
 - **Multi-machine composition** (#19): add `System` and `Network` with deterministic fault injection (`fifo`, `unreliable`, `drop`, `duplicate`, `reorder`, `crash`/`restart`, `partition`/`heal`) across Rust, Python, and TypeScript.
 
 ## [0.0.1-alpha.3] - 2026-12-24
@@ -23,7 +23,7 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ### Added
 
-- **SMT inductive prover**: expose `SymInt`, `SymBool`, `SmtProof`, and `BuiltIn` / `Z3` / `Cvc5` backends in the Python and TypeScript bindings.
+- **SMT inductive prover**: expose `SmtProof`, `SmtProofBuilder`, and `BuiltIn` / `Z3` / `Cvc5` backends in the Python and TypeScript bindings.
 - **Native prebuilt packages**: full six-target PyPI and npm matrix (Linux x64/arm64 glibc and Alpine/musl, macOS arm64, Windows x64), with automatic musl detection.
 - **Examples**: add the distributed-contention `multi_service_world`, `inventory_management`, and unified BFS+SMT `concurrent_payments` examples across Rust, Python, and TypeScript.
 - **Release automation**: add idempotent multi-registry release workflow and fix Linux sdist packaging.

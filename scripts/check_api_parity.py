@@ -117,7 +117,7 @@ def check_parity(surface: dict, errors: list[str]) -> None:
     rust_src = load_rust_sources()
     rust_report = (RUST_SRC / "verify" / "report.rs").read_text(encoding="utf-8")
     rust_smt_proof = (RUST_SRC / "smt" / "proof.rs").read_text(encoding="utf-8")
-    rust_smt_conformance = (RUST_SRC / "smt" / "conformance.rs").read_text(encoding="utf-8")
+    rust_smt_types = (RUST_SRC / "smt" / "types.rs").read_text(encoding="utf-8")
     py_stub = PY_STUB.read_text(encoding="utf-8")
     ts_dts = TS_DTS.read_text(encoding="utf-8")
 
@@ -141,14 +141,8 @@ def check_parity(surface: dict, errors: list[str]) -> None:
     )
     rust_smt_proof_impls = "\n".join(
         extract_brace_blocks(
-            rust_smt_proof + "\n" + rust_smt_conformance, r"^impl\s+SmtProof\b[^{]*\{"
+            rust_smt_proof + "\n" + rust_smt_types, r"^impl\s+SmtProof\b[^{]*\{"
         )
-    )
-    rust_conformance_report_struct = "\n".join(
-        extract_brace_blocks(rust_smt_conformance, r"^pub\s+struct\s+ConformanceReport\b[^{]*\{")
-    )
-    rust_conformance_report_impls = "\n".join(
-        extract_brace_blocks(rust_smt_conformance, r"^impl\s+ConformanceReport\b[^{]*\{")
     )
     rust_system = (RUST_SRC / "system.rs").read_text(encoding="utf-8")
     rust_network_impls = "\n".join(
@@ -202,9 +196,9 @@ def check_parity(surface: dict, errors: list[str]) -> None:
             ts_dts, r"^export\s+(?:declare\s+)?(?:interface|class)\s+SmtProof\b[^{]*\{"
         )
     )
-    ts_conformance_report_body = "\n".join(
+    ts_smt_ns_body = "\n".join(
         extract_brace_blocks(
-            ts_dts, r"^export\s+(?:declare\s+)?(?:interface|class)\s+ConformanceReport\b[^{]*\{"
+            ts_dts, r"^export\s+declare\s+namespace\s+smt\b[^{]*\{"
         )
     )
     ts_machine_body = "\n".join(
@@ -305,28 +299,29 @@ def check_parity(surface: dict, errors: list[str]) -> None:
             errors.append(f"Rust SmtProof: missing pub fn `{method}`")
         if method not in py_smt_proof:
             errors.append(f"Python SmtProof: missing method `{method}`")
-        if not re.search(rf"^\s*{ts_method}\s*[<(]", ts_smt_proof_body, re.M):
+        if not re.search(rf"^\s*(?:static\s+)?{ts_method}\s*[<(]", ts_smt_proof_body, re.M):
             errors.append(f"TypeScript SmtProof: missing method `{ts_method}`")
 
-    # 6b. ConformanceReport fields & methods (scoped to ConformanceReport)
-    py_conformance_report = py_classes.get("ConformanceReport", set())
-    for field in surface.get("conformance_report_fields", []):
-        ts_field = to_camel(field)
-        if not re.search(rf"\bpub\s+{field}\s*:", rust_conformance_report_struct):
-            errors.append(f"Rust ConformanceReport: missing pub field `{field}`")
-        if field not in py_conformance_report:
-            errors.append(f"Python ConformanceReport: missing property `{field}`")
-        if not re.search(rf"\b{ts_field}\??\s*:", ts_conformance_report_body):
-            errors.append(f"TypeScript ConformanceReport: missing field `{ts_field}`")
-
-    for method in surface.get("conformance_report_methods", []):
-        ts_method = to_camel(method)
-        if not re.search(rf"\bpub\s+fn\s+{method}\b", rust_conformance_report_impls):
-            errors.append(f"Rust ConformanceReport: missing pub fn `{method}`")
-        if method not in py_conformance_report:
-            errors.append(f"Python ConformanceReport: missing method `{method}`")
-        if not re.search(rf"\b{ts_method}\s*(?:<[^\n]*>)?\s*\(", ts_conformance_report_body):
-            errors.append(f"TypeScript ConformanceReport: missing method `{ts_method}`")
+    # 6b. Dual-mode SMT types (`smt::I64`, `smt::U64`, `smt::Bool`, `smt::Enum`, `smt::Step`, ...)
+    py_smt_ns = py_classes.get("smt", set())
+    # Also include simple `Name = _SmtName` assignments inside `class smt:`
+    py_tree = ast.parse(py_stub)
+    for node in py_tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "smt":
+            for item in node.body:
+                if isinstance(item, ast.Assign):
+                    for target in item.targets:
+                        if isinstance(target, ast.Name):
+                            py_smt_ns.add(target.id)
+    for smt_type in surface.get("smt_types", []):
+        if not re.search(rf"\bpub\s+struct\s+{smt_type}\b", rust_smt_types):
+            errors.append(f"Rust smt: missing pub struct `{smt_type}`")
+        if smt_type not in py_smt_ns:
+            errors.append(f"Python smt: missing dual-mode type `{smt_type}`")
+        if not re.search(
+            rf"\bexport\s+(?:interface|class|const)\s+{smt_type}\b", ts_smt_ns_body
+        ):
+            errors.append(f"TypeScript smt: missing dual-mode type `{smt_type}`")
 
     # 6c. Network methods (scoped to Network)
     py_network = py_classes.get("Network", set())

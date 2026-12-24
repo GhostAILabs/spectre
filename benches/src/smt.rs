@@ -1,46 +1,126 @@
 use std::time::{Duration, Instant};
 
 use spectre::smt::backend::BuiltIn;
-use spectre::smt::{SmtOutcome, SmtProof, SymInt};
+use spectre::smt::{
+    self, SmtEvent, SmtOutcome, SmtProof, SmtProofBuilder, SmtState, Step, Symbolic, U64,
+};
+use spectre::{HasPhase, Machine};
 
-const ORDER_CAP: i128 = 1_000_000_000;
+const ORDER_CAP: u64 = 1_000_000_000;
 
-pub(crate) fn smt_order_cap_valid() -> SmtProof {
-    let orders = SymInt::var("orders");
-    SmtProof::new()
-        .var("orders", 0, ORDER_CAP)
-        .init(orders.eq(0))
-        .invariant("order_cap", orders.ge(0).and(orders.le(ORDER_CAP)))
-        .transition(
-            "place_order",
-            orders.lt(ORDER_CAP),
-            [("orders", orders.clone() + 1)],
-        )
-        .transition(
-            "cancel_order",
-            orders.gt(0),
-            [("orders", orders.clone() - 1)],
-        )
-        .transition_always("reset_day", [("orders", SymInt::constant(0))])
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SmtState)]
+pub(crate) struct OrderCapState {
+    orders: U64,
 }
 
-pub(crate) fn smt_order_cap_off_by_one() -> SmtProof {
-    let orders = SymInt::var("orders");
-    SmtProof::new()
-        .var("orders", 0, ORDER_CAP)
-        .init(orders.eq(0))
-        .invariant("order_cap", orders.ge(0).and(orders.le(ORDER_CAP)))
-        .transition(
-            "place_order",
-            orders.le(ORDER_CAP),
-            [("orders", orders.clone() + 1)],
-        )
-        .transition(
-            "cancel_order",
-            orders.gt(0),
-            [("orders", orders.clone() - 1)],
-        )
-        .transition_always("reset_day", [("orders", SymInt::constant(0))])
+impl HasPhase for OrderCapState {
+    type Phase = ();
+    fn phase(&self) {}
+}
+
+#[derive(Clone, Debug, SmtEvent)]
+pub(crate) enum OrderCapEvent {
+    PlaceOrder,
+    CancelOrder,
+    ResetDay,
+}
+
+pub(crate) struct OrderCapValidMachine;
+
+impl Symbolic for OrderCapValidMachine {
+    fn step(s: &OrderCapState, e: &OrderCapEvent) -> Step<OrderCapState> {
+        match e {
+            OrderCapEvent::PlaceOrder => smt::when(
+                s.orders.lt(ORDER_CAP),
+                OrderCapState {
+                    orders: &s.orders + 1,
+                },
+            ),
+            OrderCapEvent::CancelOrder => smt::when(
+                s.orders.gt(0),
+                OrderCapState {
+                    orders: &s.orders - 1,
+                },
+            ),
+            OrderCapEvent::ResetDay => smt::when(
+                true,
+                OrderCapState {
+                    orders: U64::new(0),
+                },
+            ),
+        }
+    }
+}
+
+impl Machine for OrderCapValidMachine {
+    type State = OrderCapState;
+    type Event = OrderCapEvent;
+    type Effect = ();
+    type Ctx = ();
+
+    fn transition(
+        s: &OrderCapState,
+        e: &OrderCapEvent,
+        _: &(),
+    ) -> Option<(OrderCapState, Vec<()>)> {
+        smt::run(Self::step(s, e))
+    }
+}
+
+pub(crate) struct OrderCapBuggyMachine;
+
+impl Symbolic for OrderCapBuggyMachine {
+    fn step(s: &OrderCapState, e: &OrderCapEvent) -> Step<OrderCapState> {
+        match e {
+            OrderCapEvent::PlaceOrder => smt::when(
+                s.orders.le(ORDER_CAP),
+                OrderCapState {
+                    orders: &s.orders + 1,
+                },
+            ),
+            OrderCapEvent::CancelOrder => smt::when(
+                s.orders.gt(0),
+                OrderCapState {
+                    orders: &s.orders - 1,
+                },
+            ),
+            OrderCapEvent::ResetDay => smt::when(
+                true,
+                OrderCapState {
+                    orders: U64::new(0),
+                },
+            ),
+        }
+    }
+}
+
+impl Machine for OrderCapBuggyMachine {
+    type State = OrderCapState;
+    type Event = OrderCapEvent;
+    type Effect = ();
+    type Ctx = ();
+
+    fn transition(
+        s: &OrderCapState,
+        e: &OrderCapEvent,
+        _: &(),
+    ) -> Option<(OrderCapState, Vec<()>)> {
+        smt::run(Self::step(s, e))
+    }
+}
+
+pub(crate) fn smt_order_cap_valid() -> SmtProofBuilder<OrderCapValidMachine> {
+    SmtProof::for_machine::<OrderCapValidMachine>(&OrderCapState {
+        orders: U64::new(0),
+    })
+    .invariant("order_cap", |s| s.orders.ge(0) & s.orders.le(ORDER_CAP))
+}
+
+pub(crate) fn smt_order_cap_off_by_one() -> SmtProofBuilder<OrderCapBuggyMachine> {
+    SmtProof::for_machine::<OrderCapBuggyMachine>(&OrderCapState {
+        orders: U64::new(0),
+    })
+    .invariant("order_cap", |s| s.orders.ge(0) & s.orders.le(ORDER_CAP))
 }
 
 pub(crate) fn bench_smt(markdown: bool) {
@@ -63,10 +143,15 @@ pub(crate) fn bench_smt(markdown: bool) {
         );
     }
 
-    let measure_smt = |name: &str,
-                       expected_stage: &str,
-                       expected_outcome: &str,
-                       proof: &SmtProof| {
+    fn measure_smt<M: Symbolic>(
+        name: &str,
+        expected_stage: &str,
+        expected_outcome: &str,
+        proof: &SmtProofBuilder<M>,
+    ) where
+        M::State: SmtState,
+        M::Event: SmtEvent,
+    {
         let sample = || {
             let start = Instant::now();
             for _ in 0..BATCH {
@@ -94,7 +179,7 @@ pub(crate) fn bench_smt(markdown: bool) {
             seconds * 1_000_000.0,
             1.0 / seconds
         );
-    };
+    }
 
     measure_smt(
         "order_cap_1e9 (valid)",

@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::hash::{Hash, Hasher};
 use std::ops::{Add, Div, Mul, Neg, Rem, Sub};
 
 /// Maximum permitted expression AST depth to prevent stack overflow on pathological inputs.
@@ -9,7 +10,7 @@ pub(super) const MAX_EXPR_DEPTH: usize = 256;
 // ============================================================================
 
 /// Symbolic integer expression over unbounded mathematical integers (`Int`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SymInt(pub(super) IntExpr);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -28,7 +29,7 @@ pub(super) enum IntExpr {
 }
 
 /// Symbolic boolean formula over [`SymInt`] expressions.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SymBool(pub(super) BoolExpr);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,7 +42,118 @@ pub(super) enum BoolExpr {
     Cmp(CmpOp, Box<IntExpr>, Box<IntExpr>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HashWork<'a> {
+    Int(&'a IntExpr),
+    Bool(&'a BoolExpr),
+}
+
+fn hash_expr_iterative<H: Hasher>(root: HashWork<'_>, state: &mut H) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            HashWork::Int(e) => match e {
+                IntExpr::Var(name) => {
+                    0u8.hash(state);
+                    name.hash(state);
+                }
+                IntExpr::Const(v) => {
+                    1u8.hash(state);
+                    v.hash(state);
+                }
+                IntExpr::Neg(a) => {
+                    2u8.hash(state);
+                    stack.push(HashWork::Int(a));
+                }
+                IntExpr::Add(a, b) => {
+                    3u8.hash(state);
+                    stack.push(HashWork::Int(b));
+                    stack.push(HashWork::Int(a));
+                }
+                IntExpr::Sub(a, b) => {
+                    4u8.hash(state);
+                    stack.push(HashWork::Int(b));
+                    stack.push(HashWork::Int(a));
+                }
+                IntExpr::Mul(a, b) => {
+                    5u8.hash(state);
+                    stack.push(HashWork::Int(b));
+                    stack.push(HashWork::Int(a));
+                }
+                IntExpr::Div(a, b) => {
+                    6u8.hash(state);
+                    stack.push(HashWork::Int(b));
+                    stack.push(HashWork::Int(a));
+                }
+                IntExpr::Mod(a, b) => {
+                    7u8.hash(state);
+                    stack.push(HashWork::Int(b));
+                    stack.push(HashWork::Int(a));
+                }
+                IntExpr::Min(a, b) => {
+                    8u8.hash(state);
+                    stack.push(HashWork::Int(b));
+                    stack.push(HashWork::Int(a));
+                }
+                IntExpr::Max(a, b) => {
+                    9u8.hash(state);
+                    stack.push(HashWork::Int(b));
+                    stack.push(HashWork::Int(a));
+                }
+                IntExpr::Ite(c, t, f) => {
+                    10u8.hash(state);
+                    stack.push(HashWork::Int(f));
+                    stack.push(HashWork::Int(t));
+                    stack.push(HashWork::Bool(c));
+                }
+            },
+            HashWork::Bool(e) => match e {
+                BoolExpr::Const(v) => {
+                    20u8.hash(state);
+                    v.hash(state);
+                }
+                BoolExpr::Not(a) => {
+                    21u8.hash(state);
+                    stack.push(HashWork::Bool(a));
+                }
+                BoolExpr::And(a, b) => {
+                    22u8.hash(state);
+                    stack.push(HashWork::Bool(b));
+                    stack.push(HashWork::Bool(a));
+                }
+                BoolExpr::Or(a, b) => {
+                    23u8.hash(state);
+                    stack.push(HashWork::Bool(b));
+                    stack.push(HashWork::Bool(a));
+                }
+                BoolExpr::Implies(a, b) => {
+                    24u8.hash(state);
+                    stack.push(HashWork::Bool(b));
+                    stack.push(HashWork::Bool(a));
+                }
+                BoolExpr::Cmp(op, a, b) => {
+                    25u8.hash(state);
+                    op.hash(state);
+                    stack.push(HashWork::Int(b));
+                    stack.push(HashWork::Int(a));
+                }
+            },
+        }
+    }
+}
+
+impl Hash for IntExpr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_expr_iterative(HashWork::Int(self), state);
+    }
+}
+
+impl Hash for BoolExpr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_expr_iterative(HashWork::Bool(self), state);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum CmpOp {
     Eq,
     Ne,
