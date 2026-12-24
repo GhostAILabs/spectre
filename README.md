@@ -7,7 +7,7 @@ A state-machine library for writing production services and testing them with te
 | Spectre is | Spectre isn't |
 | --- | --- |
 | A library for testing the same state machine you run in production. | A separate modeling language or a distributed actor framework. |
-| A tool that tries different scenarios and shows you what went wrong, step by step. | A replacement for unit, integration, or end-to-end tests. |
+| A verifier that traces failures back to the events that caused them. | A replacement for unit, integration, or end-to-end tests. |
 | A tool for proving properties of your state machine. | A general-purpose theorem prover. |
 
 [Install](#install) · [Guide](docs/guide.md) · [Examples](#more-examples) · [Docs](docs/README.md)
