@@ -12,6 +12,10 @@ const MAX_SMTLIB_AST_DEPTH: usize = 256;
 /// validation to report its canonical `Unknown` diagnostic on moderately deep ASTs.
 const MAX_JS_AST_DEPTH: usize = 300;
 
+/// Maximum total AST nodes expanded from a JS proof spec to prevent exponential
+/// DAG blowup (e.g. `e = e.add(e)` repeated 30 times).
+const MAX_JS_AST_NODES: usize = 65_536;
+
 #[napi(object)]
 pub struct JsSmtCounterexampleEntry {
     pub name: String,
@@ -90,12 +94,23 @@ fn parse_i128_str(s: &str, context: &str) -> Result<i128> {
         .map_err(|_| type_err(format!("{context}: invalid i128 integer '{s}'")))
 }
 
-fn parse_int_expr(obj: &JsObject, depth: usize, max_depth: usize) -> Result<SymInt> {
+fn parse_int_expr(
+    obj: &JsObject,
+    depth: usize,
+    max_depth: usize,
+    remaining_nodes: &mut usize,
+) -> Result<SymInt> {
     if depth >= max_depth {
         return Err(type_err(format!(
             "SMT integer expression depth exceeded maximum ({max_depth})"
         )));
     }
+    if *remaining_nodes == 0 {
+        return Err(type_err(format!(
+            "SMT expression node count exceeded maximum ({MAX_JS_AST_NODES})"
+        )));
+    }
+    *remaining_nodes -= 1;
     let op = get_string_prop(obj, "op")?;
     match op.as_str() {
         "var" => Ok(SymInt::var(get_string_prop(obj, "name")?)),
@@ -104,75 +119,201 @@ fn parse_int_expr(obj: &JsObject, depth: usize, max_depth: usize) -> Result<SymI
             Ok(SymInt::constant(parse_i128_str(&s, "SymInt.const")?))
         }
         "neg" => {
-            let a = parse_int_expr(&get_obj_prop(obj, "a")?, depth + 1, max_depth)?;
+            let a = parse_int_expr(
+                &get_obj_prop(obj, "a")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
             Ok(-a)
         }
         "add" => {
-            let a = parse_int_expr(&get_obj_prop(obj, "a")?, depth + 1, max_depth)?;
-            let b = parse_int_expr(&get_obj_prop(obj, "b")?, depth + 1, max_depth)?;
+            let a = parse_int_expr(
+                &get_obj_prop(obj, "a")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
+            let b = parse_int_expr(
+                &get_obj_prop(obj, "b")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
             Ok(a + b)
         }
         "sub" => {
-            let a = parse_int_expr(&get_obj_prop(obj, "a")?, depth + 1, max_depth)?;
-            let b = parse_int_expr(&get_obj_prop(obj, "b")?, depth + 1, max_depth)?;
+            let a = parse_int_expr(
+                &get_obj_prop(obj, "a")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
+            let b = parse_int_expr(
+                &get_obj_prop(obj, "b")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
             Ok(a - b)
         }
         "mul" => {
-            let a = parse_int_expr(&get_obj_prop(obj, "a")?, depth + 1, max_depth)?;
-            let b = parse_int_expr(&get_obj_prop(obj, "b")?, depth + 1, max_depth)?;
+            let a = parse_int_expr(
+                &get_obj_prop(obj, "a")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
+            let b = parse_int_expr(
+                &get_obj_prop(obj, "b")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
             Ok(a * b)
         }
         "min" => {
-            let a = parse_int_expr(&get_obj_prop(obj, "a")?, depth + 1, max_depth)?;
-            let b = parse_int_expr(&get_obj_prop(obj, "b")?, depth + 1, max_depth)?;
+            let a = parse_int_expr(
+                &get_obj_prop(obj, "a")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
+            let b = parse_int_expr(
+                &get_obj_prop(obj, "b")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
             Ok(SymInt::min(a, b))
         }
         "max" => {
-            let a = parse_int_expr(&get_obj_prop(obj, "a")?, depth + 1, max_depth)?;
-            let b = parse_int_expr(&get_obj_prop(obj, "b")?, depth + 1, max_depth)?;
+            let a = parse_int_expr(
+                &get_obj_prop(obj, "a")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
+            let b = parse_int_expr(
+                &get_obj_prop(obj, "b")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
             Ok(SymInt::max(a, b))
         }
         "ite" => {
-            let c = parse_bool_expr(&get_obj_prop(obj, "cond")?, depth + 1, max_depth)?;
-            let t = parse_int_expr(&get_obj_prop(obj, "thenExpr")?, depth + 1, max_depth)?;
-            let e = parse_int_expr(&get_obj_prop(obj, "elseExpr")?, depth + 1, max_depth)?;
+            let c = parse_bool_expr(
+                &get_obj_prop(obj, "cond")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
+            let t = parse_int_expr(
+                &get_obj_prop(obj, "thenExpr")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
+            let e = parse_int_expr(
+                &get_obj_prop(obj, "elseExpr")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
             Ok(SymInt::ite(c, t, e))
         }
         other => Err(type_err(format!("unknown SymInt op '{other}'"))),
     }
 }
 
-fn parse_bool_expr(obj: &JsObject, depth: usize, max_depth: usize) -> Result<SymBool> {
+fn parse_bool_expr(
+    obj: &JsObject,
+    depth: usize,
+    max_depth: usize,
+    remaining_nodes: &mut usize,
+) -> Result<SymBool> {
     if depth >= max_depth {
         return Err(type_err(format!(
             "SMT boolean expression depth exceeded maximum ({max_depth})"
         )));
     }
+    if *remaining_nodes == 0 {
+        return Err(type_err(format!(
+            "SMT expression node count exceeded maximum ({MAX_JS_AST_NODES})"
+        )));
+    }
+    *remaining_nodes -= 1;
     let op = get_string_prop(obj, "op")?;
     match op.as_str() {
         "const" => Ok(SymBool::constant(get_bool_prop(obj, "value")?)),
         "not" => {
-            let a = parse_bool_expr(&get_obj_prop(obj, "a")?, depth + 1, max_depth)?;
+            let a = parse_bool_expr(
+                &get_obj_prop(obj, "a")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
             Ok(a.not())
         }
         "and" => {
-            let a = parse_bool_expr(&get_obj_prop(obj, "a")?, depth + 1, max_depth)?;
-            let b = parse_bool_expr(&get_obj_prop(obj, "b")?, depth + 1, max_depth)?;
+            let a = parse_bool_expr(
+                &get_obj_prop(obj, "a")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
+            let b = parse_bool_expr(
+                &get_obj_prop(obj, "b")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
             Ok(a.and(b))
         }
         "or" => {
-            let a = parse_bool_expr(&get_obj_prop(obj, "a")?, depth + 1, max_depth)?;
-            let b = parse_bool_expr(&get_obj_prop(obj, "b")?, depth + 1, max_depth)?;
+            let a = parse_bool_expr(
+                &get_obj_prop(obj, "a")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
+            let b = parse_bool_expr(
+                &get_obj_prop(obj, "b")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
             Ok(a.or(b))
         }
         "implies" => {
-            let a = parse_bool_expr(&get_obj_prop(obj, "a")?, depth + 1, max_depth)?;
-            let b = parse_bool_expr(&get_obj_prop(obj, "b")?, depth + 1, max_depth)?;
+            let a = parse_bool_expr(
+                &get_obj_prop(obj, "a")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
+            let b = parse_bool_expr(
+                &get_obj_prop(obj, "b")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
             Ok(a.implies(b))
         }
         "eq" | "ne" | "lt" | "le" | "gt" | "ge" => {
-            let a = parse_int_expr(&get_obj_prop(obj, "a")?, depth + 1, max_depth)?;
-            let b = parse_int_expr(&get_obj_prop(obj, "b")?, depth + 1, max_depth)?;
+            let a = parse_int_expr(
+                &get_obj_prop(obj, "a")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
+            let b = parse_int_expr(
+                &get_obj_prop(obj, "b")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
             Ok(match op.as_str() {
                 "eq" => a.eq(b),
                 "ne" => a.ne(b),
@@ -189,6 +330,7 @@ fn parse_bool_expr(obj: &JsObject, depth: usize, max_depth: usize) -> Result<Sym
 
 fn parse_proof_spec(spec: &JsObject, max_depth: usize) -> Result<(SmtProof, usize)> {
     let mut proof = SmtProof::new();
+    let mut remaining_nodes = MAX_JS_AST_NODES;
 
     let vars: JsObject = get_obj_prop(spec, "vars")?;
     let vars_len = vars.get_array_length()?;
@@ -225,7 +367,7 @@ fn parse_proof_spec(spec: &JsObject, max_depth: usize) -> Result<(SmtProof, usiz
     let inits_len = inits.get_array_length()?;
     for i in 0..inits_len {
         let cond_obj: JsObject = inits.get_element(i)?;
-        let cond = parse_bool_expr(&cond_obj, 0, max_depth)?;
+        let cond = parse_bool_expr(&cond_obj, 0, max_depth, &mut remaining_nodes)?;
         proof = proof.init(cond);
     }
 
@@ -234,7 +376,12 @@ fn parse_proof_spec(spec: &JsObject, max_depth: usize) -> Result<(SmtProof, usiz
     for i in 0..inv_len {
         let item: JsObject = invariants.get_element(i)?;
         let name = get_string_prop(&item, "name")?;
-        let cond = parse_bool_expr(&get_obj_prop(&item, "cond")?, 0, max_depth)?;
+        let cond = parse_bool_expr(
+            &get_obj_prop(&item, "cond")?,
+            0,
+            max_depth,
+            &mut remaining_nodes,
+        )?;
         proof = proof.invariant(name, cond);
     }
 
@@ -243,14 +390,24 @@ fn parse_proof_spec(spec: &JsObject, max_depth: usize) -> Result<(SmtProof, usiz
     for i in 0..tr_len {
         let item: JsObject = transitions.get_element(i)?;
         let name = get_string_prop(&item, "name")?;
-        let guard = parse_bool_expr(&get_obj_prop(&item, "guard")?, 0, max_depth)?;
+        let guard = parse_bool_expr(
+            &get_obj_prop(&item, "guard")?,
+            0,
+            max_depth,
+            &mut remaining_nodes,
+        )?;
         let updates_arr: JsObject = get_obj_prop(&item, "updates")?;
         let up_len = updates_arr.get_array_length()?;
         let mut updates = Vec::with_capacity(up_len as usize);
         for j in 0..up_len {
             let up: JsObject = updates_arr.get_element(j)?;
             let var_name = get_string_prop(&up, "name")?;
-            let expr = parse_int_expr(&get_obj_prop(&up, "expr")?, 0, max_depth)?;
+            let expr = parse_int_expr(
+                &get_obj_prop(&up, "expr")?,
+                0,
+                max_depth,
+                &mut remaining_nodes,
+            )?;
             updates.push((var_name, expr));
         }
         proof = proof.transition(name, guard, updates);

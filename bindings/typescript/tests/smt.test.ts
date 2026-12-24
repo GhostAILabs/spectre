@@ -228,6 +228,19 @@ describe("SMT BuiltIn backend", () => {
     expect(Object.prototype.hasOwnProperty.call(report.counterexample, "__proto__")).toBe(true);
     expect(Object.getOwnPropertyDescriptor(report.counterexample, "__proto__")?.value).toBe(0);
   });
+
+  test("rejects exponential DAG expansion cleanly", () => {
+    let e = SymInt.var("x");
+    for (let i = 0; i < 20; i++) {
+      e = e.add(e);
+    }
+    const proof = new SmtProof()
+      .var("x", 0, 10)
+      .init(SymInt.var("x").eq(0))
+      .invariant("blowup", e.eq(0));
+    expect(() => proof.verify(new BuiltIn())).toThrow("node count exceeded");
+    expect(() => proof.toSmtlib2Base()).toThrow("node count exceeded");
+  });
 });
 
 describe("SMT external backends (Z3 & cvc5)", () => {

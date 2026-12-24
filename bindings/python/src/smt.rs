@@ -395,6 +395,12 @@ impl PySymInt {
         .into_any())
     }
 
+    fn __bool__(&self) -> PyResult<bool> {
+        Err(PyTypeError::new_err(
+            "SymInt cannot be coerced to Python bool; compare it explicitly with ==, !=, <, <=, >, >=",
+        ))
+    }
+
     fn __repr__(&self) -> String {
         if self.depth > MAX_REPR_DEPTH {
             return format!("SymInt(<deep expression, depth={}>)", self.depth);

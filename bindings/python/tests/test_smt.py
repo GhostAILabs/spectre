@@ -206,6 +206,8 @@ class TestSmtBuiltIn(unittest.TestCase):
         with self.assertRaises(TypeError):
             bool(x == 0)
         with self.assertRaises(TypeError):
+            bool(x)
+        with self.assertRaises(TypeError):
             SymInt.const(True)
         with self.assertRaises(ValueError):
             proof.verify("bogus")  # type: ignore[arg-type]
