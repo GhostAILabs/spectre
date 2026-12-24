@@ -293,10 +293,69 @@ class TestSmtExternalBackends(unittest.TestCase):
 
         refuted = _buggy_conservation_proof().verify(backend)
         self.assertTrue(refuted.is_counterexample)
+        self.assertTrue(refuted.is_inductive_step)
+        self.assertIn("inductive step failed", refuted.format_pretty())
         self.assertEqual(refuted.phase, "step:mint_bug")
         self.assertEqual(refuted.invariant, "conservation")
         assert refuted.counterexample is not None
         self.assertEqual(refuted.counterexample["a"] + refuted.counterexample["b"], 1_000)
+
+    def test_div_mod_and_transition_params_z3_and_cvc5(self) -> None:
+        sender = SymInt.var("sender")
+        recipient = SymInt.var("recipient")
+        treasury = SymInt.var("treasury")
+        amt = SymInt.var("amt")
+        fee = (amt * 30) // 10_000
+        net = amt - fee
+
+        proof = (
+            SmtProof()
+            .var("sender", 0, 1_000_000)
+            .var("recipient", 0, 1_000_000)
+            .var("treasury", 0, 1_000_000)
+            .init((sender == 1_000_000) & (recipient == 0) & (treasury == 0))
+            .invariant("conserved", (sender + recipient + treasury) == 1_000_000)
+            .transition(
+                "pay_with_fee",
+                sender >= amt,
+                {
+                    "sender": sender - amt,
+                    "recipient": recipient + net,
+                    "treasury": treasury + fee,
+                },
+                params={"amt": (1, 1_000_000)},
+            )
+        )
+
+        # Base query does not declare transition parameter `amt`, step query does.
+        self.assertNotIn("|amt|", proof.to_smtlib2_base())
+        self.assertIn("(declare-const |amt| Int)", proof.to_smtlib2_step(0))
+        self.assertIn("(div ", proof.to_smtlib2_step(0))
+
+        # Modulo bucket proof with BuiltIn using both `%` and `.mod()` / `.div()`.
+        bucket = SymInt.var("bucket")
+        bucket_proof = (
+            SmtProof()
+            .var("bucket", 0, 7)
+            .init(bucket == 0)
+            .invariant("in_range", (bucket >= 0) & (bucket < 8))
+            .invariant("div_zero", (bucket.div(8) == 0) & (bucket.mod(8) < 8))
+            .transition(
+                "advance",
+                SymBool.const(True),
+                {"bucket": (bucket + 3) % 8},
+            )
+        )
+        bucket_proof.verify(BuiltIn()).assert_proved()
+
+        # Verify with Z3 & cvc5 if available.
+        for env_var, bin_name, cls in [
+            ("SPECTRE_Z3_BIN", "z3", Z3),
+            ("SPECTRE_CVC5_BIN", "cvc5", Cvc5),
+        ]:
+            if _has_local_solver(env_var, bin_name, cls.cached_binary_path()):
+                rep = proof.verify(cls()).assert_proved()
+                self.assertFalse(rep.is_inductive_step)
 
 
 if __name__ == "__main__":

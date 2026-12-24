@@ -27,6 +27,7 @@ pub struct JsSmtReport {
     pub status: String,
     pub is_proved: bool,
     pub is_counterexample: bool,
+    pub is_inductive_step: bool,
     pub is_vacuous: bool,
     pub is_unknown: bool,
     pub method: Option<String>,
@@ -171,6 +172,36 @@ fn parse_int_expr(
                 remaining_nodes,
             )?;
             Ok(a * b)
+        }
+        "div" => {
+            let a = parse_int_expr(
+                &get_obj_prop(obj, "a")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
+            let b = parse_int_expr(
+                &get_obj_prop(obj, "b")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
+            Ok(a.div(b))
+        }
+        "mod" => {
+            let a = parse_int_expr(
+                &get_obj_prop(obj, "a")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
+            let b = parse_int_expr(
+                &get_obj_prop(obj, "b")?,
+                depth + 1,
+                max_depth,
+                remaining_nodes,
+            )?;
+            Ok(a.rem(b))
         }
         "min" => {
             let a = parse_int_expr(
@@ -410,7 +441,38 @@ fn parse_proof_spec(spec: &JsObject, max_depth: usize) -> Result<(SmtProof, usiz
             )?;
             updates.push((var_name, expr));
         }
-        proof = proof.transition(name, guard, updates);
+        let mut params = Vec::new();
+        if item.has_named_property("params")? {
+            let params_unk: JsUnknown = item.get_named_property("params")?;
+            if !matches!(
+                params_unk.get_type()?,
+                ValueType::Undefined | ValueType::Null
+            ) {
+                let params_arr: JsObject = item.get_named_property("params")?;
+                let p_len = params_arr.get_array_length()?;
+                for j in 0..p_len {
+                    let p: JsObject = params_arr.get_element(j)?;
+                    let p_name = get_string_prop(&p, "name")?;
+                    let min_opt = get_opt_string_prop(&p, "min")?;
+                    let max_opt = get_opt_string_prop(&p, "max")?;
+                    let bounds = match (min_opt, max_opt) {
+                        (Some(lo_s), Some(hi_s)) => {
+                            let lo = parse_i128_str(&lo_s, "param min")?;
+                            let hi = parse_i128_str(&hi_s, "param max")?;
+                            Some((lo, hi))
+                        }
+                        (None, None) => None,
+                        _ => {
+                            return Err(type_err(
+                                "transition parameter must specify both min and max, or neither",
+                            ));
+                        }
+                    };
+                    params.push((p_name, bounds));
+                }
+            }
+        }
+        proof = proof.transition_with_params(name, params, guard, updates);
     }
 
     Ok((proof, tr_len as usize))
@@ -474,6 +536,7 @@ fn convert_report(report: &SmtReport) -> JsSmtReport {
         status,
         is_proved: report.is_proved(),
         is_counterexample: report.is_counterexample(),
+        is_inductive_step: report.is_inductive_step(),
         is_vacuous: report.is_vacuous(),
         is_unknown: report.is_unknown(),
         method,

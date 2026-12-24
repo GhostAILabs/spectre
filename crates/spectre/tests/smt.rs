@@ -569,7 +569,7 @@ fn smt_report_unified_formatters_proved_counterexample_and_unknown() {
     assert!(cex_pretty.contains("\n  = method: heuristic-boundary\n"));
     assert!(cex_pretty.contains("\n  = counterexample:\n      x = 10\n"));
     assert!(cex_pretty.ends_with(&format!(
-        "\n  = note: {} queries run (step counterexamples witness failed induction)",
+        "\n  = note: {} queries run (inductive step failed: pre-state may be unreachable unless constrained by an auxiliary invariant)",
         cex.obligations_checked
     )));
     assert!(
@@ -892,4 +892,301 @@ fn external_solver_error_line_is_reported_in_full() {
         }
         other => panic!("expected Unknown with full solver error line, got: {other:?}"),
     }
+}
+
+#[test]
+fn div_and_mod_smtlib_interval_soundness_and_div_by_zero_safety() {
+    let x = SymInt::var("x");
+    let bucket = SymInt::var("bucket");
+
+    // 1. Positive constant divisor: BuiltIn interval arithmetic soundly proves bounds.
+    let bucket_proof = SmtProof::new()
+        .var("bucket", 0, 7)
+        .var("x", 0, 999)
+        .init(bucket.eq(0).and(x.eq(0)))
+        .invariant("bucket_in_range", bucket.ge(0).and(bucket.lt(8)))
+        .invariant("quot_bounded", x.div(100).ge(0).and(x.div(100).le(9)))
+        .transition(
+            "advance",
+            x.lt(999),
+            [("bucket", (&bucket + 3).rem(8)), ("x", &x + 1)],
+        );
+
+    let base_smt = bucket_proof.to_smtlib2_base();
+    let step_smt = bucket_proof.to_smtlib2_step(0);
+    assert!(
+        base_smt.contains("(div |x| 100)") && step_smt.contains("(mod (+ |bucket| 3) 8)"),
+        "expected Euclidean (div ...) and (mod ...) in SMT-LIB2:\nbase:\n{base_smt}\nstep:\n{step_smt}"
+    );
+    assert!(
+        base_smt.contains("(set-logic QF_LIA)") && step_smt.contains("(set-logic QF_LIA)"),
+        "positive constant div/mod should stay QF_LIA:\nbase:\n{base_smt}\nstep:\n{step_smt}"
+    );
+    bucket_proof.verify::<BuiltIn>().assert_proved();
+
+    // 2. Division by zero & variable divisor: must NEVER panic in Stage 1/2
+    //    and must NEVER unsoundly prove under BuiltIn.
+    let y = SymInt::var("y");
+    let div_zero_proof = SmtProof::new()
+        .var("x", -10, 10)
+        .var("y", -5, 5)
+        .init(x.eq(7).and(y.eq(0)))
+        .invariant("div_by_zero_claim", x.div(&y).eq(0))
+        .transition(
+            "noop",
+            spectre::smt::SymBool::constant(true),
+            [("x", x.clone())],
+        );
+
+    let report = div_zero_proof.verify::<BuiltIn>();
+    assert!(
+        !report.is_proved(),
+        "division by variable/zero must never be unsoundly proved: {report:?}"
+    );
+
+    // 3. Negative dividend Euclidean semantics in Stage 1 concrete evaluator:
+    //    (-7).div_euclid(3) == -3, (-7).rem_euclid(3) == 2.
+    let neg_euclid_bug = SmtProof::new()
+        .var("x", -10, 10)
+        .init(x.eq(-7))
+        .invariant("wrong_trunc_div", x.div(3).eq(-2));
+    let cex = neg_euclid_bug.verify::<BuiltIn>();
+    assert!(
+        cex.is_counterexample(),
+        "Euclidean (-7) div 3 is -3, not -2; expected counterexample, got {cex:?}"
+    );
+    assert!(!cex.is_inductive_step());
+
+    let neg_mod_bug = SmtProof::new()
+        .var("x", -10, 10)
+        .init(x.eq(-7))
+        .invariant("wrong_trunc_mod", x.rem(3).eq(-1));
+    let cex_mod = neg_mod_bug.verify::<BuiltIn>();
+    assert!(
+        cex_mod.is_counterexample(),
+        "Euclidean (-7) mod 3 is 2, not -1; expected counterexample, got {cex_mod:?}"
+    );
+}
+
+#[test]
+fn div_mod_and_transition_params_proved_by_z3_and_cvc5() {
+    use spectre::smt::backend::Cvc5;
+
+    let sender = SymInt::var("sender");
+    let recipient = SymInt::var("recipient");
+    let treasury = SymInt::var("treasury");
+    let amt = SymInt::var("amt");
+    let fee = (&amt * 30).div(10_000);
+    let net = &amt - &fee;
+
+    // 30 bps fee transfer with `amt` as a per-transition event parameter (NOT a state var!).
+    let fee_proof = SmtProof::new()
+        .var("sender", 0, 1_000_000)
+        .var("recipient", 0, 1_000_000)
+        .var("treasury", 0, 1_000_000)
+        .init(
+            sender
+                .eq(1_000_000)
+                .and(recipient.eq(0))
+                .and(treasury.eq(0)),
+        )
+        .invariant(
+            "total_supply_conserved",
+            (&sender + &recipient + &treasury).eq(1_000_000),
+        )
+        .invariant("fee_non_negative", treasury.ge(0))
+        .transition_with_params(
+            "pay_with_fee",
+            [("amt", Some((1, 1_000_000)))],
+            sender.ge(&amt),
+            [
+                ("sender", &sender - &amt),
+                ("recipient", &recipient + &net),
+                ("treasury", &treasury + &fee),
+            ],
+        )
+        .transition_with_params(
+            "refund_unbounded",
+            [("delta", None)],
+            SymInt::var("delta")
+                .gt(0)
+                .and(recipient.ge(SymInt::var("delta"))),
+            [
+                ("recipient", &recipient - SymInt::var("delta")),
+                ("sender", &sender + SymInt::var("delta")),
+            ],
+        );
+
+    // Base query must NOT declare `amt` or `delta`; step queries declare only their own param.
+    let base_smt = fee_proof.to_smtlib2_base();
+    assert!(
+        !base_smt.contains("|amt|"),
+        "base query leaked param amt:\n{base_smt}"
+    );
+    assert!(
+        !base_smt.contains("|delta|"),
+        "base query leaked param delta:\n{base_smt}"
+    );
+
+    let step0_smt = fee_proof.to_smtlib2_step(0);
+    assert!(step0_smt.contains("(declare-const |amt| Int)"));
+    assert!(!step0_smt.contains("|delta|"));
+
+    let step1_smt = fee_proof.to_smtlib2_step(1);
+    assert!(step1_smt.contains("(declare-const |delta| Int)"));
+    assert!(!step1_smt.contains("|amt|"));
+
+    let z3 = Z3::ensure_installed().expect("Z3 available");
+    let z3_report = fee_proof
+        .verify_with(&z3, SmtConfig::default())
+        .assert_proved();
+    assert_eq!(z3_report.outcome, SmtOutcome::Proved { method: "z3" });
+
+    let cvc5 = Cvc5::ensure_installed().expect("cvc5 available");
+    let cvc5_report = fee_proof
+        .verify_with(&cvc5, SmtConfig::default())
+        .assert_proved();
+    assert_eq!(cvc5_report.outcome, SmtOutcome::Proved { method: "cvc5" });
+
+    // Buggy transition with param: counterexample must include `amt` and flag `is_inductive_step()`.
+    let buggy = SmtProof::new()
+        .var("sender", 0, 1_000_000)
+        .var("recipient", 0, 1_000_000)
+        .init(sender.eq(1_000_000).and(recipient.eq(0)))
+        .invariant("conserved", (&sender + &recipient).eq(1_000_000))
+        .transition_with_params(
+            "buggy_transfer",
+            [("amt", Some((1, 100)))],
+            sender.ge(&amt),
+            [
+                ("sender", &sender - &amt),
+                ("recipient", &recipient + &amt + 1),
+            ],
+        );
+
+    let cex = buggy.verify_with(&z3, SmtConfig::default());
+    assert!(
+        cex.is_counterexample(),
+        "expected counterexample, got {cex:?}"
+    );
+    assert!(cex.is_inductive_step());
+    assert!(cex.format_pretty().contains("inductive step failed"));
+    assert!(cex.format_pretty().contains("auxiliary invariant"));
+    if let SmtOutcome::Counterexample { values, .. } = &cex.outcome {
+        assert!(
+            values.contains_key("amt"),
+            "counterexample should report transition param `amt`: {values:?}"
+        );
+    }
+}
+
+#[test]
+fn transition_param_validation_rejects_collisions_duplicates_and_leaks() {
+    let x = SymInt::var("x");
+    let amt = SymInt::var("amt");
+
+    // 1. Param collides with state variable
+    let collision = SmtProof::new()
+        .var("x", 0, 10)
+        .init(x.eq(0))
+        .invariant("ok", x.ge(0))
+        .transition_with_params("t", [("x", Some((1, 5)))], x.ge(0), [("x", &x + 1)]);
+    assert!(collision.verify::<BuiltIn>().is_unknown());
+
+    // 2. Duplicate param in same transition
+    let dup = SmtProof::new()
+        .var("x", 0, 10)
+        .init(x.eq(0))
+        .invariant("ok", x.ge(0))
+        .transition_with_params(
+            "t",
+            [("amt", Some((1, 5))), ("amt", Some((1, 5)))],
+            amt.gt(0),
+            [("x", &x + &amt)],
+        );
+    assert!(dup.verify::<BuiltIn>().is_unknown());
+
+    // 3. Updating a transition param
+    let upd_param = SmtProof::new()
+        .var("x", 0, 10)
+        .init(x.eq(0))
+        .invariant("ok", x.ge(0))
+        .transition_with_params("t", [("amt", Some((1, 5)))], amt.gt(0), [("amt", &amt + 1)]);
+    assert!(upd_param.verify::<BuiltIn>().is_unknown());
+
+    // 4. Referencing a transition param in init or invariant
+    let init_leak = SmtProof::new()
+        .var("x", 0, 10)
+        .init(x.eq(&amt))
+        .invariant("ok", x.ge(0))
+        .transition_with_params("t", [("amt", Some((1, 5)))], amt.gt(0), [("x", &x + &amt)]);
+    assert!(init_leak.verify::<BuiltIn>().is_unknown());
+}
+
+#[cfg(unix)]
+#[test]
+fn persistent_solver_session_spawns_single_process_for_multi_obligation_proof() {
+    let a = SymInt::var("a");
+    let b = SymInt::var("b");
+    let c = SymInt::var("c");
+
+    // 3 transitions × 2 relational invariants = 6 unresolved obligations.
+    let multi_proof = SmtProof::new()
+        .var("a", 0, 1000)
+        .var("b", 0, 1000)
+        .var("c", 0, 1000)
+        .init(a.eq(1000).and(b.eq(0)).and(c.eq(0)))
+        .invariant("sum_eq", (&a + &b + &c).eq(1000))
+        .invariant("ab_le", (&a + &b).le(1000))
+        .transition("a_to_b", a.gt(0), [("a", &a - 1), ("b", &b + 1)])
+        .transition("b_to_c", b.gt(0), [("b", &b - 1), ("c", &c + 1)])
+        .transition("c_to_a", c.gt(0), [("c", &c - 1), ("a", &a + 1)]);
+
+    let log_path = std::env::temp_dir().join(format!(
+        "spectre_persistent_spawns_{}.log",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&log_path);
+
+    let mock_interactive = MockSolverScript::new(
+        "interactive_count",
+        &format!(
+            r#"echo $$ >> "{}"
+while IFS= read -r line; do
+  case "$line" in
+    *"(check-sat)"*) echo "unsat" ;;
+    *"(exit)"*) exit 0 ;;
+  esac
+done"#,
+            log_path.display()
+        ),
+    );
+
+    let report = multi_proof
+        .verify_with(
+            &Z3::with_binary(mock_interactive.path_str()),
+            SmtConfig::default(),
+        )
+        .assert_proved();
+    assert_eq!(report.outcome, SmtOutcome::Proved { method: "z3" });
+
+    let spawns = std::fs::read_to_string(&log_path).expect("read spawn log");
+    let _ = std::fs::remove_file(&log_path);
+    let spawn_count = spawns.lines().filter(|l| !l.trim().is_empty()).count();
+    assert_eq!(
+        spawn_count, 1,
+        "expected persistent solver session to spawn exactly 1 process for multi-obligation proof, got {spawn_count}"
+    );
+
+    // Also verify real Z3 and cvc5 discharge all 6 obligations via persistent sessions.
+    use spectre::smt::backend::Cvc5;
+    let z3 = Z3::ensure_installed().expect("Z3 available");
+    multi_proof
+        .verify_with(&z3, SmtConfig::default())
+        .assert_proved();
+
+    let cvc5 = Cvc5::ensure_installed().expect("cvc5 available");
+    multi_proof
+        .verify_with(&cvc5, SmtConfig::default())
+        .assert_proved();
 }

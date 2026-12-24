@@ -237,6 +237,12 @@ pub(super) fn eval_int_concrete(expr: &IntExpr, env: &BTreeMap<String, i128>) ->
         IntExpr::Add(a, b) => eval_int_concrete(a, env)?.checked_add(eval_int_concrete(b, env)?),
         IntExpr::Sub(a, b) => eval_int_concrete(a, env)?.checked_sub(eval_int_concrete(b, env)?),
         IntExpr::Mul(a, b) => eval_int_concrete(a, env)?.checked_mul(eval_int_concrete(b, env)?),
+        IntExpr::Div(a, b) => {
+            eval_int_concrete(a, env)?.checked_div_euclid(eval_int_concrete(b, env)?)
+        }
+        IntExpr::Mod(a, b) => {
+            eval_int_concrete(a, env)?.checked_rem_euclid(eval_int_concrete(b, env)?)
+        }
         IntExpr::Min(a, b) => Some(eval_int_concrete(a, env)?.min(eval_int_concrete(b, env)?)),
         IntExpr::Max(a, b) => Some(eval_int_concrete(a, env)?.max(eval_int_concrete(b, env)?)),
         IntExpr::Ite(c, t, e) => {

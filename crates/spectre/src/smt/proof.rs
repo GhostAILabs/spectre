@@ -19,8 +19,8 @@ use super::probe::{
     generate_probes,
 };
 use super::smtlib::{
-    ExternalResult, fmt_smt_bool, fmt_smt_conjunction, fmt_smt_int, fmt_smt_int_expr,
-    fresh_temp_prefix, quote_smt_ident, run_external_solver,
+    ExternalResult, PersistentSolverSession, fmt_smt_bool, fmt_smt_conjunction, fmt_smt_int,
+    fmt_smt_int_expr, fresh_temp_prefix, quote_smt_ident, run_external_solver,
 };
 
 // ============================================================================
@@ -42,6 +42,7 @@ struct Invariant {
 #[derive(Clone, Debug)]
 pub(super) struct Transition {
     pub(super) name: String,
+    pub(super) params: Vec<VarDecl>,
     pub(super) guard: BoolExpr,
     pub(super) updates: BTreeMap<String, IntExpr>,
 }
@@ -178,6 +179,15 @@ impl SmtReport {
         matches!(self.outcome, SmtOutcome::Counterexample { .. })
     }
 
+    /// Returns `true` if a counterexample was found during an inductive step
+    /// (`phase` starts with `"step:"`).
+    pub fn is_inductive_step(&self) -> bool {
+        matches!(
+            &self.outcome,
+            SmtOutcome::Counterexample { phase, .. } if phase.starts_with("step:")
+        )
+    }
+
     /// Returns `true` if the initial constraints are contradictory / unsatisfiable (vacuous proof).
     pub fn is_vacuous(&self) -> bool {
         matches!(self.outcome, SmtOutcome::Vacuous { .. })
@@ -224,10 +234,17 @@ impl SmtReport {
                         let _ = write!(out, "\n      {var} = {val}");
                     }
                 }
-                let _ = write!(
-                    out,
-                    "\n  = note: {queries} queries run (step counterexamples witness failed induction)"
-                );
+                if phase.starts_with("step:") {
+                    let _ = write!(
+                        out,
+                        "\n  = note: {queries} queries run (inductive step failed: pre-state may be unreachable unless constrained by an auxiliary invariant)"
+                    );
+                } else {
+                    let _ = write!(
+                        out,
+                        "\n  = note: {queries} queries run (base case failed: initial state violates invariant)"
+                    );
+                }
                 out
             }
             SmtOutcome::Vacuous { reason } => {
@@ -401,17 +418,47 @@ impl SmtProof {
     ///
     /// Any declared variable omitted from `updates` stays unchanged in the next state.
     pub fn transition<S: Into<String>>(
-        mut self,
+        self,
         name: impl Into<String>,
         guard: SymBool,
         updates: impl IntoIterator<Item = (S, SymInt)>,
     ) -> Self {
+        self.transition_with_params::<&str, S>(name, [], guard, updates)
+    }
+
+    /// Add a named symbolic transition with per-transition event parameters,
+    /// a guard, and state variable updates.
+    ///
+    /// Each parameter `(param_name, bounds)` is declared as a fresh symbolic
+    /// integer constant **only** inside this transition's inductive step query
+    /// (never polluting `init`, base-case obligations, or other transitions):
+    /// - `Some((lo, hi))` constrains `lo <= param <= hi`
+    /// - `None` leaves the parameter unbounded (`Int`)
+    ///
+    /// Parameter names must not collide with declared state variable names or
+    /// repeat within the same transition, and `updates` may only assign state
+    /// variables.
+    pub fn transition_with_params<P: Into<String>, S: Into<String>>(
+        mut self,
+        name: impl Into<String>,
+        params: impl IntoIterator<Item = (P, Option<(i128, i128)>)>,
+        guard: SymBool,
+        updates: impl IntoIterator<Item = (S, SymInt)>,
+    ) -> Self {
+        let param_decls: Vec<VarDecl> = params
+            .into_iter()
+            .map(|(p, bounds)| VarDecl {
+                name: p.into(),
+                bounds,
+            })
+            .collect();
         let mut map = BTreeMap::new();
         for (k, v) in updates {
             map.insert(k.into(), v.0);
         }
         self.transitions.push(Transition {
             name: name.into(),
+            params: param_decls,
             guard: guard.0,
             updates: map,
         });
@@ -609,41 +656,125 @@ impl SmtProof {
             };
         };
 
-        let declared_names: BTreeSet<String> = all_vars.iter().map(|v| v.name.clone()).collect();
+        let state_var_names: BTreeSet<String> = all_vars.iter().map(|v| v.name.clone()).collect();
+        let logic = if self.is_nonlinear() {
+            "QF_NIA"
+        } else {
+            "QF_LIA"
+        };
 
-        for ob in &unresolved {
-            obligations_checked += 1;
-            let script = match ob.kind {
-                ObligationKind::Base => self.emit_base_query(&[&eff_invs[ob.inv_idx].cond]),
-                ObligationKind::Step(t_idx) => {
-                    self.emit_step_query(&self.transitions[t_idx], &[&eff_invs[ob.inv_idx].cond])
-                }
-            };
+        if solver.incremental && unresolved.len() > 1 {
+            let mut session =
+                match PersistentSolverSession::spawn(solver.bin, solver.args, logic, deadline) {
+                    Ok(s) => s,
+                    Err(reason) => {
+                        let first = &unresolved[0];
+                        return SmtReport {
+                            outcome: SmtOutcome::Unknown {
+                                phase: first.phase.clone(),
+                                invariant: first.invariant_name.clone(),
+                                reason,
+                            },
+                            obligations_checked,
+                            elapsed_ms: elapsed_ms(start),
+                        };
+                    }
+                };
 
-            match run_external_solver(solver.bin, solver.args, &script, deadline, &declared_names) {
-                ExternalResult::Unsat => {}
-                ExternalResult::Sat(values) => {
-                    return SmtReport {
-                        outcome: SmtOutcome::Counterexample {
-                            phase: ob.phase.clone(),
-                            invariant: ob.invariant_name.clone(),
-                            values,
-                            method: solver.name,
-                        },
-                        obligations_checked,
-                        elapsed_ms: elapsed_ms(start),
-                    };
+            for ob in &unresolved {
+                obligations_checked += 1;
+                let (body, ob_declared) = match ob.kind {
+                    ObligationKind::Base => (
+                        self.emit_base_body(&[&eff_invs[ob.inv_idx].cond]),
+                        state_var_names.clone(),
+                    ),
+                    ObligationKind::Step(t_idx) => {
+                        let tr = &self.transitions[t_idx];
+                        let mut names = state_var_names.clone();
+                        for p in &tr.params {
+                            names.insert(p.name.clone());
+                        }
+                        (
+                            self.emit_step_body(tr, &[&eff_invs[ob.inv_idx].cond]),
+                            names,
+                        )
+                    }
+                };
+
+                match session.check_obligation(&body, &ob_declared, deadline) {
+                    ExternalResult::Unsat => {}
+                    ExternalResult::Sat(values) => {
+                        return SmtReport {
+                            outcome: SmtOutcome::Counterexample {
+                                phase: ob.phase.clone(),
+                                invariant: ob.invariant_name.clone(),
+                                values,
+                                method: solver.name,
+                            },
+                            obligations_checked,
+                            elapsed_ms: elapsed_ms(start),
+                        };
+                    }
+                    ExternalResult::Unknown(reason) => {
+                        return SmtReport {
+                            outcome: SmtOutcome::Unknown {
+                                phase: ob.phase.clone(),
+                                invariant: ob.invariant_name.clone(),
+                                reason,
+                            },
+                            obligations_checked,
+                            elapsed_ms: elapsed_ms(start),
+                        };
+                    }
                 }
-                ExternalResult::Unknown(reason) => {
-                    return SmtReport {
-                        outcome: SmtOutcome::Unknown {
-                            phase: ob.phase.clone(),
-                            invariant: ob.invariant_name.clone(),
-                            reason,
-                        },
-                        obligations_checked,
-                        elapsed_ms: elapsed_ms(start),
-                    };
+            }
+        } else {
+            for ob in &unresolved {
+                obligations_checked += 1;
+                let (script, ob_declared) = match ob.kind {
+                    ObligationKind::Base => (
+                        self.emit_base_query(&[&eff_invs[ob.inv_idx].cond]),
+                        state_var_names.clone(),
+                    ),
+                    ObligationKind::Step(t_idx) => {
+                        let tr = &self.transitions[t_idx];
+                        let mut names = state_var_names.clone();
+                        for p in &tr.params {
+                            names.insert(p.name.clone());
+                        }
+                        (
+                            self.emit_step_query(tr, &[&eff_invs[ob.inv_idx].cond]),
+                            names,
+                        )
+                    }
+                };
+
+                match run_external_solver(solver.bin, solver.args, &script, deadline, &ob_declared)
+                {
+                    ExternalResult::Unsat => {}
+                    ExternalResult::Sat(values) => {
+                        return SmtReport {
+                            outcome: SmtOutcome::Counterexample {
+                                phase: ob.phase.clone(),
+                                invariant: ob.invariant_name.clone(),
+                                values,
+                                method: solver.name,
+                            },
+                            obligations_checked,
+                            elapsed_ms: elapsed_ms(start),
+                        };
+                    }
+                    ExternalResult::Unknown(reason) => {
+                        return SmtReport {
+                            outcome: SmtOutcome::Unknown {
+                                phase: ob.phase.clone(),
+                                invariant: ob.invariant_name.clone(),
+                                reason,
+                            },
+                            obligations_checked,
+                            elapsed_ms: elapsed_ms(start),
+                        };
+                    }
                 }
             }
         }
@@ -681,24 +812,57 @@ impl SmtProof {
             }
         }
 
-        // 3. Reject any undeclared variable references in init, invariants, guards, or updates.
-        let mut referenced = BTreeSet::new();
+        // 3. Reject undeclared variable references in init and invariants (state vars only).
+        let mut global_referenced = BTreeSet::new();
         for init in &self.inits {
-            collect_vars_bool(init, &mut referenced);
+            collect_vars_bool(init, &mut global_referenced);
         }
         for inv in &self.invariants {
-            collect_vars_bool(&inv.cond, &mut referenced);
+            collect_vars_bool(&inv.cond, &mut global_referenced);
         }
-        for tr in &self.transitions {
-            collect_vars_bool(&tr.guard, &mut referenced);
-            for (k, v) in &tr.updates {
-                referenced.insert(k.clone());
-                collect_vars_int(v, &mut referenced);
-            }
-        }
-        for name in referenced {
+        for name in global_referenced {
             if !declared.contains(&name) {
                 return Err(format!("undeclared variable '{name}'"));
+            }
+        }
+
+        // 4. Validate per-transition parameters, guards, and updates.
+        for tr in &self.transitions {
+            let mut param_names = BTreeSet::new();
+            for p in &tr.params {
+                validate_var_name(&p.name)?;
+                if declared.contains(&p.name) {
+                    return Err(format!(
+                        "transition '{}' parameter '{}' collides with state variable",
+                        tr.name, p.name
+                    ));
+                }
+                if !param_names.insert(p.name.clone()) {
+                    return Err(format!(
+                        "duplicate parameter '{}' in transition '{}'",
+                        p.name, tr.name
+                    ));
+                }
+            }
+
+            let mut tr_referenced = BTreeSet::new();
+            collect_vars_bool(&tr.guard, &mut tr_referenced);
+            for (k, v) in &tr.updates {
+                if param_names.contains(k) {
+                    return Err(format!(
+                        "transition '{}' cannot update parameter '{k}' (only state variables can be updated)",
+                        tr.name
+                    ));
+                }
+                if !declared.contains(k) {
+                    return Err(format!("undeclared variable '{k}'"));
+                }
+                collect_vars_int(v, &mut tr_referenced);
+            }
+            for name in tr_referenced {
+                if !declared.contains(&name) && !param_names.contains(&name) {
+                    return Err(format!("undeclared variable '{name}'"));
+                }
             }
         }
 
@@ -954,16 +1118,10 @@ impl SmtProof {
         )
     }
 
-    fn emit_base_query(&self, target_invs: &[&BoolExpr]) -> String {
+    fn emit_base_body(&self, target_invs: &[&BoolExpr]) -> String {
         let all_vars = &self.vars;
         let temp_prefix = fresh_temp_prefix(all_vars.iter().map(|v| v.name.as_str()));
-        let logic = if self.is_nonlinear() {
-            "QF_NIA"
-        } else {
-            "QF_LIA"
-        };
         let mut s = String::new();
-        let _ = writeln!(s, "(set-logic {logic})");
         for v in all_vars {
             let _ = writeln!(s, "(declare-const {} Int)", quote_smt_ident(&v.name));
         }
@@ -976,24 +1134,35 @@ impl SmtProof {
         } else {
             let _ = writeln!(s, "(assert false)");
         }
-        let _ = writeln!(s, "(check-sat)");
-        let _ = writeln!(s, "(get-model)");
         s
     }
 
-    fn emit_step_query(&self, tr: &Transition, target_invs: &[&BoolExpr]) -> String {
-        let all_vars = &self.vars;
-        let declared_names: BTreeSet<&str> = all_vars.iter().map(|v| v.name.as_str()).collect();
-        let temp_prefix = fresh_temp_prefix(declared_names.iter().copied());
+    fn emit_base_query(&self, target_invs: &[&BoolExpr]) -> String {
         let logic = if self.is_nonlinear() {
             "QF_NIA"
         } else {
             "QF_LIA"
         };
+        let mut s = format!("(set-logic {logic})\n");
+        s.push_str(&self.emit_base_body(target_invs));
+        let _ = writeln!(s, "(check-sat)");
+        let _ = writeln!(s, "(get-model)");
+        s
+    }
+
+    fn emit_step_body(&self, tr: &Transition, target_invs: &[&BoolExpr]) -> String {
+        let all_vars = &self.vars;
+        let mut declared_names: BTreeSet<&str> = all_vars.iter().map(|v| v.name.as_str()).collect();
+        for p in &tr.params {
+            declared_names.insert(p.name.as_str());
+        }
+        let temp_prefix = fresh_temp_prefix(declared_names.iter().copied());
         let mut s = String::new();
-        let _ = writeln!(s, "(set-logic {logic})");
         for v in all_vars {
             let _ = writeln!(s, "(declare-const {} Int)", quote_smt_ident(&v.name));
+        }
+        for p in &tr.params {
+            let _ = writeln!(s, "(declare-const {} Int)", quote_smt_ident(&p.name));
         }
         let mut next_names = BTreeMap::new();
         for (idx, v) in all_vars.iter().enumerate() {
@@ -1008,6 +1177,17 @@ impl SmtProof {
         for v in all_vars {
             if let Some((lo, hi)) = v.bounds {
                 let q = quote_smt_ident(&v.name);
+                let _ = writeln!(
+                    s,
+                    "(assert (and (>= {q} {}) (<= {q} {})))",
+                    fmt_smt_int(lo),
+                    fmt_smt_int(hi)
+                );
+            }
+        }
+        for p in &tr.params {
+            if let Some((lo, hi)) = p.bounds {
+                let q = quote_smt_ident(&p.name);
                 let _ = writeln!(
                     s,
                     "(assert (and (>= {q} {}) (<= {q} {})))",
@@ -1046,6 +1226,17 @@ impl SmtProof {
         } else {
             let _ = writeln!(s, "(assert false)");
         }
+        s
+    }
+
+    fn emit_step_query(&self, tr: &Transition, target_invs: &[&BoolExpr]) -> String {
+        let logic = if self.is_nonlinear() {
+            "QF_NIA"
+        } else {
+            "QF_LIA"
+        };
+        let mut s = format!("(set-logic {logic})\n");
+        s.push_str(&self.emit_step_body(tr, target_invs));
         let _ = writeln!(s, "(check-sat)");
         let _ = writeln!(s, "(get-model)");
         s
@@ -1081,6 +1272,12 @@ impl SmtProof {
             collect_consts_bool(&tr.guard, &mut ast_consts);
             for expr in tr.updates.values() {
                 collect_consts_int(expr, &mut ast_consts);
+            }
+            for p in &tr.params {
+                if let Some((lo, hi)) = p.bounds {
+                    ast_consts.insert(lo);
+                    ast_consts.insert(hi);
+                }
             }
         }
 
@@ -1144,32 +1341,81 @@ impl SmtProof {
 
         // Step-case probes respect declared pre-state bounds `Bounds(s)` (part of the
         // inductive hypothesis) while checking `Bounds(next(s)) ∧ Inv(next(s))`.
-        let step_per_var: Vec<Vec<i128>> = all_vars
-            .iter()
-            .map(|v| build_candidates(v.bounds, &ast_consts))
-            .collect();
-        let Some(step_probes) = generate_probes(
-            all_vars,
-            &step_per_var,
-            config.heuristic_probes,
-            config.rng_seed,
-            deadline,
-        ) else {
-            return Stage1Result::TimedOut {
-                phase: format!("step:{}", self.transitions[0].name),
-                invariant: eff_invs[0].name.clone(),
-            };
-        };
+        let mut shared_step_probes: Option<Vec<BTreeMap<String, i128>>> = None;
 
         // Check each transition step concretely.
         for tr in &self.transitions {
             *obligations_checked += eff_invs.len();
-            for env in &step_probes {
+
+            // If any transition parameter has an empty domain (`lo > hi`), the
+            // transition can never fire.
+            if tr
+                .params
+                .iter()
+                .any(|p| matches!(p.bounds, Some((lo, hi)) if lo > hi))
+            {
+                continue;
+            }
+
+            let tr_probes_owned;
+            let probes: &[BTreeMap<String, i128>] = if tr.params.is_empty() {
+                if shared_step_probes.is_none() {
+                    let step_per_var: Vec<Vec<i128>> = all_vars
+                        .iter()
+                        .map(|v| build_candidates(v.bounds, &ast_consts))
+                        .collect();
+                    let Some(generated) = generate_probes(
+                        all_vars,
+                        &step_per_var,
+                        config.heuristic_probes,
+                        config.rng_seed,
+                        deadline,
+                    ) else {
+                        return Stage1Result::TimedOut {
+                            phase: format!("step:{}", tr.name),
+                            invariant: eff_invs[0].name.clone(),
+                        };
+                    };
+                    shared_step_probes = Some(generated);
+                }
+                shared_step_probes.as_deref().unwrap_or(&[])
+            } else {
+                let mut tr_vars = Vec::with_capacity(all_vars.len() + tr.params.len());
+                tr_vars.extend_from_slice(all_vars);
+                tr_vars.extend_from_slice(&tr.params);
+                let tr_per_var: Vec<Vec<i128>> = tr_vars
+                    .iter()
+                    .map(|v| build_candidates(v.bounds, &ast_consts))
+                    .collect();
+                let Some(generated) = generate_probes(
+                    &tr_vars,
+                    &tr_per_var,
+                    config.heuristic_probes,
+                    config.rng_seed,
+                    deadline,
+                ) else {
+                    return Stage1Result::TimedOut {
+                        phase: format!("step:{}", tr.name),
+                        invariant: eff_invs[0].name.clone(),
+                    };
+                };
+                tr_probes_owned = generated;
+                &tr_probes_owned
+            };
+
+            for env in probes {
                 if Instant::now() >= deadline {
                     return Stage1Result::TimedOut {
                         phase: format!("step:{}", tr.name),
                         invariant: eff_invs[0].name.clone(),
                     };
+                }
+                let params_in_bounds = tr.params.iter().all(|p| match p.bounds {
+                    Some((lo, hi)) => env.get(&p.name).is_some_and(|&v| v >= lo && v <= hi),
+                    None => true,
+                });
+                if !params_in_bounds {
+                    continue;
                 }
                 let inv_holds = eff_invs
                     .iter()
@@ -1273,6 +1519,13 @@ impl SmtProof {
                 };
             }
             let mut step_env = base_bounds.clone();
+            for p in &tr.params {
+                let iv = match p.bounds {
+                    Some((lo, hi)) => Interval::from_bounds(lo, hi),
+                    None => Interval::TOP,
+                };
+                step_env.insert(p.name.clone(), iv);
+            }
             let mut assumptions = inv_conds.clone();
             assumptions.push(tr.guard.clone());
             let mut step_budget = WorkBudget::new(deadline);
@@ -1516,9 +1769,10 @@ mod tests {
             obligations_checked: 3,
             elapsed_ms: 12,
         };
+        assert!(multi_cex.is_inductive_step());
         assert_eq!(
             multi_cex.format_pretty(),
-            "error[smt]: conservation\n  = phase: step:transfer\n  = method: z3\n  = counterexample:\n      x = -5\n      y = 15\n  = note: 3 queries run (step counterexamples witness failed induction)"
+            "error[smt]: conservation\n  = phase: step:transfer\n  = method: z3\n  = counterexample:\n      x = -5\n      y = 15\n  = note: 3 queries run (inductive step failed: pre-state may be unreachable unless constrained by an auxiliary invariant)"
         );
         assert_eq!(
             multi_cex.format_compact(),
