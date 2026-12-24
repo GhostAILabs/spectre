@@ -2921,17 +2921,17 @@ class SmtProof {
     };
 
     const initDesc = describeVal(machine._init);
-    const { SmtConformanceSession } = getNative();
-    const session = new SmtConformanceSession(this._buildSpec(), initDesc);
+    const native = getNative();
+    const spec = this._buildSpec();
 
     const v0 = serializeVarMap(extract(machine._init), "extract(init)");
-    const initErr = session.checkInit(initDesc, v0);
+    const initErr = native.smtConformanceCheckInitRaw(spec, initDesc, v0);
     if (initErr) {
       return new ConformanceReport(initErr);
     }
 
     if (maxStates === 0) {
-      return new ConformanceReport(session.finishOk(0, 0, false));
+      return new ConformanceReport(native.smtConformanceFinishOkRaw(0, 0, false));
     }
 
     const assumptions =
@@ -3000,7 +3000,8 @@ class SmtProof {
 
         const mapped = mapEvent(ev);
         if (mapped === null || mapped === undefined) {
-          const stutterErr = session.checkStutter(
+          const stutterErr = native.smtConformanceCheckStutterRaw(
+            spec,
             preDesc,
             eventDesc,
             cachedVars,
@@ -3022,7 +3023,8 @@ class SmtProof {
             paramsObj === null || paramsObj === undefined
               ? []
               : serializeVarMap(paramsObj, "mapEvent params");
-          const stepErr = session.checkStep(
+          const stepErr = native.smtConformanceCheckStepRaw(
+            spec,
             preDesc,
             eventDesc,
             txName,
@@ -3052,7 +3054,11 @@ class SmtProof {
     }
 
     return new ConformanceReport(
-      session.finishOk(statesChecked, transitionsChecked, !hitLimit && qHead === queue.length)
+      native.smtConformanceFinishOkRaw(
+        statesChecked,
+        transitionsChecked,
+        !hitLimit && qHead === queue.length
+      )
     );
   }
 }
