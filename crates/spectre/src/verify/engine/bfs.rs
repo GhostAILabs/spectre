@@ -748,7 +748,15 @@ where
                 );
             }
 
-            deduper.visit_next(node_idx, event, next, rules, &mut bfs)?;
+            if let Err((seed_idx, mut violation)) =
+                deduper.visit_next(node_idx, event, next, rules, &mut bfs)
+            {
+                violation.states_explored = states_explored;
+                violation.transitions_checked = transitions_checked;
+                violation.reached_phases = bfs.phases.into_iter().collect();
+                violation.phases_covered = violation.reached_phases.len();
+                return Err((seed_idx, violation));
+            }
         }
 
         if !is_terminal && !has_progress {

@@ -449,6 +449,7 @@ fn run_batched_bfs_py(
     report.states_explored = states_explored;
     report.transitions_checked = transitions_checked;
     report.phases_covered = ctx.observed_phases.len();
+    report.reached_phases = ctx.observed_phase_order.clone();
     report.exhaustive = exhaustive;
     report.dead_end_states = dead_end_states;
     report.max_branching = max_branching;
