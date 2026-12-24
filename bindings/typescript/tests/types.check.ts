@@ -500,7 +500,7 @@ void (null as unknown as _CompatReport);
     .transition("activate", active.not(), { active: true })
     .transition("inc", active.and(count.lt(1_000)), { count: count.add(1) })
     .verify(backend, cfg)
-    .assertProved();
+    .assertOk();
 
   const status: SmtStatus = report.status;
   const cex: Record<string, number | bigint> | null = report.counterexample;

@@ -1,9 +1,9 @@
 //! State-space verification for [`crate::Machine`] implementations.
 //!
 //! Define invariants, pre-conditions, and post-conditions in a [`RuleSet`],
-//! pair them with an initial state and event generator in a [`Verifier`], and prove
-//! properties with [`Verifier::verify`] (plus [`VerifyResultExt::assert_ok`]),
-//! or interactive [`Runner`] sessions. Lower-level multi-seed and parallel engine
+//! pair them with an initial state and event generator in a [`Proof`], and prove
+//! properties with [`Proof::verify`] (plus [`VerifyResultExt::assert_ok`]) or
+//! replay traces with [`Proof::replay`]. Lower-level multi-seed and parallel engine
 //! primitives and trace shrinkers live in [`engine`].
 //!
 //! Verification strategies are configured via [`VerifyConfig`] and [`Mode`]:
@@ -17,9 +17,9 @@
 //! can be asserted ergonomically with [`assert_verified!`].
 
 pub mod engine;
+mod proof;
 mod report;
 pub mod rules;
-mod verifier;
 
 use crate::MachinePhase;
 
@@ -36,13 +36,11 @@ pub(crate) type SeededRunResult<M> = Result<
 >;
 
 pub use crate::{StepOutcome, assert_verified};
+pub use proof::{KeyedProof, Proof, ReplayOutcome};
 pub use report::{
     FuzzRepro, LintWarning, TraceStep, VerifyReport, VerifyResultExt, Violation, ViolationKind,
 };
 pub use rules::RuleSet;
-pub use verifier::{
-    DEFAULT_RUNNER_HISTORY_LIMIT, KeyedVerifier, Preview, ReplayOutcome, Runner, Verifier,
-};
 
 /// Default BFS state cap used by [`Mode::Auto`].
 pub const DEFAULT_AUTO_MAX_STATES: usize = 10_000;
@@ -53,7 +51,7 @@ pub const DEFAULT_FUZZ_MAX_STEPS: usize = 64;
 /// Default deterministic PRNG seed used by [`Mode::Auto`] fallback.
 pub const DEFAULT_FUZZ_SEED: u64 = 0x5EED_C0DE;
 
-/// Search strategy for [`Verifier::verify`] and [`engine::verify`].
+/// Search strategy for [`Proof::verify`] and [`engine::verify`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -78,7 +76,7 @@ pub enum Mode {
     },
 }
 
-/// Configuration for [`Verifier::verify`] and [`engine::verify`].
+/// Configuration for [`Proof::verify`] and [`engine::verify`].
 ///
 /// # Example
 ///

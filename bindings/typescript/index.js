@@ -2512,7 +2512,7 @@ class SmtReport {
     this._json = raw.json;
   }
 
-  assertProved() {
+  assertOk() {
     if (!this.isProved) {
       throw new Error(`SMT proof failed:\n${this._pretty}`);
     }

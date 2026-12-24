@@ -689,7 +689,7 @@ class TestSpectrePy(unittest.TestCase):
         with self.assertRaises(TypeError):
             spectre.Machine(0, lambda s, ev: (s, []), "not_a_list", phase=lambda s: s)
 
-        # 3. Runner: checks initial invariants, steps, and leaves state unchanged on violation
+        # 3. Actor: checks initial invariants, steps, and leaves state unchanged on violation
         buggy_model = (
             spectre.Machine(
                 make_payment_init(100),

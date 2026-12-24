@@ -687,7 +687,7 @@ export declare class SmtReport {
   readonly obligationsChecked: number;
   readonly elapsedMs: number;
 
-  assertProved(): this;
+  assertOk(): this;
   formatPretty(): string;
   formatCompact(): string;
   formatJson(): string;

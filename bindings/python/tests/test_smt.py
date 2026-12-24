@@ -84,7 +84,7 @@ class TestSmtBuiltIn(unittest.TestCase):
             .transition("inc", count < limit, {"count": count + 1})
             .transition("dec", count > 0, [("count", count - 1)])
             .verify(BuiltIn())
-            .assert_proved()
+            .assert_ok()
         )
         self.assertTrue(report.is_proved)
         self.assertFalse(report.is_counterexample)
@@ -125,7 +125,7 @@ class TestSmtBuiltIn(unittest.TestCase):
             .transition("inc", active & (count < 10), {"count": count + 1})
             .transition("reset", active, {"active": False, "count": 0})
             .verify(BuiltIn())
-            .assert_proved()
+            .assert_ok()
         )
         self.assertTrue(report.is_proved)
 
@@ -140,7 +140,7 @@ class TestSmtBuiltIn(unittest.TestCase):
             .invariant("in_range", (x >= 0) & (x <= 10))
             .transition_always("clamp_inc", {"x": clamped})
             .verify(BuiltIn())
-            .assert_proved()
+            .assert_ok()
         )
         self.assertTrue(report.is_proved)
 
@@ -162,7 +162,7 @@ class TestSmtBuiltIn(unittest.TestCase):
         assert report.counterexample is not None
         self.assertEqual(report.counterexample["count"], 0)
         with self.assertRaises(AssertionError):
-            report.assert_proved()
+            report.assert_ok()
 
     def test_vacuous_init_detected(self) -> None:
         x = SymInt.var("x")
@@ -177,7 +177,7 @@ class TestSmtBuiltIn(unittest.TestCase):
         self.assertEqual(report.status, "vacuous")
         self.assertIsNotNone(report.reason)
         with self.assertRaises(AssertionError):
-            report.assert_proved()
+            report.assert_ok()
 
     def test_relational_invariant_unknown_under_builtin(self) -> None:
         report = _conservation_proof().verify(BuiltIn())
@@ -226,7 +226,7 @@ class TestSmtBuiltIn(unittest.TestCase):
             .invariant("ok", (x >= 0) & (x <= 10))
             .transition("step", (active != True) & (x < 10), proxy)
             .verify(BuiltIn())
-            .assert_proved()
+            .assert_ok()
         )
         self.assertTrue(report.is_proved)
 
@@ -267,7 +267,7 @@ class TestSmtExternalBackends(unittest.TestCase):
         else:
             self.skipTest("Z3 not installed locally (set SPECTRE_REQUIRE_Z3=1 to auto-install)")
 
-        proved = _conservation_proof().verify(backend).assert_proved()
+        proved = _conservation_proof().verify(backend).assert_ok()
         self.assertTrue(proved.is_proved)
         self.assertEqual(proved.method, "z3")
 
@@ -287,7 +287,7 @@ class TestSmtExternalBackends(unittest.TestCase):
         else:
             self.skipTest("cvc5 not installed locally (set SPECTRE_REQUIRE_CVC5=1 to auto-install)")
 
-        proved = _conservation_proof().verify(backend).assert_proved()
+        proved = _conservation_proof().verify(backend).assert_ok()
         self.assertTrue(proved.is_proved)
         self.assertEqual(proved.method, "cvc5")
 
@@ -346,7 +346,7 @@ class TestSmtExternalBackends(unittest.TestCase):
                 {"bucket": (bucket + 3) % 8},
             )
         )
-        bucket_proof.verify(BuiltIn()).assert_proved()
+        bucket_proof.verify(BuiltIn()).assert_ok()
 
         # Verify with Z3 & cvc5 if available.
         for env_var, bin_name, cls in [
@@ -354,7 +354,7 @@ class TestSmtExternalBackends(unittest.TestCase):
             ("SPECTRE_CVC5_BIN", "cvc5", Cvc5),
         ]:
             if _has_local_solver(env_var, bin_name, cls.cached_binary_path()):
-                rep = proof.verify(cls()).assert_proved()
+                rep = proof.verify(cls()).assert_ok()
                 self.assertFalse(rep.is_inductive_step)
 
 

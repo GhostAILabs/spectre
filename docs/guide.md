@@ -58,7 +58,7 @@ Each example starts at 100 cents and checks duplicate submissions. The Rust exam
 Enable `verify` on `spectre-fsm`. In the example's test module, `M` is `PaymentMachine`, `INIT` is `Draft(100)` and `events` offers `Submit` in every phase.
 
 ```rust
-let report = Verifier::new(INIT, events, payment_rules::<M>())
+let report = Proof::new(INIT, events, payment_rules::<M>())
     .verify(10_000)
     .assert_ok();
 assert_eq!(report.phases_covered, PaymentPhase::ALL.len());
@@ -71,10 +71,10 @@ let rules = payment_rules::<M>().post("duplicate submit cannot charge", |prev, e
     !matches!((prev, ev), (S::Authorizing(..), Ev::Submit))
         || !fx.iter().any(|effect| matches!(effect, Fx::Charge(_)))
 });
-Verifier::new(INIT, events, rules).verify(10_000).assert_ok();
+Proof::new(INIT, events, rules).verify(10_000).assert_ok();
 ```
 
-For non-unit context, use `Verifier::with_ctx(init, ctx, events, rules)`. For large machines, use `phase_transitions!` to dispatch to one handler per phase. Its `terminal:` arm returns `None` (no state change and no effects, without cloning state).
+For non-unit context, use `Proof::with_ctx(init, ctx, events, rules)`. For large machines, use `phase_transitions!` to dispatch to one handler per phase. Its `terminal:` arm returns `None` (no state change and no effects, without cloning state).
 
 ### [Python payment test](../examples/python/concurrent_payments/concurrent_payments.py)
 
@@ -252,7 +252,7 @@ proof = (
     .transition("pack", True, {"boxes": items.div(10), "loose": items.mod(10)},
                 params={"items": (1, 100)})
 )
-proof.verify().assert_proved()
+proof.verify().assert_ok()
 ```
 
 `params` are inputs to one transition, not persistent state. TypeScript takes them as the fourth argument (`{ items: [1, 100] }`); Rust uses `transition_with_params(name, params, guard, updates)`.

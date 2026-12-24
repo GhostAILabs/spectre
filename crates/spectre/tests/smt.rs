@@ -636,27 +636,27 @@ fn contradictory_init_fails_fast_as_vacuous() {
     );
     assert!(!r3.is_proved());
 
-    // 4. Valid proof still passes cleanly via `.assert_proved()` in <1ms.
+    // 4. Valid proof still passes cleanly via `.assert_ok()` in <1ms.
     let valid = SmtProof::new()
         .var("x", 0, 10)
         .init(x.eq(0))
         .invariant("in_bounds", x.ge(0).and(x.le(10)))
         .transition("inc", x.lt(10), [("x", &x + 1)]);
-    let ok = valid.verify::<BuiltIn>().assert_proved();
+    let ok = valid.verify::<BuiltIn>().assert_ok();
     assert!(ok.is_proved());
     assert!(ok.elapsed_ms < 100);
 }
 
 #[test]
 #[should_panic(expected = "vacuous proof: initial constraints are contradictory / unsatisfiable")]
-fn assert_proved_panics_loudly_on_vacuous_init() {
+fn assert_ok_panics_loudly_on_vacuous_init() {
     let x = SymInt::var("x");
     SmtProof::new()
         .var("x", 0, 10)
         .init(x.gt(5).and(x.lt(3)))
         .invariant("vacuous", x.eq(999))
         .verify::<BuiltIn>()
-        .assert_proved();
+        .assert_ok();
 }
 
 #[test]
@@ -922,7 +922,7 @@ fn div_and_mod_smtlib_interval_soundness_and_div_by_zero_safety() {
         base_smt.contains("(set-logic QF_LIA)") && step_smt.contains("(set-logic QF_LIA)"),
         "positive constant div/mod should stay QF_LIA:\nbase:\n{base_smt}\nstep:\n{step_smt}"
     );
-    bucket_proof.verify::<BuiltIn>().assert_proved();
+    bucket_proof.verify::<BuiltIn>().assert_ok();
 
     // 2. Division by zero & variable divisor: must NEVER panic in Stage 1/2
     //    and must NEVER unsoundly prove under BuiltIn.
@@ -1037,15 +1037,13 @@ fn div_mod_and_transition_params_proved_by_z3_and_cvc5() {
     assert!(!step1_smt.contains("|amt|"));
 
     let z3 = Z3::ensure_installed().expect("Z3 available");
-    let z3_report = fee_proof
-        .verify_with(&z3, SmtConfig::default())
-        .assert_proved();
+    let z3_report = fee_proof.verify_with(&z3, SmtConfig::default()).assert_ok();
     assert_eq!(z3_report.outcome, SmtOutcome::Proved { method: "z3" });
 
     let cvc5 = Cvc5::ensure_installed().expect("cvc5 available");
     let cvc5_report = fee_proof
         .verify_with(&cvc5, SmtConfig::default())
-        .assert_proved();
+        .assert_ok();
     assert_eq!(cvc5_report.outcome, SmtOutcome::Proved { method: "cvc5" });
 
     // Buggy transition with param: counterexample must include `amt` and flag `is_inductive_step()`.
@@ -1167,7 +1165,7 @@ done"#,
             &Z3::with_binary(mock_interactive.path_str()),
             SmtConfig::default(),
         )
-        .assert_proved();
+        .assert_ok();
     assert_eq!(report.outcome, SmtOutcome::Proved { method: "z3" });
 
     let spawns = std::fs::read_to_string(&log_path).expect("read spawn log");
@@ -1183,12 +1181,12 @@ done"#,
     let z3 = Z3::ensure_installed().expect("Z3 available");
     multi_proof
         .verify_with(&z3, SmtConfig::default())
-        .assert_proved();
+        .assert_ok();
 
     let cvc5 = Cvc5::ensure_installed().expect("cvc5 available");
     multi_proof
         .verify_with(&cvc5, SmtConfig::default())
-        .assert_proved();
+        .assert_ok();
 }
 
 #[test]
@@ -1207,7 +1205,7 @@ fn div_by_zero_in_init_is_not_falsely_vacuous() {
         !report.is_vacuous(),
         "satisfiable Or with div-by-zero arm must not be Vacuous: {report:?}"
     );
-    report.assert_proved();
+    report.assert_ok();
 
     // 2. Pure div-by-zero init over a small finite domain must NOT be falsely
     //    declared Vacuous by exhaustive enumeration (must preserve None as Unknown).

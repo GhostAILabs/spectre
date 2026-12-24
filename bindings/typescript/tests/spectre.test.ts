@@ -740,7 +740,7 @@ describe("spectre-fsm", () => {
     expect(specialReport.violation!.trace).toEqual(["step", "step"]);
   });
 
-  test("Machine + Runner + Actor work without events and without loading native addon", async () => {
+  test("Machine + Actor work without events and without loading native addon", async () => {
     const runtimeModel = new Machine<{ count: number; done: boolean }, "inc" | "finish", string>({
       init: { count: 0, done: false },
       transition: (s, ev) => {
@@ -777,7 +777,7 @@ describe("spectre-fsm", () => {
     expect(() => runtimeModel.verify()).toThrow(/`events` is required/);
     expect(() => runtimeModel.graph()).toThrow(/`events` is required/);
 
-    // Importing spectre and running Machine/Runner/Actor must NOT load spectre_js.node
+    // Importing spectre and running Machine/Actor must NOT load spectre_js.node
     const proc = Bun.spawnSync(
       [
         process.execPath,
@@ -803,7 +803,7 @@ describe("spectre-fsm", () => {
     expect(proc.stdout.toString().trim()).toBe("pure-js-ok:1");
   });
 
-  test("Runner supports bounded historyLimit, checkRules, preview, commit, rollback, validate", () => {
+  test("Actor supports bounded historyLimit, checkRules, preview, commit, rollback, validate", () => {
     const model = new Machine<{ count: number }, "inc" | "dec" | "bad", string>({
       init: { count: 0 },
       transition: (s, ev) => {
@@ -1348,7 +1348,7 @@ describe("spectre-fsm", () => {
     }
   });
 
-  test("Runner.step and Runner.preview throw TypeError on in-place state mutation", () => {
+  test("Actor.step and Actor.preview throw TypeError on in-place state mutation", () => {
     const model = new Machine<{ count: number }, string>({
       init: { count: 0 },
       transition: (s) => {
@@ -1832,7 +1832,7 @@ describe("spectre-fsm", () => {
     expect(rustBfsFail.statesExplored).toBeGreaterThan(0);
     expect(rustBfsFail.transitionsExplored).toBeGreaterThan(0);
 
-    // Runner also skips `postAccepted` on rejected `null` steps and enforces it on accepted steps.
+    // Actor also skips `postAccepted` on rejected `null` steps and enforces it on accepted steps.
     const runner = failModel.actor();
     runner.step("rejected");
     runner.step("accept");

@@ -34,7 +34,7 @@ Paths in this table are relative to `crates/spectre/src/`.
 ## One API, three languages
 
 Rust defines `Machine`, `Driver` and `Actor` for execution. Check `RuleSet`
-with `Verifier::new(...).verify(...).assert_ok()`. Mirror it idiomatically in Python
+with `Proof::new(...).verify(...).assert_ok()`. Mirror it idiomatically in Python
 (`.verify(...).assert_ok()`) and TypeScript (`.verify(...).assertOk()`). Convert
 inputs at the boundary and call Rust immediately. Never reimplement verification,
 shrinking or diagnostic formatting in Python or JavaScript.

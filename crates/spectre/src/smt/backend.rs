@@ -65,8 +65,8 @@ pub trait SmtBackend {
     /// Human-readable backend identifier (for example `"built-in"` or `"z3"`).
     fn name(&self) -> &'static str;
 
-    /// Verify all inductive proof obligations in `proof` under `config`.
-    fn solve(&self, proof: &SmtProof, config: &SmtConfig) -> SmtReport;
+    /// Verify all inductive proof obligations in `verifier` under `config`.
+    fn solve(&self, verifier: &SmtProof, config: &SmtConfig) -> SmtReport;
 }
 
 /// Pure-Rust, zero-dependency solver backend.
@@ -84,8 +84,8 @@ impl SmtBackend for BuiltIn {
         "built-in"
     }
 
-    fn solve(&self, proof: &SmtProof, config: &SmtConfig) -> SmtReport {
-        proof.run_pipeline(config, None)
+    fn solve(&self, verifier: &SmtProof, config: &SmtConfig) -> SmtReport {
+        verifier.run_pipeline(config, None)
     }
 }
 
@@ -175,12 +175,12 @@ impl SmtBackend for Z3 {
         "z3"
     }
 
-    fn solve(&self, proof: &SmtProof, config: &SmtConfig) -> SmtReport {
+    fn solve(&self, verifier: &SmtProof, config: &SmtConfig) -> SmtReport {
         solve_via_incremental_smtlib_command(
             self.name(),
             &self.bin,
             &["-in", "-smt2"],
-            proof,
+            verifier,
             config,
         )
     }
@@ -272,12 +272,12 @@ impl SmtBackend for Cvc5 {
         "cvc5"
     }
 
-    fn solve(&self, proof: &SmtProof, config: &SmtConfig) -> SmtReport {
+    fn solve(&self, verifier: &SmtProof, config: &SmtConfig) -> SmtReport {
         solve_via_incremental_smtlib_command(
             self.name(),
             &self.bin,
             &["--lang", "smt2", "--produce-models", "--incremental"],
-            proof,
+            verifier,
             config,
         )
     }
@@ -291,7 +291,7 @@ impl SmtBackend for Cvc5 {
 ///
 /// ```no_run
 /// use spectre::smt::backend::{SmtBackend, solve_via_smtlib_command};
-/// use spectre::smt::{SmtConfig, SmtProof, SmtReport};
+/// use spectre::smt::{SmtConfig, SmtReport, SmtProof};
 ///
 /// #[derive(Default)]
 /// struct Yices;
@@ -301,8 +301,8 @@ impl SmtBackend for Cvc5 {
 ///         "yices"
 ///     }
 ///
-///     fn solve(&self, proof: &SmtProof, config: &SmtConfig) -> SmtReport {
-///         solve_via_smtlib_command(self.name(), "yices-smt2", &[], proof, config)
+///     fn solve(&self, verifier: &SmtProof, config: &SmtConfig) -> SmtReport {
+///         solve_via_smtlib_command(self.name(), "yices-smt2", &[], verifier, config)
 ///     }
 /// }
 /// ```
@@ -310,10 +310,10 @@ pub fn solve_via_smtlib_command(
     name: &'static str,
     bin: &str,
     args: &[&str],
-    proof: &SmtProof,
+    verifier: &SmtProof,
     config: &SmtConfig,
 ) -> SmtReport {
-    proof.run_pipeline(
+    verifier.run_pipeline(
         config,
         Some(ExternalSolverSpec {
             name,
@@ -335,10 +335,10 @@ pub fn solve_via_incremental_smtlib_command(
     name: &'static str,
     bin: &str,
     args: &[&str],
-    proof: &SmtProof,
+    verifier: &SmtProof,
     config: &SmtConfig,
 ) -> SmtReport {
-    proof.run_pipeline(
+    verifier.run_pipeline(
         config,
         Some(ExternalSolverSpec {
             name,
