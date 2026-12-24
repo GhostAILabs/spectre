@@ -445,3 +445,92 @@ fn homogeneous_two_node_cluster_converges_and_reaches_terminal() {
     assert!(report.exhaustive);
     assert!(report.reached_phases.contains(&"terminal".to_string()));
 }
+
+// ============================================================================
+// 5. Soundness Regressions: Crashed != Terminal & Lossless max_in_flight
+// ============================================================================
+
+#[test]
+fn crashed_node_is_never_terminal_and_phase_reflects_crash() {
+    let init = System::<KvMachine>::init_state([
+        ("a", KvNode { version: 2 }), // already terminal
+        ("b", KvNode { version: 2 }), // already terminal
+    ]);
+    assert!(init.is_terminal());
+    assert_eq!(init.phase(), "terminal");
+
+    let ctx = SystemContext::<KvMachine>::new(
+        (),
+        Network::fifo(4).with_crash(true).with_partition(true),
+        |_, _| vec![],
+    );
+    let mut actor = Actor::<System<KvMachine>>::standalone(init, ctx);
+
+    // Crash node "a": system must NOT be terminal even though all nodes have version == 2.
+    assert!(actor.step(&SystemEvent::Crash("a".to_string())).accepted);
+    assert!(!actor.state().is_terminal());
+    assert_eq!(actor.state().phase(), "crashed");
+
+    // Partition while crashed -> phase is "degraded", still not terminal.
+    assert!(
+        actor
+            .step(&SystemEvent::Partition("a".to_string(), "b".to_string()))
+            .accepted
+    );
+    assert!(!actor.state().is_terminal());
+    assert_eq!(actor.state().phase(), "degraded");
+
+    // Restart + Heal -> back to terminal.
+    assert!(actor.step(&SystemEvent::Restart("a".to_string())).accepted);
+    assert!(
+        actor
+            .step(&SystemEvent::Heal("a".to_string(), "b".to_string()))
+            .accepted
+    );
+    assert!(actor.state().is_terminal());
+    assert_eq!(actor.state().phase(), "terminal");
+}
+
+#[test]
+fn fifo_network_rejects_transition_instead_of_silently_dropping_over_max_in_flight() {
+    let init = System::<KvMachine>::init_state([
+        ("a", KvNode { version: 0 }),
+        ("b", KvNode { version: 0 }),
+    ]);
+
+    // Capacity = 1 in-flight envelope.
+    let ctx = SystemContext::<KvMachine>::new((), Network::fifo(1), |from, v| {
+        let peer = if from == "a" { "b" } else { "a" };
+        vec![(peer.to_string(), KvEvent::Sync(*v))]
+    });
+    let mut actor = Actor::<System<KvMachine>>::standalone(init, ctx);
+
+    // First write enqueues 1 envelope (fills capacity 1/1).
+    let s1 = actor.step(&SystemEvent::Inject {
+        to: "a".to_string(),
+        event: KvEvent::Write,
+    });
+    assert!(s1.accepted);
+    assert_eq!(actor.state().network.len(), 1);
+    assert_eq!(actor.state().node_state("a").unwrap().version, 1);
+
+    // Second write would exceed max_in_flight (1 + 1 > 1): MUST be rejected, not silently dropped!
+    let s2 = actor.step(&SystemEvent::Inject {
+        to: "a".to_string(),
+        event: KvEvent::Write,
+    });
+    assert!(!s2.accepted);
+    assert_eq!(actor.state().network.len(), 1);
+    assert_eq!(actor.state().node_state("a").unwrap().version, 1);
+
+    // Deliver frees the slot, allowing the second write to succeed cleanly.
+    assert!(actor.step(&SystemEvent::Deliver(0)).accepted);
+    assert!(actor.state().network.is_empty());
+    let s3 = actor.step(&SystemEvent::Inject {
+        to: "a".to_string(),
+        event: KvEvent::Write,
+    });
+    assert!(s3.accepted);
+    assert_eq!(actor.state().network.len(), 1);
+    assert_eq!(actor.state().node_state("a").unwrap().version, 2);
+}

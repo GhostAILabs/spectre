@@ -233,4 +233,111 @@ describe("System + Network", () => {
     expect(mermaid).toContain("stateDiagram-v2");
     expect(mermaid).toContain("terminal");
   });
+
+  test("Crashed node is never terminal and phase reflects crash/degraded", () => {
+    const doneKv = new Machine<number, KvEvent, number>({
+      init: 2,
+      events: [],
+      phase: (s) => s,
+      terminal: (s) => s === 2,
+      transition: () => null,
+    });
+    const sys = System.create({
+      machines: { a: doneKv, b: doneKv },
+      route: () => [],
+      network: Network.fifo(4).withCrash(true).withPartition(true),
+    });
+    const actor = sys.actor();
+    expect(actor.isTerminal).toBe(true);
+    expect(actor.phase).toBe("terminal");
+
+    expect(actor.step({ type: "crash", node: "a" }).accepted).toBe(true);
+    expect(actor.isTerminal).toBe(false);
+    expect(actor.phase).toBe("crashed");
+
+    expect(actor.step({ type: "partition", a: "a", b: "b" }).accepted).toBe(true);
+    expect(actor.isTerminal).toBe(false);
+    expect(actor.phase).toBe("degraded");
+
+    expect(actor.step({ type: "restart", node: "a" }).accepted).toBe(true);
+    expect(actor.step({ type: "heal", a: "a", b: "b" }).accepted).toBe(true);
+    expect(actor.isTerminal).toBe(true);
+    expect(actor.phase).toBe("terminal");
+  });
+
+  test("FIFO network rejects transition instead of silently dropping over maxInFlight", () => {
+    const sys = System.create<number, KvEvent, number>({
+      machines: { a: makeKvMachine(), b: makeKvMachine() },
+      route: (sender, version) => [
+        [sender === "a" ? "b" : "a", { type: "sync", version }],
+      ],
+      network: Network.fifo(1),
+      externalEvents: [["a", { type: "write" }]],
+    });
+    const actor = sys.actor();
+
+    expect(
+      actor.step({ type: "inject", to: "a", event: { type: "write" } }).accepted
+    ).toBe(true);
+    expect(actor.state.network.length).toBe(1);
+    expect(actor.state.nodes.a.state).toBe(1);
+
+    // Second write would exceed maxInFlight=1 -> must be rejected, not silently dropped!
+    expect(
+      actor.step({ type: "inject", to: "a", event: { type: "write" } }).accepted
+    ).toBe(false);
+    expect(actor.state.network.length).toBe(1);
+    expect(actor.state.nodes.a.state).toBe(1);
+
+    // Delivering frees capacity so the next write succeeds.
+    expect(actor.step({ type: "deliver", index: 0 }).accepted).toBe(true);
+    expect(
+      actor.step({ type: "inject", to: "a", event: { type: "write" } }).accepted
+    ).toBe(true);
+    expect(actor.state.nodes.a.state).toBe(2);
+  });
+
+  test("Handles omitted child effects, prototype node IDs, child stateKey, and unknown IDs", () => {
+    // 1. Child returning `[nextState]` (omitted effects) + child `stateKey` + node named "toString"
+    const m = new Machine<{ v: number; ignored: number }, string, never>({
+      init: { v: 0, ignored: 0 },
+      events: ["inc"],
+      stateKey: (s) => s.v,
+      transition: (s, ev) =>
+        ev === "inc" && s.v < 2
+          ? ([{ v: s.v + 1, ignored: s.ignored + 10 }] as unknown as [
+              { v: number; ignored: number },
+              never[],
+            ])
+          : null,
+    });
+    const sys = System.create({
+      machines: { toString: m },
+      route: () => [],
+      network: Network.fifo(2).withCrash(true),
+      externalEvents: [["toString", "inc"]],
+    }).invariant("state_stays_object", (s) => typeof s.nodes.toString.state === "object");
+
+    const report = sys.verify({ maxStates: 50 }).assertOk();
+    expect(report.exhaustive).toBe(true);
+
+    // 2. Unknown externalEvents node throws at construction
+    expect(() =>
+      System.create({
+        machines: { a: makeKvMachine() },
+        route: () => [],
+        externalEvents: [["typo", { type: "write" }]],
+      })
+    ).toThrow(/unknown node/);
+
+    // 3. Unknown route destination throws on transition
+    const badRoute = System.create({
+      machines: { a: makeKvMachine() },
+      route: () => [["typo", { type: "sync", version: 1 }]],
+      externalEvents: [["a", { type: "write" }]],
+    });
+    expect(() =>
+      badRoute.actor().step({ type: "inject", to: "a", event: { type: "write" } })
+    ).toThrow(/unknown destination node/);
+  });
 });

@@ -3169,30 +3169,35 @@ class System extends Machine {
       throw new TypeError("System: `network` must be a Network instance");
     }
 
-    const initNodes = {};
-    const nodeMachines = {};
+    const initNodes = Object.create(null);
+    const nodeMachines = new Map();
     for (const nid of sortedIds) {
       const m = machines[nid];
       if (!(m instanceof Machine)) {
         throw new TypeError(`System: machines[${JSON.stringify(nid)}] must be a Machine`);
       }
-      nodeMachines[nid] = m;
-      initNodes[nid] = { state: m._init, alive: true };
+      nodeMachines.set(nid, m);
+      Object.defineProperty(initNodes, nid, {
+        value: { state: m._init, alive: true },
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
 
-    const crashHandlers = {};
+    const crashHandlers = new Map();
     if (spec.onCrash !== undefined) {
       if (!spec.onCrash || typeof spec.onCrash !== "object" || Array.isArray(spec.onCrash)) {
         throw new TypeError("System: `onCrash` must be an object of nodeId -> (state) => state");
       }
       for (const nid of Object.keys(spec.onCrash)) {
-        if (!(nid in nodeMachines)) {
+        if (!nodeMachines.has(nid)) {
           throw new Error(`System: onCrash references unknown node ${JSON.stringify(nid)}`);
         }
         if (typeof spec.onCrash[nid] !== "function") {
           throw new TypeError(`System: onCrash[${JSON.stringify(nid)}] must be a function`);
         }
-        crashHandlers[nid] = spec.onCrash[nid];
+        crashHandlers.set(nid, spec.onCrash[nid]);
       }
     }
 
@@ -3205,8 +3210,40 @@ class System extends Machine {
         if (!Array.isArray(item) || item.length !== 2) {
           throw new TypeError("System: each externalEvents entry must be a [nodeId, event] tuple");
         }
-        extEvents.push([String(item[0]), item[1]]);
+        const to = String(item[0]);
+        if (!nodeMachines.has(to)) {
+          throw new Error(`System: externalEvents references unknown node ${JSON.stringify(to)}`);
+        }
+        extEvents.push([to, item[1]]);
       }
+    }
+
+    function cloneNodesWith(nodes, nid, value) {
+      const copy = Object.create(null);
+      for (let i = 0; i < sortedIds.length; i++) {
+        const id = sortedIds[i];
+        Object.defineProperty(copy, id, {
+          value: id === nid ? value : nodes[id],
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return copy;
+    }
+
+    function cloneNodes(nodes) {
+      const copy = Object.create(null);
+      for (let i = 0; i < sortedIds.length; i++) {
+        const id = sortedIds[i];
+        Object.defineProperty(copy, id, {
+          value: nodes[id],
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return copy;
     }
 
     const {
@@ -3218,17 +3255,22 @@ class System extends Machine {
       partition: allowPartition,
     } = net;
 
-    function enqueueRouted(inFlight, sender, effects) {
+    function collectRouted(sender, effects) {
+      const out = [];
       for (let i = 0; i < effects.length; i++) {
         const routed = route(sender, effects[i]);
         if (!routed) continue;
         for (const pair of routed) {
-          if (inFlight.length >= maxInFlight) {
-            return;
+          const dest = pair[0];
+          if (!nodeMachines.has(dest)) {
+            throw new Error(
+              `System: route returned unknown destination node ${JSON.stringify(dest)}`
+            );
           }
-          inFlight.push({ from: sender, to: pair[0], event: pair[1] });
+          out.push({ from: sender, to: dest, event: pair[1] });
         }
       }
+      return out;
     }
 
     function sysTransition(state, event) {
@@ -3240,16 +3282,21 @@ class System extends Machine {
       switch (event.type) {
         case "inject": {
           const { to, event: ev } = event;
+          if (!nodeMachines.has(to)) return null;
           const node = nodes[to];
           if (!node || !node.alive) return null;
-          const m = nodeMachines[to];
+          const m = nodeMachines.get(to);
           const res = m._transition(node.state, ev, m._ctx);
           if (res === null || res === undefined) return null;
           const [nextNodeState, effects] = res;
-          const effectsArr = Array.from(effects);
-          const nextNodes = { ...nodes, [to]: { state: nextNodeState, alive: true } };
-          const nextNet = inFlight.slice();
-          enqueueRouted(nextNet, to, effectsArr);
+          const effectsArr =
+            effects === undefined || effects === null ? [] : Array.from(effects);
+          const routed = collectRouted(to, effectsArr);
+          if (inFlight.length + routed.length > maxInFlight) {
+            return null;
+          }
+          const nextNodes = cloneNodesWith(nodes, to, { state: nextNodeState, alive: true });
+          const nextNet = inFlight.concat(routed);
           return [
             { nodes: nextNodes, network: nextNet, partitioned: partitioned.slice() },
             effectsArr.map((eff) => [to, eff]),
@@ -3268,25 +3315,33 @@ class System extends Machine {
             }
           }
           if (isPartitionedPair(partitioned, env.from, env.to)) return null;
+          if (!nodeMachines.has(env.to)) return null;
           const node = nodes[env.to];
           if (!node || !node.alive) return null;
-          const nextNet = inFlight.slice();
-          const [delivered] = nextNet.splice(idx, 1);
-          const m = nodeMachines[delivered.to];
-          const res = m._transition(node.state, delivered.event, m._ctx);
+          const m = nodeMachines.get(env.to);
+          const res = m._transition(node.state, env.event, m._ctx);
           if (res === null || res === undefined) {
-            return [{ nodes: { ...nodes }, network: nextNet, partitioned: partitioned.slice() }, []];
+            const nextNet = inFlight.slice();
+            nextNet.splice(idx, 1);
+            return [{ nodes: cloneNodes(nodes), network: nextNet, partitioned: partitioned.slice() }, []];
           }
           const [nextNodeState, effects] = res;
-          const effectsArr = Array.from(effects);
-          const nextNodes = {
-            ...nodes,
-            [delivered.to]: { state: nextNodeState, alive: true },
-          };
-          enqueueRouted(nextNet, delivered.to, effectsArr);
+          const effectsArr =
+            effects === undefined || effects === null ? [] : Array.from(effects);
+          const routed = collectRouted(env.to, effectsArr);
+          if (inFlight.length - 1 + routed.length > maxInFlight) {
+            return null;
+          }
+          const nextNet = inFlight.slice();
+          nextNet.splice(idx, 1);
+          nextNet.push(...routed);
+          const nextNodes = cloneNodesWith(nodes, env.to, {
+            state: nextNodeState,
+            alive: true,
+          });
           return [
             { nodes: nextNodes, network: nextNet, partitioned: partitioned.slice() },
-            effectsArr.map((eff) => [delivered.to, eff]),
+            effectsArr.map((eff) => [env.to, eff]),
           ];
         }
 
@@ -3297,7 +3352,7 @@ class System extends Machine {
           }
           const nextNet = inFlight.slice();
           nextNet.splice(idx, 1);
-          return [{ nodes: { ...nodes }, network: nextNet, partitioned: partitioned.slice() }, []];
+          return [{ nodes: cloneNodes(nodes), network: nextNet, partitioned: partitioned.slice() }, []];
         }
 
         case "duplicate": {
@@ -3313,17 +3368,17 @@ class System extends Machine {
           }
           const nextNet = inFlight.slice();
           nextNet.splice(idx + 1, 0, { ...inFlight[idx] });
-          return [{ nodes: { ...nodes }, network: nextNet, partitioned: partitioned.slice() }, []];
+          return [{ nodes: cloneNodes(nodes), network: nextNet, partitioned: partitioned.slice() }, []];
         }
 
         case "crash": {
           const nid = event.node;
-          if (!allowCrash) return null;
+          if (!allowCrash || !nodeMachines.has(nid)) return null;
           const node = nodes[nid];
           if (!node || !node.alive) return null;
-          const handler = crashHandlers[nid];
+          const handler = crashHandlers.get(nid);
           const crashedState = handler ? handler(node.state) : node.state;
-          const nextNodes = { ...nodes, [nid]: { state: crashedState, alive: false } };
+          const nextNodes = cloneNodesWith(nodes, nid, { state: crashedState, alive: false });
           return [
             { nodes: nextNodes, network: inFlight.slice(), partitioned: partitioned.slice() },
             [],
@@ -3332,10 +3387,10 @@ class System extends Machine {
 
         case "restart": {
           const nid = event.node;
-          if (!allowCrash) return null;
+          if (!allowCrash || !nodeMachines.has(nid)) return null;
           const node = nodes[nid];
           if (!node || node.alive) return null;
-          const nextNodes = { ...nodes, [nid]: { state: node.state, alive: true } };
+          const nextNodes = cloneNodesWith(nodes, nid, { state: node.state, alive: true });
           return [
             { nodes: nextNodes, network: inFlight.slice(), partitioned: partitioned.slice() },
             [],
@@ -3344,14 +3399,16 @@ class System extends Machine {
 
         case "partition": {
           const { a, b } = event;
-          if (!allowPartition || a === b || !(a in nodes) || !(b in nodes)) return null;
+          if (!allowPartition || a === b || !nodeMachines.has(a) || !nodeMachines.has(b)) {
+            return null;
+          }
           if (isPartitionedPair(partitioned, a, b)) return null;
           const pair = canonicalPair(a, b);
           const nextPart = partitioned.concat([pair]).sort((p1, p2) =>
             p1[0] !== p2[0] ? (p1[0] < p2[0] ? -1 : 1) : p1[1] < p2[1] ? -1 : p1[1] > p2[1] ? 1 : 0
           );
           return [
-            { nodes: { ...nodes }, network: inFlight.slice(), partitioned: nextPart },
+            { nodes: cloneNodes(nodes), network: inFlight.slice(), partitioned: nextPart },
             [],
           ];
         }
@@ -3363,7 +3420,7 @@ class System extends Machine {
           const [lo, hi] = canonicalPair(a, b);
           const nextPart = partitioned.filter((p) => !(p[0] === lo && p[1] === hi));
           return [
-            { nodes: { ...nodes }, network: inFlight.slice(), partitioned: nextPart },
+            { nodes: cloneNodes(nodes), network: inFlight.slice(), partitioned: nextPart },
             [],
           ];
         }
@@ -3379,7 +3436,7 @@ class System extends Machine {
 
       for (let i = 0; i < extEvents.length; i++) {
         const [to, ev] = extEvents[i];
-        const node = nodes[to];
+        const node = nodeMachines.has(to) ? nodes[to] : undefined;
         if (node && node.alive) {
           evts.push({ type: "inject", to, event: ev });
         }
@@ -3388,7 +3445,7 @@ class System extends Machine {
       if (allowReorder) {
         for (let idx = 0; idx < inFlight.length; idx++) {
           const env = inFlight[idx];
-          const node = nodes[env.to];
+          const node = nodeMachines.has(env.to) ? nodes[env.to] : undefined;
           if (node && node.alive && !isPartitionedPair(partitioned, env.from, env.to)) {
             evts.push({ type: "deliver", index: idx });
           }
@@ -3400,7 +3457,7 @@ class System extends Machine {
           const linkKey = `${env.from}\0${env.to}`;
           if (seenLinks.has(linkKey)) continue;
           seenLinks.add(linkKey);
-          const node = nodes[env.to];
+          const node = nodeMachines.has(env.to) ? nodes[env.to] : undefined;
           if (node && node.alive && !isPartitionedPair(partitioned, env.from, env.to)) {
             evts.push({ type: "deliver", index: idx });
           }
@@ -3452,8 +3509,8 @@ class System extends Machine {
       for (let i = 0; i < sortedIds.length; i++) {
         const nid = sortedIds[i];
         const node = state.nodes[nid];
-        if (!node.alive) continue;
-        const termFn = nodeMachines[nid]._terminal;
+        if (!node.alive) return false;
+        const termFn = nodeMachines.get(nid)._terminal;
         if (!termFn || !termFn(node.state)) {
           return false;
         }
@@ -3477,6 +3534,34 @@ class System extends Machine {
       return "running";
     }
 
+    const hasChildStateKey = sortedIds.some(
+      (nid) => nodeMachines.get(nid)._stateKey !== undefined
+    );
+    const sysStateKey = hasChildStateKey
+      ? (state) => {
+          const keyedNodes = Object.create(null);
+          for (let i = 0; i < sortedIds.length; i++) {
+            const nid = sortedIds[i];
+            const node = state.nodes[nid];
+            const keyFn = nodeMachines.get(nid)._stateKey;
+            Object.defineProperty(keyedNodes, nid, {
+              value: {
+                state: keyFn ? keyFn(node.state) : node.state,
+                alive: node.alive,
+              },
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          }
+          return {
+            nodes: keyedNodes,
+            network: state.network,
+            partitioned: state.partitioned,
+          };
+        }
+      : undefined;
+
     super({
       init: {
         nodes: initNodes,
@@ -3487,6 +3572,7 @@ class System extends Machine {
       events: sysEvents,
       phase: sysPhase,
       terminal: sysIsTerminal,
+      stateKey: sysStateKey,
     });
   }
 

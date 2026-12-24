@@ -742,7 +742,12 @@ class System:
                     raise TypeError(f"on_crash[{nid!r}] must be callable")
                 crash_handlers[nid] = fn
 
-        ext_list: list[tuple[str, Any]] = [(str(to), ev) for to, ev in external_events]
+        ext_list: list[tuple[str, Any]] = []
+        for to, ev in external_events:
+            to_str = str(to)
+            if to_str not in node_transitions:
+                raise KeyError(f"external_events references unknown node {to_str!r}")
+            ext_list.append((to_str, ev))
         max_in_flight = net.max_in_flight
         allow_drop = net.drop
         allow_dup = net.duplicate
@@ -750,17 +755,17 @@ class System:
         allow_crash = net.crash
         allow_partition = net.partition
 
-        def _enqueue_routed(
-            in_flight: list[dict[str, Any]], sender: str, effects: Sequence[Any]
-        ) -> None:
+        def _collect_routed(sender: str, effects: Sequence[Any]) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
             for eff in effects:
                 routed = route(sender, eff)
                 if not routed:
                     continue
                 for dest, msg_ev in routed:
-                    if len(in_flight) >= max_in_flight:
-                        return
-                    in_flight.append({"from": sender, "to": dest, "event": msg_ev})
+                    if dest not in node_transitions:
+                        raise KeyError(f"route returned unknown destination node {dest!r}")
+                    out.append({"from": sender, "to": dest, "event": msg_ev})
+            return out
 
         def _transition(state: dict[str, Any], event: Any) -> tuple[dict[str, Any], list[Any]] | None:
             if not isinstance(event, tuple) or len(event) < 2:
@@ -780,10 +785,12 @@ class System:
                     return None
                 next_node_state, effects = res
                 effects_list = list(effects)
+                routed = _collect_routed(to, effects_list)
+                if len(in_flight) + len(routed) > max_in_flight:
+                    return None
                 next_nodes = dict(nodes)
                 next_nodes[to] = {"state": next_node_state, "alive": True}
-                next_net = list(in_flight)
-                _enqueue_routed(next_net, to, effects_list)
+                next_net = [*in_flight, *routed]
                 return (
                     {"nodes": next_nodes, "network": next_net, "partitioned": list(partitioned)},
                     [(to, eff) for eff in effects_list],
@@ -805,19 +812,24 @@ class System:
                 node = nodes.get(dst)
                 if node is None or not node["alive"]:
                     return None
-                next_net = list(in_flight)
-                delivered = next_net.pop(idx)
-                res = node_transitions[dst](node["state"], delivered["event"])
+                res = node_transitions[dst](node["state"], env["event"])
                 if res is None:
+                    next_net = list(in_flight)
+                    next_net.pop(idx)
                     return (
                         {"nodes": dict(nodes), "network": next_net, "partitioned": list(partitioned)},
                         [],
                     )
                 next_node_state, effects = res
                 effects_list = list(effects)
+                routed = _collect_routed(dst, effects_list)
+                if (len(in_flight) - 1) + len(routed) > max_in_flight:
+                    return None
+                next_net = list(in_flight)
+                next_net.pop(idx)
+                next_net.extend(routed)
                 next_nodes = dict(nodes)
                 next_nodes[dst] = {"state": next_node_state, "alive": True}
-                _enqueue_routed(next_net, dst, effects_list)
                 return (
                     {"nodes": next_nodes, "network": next_net, "partitioned": list(partitioned)},
                     [(dst, eff) for eff in effects_list],
@@ -977,7 +989,7 @@ class System:
                 return False
             for nid, node in state["nodes"].items():
                 if not node["alive"]:
-                    continue
+                    return False
                 term_fn = node_terminals[nid]
                 if term_fn is None or not bool(term_fn(node["state"])):
                     return False

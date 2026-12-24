@@ -189,7 +189,7 @@ impl<S: HasPhase, E> HasPhase for SystemState<S, E> {
             && self
                 .nodes
                 .values()
-                .all(|n| !n.alive || n.state.is_terminal())
+                .all(|n| n.alive && n.state.is_terminal())
     }
 }
 
@@ -400,6 +400,11 @@ impl<M: Machine> System<M> {
     }
 
     /// Construct a [`Proof`] for this [`System`] with automatic event generation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any `(node_id, event)` in `external_events` references a node ID
+    /// not present in `init.nodes`.
     #[cfg(feature = "verify")]
     #[must_use]
     #[allow(clippy::type_complexity)]
@@ -415,7 +420,14 @@ impl<M: Machine> System<M> {
         let network = ctx.network;
         let external: Vec<(String, M::Event)> = external_events
             .into_iter()
-            .map(|(to, ev)| (to.into(), ev))
+            .map(|(to, ev)| {
+                let to = to.into();
+                assert!(
+                    init.nodes.contains_key(&to),
+                    "System::proof external_events references unknown node {to:?}"
+                );
+                (to, ev)
+            })
             .collect();
         Proof::with_ctx(
             init,
@@ -447,9 +459,13 @@ where
                     return None;
                 }
                 let (next_node_state, effects) = M::transition(&node.state, ev, &ctx.node_ctx)?;
+                let routed = collect_routed::<M>(&state.nodes, to, &effects, ctx)?;
+                if state.network.len() + routed.len() > ctx.network.max_in_flight {
+                    return None;
+                }
                 let mut next = state.clone();
                 next.nodes.get_mut(to).expect("node verified present").state = next_node_state;
-                enqueue_routed::<M>(&mut next.network, to, &effects, ctx);
+                next.network.extend(routed);
                 let tagged = effects.into_iter().map(|e| (to.clone(), e)).collect();
                 Some((next, tagged))
             }
@@ -470,16 +486,20 @@ where
                     return None;
                 }
 
-                let mut next = state.clone();
-                let delivered = next.network.remove(*idx);
                 if let Some((next_node_state, effects)) =
-                    M::transition(&node.state, &delivered.event, &ctx.node_ctx)
+                    M::transition(&node.state, &env.event, &ctx.node_ctx)
                 {
+                    let routed = collect_routed::<M>(&state.nodes, &env.to, &effects, ctx)?;
+                    if (state.network.len() - 1) + routed.len() > ctx.network.max_in_flight {
+                        return None;
+                    }
+                    let mut next = state.clone();
+                    let delivered = next.network.remove(*idx);
                     next.nodes
                         .get_mut(&delivered.to)
                         .expect("destination node verified present")
                         .state = next_node_state;
-                    enqueue_routed::<M>(&mut next.network, &delivered.to, &effects, ctx);
+                    next.network.extend(routed);
                     let tagged = effects
                         .into_iter()
                         .map(|e| (delivered.to.clone(), e))
@@ -487,6 +507,8 @@ where
                     Some((next, tagged))
                 } else {
                     // Envelope was delivered to an alive node which ignored/rejected it.
+                    let mut next = state.clone();
+                    next.network.remove(*idx);
                     Some((next, Vec::new()))
                 }
             }
@@ -570,24 +592,26 @@ where
     }
 }
 
-fn enqueue_routed<M: Machine>(
-    network: &mut Vec<Envelope<M::Event>>,
+fn collect_routed<M: Machine>(
+    nodes: &BTreeMap<String, NodeState<M::State>>,
     from: &str,
     effects: &[M::Effect],
     ctx: &SystemContext<M>,
-) {
+) -> Option<Vec<Envelope<M::Event>>> {
+    let mut routed = Vec::new();
     for eff in effects {
         for (to, event) in (ctx.route)(from, eff) {
-            if network.len() >= ctx.network.max_in_flight {
-                return;
+            if !nodes.contains_key(&to) {
+                return None;
             }
-            network.push(Envelope {
+            routed.push(Envelope {
                 from: from.to_string(),
                 to,
                 event,
             });
         }
     }
+    Some(routed)
 }
 
 fn canonical_pair(a: &str, b: &str) -> (String, String) {

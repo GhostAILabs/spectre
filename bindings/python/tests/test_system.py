@@ -242,6 +242,62 @@ class TestSystemAndNetwork(unittest.TestCase):
         self.assertIn("stateDiagram-v2", mermaid)
         self.assertIn("terminal", mermaid)
 
+    def test_crashed_node_is_not_terminal(self) -> None:
+        done_kv = Machine(
+            init=2,
+            transition=lambda s, e: None,
+            events=[],
+            phase=lambda s: s,
+            terminal=lambda s: s == 2,
+        )
+        sys = System(
+            machines={"a": done_kv, "b": done_kv},
+            route=lambda _sender, _eff: [],
+            network=Network.fifo(4).with_crash(True).with_partition(True),
+        )
+        actor = sys.actor()
+        self.assertTrue(actor.is_terminal)
+        self.assertEqual(actor.phase, "terminal")
+
+        self.assertTrue(actor.step(("crash", "a")).accepted)
+        self.assertFalse(actor.is_terminal)
+        self.assertEqual(actor.phase, "crashed")
+
+        self.assertTrue(actor.step(("partition", "a", "b")).accepted)
+        self.assertFalse(actor.is_terminal)
+        self.assertEqual(actor.phase, "degraded")
+
+        self.assertTrue(actor.step(("restart", "a")).accepted)
+        self.assertTrue(actor.step(("heal", "a", "b")).accepted)
+        self.assertTrue(actor.is_terminal)
+        self.assertEqual(actor.phase, "terminal")
+
+    def test_fifo_rejects_transition_when_max_in_flight_exceeded(self) -> None:
+        def route(sender: str, effect):
+            peer = "b" if sender == "a" else "a"
+            return [(peer, effect)]
+
+        sys = System(
+            machines={"a": _make_kv_machine(), "b": _make_kv_machine()},
+            route=route,
+            network=Network.fifo(1),
+            external_events=[("a", "write")],
+        )
+        actor = sys.actor()
+        self.assertTrue(actor.step(("inject", "a", "write")).accepted)
+        self.assertEqual(len(actor.state["network"]), 1)
+        self.assertEqual(actor.state["nodes"]["a"]["state"], 1)
+
+        # Second write would exceed max_in_flight=1 -> must be rejected, not silently dropped!
+        self.assertFalse(actor.step(("inject", "a", "write")).accepted)
+        self.assertEqual(len(actor.state["network"]), 1)
+        self.assertEqual(actor.state["nodes"]["a"]["state"], 1)
+
+        # Delivering frees the slot so the next write succeeds.
+        self.assertTrue(actor.step(("deliver", 0)).accepted)
+        self.assertTrue(actor.step(("inject", "a", "write")).accepted)
+        self.assertEqual(actor.state["nodes"]["a"]["state"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
