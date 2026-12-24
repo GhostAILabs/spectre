@@ -30,7 +30,7 @@ from ._native import (
 
 RuleResult = Union[bool, str]
 TransitionFn = Callable[..., Union[tuple[Any, Iterable[Any]], None]]
-ViolationKind = Literal["invariant", "pre", "post", "liveness", "lint"]
+ViolationKind = Literal["invariant", "pre", "post", "liveness"]
 SmtStatus = Literal["proved", "counterexample", "vacuous", "unknown"]
 
 
@@ -69,20 +69,11 @@ def _validate_max_effect_steps(max_effect_steps: int) -> int:
     return max_effect_steps
 
 
-def _resolve_terminal(
-    terminal: Callable[[Any], bool] | None,
-    is_terminal: Callable[[Any], bool] | None,
-) -> Callable[[Any], bool] | None:
-    if terminal is not None and is_terminal is not None:
-        raise ValueError("pass either `terminal` or `is_terminal`, not both")
-    return terminal if terminal is not None else is_terminal
-
-
 def _resolve_transition(
     transition: Callable[[Any, Any], tuple[Any, Iterable[Any]] | None] | None,
     transitions: Mapping[Any, Callable[[Any, Any], tuple[Any, Iterable[Any]] | None]] | None,
     phase: Callable[[Any], Any] | None,
-    is_terminal: Callable[[Any], bool] | None,
+    terminal: Callable[[Any], bool] | None,
 ) -> Callable[[Any, Any], tuple[Any, Iterable[Any]] | None]:
     if transition is not None and transitions is not None:
         raise ValueError("pass either `transition` or `transitions`, not both")
@@ -107,7 +98,7 @@ def _resolve_transition(
         handler = handlers.get(p)
         if handler is not None:
             return handler(state, event)
-        if is_terminal is not None and is_terminal(state):
+        if terminal is not None and terminal(state):
             return state, []
         raise KeyError(
             f"no transition handler registered for non-terminal phase {p!r}"
@@ -136,15 +127,13 @@ class AsyncioDriver:
         | None = None,
         phase: Callable[[Any], Any] | None = None,
         terminal: Callable[[Any], bool] | None = None,
-        is_terminal: Callable[[Any], bool] | None = None,
         max_effect_steps: int = DEFAULT_MAX_EFFECT_STEPS,
     ) -> None:
-        resolved_terminal = _resolve_terminal(terminal, is_terminal)
         self._state = init
         self._transition = _resolve_transition(
-            transition, transitions, phase, resolved_terminal
+            transition, transitions, phase, terminal
         )
-        self._is_terminal = resolved_terminal
+        self._is_terminal = terminal
         self._max_effect_steps = _validate_max_effect_steps(max_effect_steps)
         self._tick_interval: float | None = None
         self._tick_factory: Callable[[], Any] | None = None
@@ -157,13 +146,14 @@ class AsyncioDriver:
     def is_terminal(self) -> bool:
         return bool(self._is_terminal(self._state)) if self._is_terminal is not None else False
 
-    def dispatch(self, event: Any) -> list[Any]:
+    def step(self, event: Any) -> StepOutcome:
         res = self._transition(self._state, event)
         if res is None:
-            return []
+            return StepOutcome(False, self._state, [])
         next_state, effects = res
+        effects_list = list(effects)
         self._state = next_state
-        return list(effects)
+        return StepOutcome(True, next_state, effects_list)
 
     def on_tick(
         self,
@@ -187,8 +177,8 @@ class AsyncioDriver:
             if self.is_terminal:
                 break
             ev = pending.popleft()
-            effects = self.dispatch(ev)
-            for effect in effects:
+            outcome = self.step(ev)
+            for effect in outcome.effects:
                 result = handle_effect(effect)
                 if inspect.isawaitable(result):
                     result = await result
@@ -251,7 +241,7 @@ class Actor:
       `preview()` / `commit()` / `rollback()`.
     - **Async loop with a `Driver`:** pass a `Driver` implementing `next_event(state)`
       and `handle(effect)` (sync or async) and run it with `await actor` or
-      `await actor.run()` / `await actor.start()`.
+      `await actor.run()`.
     """
 
     def __init__(
@@ -263,12 +253,11 @@ class Actor:
         | None = None,
         phase: Callable[[Any], Any] | None = None,
         terminal: Callable[[Any], bool] | None = None,
-        is_terminal: Callable[[Any], bool] | None = None,
         history_limit: int = 1024,
         check_rules: bool = True,
         max_effect_steps: int = DEFAULT_MAX_EFFECT_STEPS,
     ) -> None:
-        explicit_terminal = _resolve_terminal(terminal, is_terminal)
+        explicit_terminal = terminal
         core: Any = None
         if len(args) == 1 and isinstance(args[0], Machine):
             machine = args[0]
@@ -542,9 +531,6 @@ class Actor:
             return self.state
         finally:
             self._running = False
-
-    async def start(self) -> Any:
-        return await self.run()
 
     def __await__(self) -> Generator[Any, None, Any]:
         return self.run().__await__()

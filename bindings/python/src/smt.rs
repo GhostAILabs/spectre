@@ -579,7 +579,7 @@ impl PySymBool {
     #[staticmethod]
     fn var(name: String) -> Self {
         Self {
-            inner: SymInt::var(name).eq(1),
+            inner: SymBool::var(name),
             depth: 2,
         }
     }
@@ -1123,9 +1123,7 @@ impl PySmtProof {
 
     /// Declare a boolean variable encoded as a `0..=1` bounded integer variable.
     fn bool_var(mut slf: PyRefMut<'_, Self>, name: String) -> PyRefMut<'_, Self> {
-        let v = SymInt::var(&name);
-        let domain = v.ge(0).and(v.le(1));
-        slf.inner = std::mem::take(&mut slf.inner).var(name, 0, 1).init(domain);
+        slf.inner = std::mem::take(&mut slf.inner).bool_var(name);
         slf.max_expr_depth = slf.max_expr_depth.max(3);
         slf
     }

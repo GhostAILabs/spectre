@@ -67,7 +67,7 @@ pub(crate) type FuzzIterationResult<M> = Result<(usize, usize, usize), (usize, B
 
 /// Execute a single deterministic fuzzing iteration `iter_idx`.
 ///
-/// Returns `Ok((states_explored, transitions_checked, max_branching))` or
+/// Returns `Ok((states_explored, transitions_explored, max_branching))` or
 /// `Err((seed_idx, violation))`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -99,7 +99,7 @@ where
     let track_counters = !local_counters.is_empty();
     let track_maxima = !local_maxima.is_empty();
     let mut states_explored = 0usize;
-    let mut transitions_checked = 0usize;
+    let mut transitions_explored = 0usize;
     let mut max_branching = 0usize;
 
     for _ in 0..config.max_steps {
@@ -134,8 +134,8 @@ where
                     seed: config.rng_seed,
                 });
                 violation.states_explored = states_explored;
-                violation.transitions_checked = transitions_checked;
-                violation.phases_covered = phases.len();
+                violation.transitions_explored = transitions_explored;
+                violation.phases_reached = phases.len();
                 return Err((seed_idx, violation));
             }
         };
@@ -158,7 +158,7 @@ where
             );
         }
 
-        transitions_checked += 1;
+        transitions_explored += 1;
         states_explored += 1;
         phases.insert(HasPhase::phase(&next));
         trace.push(event);
@@ -169,7 +169,7 @@ where
         }
     }
 
-    Ok((states_explored, transitions_checked, max_branching))
+    Ok((states_explored, transitions_explored, max_branching))
 }
 
 /// Multi-seed deterministic fuzzing helper returning reached phases
@@ -194,7 +194,7 @@ where
         if let Err(mut violation) = rules.check_invariants(seed) {
             violation.seed_index = seed_idx;
             violation.reached_phases = phases.into_iter().collect();
-            violation.phases_covered = violation.reached_phases.len();
+            violation.phases_reached = violation.reached_phases.len();
             violation.fuzz_repro = Some(FuzzRepro {
                 runs: config.iterations,
                 max_steps: config.max_steps,
@@ -221,7 +221,7 @@ where
 
     let mut trace: Vec<M::Event> = Vec::with_capacity(config.max_steps);
     let mut local_states = 0usize;
-    let mut transitions_checked = 0usize;
+    let mut transitions_explored = 0usize;
     let mut max_branching = 0usize;
     let mut local_dead_events: FxHashMap<String, bool> = FxHashMap::default();
 
@@ -243,14 +243,14 @@ where
             Ok(stats) => stats,
             Err((seed_idx, mut violation)) => {
                 violation.states_explored += seeds.len() + local_states;
-                violation.transitions_checked += transitions_checked;
+                violation.transitions_explored += transitions_explored;
                 violation.reached_phases = phases.into_iter().collect();
-                violation.phases_covered = violation.reached_phases.len();
+                violation.phases_reached = violation.reached_phases.len();
                 return Err((seed_idx, violation));
             }
         };
         local_states += st;
-        transitions_checked += tr;
+        transitions_explored += tr;
         if mb > max_branching {
             max_branching = mb;
         }
@@ -259,8 +259,8 @@ where
     let reached_phases: Vec<MachinePhase<M>> = phases.iter().cloned().collect();
     let report = VerifyReport {
         states_explored: seeds.len() + local_states,
-        transitions_checked,
-        phases_covered: reached_phases.len(),
+        transitions_explored,
+        phases_reached: reached_phases.len(),
         exhaustive: false,
         used_state_key: false,
         reached_phases,

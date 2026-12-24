@@ -120,7 +120,7 @@ fn record_panic(
 
 pub(super) struct BfsWorkerOutput<M: Machine> {
     pub(super) states_explored: usize,
-    pub(super) transitions_checked: usize,
+    pub(super) transitions_explored: usize,
     pub(super) dead_end_states: usize,
     pub(super) max_branching: usize,
     pub(super) counters: Vec<u64>,
@@ -172,7 +172,7 @@ struct WorkerLocalState<M: Machine> {
     incoming: InboxBatch<M>,
     local_new: InboxBatch<M>,
     states_explored: usize,
-    transitions_checked: usize,
+    transitions_explored: usize,
     dead_end_states: usize,
     max_branching: usize,
     dead_events: FxHashMap<String, bool>,
@@ -215,7 +215,7 @@ impl<M: Machine> WorkerLocalState<M> {
             incoming: Vec::new(),
             local_new: Vec::new(),
             states_explored: 0,
-            transitions_checked: 0,
+            transitions_explored: 0,
             dead_end_states: 0,
             max_branching: 0,
             dead_events: FxHashMap::default(),
@@ -229,7 +229,7 @@ impl<M: Machine> WorkerLocalState<M> {
     fn into_output(self) -> BfsWorkerOutput<M> {
         BfsWorkerOutput {
             states_explored: self.states_explored,
-            transitions_checked: self.transitions_checked,
+            transitions_explored: self.transitions_explored,
             dead_end_states: self.dead_end_states,
             max_branching: self.max_branching,
             counters: self.counters,
@@ -356,7 +356,7 @@ fn expand_worker_frontier<M, F>(
                         break;
                     }
                 };
-                local.transitions_checked += 1;
+                local.transitions_explored += 1;
                 if shared.flags.track_vacuity {
                     shared
                         .rules

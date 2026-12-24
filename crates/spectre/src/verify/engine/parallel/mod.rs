@@ -134,8 +134,8 @@ struct RawViolation<M: Machine> {
     seed_index: usize,
     fuzz_repro: Option<FuzzRepro>,
     states_explored: usize,
-    transitions_checked: usize,
-    phases_covered: usize,
+    transitions_explored: usize,
+    phases_reached: usize,
 }
 
 impl<M: Machine> RawViolation<M> {
@@ -149,8 +149,8 @@ impl<M: Machine> RawViolation<M> {
             seed_index: v.seed_index,
             fuzz_repro: v.fuzz_repro,
             states_explored: v.states_explored,
-            transitions_checked: v.transitions_checked,
-            phases_covered: v.phases_covered,
+            transitions_explored: v.transitions_explored,
+            phases_reached: v.phases_reached,
         }
     }
 
@@ -166,8 +166,8 @@ impl<M: Machine> RawViolation<M> {
             shrunk_from: None,
             fuzz_repro: self.fuzz_repro,
             states_explored: self.states_explored,
-            transitions_checked: self.transitions_checked,
-            phases_covered: self.phases_covered,
+            transitions_explored: self.transitions_explored,
+            phases_reached: self.phases_reached,
             reached_phases: Vec::new(),
             assumptions: Vec::new(),
         })
@@ -213,7 +213,7 @@ struct PrefixBfsState<M: Machine> {
     frontier: Vec<(usize, M::State)>,
     exhaustive: bool,
     states_explored: usize,
-    transitions_checked: usize,
+    transitions_explored: usize,
     dead_end_states: usize,
     max_branching: usize,
     dead_events: FxHashMap<String, bool>,
@@ -300,7 +300,7 @@ where
     }
 
     let mut states_explored = 0usize;
-    let mut transitions_checked = 0usize;
+    let mut transitions_explored = 0usize;
     let mut dead_end_states = 0usize;
     let mut max_branching = 0usize;
     let mut dead_events: FxHashMap<String, bool> = FxHashMap::default();
@@ -374,13 +374,13 @@ where
                         violation.trace = reconstruct_trace(&nodes, node_idx, event);
                         violation.seed_index = node_seed_idx;
                         violation.states_explored = states_explored;
-                        violation.transitions_checked = transitions_checked;
+                        violation.transitions_explored = transitions_explored;
                         violation.reached_phases = phases.into_iter().collect();
-                        violation.phases_covered = violation.reached_phases.len();
+                        violation.phases_reached = violation.reached_phases.len();
                         return Err((node_seed_idx, violation));
                     }
                 };
-                transitions_checked += 1;
+                transitions_explored += 1;
                 if flags.track_vacuity {
                     rules.record_transition_vacuity(&mut phase_hits, &state, &next);
                 }
@@ -469,7 +469,7 @@ where
         frontier,
         exhaustive,
         states_explored,
-        transitions_checked,
+        transitions_explored,
         dead_end_states,
         max_branching,
         dead_events,
@@ -499,9 +499,9 @@ fn finalize_inline_prefix_bfs<M: Machine>(
                 let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
                 let mut violation = make_liveness_violation(rule_name, seed_idx, trace, bad_state);
                 violation.states_explored = prefix.states_explored;
-                violation.transitions_checked = prefix.transitions_checked;
+                violation.transitions_explored = prefix.transitions_explored;
                 violation.reached_phases = prefix.phases.into_iter().collect();
-                violation.phases_covered = violation.reached_phases.len();
+                violation.phases_reached = violation.reached_phases.len();
                 return Err((seed_idx, violation));
             }
         }
@@ -511,8 +511,8 @@ fn finalize_inline_prefix_bfs<M: Machine>(
     Ok((
         VerifyReport {
             states_explored: prefix.states_explored,
-            transitions_checked: prefix.transitions_checked,
-            phases_covered: reached_phases.len(),
+            transitions_explored: prefix.transitions_explored,
+            phases_reached: reached_phases.len(),
             exhaustive: prefix.exhaustive,
             used_state_key: false,
             reached_phases,
@@ -594,7 +594,7 @@ fn select_parallel_violation<M: Machine>(
 
     for (shard_id, out) in outputs.into_iter().enumerate() {
         total_states += out.states_explored;
-        total_transitions += out.transitions_checked;
+        total_transitions += out.transitions_explored;
         phases.extend(out.phases);
         all_nodes[shard_id] = out.nodes;
         if first_violation.is_none() {
@@ -612,9 +612,9 @@ fn select_parallel_violation<M: Machine>(
         reconstruct_sharded_trace(prefix_nodes, &all_nodes, shard_id, node_idx, event);
     violation.seed_index = seed_idx;
     violation.states_explored = total_states;
-    violation.transitions_checked = total_transitions;
+    violation.transitions_explored = total_transitions;
     violation.reached_phases = phases.into_iter().collect();
-    violation.phases_covered = violation.reached_phases.len();
+    violation.phases_reached = violation.reached_phases.len();
     (seed_idx, violation)
 }
 
@@ -665,7 +665,7 @@ fn merge_parallel_outputs_and_finalize<M: Machine>(
 
     for out in outputs {
         prefix.states_explored += out.states_explored;
-        prefix.transitions_checked += out.transitions_checked;
+        prefix.transitions_explored += out.transitions_explored;
         prefix.dead_end_states += out.dead_end_states;
         if out.max_branching > prefix.max_branching {
             prefix.max_branching = out.max_branching;
@@ -705,9 +705,9 @@ fn merge_parallel_outputs_and_finalize<M: Machine>(
             },
         ) {
             violation.states_explored = prefix.states_explored;
-            violation.transitions_checked = prefix.transitions_checked;
+            violation.transitions_explored = prefix.transitions_explored;
             violation.reached_phases = prefix.phases.into_iter().collect();
-            violation.phases_covered = violation.reached_phases.len();
+            violation.phases_reached = violation.reached_phases.len();
             return Err((seed_idx, violation));
         }
     }
@@ -715,8 +715,8 @@ fn merge_parallel_outputs_and_finalize<M: Machine>(
     let reached_phases: Vec<MachinePhase<M>> = prefix.phases.iter().cloned().collect();
     let report = VerifyReport {
         states_explored: prefix.states_explored,
-        transitions_checked: prefix.transitions_checked,
-        phases_covered: reached_phases.len(),
+        transitions_explored: prefix.transitions_explored,
+        phases_reached: reached_phases.len(),
         exhaustive: is_exhaustive,
         used_state_key: false,
         reached_phases,
@@ -867,7 +867,7 @@ where
             outputs,
             &prefix.nodes,
             prefix.states_explored,
-            prefix.transitions_checked,
+            prefix.transitions_explored,
             prefix.phases,
         ));
     }

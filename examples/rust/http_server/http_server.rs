@@ -561,7 +561,7 @@ mod tests {
             .state_key(state_key)
             .verify(10_000)
             .assert_ok();
-        assert_eq!(report.phases_covered, HttpPhase::ALL.len());
+        assert_eq!(report.phases_reached, HttpPhase::ALL.len());
     }
 
     #[test]

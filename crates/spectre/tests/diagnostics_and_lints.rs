@@ -338,11 +338,11 @@ fn format_pretty_compact_and_json_on_invariant_postcondition_and_fuzz_failures()
     );
     let term_report = VerifyReport::from_result(term_res);
     let term_pretty = term_report.format_pretty();
-    assert!(term_pretty.contains("FAIL [post_condition] terminal_immutable:"));
+    assert!(term_pretty.contains("FAIL [post] terminal_immutable:"));
     assert!(term_pretty.contains("diff: prev = Done -> next = Running(0)"));
 
     let term_json = term_report.format_json();
-    assert!(term_json.contains("\"kind\":\"post_condition\""));
+    assert!(term_json.contains("\"kind\":\"post\""));
     assert!(term_json.contains("\\\""));
     assert!(term_json.contains("\\n"));
 

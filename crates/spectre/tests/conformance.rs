@@ -119,8 +119,8 @@ fn conformance_case_a_exhaustive_pass() {
 
     assert!(report.exhaustive);
     assert_eq!(report.states_explored, 12);
-    assert_eq!(report.transitions_checked, 12);
-    assert_eq!(report.phases_covered, 3);
+    assert_eq!(report.transitions_explored, 12);
+    assert_eq!(report.phases_reached, 3);
 }
 
 #[test]
@@ -138,8 +138,8 @@ fn conformance_case_b_bounded_non_exhaustive_cap() {
 
     assert!(!report.exhaustive);
     assert_eq!(report.states_explored, 4);
-    assert_eq!(report.transitions_checked, 6);
-    assert_eq!(report.phases_covered, 3);
+    assert_eq!(report.transitions_explored, 6);
+    assert_eq!(report.phases_reached, 3);
 }
 
 #[test]

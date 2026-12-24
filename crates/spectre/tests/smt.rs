@@ -1382,3 +1382,75 @@ fn smt_assume_constrains_init_and_steps_detects_vacuous_and_validates_vars() {
         assert_eq!(cvc5_rep.assumptions(), &["bounded_delta".to_string()]);
     }
 }
+
+#[test]
+fn bool_var_and_symbool_var_across_builtin_and_smtlib2() {
+    use spectre::smt::{SymBool, backend::Cvc5};
+
+    let active = SymBool::var("active");
+    let count = SymInt::var("count");
+
+    // 1. Sound proof using `bool_var` + `SymBool::var` proved by BuiltIn interval stage.
+    let sound = SmtProof::new()
+        .bool_var("active")
+        .var("count", 0, 10)
+        .init(active.not().and(count.eq(0)))
+        .invariant("active_implies_pos", active.implies(count.ge(1)))
+        .transition(
+            "activate",
+            active.not().and(count.lt(10)),
+            [("active", SymInt::constant(1)), ("count", &count + 1)],
+        )
+        .transition(
+            "deactivate",
+            active.clone(),
+            [
+                ("active", SymInt::constant(0)),
+                ("count", SymInt::constant(0)),
+            ],
+        );
+
+    let report = sound.verify::<BuiltIn>().assert_ok();
+    assert!(report.is_proved());
+
+    // 2. SMT-LIB2 emission includes bool_var declaration, 0..=1 bounds, and (= |active| 1).
+    let base_smt = sound.to_smtlib2_base();
+    let step_smt = sound.to_smtlib2_step(0);
+    assert!(base_smt.contains("(declare-const |active| Int)"));
+    assert!(base_smt.contains("(>= |active| 0)"));
+    assert!(base_smt.contains("(<= |active| 1)"));
+    assert!(step_smt.contains("(= |active| 1)"));
+
+    if std::process::Command::new(Z3::default().binary())
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        sound.verify::<Z3>().assert_ok();
+    }
+    if std::process::Command::new(Cvc5::default().binary())
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        sound.verify::<Cvc5>().assert_ok();
+    }
+
+    // 3. Buggy transition setting active=1 without incrementing count is refuted by BuiltIn probe.
+    let buggy = SmtProof::new()
+        .bool_var("active")
+        .var("count", 0, 10)
+        .init(active.not().and(count.eq(0)))
+        .invariant("active_implies_pos", active.implies(count.ge(1)))
+        .transition(
+            "buggy_activate",
+            active.not(),
+            [("active", SymInt::constant(1))],
+        );
+
+    let refuted = buggy.verify::<BuiltIn>();
+    assert!(
+        refuted.is_counterexample(),
+        "expected BuiltIn probe to refute buggy bool_var transition, got {refuted:?}"
+    );
+}

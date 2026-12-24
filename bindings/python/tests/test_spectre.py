@@ -575,8 +575,8 @@ class TestSpectrePy(unittest.TestCase):
         self.assertIn("2. 'inc' -> {'n': 2} [phase: 'pos']  <-- violated `max_one`", fail_text)
         self.assertTrue(str(fail_report.violation).startswith("FAIL [invariant] max_one: n exceeded 1"))
 
-    def test_assert_ok_transitions_checked_and_seed_index(self):
-        # Passing exhaustive report returns self and exposes transitions_checked alias.
+    def test_assert_ok_transitions_explored_and_seed_index(self):
+        # Passing exhaustive report returns self and exposes canonical transitions_explored.
         ok_report = (
             spectre.Machine(
                 {"n": 0},
@@ -588,7 +588,8 @@ class TestSpectrePy(unittest.TestCase):
         )
         self.assertIs(ok_report.assert_ok(), ok_report)
         self.assertIs(ok_report.assert_ok(exhaustive=True), ok_report)
-        self.assertEqual(ok_report.transitions_checked, ok_report.transitions_explored)
+        self.assertFalse(hasattr(ok_report, "transitions_" + "checked"))
+        self.assertGreater(ok_report.transitions_explored, 0)
 
         # Truncated report fails default assert_ok() (exhaustive=True), passes assert_ok(exhaustive=False).
         bounded_report = spectre.Machine(
@@ -922,7 +923,9 @@ class TestAsyncioDriver(unittest.IsolatedAsyncioTestCase):
             self._counter_transition,
             terminal=self._is_terminal,
         )
-        self.assertEqual(driver.dispatch({"type": "tick"}), [])
+        out = driver.step({"type": "tick"})
+        self.assertTrue(out.accepted)
+        self.assertEqual(out.effects, [])
         self.assertEqual(driver.state["count"], 1)
 
         def sync_handler(effect: dict) -> list[dict]:
@@ -1041,7 +1044,7 @@ class TestTransitionNoneRejection(unittest.TestCase):
         self.assertTrue(rep.ok)
         self.assertTrue(rep.exhaustive)
         self.assertEqual(rep.states_explored, 6)
-        self.assertEqual(rep.transitions_checked, 5)
+        self.assertEqual(rep.transitions_explored, 5)
 
         actor = model.actor()
         out = actor.step("ignored")
@@ -1074,7 +1077,7 @@ class TestTransitionNoneRejection(unittest.TestCase):
         )
         rep = empty_model.verify(100)
         self.assertTrue(rep.ok)
-        self.assertEqual(rep.transitions_checked, 0)
+        self.assertEqual(rep.transitions_explored, 0)
         self.assertTrue(rep.has_lints())
         self.assertEqual([w.rule for w in rep.lints], ["empty_exploration"])
         with self.assertRaisesRegex(AssertionError, r"empty_exploration"):

@@ -75,7 +75,7 @@ const TRANSITIONS: PhaseTransitions<PaymentState, PaymentEvent, PaymentEffect, u
         [{ type: "Charge", cents: s.amountCents }],
       ];
     }
-    return ev.type === "Cancel" ? [{ ...s, status: "Cancelled" }, []] : [s, []];
+    return ev.type === "Cancel" ? [{ ...s, status: "Cancelled" }, []] : null;
   },
   Authorizing(s, ev) {
     if (ev.type === "ChargeSucceeded") return [{ ...s, status: "Captured", capturedCents: s.amountCents }, []];
@@ -83,19 +83,19 @@ const TRANSITIONS: PhaseTransitions<PaymentState, PaymentEvent, PaymentEffect, u
     if (ev.type === "Cancel") {
       return [{ ...s, status: "Cancelling" }, [{ type: "Void", cents: s.amountCents }]];
     }
-    return [s, []];
+    return null;
   },
   Cancelling(s, ev) {
     if (ev.type === "VoidSucceeded") return [{ ...s, status: "Cancelled" }, []];
     if (ev.type === "VoidFailed") return [s, [{ type: "Void", cents: s.amountCents }]];
     if (ev.type === "ChargeSucceeded") return [{ ...s, status: "Captured", capturedCents: s.amountCents }, []];
-    return [s, []];
+    return null;
   },
   Captured(s, ev) {
     if (ev.type === "RequestRefund" && ev.cents > 0 && ev.cents <= s.capturedCents - s.refundedCents) {
       return [{ ...s, status: "Refunding", pendingCents: ev.cents }, [{ type: "Refund", cents: ev.cents }]];
     }
-    return [s, []];
+    return null;
   },
   Refunding(s, ev) {
     if (ev.type === "RefundSucceeded") {
@@ -103,7 +103,7 @@ const TRANSITIONS: PhaseTransitions<PaymentState, PaymentEvent, PaymentEffect, u
       const status = refundedCents === s.capturedCents ? "Refunded" : "Captured";
       return [{ ...s, status, refundedCents, pendingCents: 0 }, []];
     }
-    return ev.type === "RefundFailed" ? [{ ...s, status: "Captured", pendingCents: 0 }, []] : [s, []];
+    return ev.type === "RefundFailed" ? [{ ...s, status: "Captured", pendingCents: 0 }, []] : null;
   },
 };
 

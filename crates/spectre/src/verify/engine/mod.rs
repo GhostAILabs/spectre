@@ -153,7 +153,7 @@ fn dispatch_verify_mode<M: Machine>(
                     Ok(res) => res,
                     Err((seed_idx, mut violation)) => {
                         violation.states_explored += bfs_report.states_explored;
-                        violation.transitions_checked += bfs_report.transitions_checked;
+                        violation.transitions_explored += bfs_report.transitions_explored;
                         return Err(shrink(seed_idx, violation));
                     }
                 };
@@ -169,9 +169,9 @@ fn dispatch_verify_mode<M: Machine>(
                 }
                 let combined = VerifyReport {
                     states_explored: bfs_report.states_explored + fuzz_report.states_explored,
-                    transitions_checked: bfs_report.transitions_checked
-                        + fuzz_report.transitions_checked,
-                    phases_covered: reached_phases.len(),
+                    transitions_explored: bfs_report.transitions_explored
+                        + fuzz_report.transitions_explored,
+                    phases_reached: reached_phases.len(),
                     exhaustive: false,
                     used_state_key: bfs_report.used_state_key,
                     reached_phases,
@@ -191,7 +191,7 @@ fn dispatch_verify_mode<M: Machine>(
     report.assumptions = rules.assumption_names();
     if report.violation.is_none() {
         if !seeds_empty
-            && report.transitions_checked == 0
+            && report.transitions_explored == 0
             && !seeds.iter().all(HasPhase::is_terminal)
         {
             report.lints.push(LintWarning {
@@ -220,8 +220,8 @@ where
     let orig_len = violation.trace.len();
     let fuzz_repro = violation.fuzz_repro;
     let states_explored = violation.states_explored;
-    let transitions_checked = violation.transitions_checked;
-    let phases_covered = violation.phases_covered;
+    let transitions_explored = violation.transitions_explored;
+    let phases_reached = violation.phases_reached;
     let reached_phases = violation.reached_phases.clone();
     let mut shrunk = if violation.kind == ViolationKind::Liveness {
         violation
@@ -233,8 +233,8 @@ where
     shrunk.seed_index = seed_idx;
     shrunk.fuzz_repro = fuzz_repro;
     shrunk.states_explored = states_explored;
-    shrunk.transitions_checked = transitions_checked;
-    shrunk.phases_covered = phases_covered;
+    shrunk.transitions_explored = transitions_explored;
+    shrunk.phases_reached = phases_reached;
     shrunk.reached_phases = reached_phases;
     shrunk.assumptions = rules.assumption_names();
     if shrunk.trace.len() < orig_len {

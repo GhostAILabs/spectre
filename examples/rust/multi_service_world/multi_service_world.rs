@@ -528,7 +528,7 @@ mod tests {
             .verify(50_000)
             .assert_ok();
         assert!(report.exhaustive);
-        assert_eq!(report.phases_covered, WorldPhase::ALL.len());
+        assert_eq!(report.phases_reached, WorldPhase::ALL.len());
     }
 
     #[test]

@@ -371,9 +371,7 @@ fn parse_proof_spec(spec: &JsObject, max_depth: usize) -> Result<(SmtProof, usiz
         let name = get_string_prop(&item, "name")?;
         let is_bool = get_opt_bool_prop(&item, "isBool")?;
         if is_bool {
-            let v = SymInt::var(&name);
-            let domain = v.ge(0).and(v.le(1));
-            proof = proof.var(name, 0, 1).init(domain);
+            proof = proof.bool_var(name);
         } else {
             let min_opt = get_opt_string_prop(&item, "min")?;
             let max_opt = get_opt_string_prop(&item, "max")?;

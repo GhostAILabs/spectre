@@ -82,7 +82,7 @@ export type PostConditionFn<S, E, Fx, NextS = S> = (
   effects: Fx[]
 ) => RuleResult;
 
-export type ViolationKind = "invariant" | "pre" | "post" | "liveness" | "lint";
+export type ViolationKind = "invariant" | "pre" | "post" | "liveness";
 
 export interface TraceStep<S = unknown, E = unknown, Fx = unknown> {
   step: number;
@@ -356,7 +356,6 @@ export class Actor<
   rollback(prevState: S): void;
   validate(state: S): void;
   run(): Promise<S>;
-  start(): Promise<S>;
   then<TResult1 = S, TResult2 = never>(
     onfulfilled?: ((value: S) => TResult1 | PromiseLike<TResult1>) | null,
     onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null

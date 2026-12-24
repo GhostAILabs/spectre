@@ -583,10 +583,10 @@ class TestCrossLanguageConformance(unittest.TestCase):
             phase=p_phase,
             terminal=p_term,
         )
-        self.assertEqual(drv.dispatch("start"), ["started"])
-        self.assertEqual(drv.dispatch("finish"), ["finished"])
+        self.assertEqual(drv.step("start").effects, ["started"])
+        self.assertEqual(drv.step("finish").effects, ["finished"])
         self.assertTrue(drv.is_terminal)
-        self.assertEqual(drv.dispatch("start"), [])
+        self.assertEqual(drv.step("start").effects, [])
 
         # 3. Explicit override on a terminal phase is respected.
         override_model = spectre.Machine(

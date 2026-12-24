@@ -247,7 +247,7 @@ where
         KF: Fn(&M::State) -> K,
     {
         KeyedProof {
-            verifier: self,
+            proof: self,
             state_key,
         }
     }
@@ -259,7 +259,7 @@ where
 /// while running transitions, rules, liveness checks, and counterexample shrinking on the
 /// full `M::State`.
 pub struct KeyedProof<M: Machine, F, KF> {
-    verifier: Proof<M, F>,
+    proof: Proof<M, F>,
     state_key: KF,
 }
 
@@ -270,7 +270,7 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeyedProof")
-            .field("verifier", &self.verifier)
+            .field("proof", &self.proof)
             .finish_non_exhaustive()
     }
 }
@@ -280,7 +280,7 @@ where
     M: Machine,
     F: Fn(&M::State) -> Vec<M::Event>,
 {
-    /// Verify this keyed verifier starting from its configured initial state.
+    /// Verify this keyed proof starting from its configured initial state.
     ///
     /// Accepts a plain `usize` (exhaustive BFS up to `max_states`), a [`Mode`](super::Mode),
     /// or a full [`VerifyConfig`]. Chain `.assert_ok()` (via [`VerifyResultExt`](super::VerifyResultExt))
@@ -293,16 +293,16 @@ where
         M::Effect: fmt::Debug,
     {
         engine::verify_with_key(
-            core::slice::from_ref(&self.verifier.init),
-            &self.verifier.ctx,
-            &self.verifier.rules,
-            &self.verifier.events,
+            core::slice::from_ref(&self.proof.init),
+            &self.proof.ctx,
+            &self.proof.rules,
+            &self.proof.events,
             config.into(),
             &self.state_key,
         )
     }
 
-    /// Verify this keyed verifier starting from one or more initial `seeds`.
+    /// Verify this keyed proof starting from one or more initial `seeds`.
     pub fn verify_from_seeds<K>(
         &self,
         seeds: &[M::State],
@@ -316,15 +316,15 @@ where
     {
         engine::verify_with_key(
             seeds,
-            &self.verifier.ctx,
-            &self.verifier.rules,
-            &self.verifier.events,
+            &self.proof.ctx,
+            &self.proof.rules,
+            &self.proof.events,
             config.into(),
             &self.state_key,
         )
     }
 
-    /// Extract a [`PhaseGraph`] starting from this verifier's initial state using the default
+    /// Extract a [`PhaseGraph`] starting from this proof's initial state using the default
     /// state cap, deduplicating visited states by `state_key`.
     #[must_use]
     pub fn graph<K>(&self) -> PhaseGraph<MachinePhase<M>>
@@ -337,7 +337,7 @@ where
         self.graph_bounded(DEFAULT_MAX_STATES)
     }
 
-    /// Extract a [`PhaseGraph`] starting from this verifier's initial state, exploring at most
+    /// Extract a [`PhaseGraph`] starting from this proof's initial state, exploring at most
     /// `max_states` abstract states deduplicated by `state_key`.
     #[must_use]
     pub fn graph_bounded<K>(&self, max_states: usize) -> PhaseGraph<MachinePhase<M>>
@@ -348,18 +348,18 @@ where
         M::Event: fmt::Debug,
     {
         PhaseGraph::from_machine_with_key::<M, _, K, _>(
-            &self.verifier.init,
-            &self.verifier.ctx,
-            &self.verifier.events,
+            &self.proof.init,
+            &self.proof.ctx,
+            &self.proof.events,
             max_states,
             &self.state_key,
         )
     }
 
-    /// Replay `trace` from this verifier's initial state, checking initial invariants and every
+    /// Replay `trace` from this proof's initial state, checking initial invariants and every
     /// step's rules.
     pub fn replay(&self, trace: &[M::Event]) -> Result<ReplayOutcome<M>, Box<Violation<M>>> {
-        self.verifier.replay(trace)
+        self.proof.replay(trace)
     }
 
     /// Replay `trace` from an alternate initial state `init`, checking initial invariants and
@@ -369,6 +369,6 @@ where
         init: &M::State,
         trace: &[M::Event],
     ) -> Result<ReplayOutcome<M>, Box<Violation<M>>> {
-        self.verifier.replay_from(init, trace)
+        self.proof.replay_from(init, trace)
     }
 }

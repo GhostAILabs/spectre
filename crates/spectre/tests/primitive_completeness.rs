@@ -1233,7 +1233,7 @@ fn mode_auto_does_not_mix_fuzz_counters_into_bfs_counters() {
     .expect("Mode::Auto should pass");
     assert!(!auto.exhaustive);
     assert!(
-        auto.transitions_checked > bfs_only.transitions_checked,
+        auto.transitions_explored > bfs_only.transitions_explored,
         "Mode::Auto must have executed fuzz fallback"
     );
     // BFS transition counters must NOT be inflated by fuzz steps!

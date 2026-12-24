@@ -1885,7 +1885,7 @@ describe("spectre-fsm", () => {
     });
     await expect(actor.run()).rejects.toThrow(/FAIL \[pre\] no_bad/);
     expect(actor.pendingEvents).toEqual([]);
-    const finalState = await actor.start();
+    const finalState = await actor.run();
     expect(finalState.done).toBe(true);
     expect(actor.trace).toEqual(["noop", "finish"]);
 

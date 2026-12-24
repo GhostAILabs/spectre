@@ -1,0 +1,131 @@
+{
+  "nouns": {
+    "shared": [
+      "Machine",
+      "Driver",
+      "Actor",
+      "VerifyReport",
+      "Violation",
+      "TraceStep",
+      "LintWarning",
+      "PhaseGraph",
+      "SmtProof",
+      "SmtReport",
+      "SmtConfig",
+      "SymInt",
+      "SymBool",
+      "BuiltIn",
+      "Z3",
+      "Cvc5"
+    ],
+    "rust_only": [
+      "Proof",
+      "RuleSet",
+      "VerifyConfig",
+      "VerifyResultExt"
+    ],
+    "rust_and_python": [
+      "LockOrderReport"
+    ],
+    "bindings_only": [
+      "StepOutcome"
+    ]
+  },
+  "violation_kinds": [
+    "invariant",
+    "pre",
+    "post",
+    "liveness"
+  ],
+  "verify_report_fields": [
+    "states_explored",
+    "transitions_explored",
+    "phases_reached",
+    "exhaustive",
+    "reached_phases",
+    "dead_end_states",
+    "max_branching",
+    "counters",
+    "maxima",
+    "assumptions",
+    "lints",
+    "violation"
+  ],
+  "verify_report_methods": [
+    "has_lints",
+    "missing_phases",
+    "format_pretty",
+    "format_compact",
+    "format_json"
+  ],
+  "smt_report_fields": [
+    "obligations_checked",
+    "elapsed_ms",
+    "assumptions"
+  ],
+  "smt_report_methods": [
+    "assert_ok",
+    "format_pretty",
+    "format_compact",
+    "format_json"
+  ],
+  "smt_proof_methods": [
+    "var",
+    "unbounded_var",
+    "bool_var",
+    "init",
+    "assume",
+    "invariant",
+    "transition",
+    "transition_always",
+    "to_smtlib2_base",
+    "to_smtlib2_step",
+    "verify"
+  ],
+  "rule_methods": [
+    "assume",
+    "invariant",
+    "pre",
+    "post",
+    "post_accepted",
+    "can_always_reach",
+    "count_transitions",
+    "track_max",
+    "lint",
+    "never",
+    "in_phase",
+    "on_enter",
+    "on_exit",
+    "on_transition",
+    "forbid_phase",
+    "forbid_transition",
+    "no_effects_in",
+    "forbid_effect_in",
+    "effect_requires",
+    "allow_phase_transitions",
+    "can_always_reach_terminal",
+    "terminal_immutable",
+    "require_phases",
+    "warn_vacuous_rules",
+    "warn_high_branching",
+    "warn_dead_events",
+    "warn_dead_ends"
+  ],
+  "rust_verify_result_ext_methods": [
+    "assert_ok",
+    "assert_ok_bounded"
+  ],
+  "banned_terms": [
+    "MachineRunner",
+    "SmtVerifier",
+    "assert_proved",
+    "AsyncioDriver.dispatch",
+    "Actor.start",
+    "verifier.replay",
+    "verifier.verify",
+    "verifier.state_key",
+    "verify::Runner",
+    "transitions_checked",
+    "phases_covered"
+  ]
+}

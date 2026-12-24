@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable
-from typing import Any
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 import spectre
 from spectre import (
     Actor,
+    AsyncioDriver,
     BuiltIn,
     Cvc5,
     Driver,
@@ -36,97 +37,124 @@ from spectre import (
 )
 
 
+class CounterState(TypedDict):
+    count: int
+    done: bool
+
+
+CounterEvent = Literal["inc", "finish"]
+CounterEffect = Literal["tick", "done"]
+CounterPhase = Literal["active", "done"]
+if TYPE_CHECKING:
+    CounterMachine = Machine[CounterState, CounterEvent, CounterEffect, None, CounterPhase]
+
+
 class SampleDriver:
     """Driver implementing `next_event`, `on_commit`, and `handle`."""
 
     def __init__(self) -> None:
         self._sent = False
-        self.committed: list[tuple[Any, list[Any]]] = []
+        self.committed: list[tuple[CounterState, list[CounterEffect]]] = []
 
-    def next_event(self, state: dict[str, Any]) -> str | None:
+    def next_event(self, state: CounterState) -> CounterEvent | None:
         if self._sent or state["done"]:
             return None
         self._sent = True
         return "finish"
 
-    async def on_commit(self, next_state: dict[str, Any], effects: list[Any]) -> None:
+    async def on_commit(self, next_state: CounterState, effects: list[CounterEffect]) -> None:
         self.committed.append((next_state, list(effects)))
 
-    async def handle(self, effect: Any) -> Iterable[Any] | None:
+    async def handle(self, effect: CounterEffect) -> Iterable[CounterEvent] | None:
         _ = effect
         return None
 
 
-def _transition(state: dict[str, Any], event: str) -> tuple[dict[str, Any], list[str]] | None:
+def _transition(
+    state: CounterState, event: CounterEvent
+) -> tuple[CounterState, list[CounterEffect]] | None:
     if state["done"]:
         return None
     if event == "inc":
-        return {"count": int(state["count"]) + 1, "done": False}, ["tick"]
-    if event == "finish":
-        return {"count": int(state["count"]), "done": True}, ["done"]
-    return None
+        return {"count": state["count"] + 1, "done": False}, ["tick"]
+    return {"count": state["count"], "done": True}, ["done"]
 
 
-def _events(state: dict[str, Any]) -> list[str]:
+def _events(state: CounterState) -> list[CounterEvent]:
     return [] if state["done"] else ["inc", "finish"]
 
 
-def _phase(state: dict[str, Any]) -> str:
+def _phase(state: CounterState) -> CounterPhase:
     return "done" if state["done"] else "active"
 
 
-def _terminal(state: dict[str, Any]) -> bool:
-    return bool(state["done"])
+def _terminal(state: CounterState) -> bool:
+    return state["done"]
 
 
-def build_model() -> Machine:
+def build_model() -> CounterMachine:
     return (
         Machine(
-            {"count": 0, "done": False},
+            CounterState(count=0, done=False),
             transition=_transition,
             events=_events,
             phase=_phase,
             terminal=_terminal,
         )
-        .invariant("non_negative", lambda s: int(s["count"]) >= 0)
-        .post_accepted("monotonic_count", lambda prev, _ev, nxt, _fx: int(nxt["count"]) >= int(prev["count"]))
+        .invariant("non_negative", lambda s: s["count"] >= 0)
+        .post_accepted("monotonic_count", lambda prev, _ev, nxt, _fx: nxt["count"] >= prev["count"])
         .allow_phase_transitions([("active", "active"), ("active", "done")])
         .terminal_immutable()
         .can_always_reach_terminal()
     )
 
 
-def check_verify_and_report(model: Machine) -> VerifyReport:
+def check_verify_and_report(
+    model: CounterMachine,
+) -> VerifyReport[CounterState, CounterEvent, CounterEffect]:
     fuzz_opts = FuzzOptions(iterations=10, max_steps=8, rng_seed=42)
-    report: VerifyReport = model.verify(100, max_depth=10, fuzz=fuzz_opts)
-    violation: Violation | None = report.violation
+    report: VerifyReport[CounterState, CounterEvent, CounterEffect] = model.verify(
+        100, max_depth=10, fuzz=fuzz_opts
+    )
+    violation: Violation[CounterState, CounterEvent, CounterEffect] | None = report.violation
     if violation is not None:
         _kind: spectre.ViolationKind = violation.kind
         _rule: str = violation.rule
-        _trace: list[Any] = violation.trace
+        _trace: list[CounterEvent] = violation.trace
         _pretty: str = violation.format_pretty()
         _, _, _, _ = _kind, _rule, _trace, _pretty
     return report.assert_ok(exhaustive=False, allow_lints=True)
 
 
-def check_sync_actor(model: Machine) -> Actor:
-    actor: Actor = model.actor()
-    out: StepOutcome = actor.step("inc")
+def check_sync_actor(model: CounterMachine) -> Actor[CounterState, CounterEvent, CounterEffect]:
+    actor: Actor[CounterState, CounterEvent, CounterEffect] = model.actor()
+    out: StepOutcome[CounterState, CounterEffect] = actor.step("inc")
     _accepted: bool = out.accepted
+    _effects: list[CounterEffect] = out.effects
     preview = actor.preview("finish")
     actor.commit(preview)
-    _state: Any = actor.state
-    _phase_val: Any = actor.phase
-    _trace: list[Any] = actor.trace
-    _, _, _, _ = _accepted, _state, _phase_val, _trace
+    _state: CounterState = actor.state
+    _trace: list[CounterEvent] = actor.trace
+    _, _, _, _ = _accepted, _effects, _state, _trace
     return actor
 
 
-async def check_actor(model: Machine) -> Any:
-    driver: Driver = SampleDriver()
-    actor: Actor = model.actor(driver, max_effect_steps=64)
-    _pending_fx: list[Any] = actor.pending_effects
-    _pending_ev: list[Any] = actor.pending_events
+def check_asyncio_driver() -> StepOutcome[CounterState, CounterEffect]:
+    drv: AsyncioDriver[CounterState, CounterEvent, CounterEffect] = AsyncioDriver(
+        CounterState(count=0, done=False),
+        transition=_transition,
+        terminal=_terminal,
+    )
+    return drv.step("inc")
+
+
+async def check_actor(model: CounterMachine) -> CounterState:
+    driver: Driver[CounterState, CounterEvent, CounterEffect] = SampleDriver()
+    actor: Actor[CounterState, CounterEvent, CounterEffect] = model.actor(
+        driver, max_effect_steps=64
+    )
+    _pending_fx: list[CounterEffect] = actor.pending_effects
+    _pending_ev: list[CounterEvent] = actor.pending_events
     _is_term: bool = actor.is_terminal
     _, _, _ = _pending_fx, _pending_ev, _is_term
     return await actor.run()
@@ -159,7 +187,7 @@ def check_smt() -> SmtReport:
 
 
 def _verify_runtime_exports() -> None:
-    _tr: TransitionFn = _transition
+    _tr: TransitionFn[CounterState, CounterEffect] = _transition
     _rr: RuleResult = True
     _vk: ViolationKind = "invariant"
     assert hasattr(spectre, "Driver")
@@ -179,10 +207,10 @@ def _verify_runtime_exports() -> None:
 
 if __name__ == "__main__":
     _verify_runtime_exports()
-    _model = build_model().assume("non_empty_event", lambda _s, ev: ev is not None)
+    _model = build_model().assume("valid_event", lambda _s, ev: ev in ("inc", "finish"))
     _report = check_verify_and_report(_model)
     _bfs_assumptions: list[str] = _report.assumptions
-    assert _report.ok and _bfs_assumptions == ["non_empty_event"]
+    assert _report.ok and _bfs_assumptions == ["valid_event"]
     _actor = check_sync_actor(_model)
     assert _actor.phase == "done"
     _final = asyncio.run(check_actor(_model))

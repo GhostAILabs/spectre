@@ -152,6 +152,9 @@ jobs:
           print(f"Manifest versions synced: rust/ts={ws_ver}, python={py_ver}")
           PY
 
+      - name: Verify cross-language API parity & banned-term lint
+        run: python3 scripts/check_api_parity.py
+
       - name: Verify cargo package (spectre-macros) & npm pack dry-run
         run: |
           cargo package --list -p spectre-macros | grep -qx "LICENSE"

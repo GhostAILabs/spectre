@@ -90,7 +90,7 @@ mod tests {
         let report = Proof::new(S::SignedOut, events, rules)
             .verify(10_000)
             .assert_ok();
-        assert_eq!(report.phases_covered, SessionPhase::ALL.len());
+        assert_eq!(report.phases_reached, SessionPhase::ALL.len());
     }
 
     #[test]

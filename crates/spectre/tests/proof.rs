@@ -144,11 +144,11 @@ fn model_verify_seeds_graph_and_replay() {
     // Proof::verify + VerifyResultExt::assert_ok and Proof::verify_from_seeds
     let checked = model.verify(500).assert_ok();
     assert!(checked.exhaustive);
-    assert_eq!(checked.phases_covered, 3);
+    assert_eq!(checked.phases_reached, 3);
 
     let report = model.verify(500).expect("valid model should verify");
     assert!(report.exhaustive);
-    assert_eq!(report.phases_covered, 3);
+    assert_eq!(report.phases_reached, 3);
 
     let alt_report = model
         .verify_from_seeds(
@@ -510,7 +510,7 @@ fn transition_none_skips_state_key_and_invariants_but_checks_post_rules() {
 
     assert!(report.exhaustive);
     assert_eq!(report.states_explored, 7);
-    assert_eq!(report.transitions_checked, 6);
+    assert_eq!(report.transitions_explored, 6);
     // Invariants run once on the initial seed + once per enabled transition (1 + 6 = 7),
     // never on the 22 rejected `None` transitions.
     assert_eq!(inv_calls.load(Ordering::Relaxed), 7);
@@ -584,6 +584,6 @@ fn terminal_only_initial_state_does_not_trigger_empty_exploration() {
     .verify(100)
     .assert_ok();
     assert_eq!(report.states_explored, 1);
-    assert_eq!(report.transitions_checked, 0);
+    assert_eq!(report.transitions_explored, 0);
     assert!(!report.has_lints());
 }

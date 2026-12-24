@@ -187,9 +187,9 @@ fn bfs_exhausts_valid_machine() {
     .expect("valid vault must pass BFS");
 
     assert!(report.exhaustive);
-    assert_eq!(report.phases_covered, 3);
+    assert_eq!(report.phases_reached, 3);
     assert!(report.states_explored > 10);
-    assert!(report.transitions_checked > 50);
+    assert!(report.transitions_explored > 50);
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn fuzz_is_deterministic_and_finds_bug() {
     )
     .unwrap();
     assert_eq!(r1, r2);
-    assert_eq!(r1.phases_covered, 3);
+    assert_eq!(r1.phases_reached, 3);
     assert!(!r1.exhaustive);
 
     let buggy_ctx = VaultCtx {
@@ -335,7 +335,7 @@ fn unified_verify_mode_config() {
     )
     .expect("valid vault must pass verify");
     assert!(report.exhaustive);
-    assert_eq!(report.phases_covered, 3);
+    assert_eq!(report.phases_reached, 3);
 
     // Mode::Exhaustive with tiny cap stops without fuzzing
     let capped_bfs = verify(
@@ -468,7 +468,7 @@ fn report_display_and_format_pretty() {
     )
     .expect_err("zero max_balance must violate pre-condition");
     let pre_pretty = pre_err.format_pretty();
-    assert!(pre_pretty.starts_with("FAIL [pre_condition] positive_max_balance:"));
+    assert!(pre_pretty.starts_with("FAIL [pre] positive_max_balance:"));
     assert!(pre_pretty.contains("(blocked)"));
     assert!(pre_pretty.contains("<-- violated `positive_max_balance`"));
 }
@@ -1062,7 +1062,7 @@ fn post_accepted_skips_rejected_transitions_and_checks_accepted_ones() {
     assert_eq!(fail_err.kind, ViolationKind::PostCondition);
     assert_eq!(fail_err.rule, "no_reach_two");
     assert!(fail_err.states_explored > 0);
-    assert!(fail_err.transitions_checked > 0);
+    assert!(fail_err.transitions_explored > 0);
 
     // Parallel BFS agrees.
     let fail_par = verify_parallel(
@@ -1111,12 +1111,12 @@ fn failing_report_tracks_states_and_transitions_explored() {
         "failing BFS report must report states_explored > 0"
     );
     assert!(
-        report.transitions_checked > 0,
-        "failing BFS report must report transitions_checked > 0"
+        report.transitions_explored > 0,
+        "failing BFS report must report transitions_explored > 0"
     );
     assert!(
-        report.phases_covered > 0,
-        "failing BFS report must report phases_covered > 0"
+        report.phases_reached > 0,
+        "failing BFS report must report phases_reached > 0"
     );
 
     let par_res = verify_parallel(
@@ -1129,7 +1129,7 @@ fn failing_report_tracks_states_and_transitions_explored() {
     let par_report = VerifyReport::from_result(par_res);
     assert!(!par_report.is_ok());
     assert!(par_report.states_explored > 0);
-    assert!(par_report.transitions_checked > 0);
+    assert!(par_report.transitions_explored > 0);
 }
 
 #[test]

@@ -366,5 +366,5 @@ fn actor_lifecycle_protocol_is_exhaustively_verified() {
         report.lints
     );
     assert_eq!(report.dead_end_states, 0);
-    assert_eq!(report.phases_covered, 4);
+    assert_eq!(report.phases_reached, 4);
 }

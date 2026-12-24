@@ -607,6 +607,13 @@ impl SymBool {
         Self(BoolExpr::Const(val))
     }
 
+    /// Reference a symbolic boolean state variable declared with [`super::SmtProof::bool_var`].
+    ///
+    /// Boolean variables are encoded over `{0, 1}` where `1` represents `true` and `0` represents `false`.
+    pub fn var(name: impl Into<String>) -> Self {
+        SymInt::var(name).eq(1)
+    }
+
     /// Logical conjunction (`self && other`).
     pub fn and(&self, other: impl Into<SymBool>) -> Self {
         Self(BoolExpr::And(
