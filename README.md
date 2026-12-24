@@ -11,7 +11,7 @@ Spectre tests the same state machine you run in production. Give it a starting s
 spectre-fsm = { version = "0.0.1-alpha.2", features = ["verify"] } # MSRV 1.85; omit features for runtime-only
 ```
 
-Install **`spectre-fsm`** on crates.io, PyPI or npm. The `spectre` packages are unrelated. The alpha ships prebuilt Python wheels and Node addons for Linux x64 (glibc 2.34+) and macOS arm64 (Apple Silicon). On other platforms, build the bindings from source or use the pure JavaScript runtime without native verification.
+Install **`spectre-fsm`** on crates.io, PyPI or npm. The `spectre` packages are unrelated. Prebuilt Python wheels and Node addons ship for Linux (x64 & arm64, glibc & Alpine/musl), macOS (arm64), and Windows (x64). On other platforms, build the bindings from source or use the pure JavaScript runtime without native verification.
 
 ## The job that retried three times
 
@@ -85,7 +85,7 @@ In production, a `Driver` supplies events and performs effects. An `Actor` runs 
 | Invariants, pre/postconditions, effect rules & liveness | ✅ | ✅ | ✅ |
 | Runtime `Actor` + `Driver` & lock-order verification | ✅ | ✅ | ✅ |
 | SMT inductive proofs (`BuiltIn`, `Z3`, `Cvc5`) | ✅ (`features = ["smt"]`) | Roadmap | Roadmap |
-| Prebuilt distribution | crates.io source | Linux x64 & macOS arm64 wheels | Linux x64 & macOS arm64 `.node` addons |
+| Prebuilt distribution | crates.io source | Linux (x64/arm64, glibc & musl), macOS arm64 & Windows x64 wheels | Linux (x64/arm64, glibc & musl), macOS arm64 & Windows x64 `.node` addons |
 
 ## Examples
 

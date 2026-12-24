@@ -6,7 +6,7 @@ Install `spectre-fsm` for Node or Bun. The `spectre` package on npm is unrelated
 npm install spectre-fsm@alpha
 ```
 
-`Model`, `Runner`, `Actor` and `replay` run in JavaScript. `verify()`, `graph()` and `checkLockOrder()` require the native Rust addon. The alpha ships prebuilt addons for Linux x64 (glibc 2.34+) and macOS arm64 (Apple Silicon). To build from source, install Rust and Node.js, then run `npm run build:release` in `bindings/typescript` in a repository checkout.
+`Model`, `Runner`, `Actor` and `replay` run in JavaScript. `verify()`, `graph()` and `checkLockOrder()` require the native Rust addon. Prebuilt addons ship for Linux (x64 & arm64, glibc & Alpine/musl), macOS (arm64), and Windows (x64). To build from source, install Rust and Node.js, then run `npm run build:release` in `bindings/typescript` in a repository checkout.
 
 ## Quickstart
 
