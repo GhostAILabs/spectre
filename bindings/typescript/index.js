@@ -572,6 +572,8 @@ function buildMachineBridge(opts, callerName = "Machine") {
     ? (stateId) => stateKeys.intern(opts.stateKey(states.get(stateId)))
     : undefined;
 
+  const rawAssumptions =
+    opts.assumptions && opts.assumptions.length > 0 ? opts.assumptions : null;
   const rawInvariants =
     opts.invariants && opts.invariants.length > 0 ? opts.invariants : null;
   const rawPre = opts.pre && opts.pre.length > 0 ? opts.pre : null;
@@ -586,6 +588,10 @@ function buildMachineBridge(opts, callerName = "Machine") {
       effectIds.map((id) => effects.get(id))
     );
 
+  const assumptions = normalizeRules(
+    opts.assumptions,
+    (fn) => (stateId, eventId) => fn(states.get(stateId), events.get(eventId))
+  );
   const invariants = normalizeRules(opts.invariants, wrapInv);
   const pre = normalizeRules(
     opts.pre,
@@ -671,6 +677,19 @@ function buildMachineBridge(opts, callerName = "Machine") {
       const evLen = evList.length;
       for (let j = 0; j < evLen; j++) {
         const ev = evList[j];
+        if (rawAssumptions !== null) {
+          let assumed = true;
+          for (let r = 0; r < rawAssumptions.length; r++) {
+            const rule = rawAssumptions[r];
+            if (evalRuleJs(rule.check(state, ev), rule.name) !== null) {
+              assumed = false;
+              break;
+            }
+          }
+          if (!assumed) {
+            continue;
+          }
+        }
         const evId = events.intern(ev);
         if (observedEventKeys !== null) {
           observedEventKeys.add(events.keyOf(evId));
@@ -809,6 +828,7 @@ function buildMachineBridge(opts, callerName = "Machine") {
     describe,
     isTerminalFn,
     stateKeyFn,
+    assumptions,
     invariants,
     pre,
     post,
@@ -859,6 +879,7 @@ function buildLintReportView(rawSnap, phases) {
     maxBranching: rawSnap.maxBranching,
     counters: rawSnap.counters || {},
     maxima: rawSnap.maxima || {},
+    assumptions: rawSnap.assumptions || [],
     lints: [],
     hasLints: false,
     missingPhases: buildMissingPhasesFn(reachedPhases),
@@ -882,6 +903,7 @@ function hydrateReport(raw, bridge, isFuzzing = false) {
     maxBranching: raw.maxBranching,
     counters: raw.counters || {},
     maxima: raw.maxima || {},
+    assumptions: raw.assumptions || [],
     hasLints: raw.hasLints,
     assertOk(options) {
       if (!report.ok) {
@@ -1610,6 +1632,7 @@ class Machine {
       }
     }
 
+    this._assumptions = [];
     this._invariants = [];
     this._pre = [];
     this._post = [];
@@ -1647,6 +1670,14 @@ class Machine {
   // -------------------------------------------------------------------------
   // Layer 0 Primitives
   // -------------------------------------------------------------------------
+
+  assume(name, pred) {
+    if (typeof pred !== "function") {
+      throw new TypeError("assume: predicate must be a function");
+    }
+    this._assumptions.push({ name, check: pred });
+    return this;
+  }
 
   invariant(name, fn) {
     if (typeof fn !== "function") {
@@ -1927,6 +1958,7 @@ class Machine {
         terminal: this._terminal,
         ctx: this._ctx,
         stateKey: this._stateKey,
+        assumptions: this._assumptions,
         invariants: this._invariants,
         pre: this._pre,
         post: this._post,
@@ -1985,6 +2017,7 @@ class Machine {
       phase: bridge.phaseFn,
       expandBatch: bridge.expandBatch,
       describe: bridge.describe,
+      assumptions: bridge.assumptions,
       invariants: bridge.invariants,
       pre: bridge.pre,
       post: bridge.post,
@@ -2507,6 +2540,7 @@ class SmtReport {
     }
     this.obligationsChecked = raw.obligationsChecked;
     this.elapsedMs = raw.elapsedMs;
+    this.assumptions = Array.isArray(raw.assumptions) ? raw.assumptions.slice() : [];
     this._pretty = raw.pretty;
     this._compact = raw.compact;
     this._json = raw.json;
@@ -2566,6 +2600,7 @@ class SmtProof {
   constructor() {
     this._vars = [];
     this._inits = [];
+    this._assumptions = [];
     this._invariants = [];
     this._transitions = [];
   }
@@ -2601,6 +2636,17 @@ class SmtProof {
 
   init(expr) {
     this._inits.push(toSymBoolNode(expr, "SmtProof.init"));
+    return this;
+  }
+
+  assume(name, expr) {
+    if (typeof name !== "string") {
+      throw new TypeError("SmtProof.assume(name, expr): name must be a string");
+    }
+    this._assumptions.push({
+      name,
+      cond: toSymBoolNode(expr, "SmtProof.assume"),
+    });
     return this;
   }
 
@@ -2682,6 +2728,7 @@ class SmtProof {
     return {
       vars: this._vars,
       inits: this._inits,
+      assumptions: this._assumptions,
       invariants: this._invariants,
       transitions: this._transitions,
     };

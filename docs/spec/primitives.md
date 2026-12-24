@@ -23,6 +23,7 @@ Rust `RuleSet` methods and Python/TypeScript `Machine` methods below chain with 
 
 | Rust | Python | TypeScript | Callback and meaning |
 | --- | --- | --- | --- |
+| `assume` | `.assume()` | `.assume()` | `pred(state, event)` restricts the explored input space: returning false skips `(state, event)` without reporting a violation or running `pre`/`post`/`post_accepted`. Recorded in `report.assumptions`. |
 | `invariant` | `.invariant()` | `.invariant()` | `check(state)` must pass for every initial state and every checked successor. |
 | `pre` | `.pre()` | `.pre()` | `check(state, event)` must pass before the transition runs. Failure reports a violation; it does **not** filter out the event. |
 | `post` | `.post()` | `.post()` | `check(prev, event, next, effects)` must pass after the transition, even on rejection. |
@@ -34,7 +35,7 @@ Rust `RuleSet` methods and Python/TypeScript `Machine` methods below chain with 
 
 ## What runs on a step
 
-Rust checks `pre`, runs `Machine::transition` (returning `Option<(NextState, Vec<Effect>)>`), checks `post` (even when `transition` returns `None`, using `(state, event, state, &[])`), and includes `post_accepted` checks and successor invariants only for `Some`. Checks stop at the first failure. The safety callbacks take references (effects are a slice) and return a `RuleOutcome`:
+Rust first checks registered `assume` predicates; if any assumption returns false, the `(state, event)` pair is skipped (not explored as an outgoing transition for `can_always_reach`, `warn_dead_ends`, or `warn_vacuous_rules`, and not passed to `pre`, `post`, or `post_accepted`). Otherwise Rust checks `pre`, runs `Machine::transition` (returning `Option<(NextState, Vec<Effect>)>`), checks `post` (even when `transition` returns `None`, using `(state, event, state, &[])`), and includes `post_accepted` checks and successor invariants only for `Some`. Checks stop at the first failure. The safety callbacks take references (effects are a slice) and return a `RuleOutcome`:
 
 - `bool`: `true` passes; `false` uses the rule name as the failure message.
 - `Result<(), E>` where `E: Into<String>`: `Ok(())` passes; `Err(e)` supplies the message.

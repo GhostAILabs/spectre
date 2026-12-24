@@ -141,18 +141,20 @@ def check_smt() -> SmtReport:
         .var("count", 0, 1_000)
         .bool_var("active")
         .init((count == 0) & (~active))
+        .assume("count_bounded", count <= 1_000)
         .invariant("non_negative", count >= 0)
         .transition("activate", ~active, {"active": True})
         .transition("inc", active & (count < 1_000), {"count": count + 1})
     )
     report: SmtReport = proof.verify(BuiltIn(), config=cfg).assert_ok()
     _status: SmtStatus = report.status
+    _assumptions: list[str] = report.assumptions
     _cex: dict[str, int] | None = report.counterexample
     _pretty: str = report.format_pretty()
     _z3_bin: str = Z3().binary
     _cvc5_bin: str = Cvc5().binary
     _ns_proof: type[SmtProof] = smt.SmtProof
-    _, _, _, _, _, _ = _status, _cex, _pretty, _z3_bin, _cvc5_bin, _ns_proof
+    _, _, _, _, _, _, _ = _status, _assumptions, _cex, _pretty, _z3_bin, _cvc5_bin, _ns_proof
     return report
 
 
@@ -177,9 +179,10 @@ def _verify_runtime_exports() -> None:
 
 if __name__ == "__main__":
     _verify_runtime_exports()
-    _model = build_model()
+    _model = build_model().assume("non_empty_event", lambda _s, ev: ev is not None)
     _report = check_verify_and_report(_model)
-    assert _report.ok
+    _bfs_assumptions: list[str] = _report.assumptions
+    assert _report.ok and _bfs_assumptions == ["non_empty_event"]
     _actor = check_sync_actor(_model)
     assert _actor.phase == "done"
     _final = asyncio.run(check_actor(_model))

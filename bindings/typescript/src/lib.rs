@@ -200,6 +200,7 @@ struct Runtime {
     state_key: Option<JsFunction>,
     held: Option<JsFunction>,
     requested: Option<JsFunction>,
+    assumptions: Vec<JsFunction>,
     invariants: Vec<JsFunction>,
     pre: Vec<JsFunction>,
     post: Vec<JsFunction>,
@@ -582,6 +583,41 @@ fn call_invariant(idx: usize, rule_name: &str, state: &JsState) -> std::result::
     })
 }
 
+fn call_assumption(idx: usize, rule_name: &str, state: &JsState, event: &JsEvent) -> bool {
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return true;
+        };
+        if rt.error.is_some() {
+            return false;
+        }
+        let res = (|| -> Result<Option<String>> {
+            let js_state = rt.env.create_uint32(state.0)?.into_unknown();
+            let js_event = rt.env.create_uint32(event.0)?.into_unknown();
+            let out = rt.assumptions[idx].call(None, &[js_state, js_event])?;
+            eval_rule_result(out, rule_name)
+        })();
+        match res {
+            Ok(None) => true,
+            Ok(Some(_)) => false,
+            Err(err) => {
+                rt.error = Some(err);
+                false
+            }
+        }
+    })
+}
+
+fn call_all_assumptions(assumption_names: &[String], state: &JsState, event: &JsEvent) -> bool {
+    for (idx, name) in assumption_names.iter().enumerate() {
+        if !call_assumption(idx, name, state, event) {
+            return false;
+        }
+    }
+    true
+}
+
 fn call_pre(
     idx: usize,
     rule_name: &str,
@@ -815,6 +851,7 @@ fn call_track_max(idx: usize, rule_name: &str, state: &JsState) -> u64 {
 }
 
 struct RuleCallbacks {
+    assumptions: Vec<JsFunction>,
     invariants: Vec<JsFunction>,
     pre: Vec<JsFunction>,
     post: Vec<JsFunction>,
@@ -827,6 +864,7 @@ struct RuleCallbacks {
 
 #[allow(clippy::too_many_arguments)]
 fn build_ruleset(
+    assumptions: Option<Vec<JsRuleEntry>>,
     invariants: Option<Vec<JsRuleEntry>>,
     pre: Option<Vec<JsRuleEntry>>,
     post: Option<Vec<JsPostRuleEntry>>,
@@ -846,6 +884,7 @@ fn build_ruleset(
     warn_dead_events: bool,
 ) -> Result<(RuleSet<JsMachine>, RuleCallbacks)> {
     let mut rules = RuleSet::new();
+    let mut assumption_fns = Vec::new();
     let mut inv_fns = Vec::new();
     let mut pre_fns = Vec::new();
     let mut post_fns = Vec::new();
@@ -854,6 +893,15 @@ fn build_ruleset(
     let mut can_always_reach_fns = Vec::new();
     let mut count_transitions_fns = Vec::new();
     let mut track_max_fns = Vec::new();
+
+    for entry in assumptions.unwrap_or_default() {
+        let idx = assumption_fns.len();
+        let rule_name = entry.name.clone();
+        assumption_fns.push(entry.check);
+        rules = rules.assume(entry.name, move |state: &JsState, event: &JsEvent| {
+            call_assumption(idx, &rule_name, state, event)
+        });
+    }
 
     for entry in invariants.unwrap_or_default() {
         let idx = inv_fns.len();
@@ -1025,6 +1073,7 @@ fn build_ruleset(
     Ok((
         rules,
         RuleCallbacks {
+            assumptions: assumption_fns,
             invariants: inv_fns,
             pre: pre_fns,
             post: post_fns,
@@ -1103,6 +1152,11 @@ fn apply_post_lints(
             js_maxima.set_named_property(k, *v as f64)?;
         }
         js_report.set_named_property("maxima", js_maxima)?;
+        let mut js_assumptions = env.create_array_with_length(report.assumptions.len())?;
+        for (idx, name) in report.assumptions.iter().enumerate() {
+            js_assumptions.set_element(idx as u32, env.create_string(name)?)?;
+        }
+        js_report.set_named_property("assumptions", js_assumptions)?;
         let mut js_phases = env.create_array_with_length(report.reached_phases.len())?;
         for (idx, phase) in report.reached_phases.iter().enumerate() {
             js_phases.set_element(idx as u32, env.create_uint32(phase.0)?)?;
@@ -1122,6 +1176,7 @@ fn apply_post_lints(
 fn finalize_verify_result(
     env: Env,
     result: spectre::verify::VerifyResult<JsMachine>,
+    assumption_names: Vec<String>,
     require_phases: Option<Vec<u32>>,
     warn_dead_ends: Option<bool>,
     lints: Option<Vec<JsRuleEntry>>,
@@ -1131,6 +1186,9 @@ fn finalize_verify_result(
     }
 
     let mut report = SpectreVerifyReport::from_result(result);
+    if report.assumptions.is_empty() {
+        report.assumptions = assumption_names;
+    }
     apply_post_lints(env, &mut report, require_phases, warn_dead_ends, lints)?;
 
     let pretty = report.format_pretty();
@@ -1198,6 +1256,7 @@ fn finalize_verify_result(
         max_branching: report.max_branching as u32,
         counters,
         maxima,
+        assumptions: report.assumptions,
         has_lints,
         pretty,
         compact,
@@ -1261,6 +1320,7 @@ pub struct JsVerifyOptions {
     pub phase: JsFunction,
     pub expand_batch: JsFunction,
     pub describe: Option<JsFunction>,
+    pub assumptions: Option<Vec<JsRuleEntry>>,
     pub invariants: Option<Vec<JsRuleEntry>>,
     pub pre: Option<Vec<JsRuleEntry>>,
     pub post: Option<Vec<JsPostRuleEntry>>,
@@ -1342,6 +1402,7 @@ pub struct JsVerifyReport {
     pub max_branching: u32,
     pub counters: HashMap<String, f64>,
     pub maxima: HashMap<String, f64>,
+    pub assumptions: Vec<String>,
     pub has_lints: bool,
     pub pretty: String,
     pub compact: String,
@@ -1361,6 +1422,7 @@ fn run_batched_bfs(
     env: Env,
     seeds: &[JsState],
     rules: &RuleSet<JsMachine>,
+    assumption_names: &[String],
     expand_batch: &JsFunction,
     max_states: usize,
     max_depth: Option<usize>,
@@ -1368,6 +1430,7 @@ fn run_batched_bfs(
     if seeds.is_empty() {
         let mut report = SpectreVerifyReport::default();
         report.exhaustive = true;
+        report.assumptions = assumption_names.to_vec();
         return Ok(Ok(report));
     }
 
@@ -1382,7 +1445,9 @@ fn run_batched_bfs(
     }
 
     if max_states == 0 {
-        return Ok(Ok(SpectreVerifyReport::default()));
+        let mut report = SpectreVerifyReport::default();
+        report.assumptions = assumption_names.to_vec();
+        return Ok(Ok(report));
     }
 
     let initial_cap = max_states.min(4096);
@@ -1436,9 +1501,15 @@ fn run_batched_bfs(
                 queue.pop_front();
                 handled_at_limit = true;
                 states_explored += 1;
-                let evs = call_events(&state);
+                let mut evs = call_events(&state);
                 if let Some(err) = take_runtime_error() {
                     return Err(err);
+                }
+                if !assumption_names.is_empty() {
+                    evs.retain(|ev| call_all_assumptions(assumption_names, &state, ev));
+                    if let Some(err) = take_runtime_error() {
+                        return Err(err);
+                    }
                 }
                 if evs.len() > max_branching {
                     max_branching = evs.len();
@@ -1629,6 +1700,7 @@ fn run_batched_bfs(
     report.reached_phases = reached_phases;
     report.dead_end_states = dead_end_states;
     report.max_branching = max_branching;
+    report.assumptions = assumption_names.to_vec();
     report.lints = lints;
     Ok(Ok(report))
 }
@@ -1683,7 +1755,14 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         || warn_dead_events
         || has_state_key;
 
+    let assumption_names: Vec<String> = opts
+        .assumptions
+        .as_ref()
+        .map(|v| v.iter().map(|e| e.name.clone()).collect())
+        .unwrap_or_default();
+
     let (mut rules, rule_cbs) = build_ruleset(
+        opts.assumptions,
         opts.invariants,
         opts.pre,
         opts.post,
@@ -1742,6 +1821,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         state_key: opts.state_key,
         held: None,
         requested: None,
+        assumptions: rule_cbs.assumptions,
         invariants: rule_cbs.invariants,
         pre: rule_cbs.pre,
         post: rule_cbs.post,
@@ -1764,6 +1844,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         if use_rust_bfs {
             if cap == 0 {
                 let mut report = SpectreVerifyReport::default();
+                report.assumptions = assumption_names.clone();
                 if can_always_reach_terminal {
                     report.lints.push(LintWarning::new(
                         "can_always_reach_terminal",
@@ -1801,7 +1882,15 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                 ))
             }
         } else {
-            run_batched_bfs(env, &seeds, &rules, &expand_batch, cap, max_depth)
+            run_batched_bfs(
+                env,
+                &seeds,
+                &rules,
+                &assumption_names,
+                &expand_batch,
+                cap,
+                max_depth,
+            )
         }
     };
 
@@ -1877,6 +1966,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
                         combined.max_branching = max_branching;
                         combined.counters = counters;
                         combined.maxima = maxima;
+                        combined.assumptions = bfs_report.assumptions;
                         combined.lints = fuzz_report.lints;
                         combined
                     })
@@ -1898,7 +1988,14 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
             }
         }
     };
-    finalize_verify_result(env, result, require_phases, warn_dead_ends, lints)
+    finalize_verify_result(
+        env,
+        result,
+        assumption_names,
+        require_phases,
+        warn_dead_ends,
+        lints,
+    )
 }
 
 #[napi]
@@ -1916,6 +2013,7 @@ pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLock
         state_key: None,
         held: Some(opts.held),
         requested: Some(opts.requested),
+        assumptions: Vec::new(),
         invariants: Vec::new(),
         pre: Vec::new(),
         post: Vec::new(),
@@ -2023,6 +2121,7 @@ pub fn graph_raw(env: Env, opts: JsGraphOptions) -> Result<JsPhaseGraph> {
         state_key: opts.state_key,
         held: None,
         requested: None,
+        assumptions: Vec::new(),
         invariants: Vec::new(),
         pre: Vec::new(),
         post: Vec::new(),

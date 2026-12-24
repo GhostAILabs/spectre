@@ -320,7 +320,11 @@ where
                 if flags.track_vacuity {
                     rules.record_state_vacuity(&mut phase_hits, state);
                 }
-                let n = events(state).len();
+                let mut state_events = events(state);
+                if rules.has_assumptions() {
+                    state_events.retain(|ev| rules.check_assumptions(state, ev));
+                }
+                let n = state_events.len();
                 if n > max_branching {
                     max_branching = n;
                 }
@@ -349,7 +353,10 @@ where
             let is_terminal = HasPhase::is_terminal(&state);
             let mut has_progress = false;
 
-            let state_events = events(&state);
+            let mut state_events = events(&state);
+            if rules.has_assumptions() {
+                state_events.retain(|ev| rules.check_assumptions(&state, ev));
+            }
             if state_events.len() > max_branching {
                 max_branching = state_events.len();
             }
@@ -512,6 +519,7 @@ fn finalize_inline_prefix_bfs<M: Machine>(
             max_branching: prefix.max_branching,
             counters: rules.build_counters_map(&prefix.counters),
             maxima: rules.build_maxima_map(&prefix.maxima),
+            assumptions: rules.assumption_names(),
             lints: Vec::new(),
             violation: None,
         },
@@ -715,6 +723,7 @@ fn merge_parallel_outputs_and_finalize<M: Machine>(
         max_branching: prefix.max_branching,
         counters: rules.build_counters_map(&prefix.counters),
         maxima: rules.build_maxima_map(&prefix.maxima),
+        assumptions: rules.assumption_names(),
         lints: Vec::new(),
         violation: None,
     };
@@ -740,6 +749,7 @@ where
         return Ok((
             VerifyReport {
                 exhaustive: true,
+                assumptions: rules.assumption_names(),
                 ..VerifyReport::default()
             },
             FxHashSet::default(),
@@ -756,7 +766,10 @@ where
 
     if config.max_states == 0 {
         return Ok((
-            VerifyReport::default(),
+            VerifyReport {
+                assumptions: rules.assumption_names(),
+                ..VerifyReport::default()
+            },
             FxHashSet::default(),
             RunDiagnostics::default(),
         ));

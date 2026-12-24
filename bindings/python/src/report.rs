@@ -343,6 +343,8 @@ pub struct PyVerifyReport {
     pub counters: Py<PyDict>,
     #[pyo3(get)]
     pub maxima: Py<PyDict>,
+    #[pyo3(get)]
+    pub assumptions: Py<PyList>,
     inner: SpectreVerifyReport<PyFormattedMachine>,
 }
 
@@ -468,6 +470,7 @@ pub(crate) fn finalize_verify_result(
     mut ctx: PyVerifyContext,
     result: spectre::verify::VerifyResult<PyMachine>,
     partial_stats: Option<(usize, usize, usize)>,
+    assumption_names: Vec<String>,
     require_phases: Option<Py<PyList>>,
     warn_dead_ends: bool,
     expected_dead_events: Option<Vec<Py<PyAny>>>,
@@ -497,11 +500,18 @@ pub(crate) fn finalize_verify_result(
             inner.transitions_checked = report.transitions_checked;
             inner.phases_covered = report.phases_covered;
             inner.exhaustive = report.exhaustive;
+            let assumptions = if report.assumptions.is_empty() {
+                assumption_names
+            } else {
+                report.assumptions
+            };
+            let py_assumptions = PyList::new(py, &assumptions)?;
             inner.used_state_key = report.used_state_key;
             inner.dead_end_states = report.dead_end_states;
             inner.max_branching = report.max_branching;
             inner.counters = report.counters;
             inner.maxima = report.maxima;
+            inner.assumptions = assumptions;
             let py_report = Py::new(
                 py,
                 PyVerifyReport {
@@ -517,6 +527,7 @@ pub(crate) fn finalize_verify_result(
                     max_branching: report.max_branching,
                     counters: py_counters.unbind(),
                     maxima: py_maxima.unbind(),
+                    assumptions: py_assumptions.unbind(),
                     inner,
                 },
             )?;
@@ -665,10 +676,12 @@ pub(crate) fn finalize_verify_result(
                     violation.transitions_checked,
                     violation.phases_covered,
                 ));
+            let py_assumptions = PyList::new(py, &assumption_names)?;
             let mut inner = SpectreVerifyReport::<PyFormattedMachine>::default();
             inner.states_explored = states_explored;
             inner.transitions_checked = transitions_explored;
             inner.phases_covered = phases_reached;
+            inner.assumptions = assumption_names;
             inner.violation = Some(fmt_violation);
             Py::new(
                 py,
@@ -685,6 +698,7 @@ pub(crate) fn finalize_verify_result(
                     max_branching: 0,
                     counters: PyDict::new(py).unbind(),
                     maxima: PyDict::new(py).unbind(),
+                    assumptions: py_assumptions.unbind(),
                     inner,
                 },
             )

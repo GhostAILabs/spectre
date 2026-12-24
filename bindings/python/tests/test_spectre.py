@@ -1814,6 +1814,95 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await explicit, 1)
         self.assertEqual(explicit.trace, ["inc", "noop"])
 
+    def test_assume_filters_events_records_report_and_respects_liveness_and_fuzzing(self) -> None:
+        def transition(s: dict[str, Any], ev: tuple[str, int]) -> tuple[dict[str, Any], list[Any]] | None:
+            if s["done"]:
+                return None
+            kind, val = ev
+            if kind == "add":
+                return ({"level": s["level"] + val, "done": False}, [])
+            if kind == "finish":
+                return ({"level": s["level"], "done": True}, [])
+            return None
+
+        events = [("add", 1), ("add", 100), ("finish", 0)]
+        init = {"level": 0, "done": False}
+
+        # Without assume, ("add", 100) violates bounded_level.
+        base = (
+            spectre.Machine(
+                init,
+                transition,
+                events,
+                phase=lambda s: "done" if s["done"] else "open",
+                terminal=lambda s: s["done"],
+            )
+            .invariant("bounded_level", lambda s: s["level"] <= 3)
+        )
+        self.assertFalse(base.verify(100).ok)
+
+        # With assume (batched BFS path), out-of-bounds events are skipped and never reach pre/post.
+        batched = (
+            spectre.Machine(
+                init,
+                transition,
+                events,
+                phase=lambda s: "done" if s["done"] else "open",
+                terminal=lambda s: s["done"],
+            )
+            .assume("small_step", lambda _s, ev: not (ev[0] == "add" and ev[1] > 1))
+            .assume("below_cap", lambda s, ev: ev[0] != "add" or s["level"] < 3)
+            .pre("never_sees_big_add", lambda _s, ev: not (ev[0] == "add" and ev[1] > 1))
+            .post("post_never_sees_big_add", lambda _p, ev, _n, _fx: not (ev[0] == "add" and ev[1] > 1))
+            .invariant("bounded_level", lambda s: s["level"] <= 3)
+        )
+        rep = batched.verify(100).assert_ok()
+        self.assertEqual(rep.assumptions, ["small_step", "below_cap"])
+        self.assertIn("Assumptions: small_step, below_cap", rep.format_pretty())
+        self.assertIn('"assumptions":["small_step","below_cap"]', rep.format_json())
+
+        # Rust BFS fallback path (can_always_reach) + fuzzing path.
+        rust_path = (
+            spectre.Machine(
+                init,
+                transition,
+                events,
+                phase=lambda s: "done" if s["done"] else "open",
+                terminal=lambda s: s["done"],
+            )
+            .assume("small_step", lambda _s, ev: not (ev[0] == "add" and ev[1] > 1))
+            .assume("below_cap", lambda s, ev: ev[0] != "add" or s["level"] < 3)
+            .invariant("bounded_level", lambda s: s["level"] <= 3)
+            .can_always_reach("can_finish", lambda s: s["done"])
+            .warn_dead_ends()
+        )
+        rust_rep = rust_path.verify(100).assert_ok()
+        self.assertEqual(rust_rep.assumptions, ["small_step", "below_cap"])
+
+        fuzz_rep = rust_path.verify(0, fuzz=spectre.FuzzOptions(iterations=40, max_steps=12, rng_seed=7))
+        self.assertTrue(fuzz_rep.ok)
+        self.assertEqual(fuzz_rep.assumptions, ["small_step", "below_cap"])
+
+        # Assuming away `finish` makes `can_always_reach("can_finish")` fail.
+        blocked = (
+            spectre.Machine(
+                init,
+                transition,
+                events,
+                phase=lambda s: "done" if s["done"] else "open",
+                terminal=lambda s: s["done"],
+            )
+            .assume("no_finish", lambda _s, ev: ev[0] != "finish")
+            .assume("below_cap", lambda s, ev: ev[0] != "add" or s["level"] < 2)
+            .can_always_reach("can_finish", lambda s: s["done"])
+        )
+        blocked_rep = blocked.verify(100)
+        self.assertFalse(blocked_rep.ok)
+        self.assertEqual(blocked_rep.assumptions, ["no_finish", "below_cap"])
+        self.assertIsNotNone(blocked_rep.violation)
+        assert blocked_rep.violation is not None
+        self.assertEqual(blocked_rep.violation.kind, "liveness")
+
 
 if __name__ == "__main__":
     unittest.main()

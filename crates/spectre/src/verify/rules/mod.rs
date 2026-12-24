@@ -74,6 +74,10 @@ impl<E: Into<String>> RuleOutcome for Result<(), E> {
 pub(crate) type InvariantFn<M> =
     Box<dyn Fn(&<M as Machine>::State) -> Result<(), String> + Send + Sync>;
 
+/// Boxed closure type for a transition assumption predicate.
+pub(crate) type AssumptionFn<M> =
+    Box<dyn Fn(&<M as Machine>::State, &<M as Machine>::Event) -> bool + Send + Sync>;
+
 /// Boxed closure type for a transition pre-condition check.
 pub(crate) type PreConditionFn<M> =
     Box<dyn Fn(&<M as Machine>::State, &<M as Machine>::Event) -> Result<(), String> + Send + Sync>;
@@ -118,6 +122,12 @@ pub(crate) type StepOutput<M> = (<M as Machine>::State, Vec<<M as Machine>::Effe
 pub(crate) struct Invariant<M: Machine> {
     pub(crate) name: Cow<'static, str>,
     pub(crate) check: InvariantFn<M>,
+}
+
+/// Assumption restricting the explored `(state, event)` input space.
+pub(crate) struct Assumption<M: Machine> {
+    pub(crate) name: Cow<'static, str>,
+    pub(crate) check: AssumptionFn<M>,
 }
 
 /// Pre-condition checked before a transition is executed.
@@ -219,6 +229,7 @@ impl RunDiagnostics {
 /// assert!(rules.check_trace(&Balance(10), &[-20], &()).is_err());
 /// ```
 pub struct RuleSet<M: Machine> {
+    pub(crate) assumptions: Vec<Assumption<M>>,
     pub(crate) invariants: Vec<Invariant<M>>,
     pub(crate) pre_conditions: Vec<PreCondition<M>>,
     pub(crate) post_conditions: Vec<PostCondition<M>>,
@@ -235,6 +246,7 @@ pub struct RuleSet<M: Machine> {
 impl<M: Machine> fmt::Debug for RuleSet<M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RuleSet")
+            .field("assumptions", &self.assumptions.len())
             .field("invariants", &self.invariants.len())
             .field("pre_conditions", &self.pre_conditions.len())
             .field("post_conditions", &self.post_conditions.len())
@@ -257,6 +269,7 @@ impl<M: Machine> RuleSet<M> {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            assumptions: Vec::new(),
             invariants: Vec::new(),
             pre_conditions: Vec::new(),
             post_conditions: Vec::new(),
@@ -278,6 +291,26 @@ impl<M: Machine> RuleSet<M> {
         trigger: PhaseRuleTrigger<MachinePhase<M>>,
     ) {
         self.phase_rule_triggers.push((name, trigger));
+    }
+
+    /// Returns `true` when at least one assumption is registered.
+    #[inline]
+    pub(crate) fn has_assumptions(&self) -> bool {
+        !self.assumptions.is_empty()
+    }
+
+    /// Returns `true` when all registered assumptions hold for `(state, event)`.
+    #[inline]
+    pub(crate) fn check_assumptions(&self, state: &M::State, event: &M::Event) -> bool {
+        self.assumptions.iter().all(|a| (a.check)(state, event))
+    }
+
+    /// Return the names of all registered assumptions in registration order.
+    pub(crate) fn assumption_names(&self) -> Vec<String> {
+        self.assumptions
+            .iter()
+            .map(|a| a.name.clone().into_owned())
+            .collect()
     }
 
     /// Returns `true` when at least one liveness target is registered.
@@ -536,6 +569,10 @@ impl<M: Machine> RuleSet<M> {
         event: &M::Event,
         ctx: &M::Ctx,
     ) -> Result<Option<StepOutput<M>>, Box<Violation<M>>> {
+        if !self.check_assumptions(state, event) {
+            return Ok(None);
+        }
+
         for pre in &self.pre_conditions {
             if let Err(message) = (pre.check)(state, event) {
                 return Err(Box::new(Violation {

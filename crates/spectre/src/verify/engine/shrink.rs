@@ -84,7 +84,13 @@ where
     let mut verified_trace = Vec::with_capacity(candidate.len());
 
     for cand_event in candidate {
-        let enabled = events(&cur_state);
+        if !rules.check_assumptions(&cur_state, cand_event) {
+            return None;
+        }
+        let mut enabled = events(&cur_state);
+        if rules.has_assumptions() {
+            enabled.retain(|ev| rules.check_assumptions(&cur_state, ev));
+        }
         if enabled.is_empty() {
             return None;
         }

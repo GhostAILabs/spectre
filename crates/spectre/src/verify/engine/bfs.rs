@@ -683,7 +683,10 @@ where
         let node_depth = bfs.nodes[node_idx].depth;
 
         if config.max_depth.is_some_and(|limit| node_depth >= limit) {
-            let state_events = events(&state);
+            let mut state_events = events(&state);
+            if rules.has_assumptions() {
+                state_events.retain(|ev| rules.check_assumptions(&state, ev));
+            }
             if state_events.len() > max_branching {
                 max_branching = state_events.len();
             }
@@ -699,7 +702,10 @@ where
 
         let is_terminal = HasPhase::is_terminal(&state);
         let mut has_progress = false;
-        let state_events = events(&state);
+        let mut state_events = events(&state);
+        if rules.has_assumptions() {
+            state_events.retain(|ev| rules.check_assumptions(&state, ev));
+        }
         if state_events.len() > max_branching {
             max_branching = state_events.len();
         }
@@ -795,6 +801,7 @@ where
         max_branching,
         counters: rules.build_counters_map(&local_counters),
         maxima: rules.build_maxima_map(&bfs.local_maxima),
+        assumptions: rules.assumption_names(),
         lints,
         violation: None,
     };
@@ -816,6 +823,7 @@ fn validate_bfs_preamble<M: Machine>(
             VerifyReport {
                 exhaustive: true,
                 used_state_key,
+                assumptions: rules.assumption_names(),
                 ..VerifyReport::default()
             },
             FxHashSet::default(),
@@ -834,6 +842,7 @@ fn validate_bfs_preamble<M: Machine>(
         return Some(Ok((
             VerifyReport {
                 used_state_key,
+                assumptions: rules.assumption_names(),
                 ..VerifyReport::default()
             },
             FxHashSet::default(),
@@ -927,8 +936,12 @@ where
         }
     };
 
-    let other_events = events(other);
-    let rep_events = events(rep);
+    let mut other_events = events(other);
+    let mut rep_events = events(rep);
+    if rules.has_assumptions() {
+        other_events.retain(|ev| rules.check_assumptions(other, ev));
+        rep_events.retain(|ev| rules.check_assumptions(rep, ev));
+    }
 
     let mut other_event_set: Vec<String> = other_events.iter().map(|e| format!("{e:?}")).collect();
     other_event_set.sort_unstable();

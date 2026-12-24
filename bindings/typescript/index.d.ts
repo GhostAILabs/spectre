@@ -112,6 +112,7 @@ export interface LintReport<Phase = unknown> {
   maxBranching: number;
   counters: Record<string, number>;
   maxima: Record<string, number>;
+  assumptions: string[];
   hasLints: boolean;
   missingPhases(expected: readonly Phase[]): Phase[];
 }
@@ -373,6 +374,7 @@ export class Machine<
   constructor(options: MachineOptions<S, E, Fx, Ctx, Phase, PhaseKey>);
 
   // Layer 0 primitives
+  assume(name: string, pred: PreConditionFn<S, E>): this;
   invariant(name: string, fn: InvariantFn<S>): this;
   pre(name: string, fn: PreConditionFn<S, E>): this;
   /**
@@ -686,6 +688,7 @@ export declare class SmtReport {
   readonly counterexample: Record<string, number | bigint> | null;
   readonly obligationsChecked: number;
   readonly elapsedMs: number;
+  readonly assumptions: string[];
 
   assertOk(): this;
   formatPretty(): string;
@@ -702,6 +705,7 @@ export declare class SmtProof {
   unboundedVar(name: string): this;
   boolVar(name: string): this;
   init(expr: SymBoolInput): this;
+  assume(name: string, expr: SymBoolInput): this;
   invariant(name: string, expr: SymBoolInput): this;
   transition(
     name: string,

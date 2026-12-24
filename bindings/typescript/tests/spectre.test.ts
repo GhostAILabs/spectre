@@ -1936,4 +1936,93 @@ describe("spectre-fsm", () => {
     expect(rb.pendingEffects).toEqual([]);
     expect(rb.pendingEvents).toEqual([]);
   });
+
+  test("assume skips out-of-bounds events, records report.assumptions, and respects liveness & fuzzing", () => {
+    type Meter = { level: number; done: boolean };
+    type MeterEvent = { type: "add"; delta: number } | { type: "finish" };
+
+    const transition = (s: Meter, ev: MeterEvent): [Meter, never[]] | null => {
+      if (s.done) return null;
+      if (ev.type === "add") return [{ level: s.level + ev.delta, done: false }, []];
+      return [{ level: s.level, done: true }, []];
+    };
+    const events: MeterEvent[] = [
+      { type: "add", delta: 1 },
+      { type: "add", delta: 100 },
+      { type: "finish" },
+    ];
+    const init: Meter = { level: 0, done: false };
+
+    // Without assume, delta=100 breaks bounded_level.
+    const base = new Machine<Meter, MeterEvent, never>({
+      init,
+      transition,
+      events,
+      phase: (s) => (s.done ? "done" : "open"),
+      terminal: (s) => s.done,
+    }).invariant("bounded_level", (s) => s.level <= 3);
+    expect(base.verify(100).ok).toBe(false);
+
+    // Batched BFS path with assume: skipped events never reach pre/post.
+    const batched = new Machine<Meter, MeterEvent, never>({
+      init,
+      transition,
+      events,
+      phase: (s) => (s.done ? "done" : "open"),
+      terminal: (s) => s.done,
+    })
+      .assume("small_step", (_s, ev) => !(ev.type === "add" && ev.delta > 1))
+      .assume("below_cap", (s, ev) => ev.type !== "add" || s.level < 3)
+      .pre("never_sees_big_add", (_s, ev) => !(ev.type === "add" && ev.delta > 1))
+      .post(
+        "post_never_sees_big_add",
+        (_p, ev) => !(ev.type === "add" && ev.delta > 1)
+      )
+      .invariant("bounded_level", (s) => s.level <= 3);
+
+    const rep = batched.verify(100).assertOk();
+    expect(rep.assumptions).toEqual(["small_step", "below_cap"]);
+    expect(rep.formatPretty()).toContain("Assumptions: small_step, below_cap");
+    expect(rep.formatJson()).toContain('"assumptions":["small_step","below_cap"]');
+
+    // Rust BFS fallback (canAlwaysReach) + fuzzing path.
+    const rustPath = new Machine<Meter, MeterEvent, never>({
+      init,
+      transition,
+      events,
+      phase: (s) => (s.done ? "done" : "open"),
+      terminal: (s) => s.done,
+    })
+      .assume("small_step", (_s, ev) => !(ev.type === "add" && ev.delta > 1))
+      .assume("below_cap", (s, ev) => ev.type !== "add" || s.level < 3)
+      .invariant("bounded_level", (s) => s.level <= 3)
+      .canAlwaysReach("can_finish", (s) => s.done)
+      .warnDeadEnds();
+
+    const rustRep = rustPath.verify(100).assertOk();
+    expect(rustRep.assumptions).toEqual(["small_step", "below_cap"]);
+
+    const fuzzRep = rustPath.verify({
+      maxStates: 0,
+      fuzz: { iterations: 40, maxSteps: 12, rngSeed: 7 },
+    });
+    expect(fuzzRep.ok).toBe(true);
+    expect(fuzzRep.assumptions).toEqual(["small_step", "below_cap"]);
+
+    // Assuming away `finish` causes `canAlwaysReach("can_finish")` to fail.
+    const blocked = new Machine<Meter, MeterEvent, never>({
+      init,
+      transition,
+      events,
+      phase: (s) => (s.done ? "done" : "open"),
+      terminal: (s) => s.done,
+    })
+      .assume("no_finish", (_s, ev) => ev.type !== "finish")
+      .assume("below_cap", (s, ev) => ev.type !== "add" || s.level < 2)
+      .canAlwaysReach("can_finish", (s) => s.done);
+    const blockedRep = blocked.verify(100);
+    expect(blockedRep.ok).toBe(false);
+    expect(blockedRep.assumptions).toEqual(["no_finish", "below_cap"]);
+    expect(blockedRep.violation?.kind).toBe("liveness");
+  });
 });

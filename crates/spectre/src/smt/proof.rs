@@ -40,6 +40,12 @@ struct Invariant {
 }
 
 #[derive(Clone, Debug)]
+struct Assumption {
+    name: String,
+    cond: BoolExpr,
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Transition {
     pub(super) name: String,
     pub(super) params: Vec<VarDecl>,
@@ -70,6 +76,7 @@ pub(super) struct Transition {
 pub struct SmtProof {
     vars: Vec<VarDecl>,
     inits: Vec<BoolExpr>,
+    assumptions: Vec<Assumption>,
     invariants: Vec<Invariant>,
     transitions: Vec<Transition>,
 }
@@ -166,9 +173,17 @@ pub struct SmtReport {
     pub obligations_checked: usize,
     /// Total wall-clock time elapsed in milliseconds.
     pub elapsed_ms: u64,
+    /// Names of assumptions registered via [`SmtProof::assume`].
+    pub assumptions: Vec<String>,
 }
 
 impl SmtReport {
+    /// Return the names of all assumptions registered on the [`SmtProof`].
+    #[must_use]
+    pub fn assumptions(&self) -> &[String] {
+        &self.assumptions
+    }
+
     /// Returns `true` if all proof obligations were proved.
     pub fn is_proved(&self) -> bool {
         matches!(self.outcome, SmtOutcome::Proved { .. })
@@ -216,7 +231,7 @@ impl SmtReport {
     #[must_use]
     pub fn format_pretty(&self) -> String {
         let queries = self.obligations_checked;
-        match &self.outcome {
+        let mut out = match &self.outcome {
             SmtOutcome::Proved { method } => {
                 format!("ok[smt]: proved via {method} ({queries} queries)")
             }
@@ -261,7 +276,11 @@ impl SmtReport {
                     "warning[smt]: {invariant}\n  = phase: {phase}\n  = reason: {reason}\n  = note: {queries} queries run (simplify the proof, raise timeout_ms, or try VerifyConfig::fuzz)"
                 )
             }
+        };
+        if !self.assumptions.is_empty() {
+            let _ = write!(out, "\n  Assumptions: {}", self.assumptions.join(", "));
         }
+        out
     }
 
     /// Render a single-line compact CI summary for this SMT proof report.
@@ -316,7 +335,7 @@ impl SmtReport {
             SmtOutcome::Proved { method } => {
                 out.push_str("\"status\":\"proved\",\"method\":");
                 write_json_str(method, &mut out);
-                let _ = write!(out, ",\"queries_run\":{queries}}}");
+                let _ = write!(out, ",\"queries_run\":{queries}");
             }
             SmtOutcome::Counterexample {
                 phase,
@@ -338,12 +357,12 @@ impl SmtReport {
                     write_json_str(var, &mut out);
                     let _ = write!(out, ":{val}");
                 }
-                let _ = write!(out, "}},\"queries_run\":{queries}}}");
+                let _ = write!(out, "}},\"queries_run\":{queries}");
             }
             SmtOutcome::Vacuous { reason } => {
                 out.push_str("\"status\":\"vacuous\",\"phase\":\"init\",\"reason\":");
                 write_json_str(reason, &mut out);
-                let _ = write!(out, ",\"queries_run\":{queries}}}");
+                let _ = write!(out, ",\"queries_run\":{queries}");
             }
             SmtOutcome::Unknown {
                 phase,
@@ -356,9 +375,20 @@ impl SmtReport {
                 write_json_str(invariant, &mut out);
                 out.push_str(",\"reason\":");
                 write_json_str(reason, &mut out);
-                let _ = write!(out, ",\"queries_run\":{queries}}}");
+                let _ = write!(out, ",\"queries_run\":{queries}");
             }
         }
+        if !self.assumptions.is_empty() {
+            out.push_str(",\"assumptions\":[");
+            for (idx, name) in self.assumptions.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_str(name, &mut out);
+            }
+            out.push(']');
+        }
+        out.push('}');
         out
     }
 }
@@ -402,6 +432,18 @@ impl SmtProof {
     /// Add an initial-state constraint. Multiple calls are conjoined (`&&`).
     pub fn init(mut self, cond: SymBool) -> Self {
         self.inits.push(cond.0);
+        self
+    }
+
+    /// Add a named assumption conjoined into both initial states (`init ∧ assumptions`)
+    /// and every transition's pre-state (`bounds ∧ invariants ∧ assumptions ∧ guard`).
+    ///
+    /// All registered assumption names are recorded in [`SmtReport::assumptions`].
+    pub fn assume(mut self, name: impl Into<String>, cond: SymBool) -> Self {
+        self.assumptions.push(Assumption {
+            name: name.into(),
+            cond: cond.0,
+        });
         self
     }
 
@@ -513,6 +555,24 @@ impl SmtProof {
         backend.solve(self, &config)
     }
 
+    fn assumption_names(&self) -> Vec<String> {
+        self.assumptions.iter().map(|a| a.name.clone()).collect()
+    }
+
+    fn make_report(
+        &self,
+        outcome: SmtOutcome,
+        obligations_checked: usize,
+        start: Instant,
+    ) -> SmtReport {
+        SmtReport {
+            outcome,
+            obligations_checked,
+            elapsed_ms: elapsed_ms(start),
+            assumptions: self.assumption_names(),
+        }
+    }
+
     pub(super) fn run_pipeline(
         &self,
         config: &SmtConfig,
@@ -527,15 +587,15 @@ impl SmtProof {
         // Validate AST depth (iteratively, before any recursive traversal),
         // variable names, duplicate declarations, and undeclared variable references.
         if let Err(reason) = self.validate() {
-            return SmtReport {
-                outcome: SmtOutcome::Unknown {
+            return self.make_report(
+                SmtOutcome::Unknown {
                     phase: "validation".to_string(),
                     invariant: String::new(),
                     reason,
                 },
-                obligations_checked: 0,
-                elapsed_ms: elapsed_ms(start),
-            };
+                0,
+                start,
+            );
         }
 
         let all_vars = &self.vars;
@@ -551,33 +611,33 @@ impl SmtProof {
         ) {
             InitSatResult::Satisfiable => {}
             InitSatResult::Vacuous(reason) => {
-                return SmtReport {
-                    outcome: SmtOutcome::Vacuous { reason },
+                return self.make_report(
+                    SmtOutcome::Vacuous { reason },
                     obligations_checked,
-                    elapsed_ms: elapsed_ms(start),
-                };
+                    start,
+                );
             }
             InitSatResult::Unknown(reason) => {
-                return SmtReport {
-                    outcome: SmtOutcome::Unknown {
+                return self.make_report(
+                    SmtOutcome::Unknown {
                         phase: "init".to_string(),
                         invariant: String::new(),
                         reason,
                     },
                     obligations_checked,
-                    elapsed_ms: elapsed_ms(start),
-                };
+                    start,
+                );
             }
         }
 
         if self.invariants.is_empty() {
-            return SmtReport {
-                outcome: SmtOutcome::Vacuous {
+            return self.make_report(
+                SmtOutcome::Vacuous {
                     reason: "no invariants specified".to_string(),
                 },
                 obligations_checked,
-                elapsed_ms: elapsed_ms(start),
-            };
+                start,
+            );
         }
 
         let eff_invs = self.effective_invariants();
@@ -591,22 +651,18 @@ impl SmtProof {
             &mut obligations_checked,
         ) {
             Stage1Result::Counterexample(cex) => {
-                return SmtReport {
-                    outcome: cex,
-                    obligations_checked,
-                    elapsed_ms: elapsed_ms(start),
-                };
+                return self.make_report(cex, obligations_checked, start);
             }
             Stage1Result::TimedOut { phase, invariant } => {
-                return SmtReport {
-                    outcome: SmtOutcome::Unknown {
+                return self.make_report(
+                    SmtOutcome::Unknown {
                         phase,
                         invariant,
                         reason: "timed out during Stage 1 boundary refutation".to_string(),
                     },
                     obligations_checked,
-                    elapsed_ms: elapsed_ms(start),
-                };
+                    start,
+                );
             }
             Stage1Result::NoCounterexample => {}
         }
@@ -620,40 +676,40 @@ impl SmtProof {
         ) {
             Stage2Result::Done(u) => u,
             Stage2Result::TimedOut { phase, invariant } => {
-                return SmtReport {
-                    outcome: SmtOutcome::Unknown {
+                return self.make_report(
+                    SmtOutcome::Unknown {
                         phase,
                         invariant,
                         reason: "timed out during Stage 2 interval refinement".to_string(),
                     },
                     obligations_checked,
-                    elapsed_ms: elapsed_ms(start),
-                };
+                    start,
+                );
             }
         };
         if unresolved.is_empty() {
-            return SmtReport {
-                outcome: SmtOutcome::Proved {
+            return self.make_report(
+                SmtOutcome::Proved {
                     method: "interval-refinement",
                 },
                 obligations_checked,
-                elapsed_ms: elapsed_ms(start),
-            };
+                start,
+            );
         }
 
         // Stage 3: Optional external SMT-LIB2 subprocess.
         let Some(solver) = external else {
             let first = &unresolved[0];
-            return SmtReport {
-                outcome: SmtOutcome::Unknown {
+            return self.make_report(
+                SmtOutcome::Unknown {
                     phase: first.phase.clone(),
                     invariant: first.invariant_name.clone(),
                     reason: "interval-refinement was inconclusive under the BuiltIn backend; use smt::backend::Z3 or fall back to VerifyConfig::fuzz(...)"
                         .to_string(),
                 },
                 obligations_checked,
-                elapsed_ms: elapsed_ms(start),
-            };
+                start,
+            );
         };
 
         let state_var_names: BTreeSet<String> = all_vars.iter().map(|v| v.name.clone()).collect();
@@ -669,15 +725,15 @@ impl SmtProof {
                     Ok(s) => s,
                     Err(reason) => {
                         let first = &unresolved[0];
-                        return SmtReport {
-                            outcome: SmtOutcome::Unknown {
+                        return self.make_report(
+                            SmtOutcome::Unknown {
                                 phase: first.phase.clone(),
                                 invariant: first.invariant_name.clone(),
                                 reason,
                             },
                             obligations_checked,
-                            elapsed_ms: elapsed_ms(start),
-                        };
+                            start,
+                        );
                     }
                 };
 
@@ -704,27 +760,27 @@ impl SmtProof {
                 match session.check_obligation(&body, &ob_declared, deadline) {
                     ExternalResult::Unsat => {}
                     ExternalResult::Sat(values) => {
-                        return SmtReport {
-                            outcome: SmtOutcome::Counterexample {
+                        return self.make_report(
+                            SmtOutcome::Counterexample {
                                 phase: ob.phase.clone(),
                                 invariant: ob.invariant_name.clone(),
                                 values,
                                 method: solver.name,
                             },
                             obligations_checked,
-                            elapsed_ms: elapsed_ms(start),
-                        };
+                            start,
+                        );
                     }
                     ExternalResult::Unknown(reason) => {
-                        return SmtReport {
-                            outcome: SmtOutcome::Unknown {
+                        return self.make_report(
+                            SmtOutcome::Unknown {
                                 phase: ob.phase.clone(),
                                 invariant: ob.invariant_name.clone(),
                                 reason,
                             },
                             obligations_checked,
-                            elapsed_ms: elapsed_ms(start),
-                        };
+                            start,
+                        );
                     }
                 }
             }
@@ -753,45 +809,48 @@ impl SmtProof {
                 {
                     ExternalResult::Unsat => {}
                     ExternalResult::Sat(values) => {
-                        return SmtReport {
-                            outcome: SmtOutcome::Counterexample {
+                        return self.make_report(
+                            SmtOutcome::Counterexample {
                                 phase: ob.phase.clone(),
                                 invariant: ob.invariant_name.clone(),
                                 values,
                                 method: solver.name,
                             },
                             obligations_checked,
-                            elapsed_ms: elapsed_ms(start),
-                        };
+                            start,
+                        );
                     }
                     ExternalResult::Unknown(reason) => {
-                        return SmtReport {
-                            outcome: SmtOutcome::Unknown {
+                        return self.make_report(
+                            SmtOutcome::Unknown {
                                 phase: ob.phase.clone(),
                                 invariant: ob.invariant_name.clone(),
                                 reason,
                             },
                             obligations_checked,
-                            elapsed_ms: elapsed_ms(start),
-                        };
+                            start,
+                        );
                     }
                 }
             }
         }
 
-        SmtReport {
-            outcome: SmtOutcome::Proved {
+        self.make_report(
+            SmtOutcome::Proved {
                 method: solver.name,
             },
             obligations_checked,
-            elapsed_ms: elapsed_ms(start),
-        }
+            start,
+        )
     }
 
     fn validate(&self) -> Result<(), String> {
         // 1. Check AST depth iteratively first so subsequent traversals cannot stack-overflow.
         for init in &self.inits {
             check_bool_depth(init, MAX_EXPR_DEPTH)?;
+        }
+        for assumption in &self.assumptions {
+            check_bool_depth(&assumption.cond, MAX_EXPR_DEPTH)?;
         }
         for inv in &self.invariants {
             check_bool_depth(&inv.cond, MAX_EXPR_DEPTH)?;
@@ -812,10 +871,13 @@ impl SmtProof {
             }
         }
 
-        // 3. Reject undeclared variable references in init and invariants (state vars only).
+        // 3. Reject undeclared variable references in init, assumptions, and invariants (state vars only).
         let mut global_referenced = BTreeSet::new();
         for init in &self.inits {
             collect_vars_bool(init, &mut global_referenced);
+        }
+        for assumption in &self.assumptions {
+            collect_vars_bool(&assumption.cond, &mut global_referenced);
         }
         for inv in &self.invariants {
             collect_vars_bool(&inv.cond, &mut global_referenced);
@@ -896,11 +958,19 @@ impl SmtProof {
 
     fn is_nonlinear(&self) -> bool {
         self.inits.iter().any(has_nonlinear_bool)
+            || self.assumptions.iter().any(|a| has_nonlinear_bool(&a.cond))
             || self.invariants.iter().any(|i| has_nonlinear_bool(&i.cond))
             || self
                 .transitions
                 .iter()
                 .any(|t| has_nonlinear_bool(&t.guard) || t.updates.values().any(has_nonlinear_int))
+    }
+
+    fn init_and_assumption_conds(&self) -> Vec<BoolExpr> {
+        let mut conds = Vec::with_capacity(self.inits.len() + self.assumptions.len());
+        conds.extend(self.inits.iter().cloned());
+        conds.extend(self.assumptions.iter().map(|a| a.cond.clone()));
+        conds
     }
 
     fn emit_init_sat_query(&self) -> String {
@@ -918,6 +988,13 @@ impl SmtProof {
         }
         for init in &self.inits {
             let _ = writeln!(s, "(assert {})", fmt_smt_bool(init, None, &temp_prefix));
+        }
+        for assumption in &self.assumptions {
+            let _ = writeln!(
+                s,
+                "(assert {})",
+                fmt_smt_bool(&assumption.cond, None, &temp_prefix)
+            );
         }
         let _ = writeln!(s, "(check-sat)");
         let _ = writeln!(s, "(get-model)");
@@ -942,7 +1019,8 @@ impl SmtProof {
                 }
             }
         }
-        if self.inits.is_empty() {
+        let init_conds = self.init_and_assumption_conds();
+        if init_conds.is_empty() {
             return InitSatResult::Satisfiable;
         }
         if Instant::now() >= deadline {
@@ -959,7 +1037,7 @@ impl SmtProof {
             .map(|v| (v.name.clone(), Interval::TOP))
             .collect();
         let mut init_budget = WorkBudget::new(deadline);
-        if !refine_all(&self.inits, &mut init_env, &mut init_budget) {
+        if !refine_all(&init_conds, &mut init_env, &mut init_budget) {
             return InitSatResult::Unknown(
                 "timed out during initial-state satisfiability check".to_string(),
             );
@@ -967,7 +1045,7 @@ impl SmtProof {
         if let Some(reason) = infeasible_reason(&init_env) {
             return InitSatResult::Vacuous(reason);
         }
-        for cond in &self.inits {
+        for cond in &init_conds {
             let res = eval_bool_interval(cond, &init_env, &mut init_budget);
             if init_budget.is_timed_out() {
                 return InitSatResult::Unknown(
@@ -984,7 +1062,7 @@ impl SmtProof {
 
         // 1b. Sound difference-constraint negative-cycle check (catches relational
         // contradictions like `x < y && y < x` even on unbounded variables).
-        if has_difference_contradiction(all_vars, &self.inits) {
+        if has_difference_contradiction(all_vars, &init_conds) {
             return InitSatResult::Vacuous(
                 "initial constraints contain a contradictory relational cycle".to_string(),
             );
@@ -1002,7 +1080,7 @@ impl SmtProof {
             for env in &all_points {
                 let mut all_true = true;
                 let mut any_false = false;
-                for cond in &self.inits {
+                for cond in &init_conds {
                     match eval_bool_concrete(cond, env) {
                         Some(true) => {}
                         Some(false) => {
@@ -1031,7 +1109,7 @@ impl SmtProof {
 
         // 2b. Concrete witness probing guided by refined `init_env` intervals and AST constants.
         let mut init_consts = BTreeSet::new();
-        for cond in &self.inits {
+        for cond in &init_conds {
             collect_consts_bool(cond, &mut init_consts);
         }
         for v in all_vars {
@@ -1096,8 +1174,7 @@ impl SmtProof {
                     "timed out during initial-state witness probing".to_string(),
                 );
             }
-            if self
-                .inits
+            if init_conds
                 .iter()
                 .all(|cond| eval_bool_concrete(cond, env) == Some(true))
             {
@@ -1143,6 +1220,13 @@ impl SmtProof {
         }
         for init in &self.inits {
             let _ = writeln!(s, "(assert {})", fmt_smt_bool(init, None, &temp_prefix));
+        }
+        for assumption in &self.assumptions {
+            let _ = writeln!(
+                s,
+                "(assert {})",
+                fmt_smt_bool(&assumption.cond, None, &temp_prefix)
+            );
         }
         if !target_invs.is_empty() {
             let conj = fmt_smt_conjunction(target_invs, None, &temp_prefix);
@@ -1219,6 +1303,13 @@ impl SmtProof {
                 fmt_smt_bool(&inv.cond, None, &temp_prefix)
             );
         }
+        for assumption in &self.assumptions {
+            let _ = writeln!(
+                s,
+                "(assert {})",
+                fmt_smt_bool(&assumption.cond, None, &temp_prefix)
+            );
+        }
         let _ = writeln!(
             s,
             "(assert {})",
@@ -1281,6 +1372,9 @@ impl SmtProof {
         for init in &self.inits {
             collect_consts_bool(init, &mut ast_consts);
         }
+        for assumption in &self.assumptions {
+            collect_consts_bool(&assumption.cond, &mut ast_consts);
+        }
         for inv in eff_invs {
             collect_consts_bool(&inv.cond, &mut ast_consts);
         }
@@ -1335,7 +1429,11 @@ impl SmtProof {
             let init_holds = self
                 .inits
                 .iter()
-                .all(|cond| eval_bool_concrete(cond, env) == Some(true));
+                .all(|cond| eval_bool_concrete(cond, env) == Some(true))
+                && self
+                    .assumptions
+                    .iter()
+                    .all(|a| eval_bool_concrete(&a.cond, env) == Some(true));
             if !init_holds {
                 continue;
             }
@@ -1439,6 +1537,13 @@ impl SmtProof {
                 if !inv_holds {
                     continue;
                 }
+                let assumptions_hold = self
+                    .assumptions
+                    .iter()
+                    .all(|a| eval_bool_concrete(&a.cond, env) == Some(true));
+                if !assumptions_hold {
+                    continue;
+                }
                 if eval_bool_concrete(&tr.guard, env) != Some(true) {
                     continue;
                 }
@@ -1483,13 +1588,14 @@ impl SmtProof {
         let base_bounds = initial_interval_env(all_vars);
 
         // Base case: start from unconstrained TOP intervals (do NOT assume Bounds(s))
-        // so that Init(s) => Bounds(s) ∧ Inv(s) is soundly verified.
+        // so that Init(s) ∧ Assumptions(s) => Bounds(s) ∧ Inv(s) is soundly verified.
+        let base_conds = self.init_and_assumption_conds();
         let mut base_env: IntervalEnv = all_vars
             .iter()
             .map(|v| (v.name.clone(), Interval::TOP))
             .collect();
         let mut base_refine_budget = WorkBudget::new(deadline);
-        if !refine_all(&self.inits, &mut base_env, &mut base_refine_budget)
+        if !refine_all(&base_conds, &mut base_env, &mut base_refine_budget)
             && base_refine_budget.is_timed_out()
         {
             return Stage2Result::TimedOut {
@@ -1525,8 +1631,10 @@ impl SmtProof {
             }
         }
 
-        // Inductive steps: assume Bounds(s) ∧ Inv(s) ∧ Guard(s), prove Bounds(next(s)) ∧ Inv(next(s)).
-        let inv_conds: Vec<BoolExpr> = self.invariants.iter().map(|i| i.cond.clone()).collect();
+        // Inductive steps: assume Bounds(s) ∧ Inv(s) ∧ Assumptions(s) ∧ Guard(s), prove Bounds(next(s)) ∧ Inv(next(s)).
+        let mut base_step_conds: Vec<BoolExpr> =
+            self.invariants.iter().map(|i| i.cond.clone()).collect();
+        base_step_conds.extend(self.assumptions.iter().map(|a| a.cond.clone()));
         for (t_idx, tr) in self.transitions.iter().enumerate() {
             if Instant::now() >= deadline {
                 return Stage2Result::TimedOut {
@@ -1542,7 +1650,7 @@ impl SmtProof {
                 };
                 step_env.insert(p.name.clone(), iv);
             }
-            let mut assumptions = inv_conds.clone();
+            let mut assumptions = base_step_conds.clone();
             assumptions.push(tr.guard.clone());
             let mut step_budget = WorkBudget::new(deadline);
             if !refine_all(&assumptions, &mut step_env, &mut step_budget)
@@ -1784,6 +1892,7 @@ mod tests {
             },
             obligations_checked: 3,
             elapsed_ms: 12,
+            assumptions: Vec::new(),
         };
         assert!(multi_cex.is_inductive_step());
         assert_eq!(
@@ -1807,6 +1916,7 @@ mod tests {
             },
             obligations_checked: 4,
             elapsed_ms: 5000,
+            assumptions: Vec::new(),
         };
         assert_eq!(
             unknown.format_pretty(),

@@ -357,6 +357,47 @@ class TestSmtExternalBackends(unittest.TestCase):
                 rep = proof.verify(cls()).assert_ok()
                 self.assertFalse(rep.is_inductive_step)
 
+    def test_assume_constrains_init_and_steps_and_reports_vacuous(self) -> None:
+        x = SymInt.var("x")
+        step = SymInt.var("step")
+
+        without_assume = (
+            SmtProof()
+            .var("x", 0, 10)
+            .var("step", 0, 100)
+            .init(x == 0)
+            .invariant("x_in_range", (x >= 0) & (x <= 10))
+            .transition("bump", x <= 8, {"x": x + step})
+        )
+        self.assertTrue(without_assume.verify(BuiltIn()).is_counterexample)
+
+        with_assume = (
+            SmtProof()
+            .var("x", 0, 10)
+            .var("step", 0, 100)
+            .init(x == 0)
+            .assume("step_small", (step >= 0) & (step <= 2))
+            .invariant("x_in_range", (x >= 0) & (x <= 10))
+            .transition("bump", x <= 8, {"x": x + step})
+            .transition("reset", x > 0, {"x": 0})
+        )
+        rep = with_assume.verify(BuiltIn()).assert_ok()
+        self.assertEqual(rep.assumptions, ["step_small"])
+        self.assertIn("Assumptions: step_small", rep.format_pretty())
+        self.assertIn('"assumptions":["step_small"]', rep.format_json())
+
+        vacuous_rep = (
+            SmtProof()
+            .var("x", 0, 10)
+            .init(x == 5)
+            .assume("contradicts_init", x > 7)
+            .invariant("non_neg", x >= 0)
+            .verify(BuiltIn())
+        )
+        self.assertTrue(vacuous_rep.is_vacuous)
+        self.assertEqual(vacuous_rep.assumptions, ["contradicts_init"])
+        self.assertIn("Assumptions: contradicts_init", vacuous_rep.format_pretty())
+
 
 if __name__ == "__main__":
     unittest.main()

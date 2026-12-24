@@ -496,6 +496,7 @@ void (null as unknown as _CompatReport);
     .var("count", 0, 1_000)
     .boolVar("active")
     .init(count.eq(0).and(active.not()))
+    .assume("count_bounded", count.le(1_000))
     .invariant("non_negative", count.ge(0))
     .transition("activate", active.not(), { active: true })
     .transition("inc", active.and(count.lt(1_000)), { count: count.add(1) })
@@ -503,9 +504,19 @@ void (null as unknown as _CompatReport);
     .assertOk();
 
   const status: SmtStatus = report.status;
+  const smtAssumptions: string[] = report.assumptions;
   const cex: Record<string, number | bigint> | null = report.counterexample;
   const pretty: string = report.formatPretty();
   void status;
+  void smtAssumptions;
   void cex;
   void pretty;
+
+  const assumedMachine = new Machine<number, number>({
+    init: 0,
+    events: () => [1, 2],
+    transition: (s, ev) => [s + ev, []],
+  }).assume("small", (_s, ev) => ev <= 1);
+  const bfsAssumptions: string[] = assumedMachine.verify(10).assumptions;
+  void bfsAssumptions;
 }

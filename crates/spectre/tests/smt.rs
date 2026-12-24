@@ -1275,3 +1275,110 @@ fn persistent_solver_drains_stderr_on_early_exit_and_enforces_timeout() {
         "stalled persistent solver exceeded deadline / blocked in Drop: {elapsed:?}"
     );
 }
+
+#[test]
+fn smt_assume_constrains_init_and_steps_detects_vacuous_and_validates_vars() {
+    let x = SymInt::var("x");
+    let step = SymInt::var("step");
+
+    // Without `.assume("step_bounded", ...)`, `step` could be up to 100 and break `x <= 10`.
+    let without_assume = SmtProof::new()
+        .var("x", 0, 10)
+        .var("step", 0, 100)
+        .init(x.eq(0))
+        .invariant("x_in_range", x.ge(0).and(x.le(10)))
+        .transition("bump", x.le(8), [("x", &x + &step)]);
+    assert!(
+        without_assume.verify::<BuiltIn>().is_counterexample(),
+        "without assumption, step > 2 should refute x <= 10"
+    );
+
+    // With `.assume(...)`, `step <= 2` is conjoined into init and every transition step
+    // without repeating it in every transition guard!
+    let with_assume = SmtProof::new()
+        .var("x", 0, 10)
+        .var("step", 0, 100)
+        .init(x.eq(0))
+        .assume("step_small", step.ge(0).and(step.le(2)))
+        .invariant("x_in_range", x.ge(0).and(x.le(10)))
+        .transition("bump", x.le(8), [("x", &x + &step)])
+        .transition("reset", x.gt(0), [("x", SymInt::constant(0))]);
+
+    let rep = with_assume.verify::<BuiltIn>().assert_ok();
+    assert_eq!(rep.assumptions(), &["step_small".to_string()]);
+    assert!(
+        rep.format_pretty().contains("Assumptions: step_small"),
+        "expected Assumptions line in SMT pretty report:\n{}",
+        rep.format_pretty()
+    );
+    assert!(
+        rep.format_json()
+            .contains("\"assumptions\":[\"step_small\"]")
+    );
+    assert!(with_assume.to_smtlib2_base().contains("(<= |step| 2)"));
+    assert!(with_assume.to_smtlib2_step(0).contains("(<= |step| 2)"));
+
+    // If `init ∧ assumptions` is unsatisfiable, SMT must report `Vacuous`.
+    let vacuous_rep = SmtProof::new()
+        .var("x", 0, 10)
+        .init(x.eq(5))
+        .assume("contradicts_init", x.gt(7))
+        .invariant("non_neg", x.ge(0))
+        .verify::<BuiltIn>();
+    assert!(
+        vacuous_rep.is_vacuous(),
+        "expected Vacuous when init ∧ assumptions is unsat, got: {vacuous_rep:?}"
+    );
+    assert_eq!(vacuous_rep.assumptions(), &["contradicts_init".to_string()]);
+    assert!(
+        vacuous_rep
+            .format_pretty()
+            .contains("Assumptions: contradicts_init")
+    );
+
+    // Undeclared variable inside `.assume(...)` must be rejected by validation.
+    let ghost = SymInt::var("ghost");
+    let invalid_rep = SmtProof::new()
+        .var("x", 0, 10)
+        .init(x.eq(0))
+        .assume("bad_var", ghost.ge(0))
+        .invariant("non_neg", x.ge(0))
+        .verify::<BuiltIn>();
+    assert!(invalid_rep.is_unknown());
+    assert_eq!(invalid_rep.assumptions(), &["bad_var".to_string()]);
+
+    // Relational proof with Z3/cvc5 (when locally available) using `.assume(...)`.
+    use spectre::smt::backend::Cvc5;
+    let a = SymInt::var("a");
+    let b = SymInt::var("b");
+    let delta = SymInt::var("delta");
+    let rel_proof = SmtProof::new()
+        .var("a", 0, 1_000)
+        .var("b", 0, 1_000)
+        .var("delta", 0, 1_000)
+        .init(a.eq(500).and(b.eq(500)))
+        .assume("bounded_delta", delta.ge(1).and(delta.le(10)))
+        .invariant("conserved", (&a + &b).eq(1_000))
+        .transition("ab", a.ge(&delta), [("a", &a - &delta), ("b", &b + &delta)])
+        .transition("ba", b.ge(&delta), [("b", &b - &delta), ("a", &a + &delta)]);
+
+    assert!(rel_proof.to_smtlib2_step(0).contains("(<= |delta| 10)"));
+    assert!(rel_proof.to_smtlib2_step(1).contains("(<= |delta| 10)"));
+
+    if std::process::Command::new(Z3::default().binary())
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let z3_rep = rel_proof.verify::<Z3>().assert_ok();
+        assert_eq!(z3_rep.assumptions(), &["bounded_delta".to_string()]);
+    }
+    if std::process::Command::new(Cvc5::default().binary())
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let cvc5_rep = rel_proof.verify::<Cvc5>().assert_ok();
+        assert_eq!(cvc5_rep.assumptions(), &["bounded_delta".to_string()]);
+    }
+}

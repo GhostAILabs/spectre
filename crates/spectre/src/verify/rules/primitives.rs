@@ -1,4 +1,5 @@
 //! Layer 0 verification primitives on [`RuleSet`]:
+//! - [`RuleSet::assume`]
 //! - [`RuleSet::invariant`]
 //! - [`RuleSet::pre`]
 //! - [`RuleSet::post`]
@@ -13,9 +14,34 @@ use std::borrow::Cow;
 use crate::Machine;
 
 use super::super::report::VerifyReport;
-use super::{Invariant, LintRule, PostCondition, PreCondition, RuleOutcome, RuleSet};
+use super::{Assumption, Invariant, LintRule, PostCondition, PreCondition, RuleOutcome, RuleSet};
 
 impl<M: Machine> RuleSet<M> {
+    /// Add a named assumption restricting the explored `(state, event)` input space
+    /// (Layer 0 primitive).
+    ///
+    /// Unlike [`RuleSet::pre`] (which fails verification when violated), an assumption
+    /// returning `false` (or `Err(_)`) skips exploring `(state, event)` completely:
+    /// it is not treated as a violation and is not passed to `pre`, `post`, or
+    /// `post_accepted` checks. All registered assumption names are recorded in
+    /// [`VerifyReport::assumptions`].
+    #[must_use]
+    pub fn assume<F, R>(mut self, name: impl Into<Cow<'static, str>>, pred: F) -> Self
+    where
+        F: Fn(&M::State, &M::Event) -> R + Send + Sync + 'static,
+        R: RuleOutcome,
+    {
+        let name: Cow<'static, str> = name.into();
+        let err_name = name.clone();
+        self.assumptions.push(Assumption {
+            name,
+            check: Box::new(move |state, event| {
+                pred(state, event).into_rule_result(&err_name).is_ok()
+            }),
+        });
+        self
+    }
+
     /// Add a state invariant (Layer 0 primitive).
     #[must_use]
     pub fn invariant<F, R>(mut self, name: impl Into<Cow<'static, str>>, check: F) -> Self

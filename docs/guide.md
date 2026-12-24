@@ -35,13 +35,14 @@ For a provider that replies asynchronously, reserve the requested amount **befor
 
 | Promise | Check |
 | --- | --- |
+| Only explore inputs that satisfy an environment assumption. | `assume(name, pred)` skips any `(state, event)` where `pred` returns false and records `name` in `report.assumptions`. |
 | Completed plus pending refunds never exceed the capture. | `invariant` on every state, including the initial one. |
 | The decoder supplies whole cents. | `pre` before processing each event. |
 | A duplicate submission emits no second charge. | `post` on the previous state, event, next state and effects. |
 | An accepted submission reserves the correct amount. | `post_accepted` (`postAccepted` in TypeScript), including accepted self-loops but skipping rejections. |
 | A payment can still settle or cancel. | `can_always_reach_terminal()` on the explored graph. |
 
-A failed `pre` reports a violation. It **doesn't filter events**. If a customer can request 150 cents back on a 100-cent payment, generate that request and use `post` to check rejection. `post` rules still run when `transition` returns `None` / `null`, receiving the unchanged state and an empty effect list.
+A failed `pre` reports a violation. It **doesn't filter events**. Use `assume` when you explicitly want to restrict the explored input space; skipped `(state, event)` pairs are not treated as violations, are not passed to `pre`/`post`/`post_accepted`, and all registered assumption names are surfaced in `report.assumptions` and pretty-printed reports (`Assumptions: ...`). If a customer can request 150 cents back on a 100-cent payment, generate that request and use `post` to check rejection. `post` rules still run when `transition` returns `None` / `null`, receiving the unchanged state and an empty effect list.
 
 A path to settlement means settlement is **possible**. It doesn't stop a scheduler from retrying forever.
 
@@ -256,6 +257,8 @@ proof.verify().assert_ok()
 ```
 
 `params` are inputs to one transition, not persistent state. TypeScript takes them as the fourth argument (`{ items: [1, 100] }`); Rust uses `transition_with_params(name, params, guard, updates)`.
+
+Use `.assume(name, expr)` on `SmtProof` to state named environment assumptions once rather than repeating them in every transition guard: assumptions are conjoined into both the initial-state query (`init ∧ assumptions` — reporting `Vacuous` if unsatisfiable) and every transition's pre-state query, and are recorded in `report.assumptions()` (Rust) / `report.assumptions` (Python & TypeScript) and `format_pretty()`.
 
 `report.is_inductive_step()` in Rust, `report.is_inductive_step` in Python and `report.isInductiveStep` in TypeScript identify a counterexample to the induction step. A failed induction step can start in an unreachable state. Check reachability before treating it as a production bug. `SmtOutcome::Vacuous` (`report.is_vacuous()` in Rust) is not a proof. Check for contradictory initial constraints or a missing invariant. `report.is_unknown()` means the prover couldn't decide.
 

@@ -104,6 +104,9 @@ where
 
     for _ in 0..config.max_steps {
         let mut candidates = events(&state);
+        if rules.has_assumptions() {
+            candidates.retain(|ev| rules.check_assumptions(&state, ev));
+        }
         if candidates.len() > max_branching {
             max_branching = candidates.len();
         }
@@ -265,6 +268,7 @@ where
         max_branching,
         counters: rules.build_counters_map(&local_counters),
         maxima: rules.build_maxima_map(&local_maxima),
+        assumptions: rules.assumption_names(),
         lints: Vec::new(),
         violation: None,
     };

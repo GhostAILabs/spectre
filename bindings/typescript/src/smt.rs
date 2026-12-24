@@ -37,6 +37,7 @@ pub struct JsSmtReport {
     pub counterexample: Option<Vec<JsSmtCounterexampleEntry>>,
     pub obligations_checked: u32,
     pub elapsed_ms: f64,
+    pub assumptions: Vec<String>,
     pub pretty: String,
     pub compact: String,
     pub json: String,
@@ -402,6 +403,28 @@ fn parse_proof_spec(spec: &JsObject, max_depth: usize) -> Result<(SmtProof, usiz
         proof = proof.init(cond);
     }
 
+    if spec.has_named_property("assumptions")? {
+        let assumptions_unk: JsUnknown = spec.get_named_property("assumptions")?;
+        if !matches!(
+            assumptions_unk.get_type()?,
+            ValueType::Undefined | ValueType::Null
+        ) {
+            let assumptions: JsObject = spec.get_named_property("assumptions")?;
+            let a_len = assumptions.get_array_length()?;
+            for i in 0..a_len {
+                let item: JsObject = assumptions.get_element(i)?;
+                let name = get_string_prop(&item, "name")?;
+                let cond = parse_bool_expr(
+                    &get_obj_prop(&item, "cond")?,
+                    0,
+                    max_depth,
+                    &mut remaining_nodes,
+                )?;
+                proof = proof.assume(name, cond);
+            }
+        }
+    }
+
     let invariants: JsObject = get_obj_prop(spec, "invariants")?;
     let inv_len = invariants.get_array_length()?;
     for i in 0..inv_len {
@@ -546,6 +569,7 @@ fn convert_report(report: &SmtReport) -> JsSmtReport {
         counterexample,
         obligations_checked: report.obligations_checked as u32,
         elapsed_ms: report.elapsed_ms as f64,
+        assumptions: report.assumptions().to_vec(),
         pretty: report.format_pretty(),
         compact: report.format_compact(),
         json: report.format_json(),

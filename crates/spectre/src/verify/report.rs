@@ -446,6 +446,8 @@ pub struct VerifyReport<M: Machine> {
     pub counters: BTreeMap<String, u64>,
     /// State metric maxima recorded via [`super::RuleSet::track_max`].
     pub maxima: BTreeMap<String, u64>,
+    /// Names of assumptions registered via [`super::RuleSet::assume`].
+    pub assumptions: Vec<String>,
     /// Advisory lint warnings emitted after a passing verification.
     pub lints: Vec<LintWarning>,
     /// Optional counterexample when constructed from a failed verification result.
@@ -465,6 +467,7 @@ impl<M: Machine> Default for VerifyReport<M> {
             max_branching: 0,
             counters: BTreeMap::new(),
             maxima: BTreeMap::new(),
+            assumptions: Vec::new(),
             lints: Vec::new(),
             violation: None,
         }
@@ -484,6 +487,7 @@ impl<M: Machine> Clone for VerifyReport<M> {
             max_branching: self.max_branching,
             counters: self.counters.clone(),
             maxima: self.maxima.clone(),
+            assumptions: self.assumptions.clone(),
             lints: self.lints.clone(),
             violation: self.violation.clone(),
         }
@@ -510,6 +514,7 @@ where
             && self.max_branching == other.max_branching
             && self.counters == other.counters
             && self.maxima == other.maxima
+            && self.assumptions == other.assumptions
             && self.lints == other.lints
             && phases_eq
             && self.violation == other.violation
@@ -542,6 +547,7 @@ where
             .field("max_branching", &self.max_branching)
             .field("counters", &self.counters)
             .field("maxima", &self.maxima)
+            .field("assumptions", &self.assumptions)
             .field("lints", &self.lints)
             .field("violation", &self.violation)
             .finish()
@@ -614,7 +620,11 @@ impl<M: Machine> VerifyReport<M> {
             } else {
                 None
             };
-            return format_violation_pretty(violation, stats);
+            let mut out = format_violation_pretty(violation, stats);
+            if !self.assumptions.is_empty() {
+                let _ = write!(out, "\n  Assumptions: {}", self.assumptions.join(", "));
+            }
+            return out;
         }
 
         let mode = match (self.exhaustive, self.used_state_key) {
@@ -626,6 +636,9 @@ impl<M: Machine> VerifyReport<M> {
             "PASS ({mode}): {} states, {} transitions, {} phases",
             self.states_explored, self.transitions_checked, self.phases_covered
         );
+        if !self.assumptions.is_empty() {
+            let _ = write!(out, "\n  Assumptions: {}", self.assumptions.join(", "));
+        }
         if !self.counters.is_empty() {
             out.push_str("\n  counters: ");
             for (idx, (name, count)) in self.counters.iter().enumerate() {
@@ -708,6 +721,16 @@ impl<M: Machine> VerifyReport<M> {
         );
         if self.used_state_key {
             out.push_str(",\"used_state_key\":true");
+        }
+        if !self.assumptions.is_empty() {
+            out.push_str(",\"assumptions\":[");
+            for (idx, name) in self.assumptions.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_str(name, &mut out);
+            }
+            out.push(']');
         }
         if !self.counters.is_empty() {
             out.push_str(",\"counters\":{");

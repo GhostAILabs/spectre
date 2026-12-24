@@ -351,4 +351,41 @@ describe("SMT external backends (Z3 & cvc5)", () => {
       expect(cvc5Rep.method).toBe("cvc5");
     }
   });
+
+  test("assume constrains init and steps, records report.assumptions, and detects vacuous", () => {
+    const x = SymInt.var("x");
+    const step = SymInt.var("step");
+
+    const withoutAssume = new SmtProof()
+      .var("x", 0, 10)
+      .var("step", 0, 100)
+      .init(x.eq(0))
+      .invariant("x_in_range", x.ge(0).and(x.le(10)))
+      .transition("bump", x.le(8), { x: x.add(step) });
+    expect(withoutAssume.verify(new BuiltIn()).isCounterexample).toBe(true);
+
+    const withAssume = new SmtProof()
+      .var("x", 0, 10)
+      .var("step", 0, 100)
+      .init(x.eq(0))
+      .assume("step_small", step.ge(0).and(step.le(2)))
+      .invariant("x_in_range", x.ge(0).and(x.le(10)))
+      .transition("bump", x.le(8), { x: x.add(step) })
+      .transition("reset", x.gt(0), { x: 0 });
+
+    const rep = withAssume.verify(new BuiltIn()).assertOk();
+    expect(rep.assumptions).toEqual(["step_small"]);
+    expect(rep.formatPretty()).toContain("Assumptions: step_small");
+    expect(rep.formatJson()).toContain('"assumptions":["step_small"]');
+
+    const vacuousRep = new SmtProof()
+      .var("x", 0, 10)
+      .init(x.eq(5))
+      .assume("contradicts_init", x.gt(7))
+      .invariant("non_neg", x.ge(0))
+      .verify(new BuiltIn());
+    expect(vacuousRep.isVacuous).toBe(true);
+    expect(vacuousRep.assumptions).toEqual(["contradicts_init"]);
+    expect(vacuousRep.formatPretty()).toContain("Assumptions: contradicts_init");
+  });
 });
