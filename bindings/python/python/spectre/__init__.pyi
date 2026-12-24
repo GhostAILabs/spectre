@@ -956,6 +956,75 @@ class SmtProof:
     ) -> ConformanceReport: ...
 
 
+class Network:
+    """Fault model and capacity bounds for a multi-machine `System`."""
+
+    max_in_flight: int
+    drop: bool
+    duplicate: bool
+    reorder: bool
+    crash: bool
+    partition: bool
+
+    def __init__(
+        self,
+        max_in_flight: int = 4,
+        *,
+        drop: bool = False,
+        duplicate: bool = False,
+        reorder: bool = False,
+        crash: bool = False,
+        partition: bool = False,
+    ) -> None: ...
+
+    @classmethod
+    def fifo(
+        cls,
+        max_in_flight: int = 4,
+        *,
+        drop: bool = False,
+        duplicate: bool = False,
+        reorder: bool = False,
+        crash: bool = False,
+        partition: bool = False,
+    ) -> Network: ...
+
+    @classmethod
+    def unreliable(
+        cls,
+        max_in_flight: int = 4,
+        *,
+        drop: bool = True,
+        duplicate: bool = True,
+        reorder: bool = True,
+        crash: bool = False,
+        partition: bool = False,
+    ) -> Network: ...
+
+    def with_drop(self, enabled: bool) -> Network: ...
+
+    def with_duplicate(self, enabled: bool) -> Network: ...
+
+    def with_reorder(self, enabled: bool) -> Network: ...
+
+    def with_crash(self, enabled: bool) -> Network: ...
+
+    def with_partition(self, enabled: bool) -> Network: ...
+
+
+class System:
+    """Compose heterogeneous `Machine` instances over a deterministic `Network`."""
+
+    def __new__(
+        cls,
+        machines: Mapping[str, Machine[Any, Any, Any, Any, Any]],
+        route: Callable[[str, Any], Sequence[tuple[str, Any]]],
+        network: Network | None = None,
+        external_events: Sequence[tuple[str, Any]] = ...,
+        on_crash: Mapping[str, Callable[[Any], Any]] | None = None,
+    ) -> Machine[dict[str, Any], tuple[Any, ...], tuple[str, Any], None, str]: ...
+
+
 class smt:
     """Namespace grouping Spectre's SMT symbolic inductive prover types and backends."""
 

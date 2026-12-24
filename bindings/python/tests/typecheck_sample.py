@@ -22,6 +22,7 @@ from spectre import (
     Driver,
     FuzzOptions,
     Machine,
+    Network,
     RuleResult,
     SmtConfig,
     SmtProof,
@@ -30,6 +31,7 @@ from spectre import (
     StepOutcome,
     SymBool,
     SymInt,
+    System,
     TransitionFn,
     VerifyReport,
     Violation,
@@ -215,6 +217,21 @@ def check_smt() -> SmtReport:
         _conf_pretty,
     )
     return report
+
+
+def check_system() -> VerifyReport[dict[str, object], tuple[object, ...], tuple[str, object]]:
+    net: Network = Network.fifo(4).with_crash(True).with_partition(True)
+    _unrel: Network = Network.unreliable(4).with_drop(True).with_duplicate(True).with_reorder(True)
+    m = build_model()
+    sys_machine = System(
+        machines={"a": m, "b": m},
+        route=lambda _sender, _eff: [],
+        network=net,
+        external_events=[("a", "inc")],
+        on_crash={"a": lambda s: s},
+    ).invariant("alive_map", lambda s: "nodes" in s)
+    _ = _unrel
+    return sys_machine.verify(max_states=64)
 
 
 def _verify_runtime_exports() -> None:

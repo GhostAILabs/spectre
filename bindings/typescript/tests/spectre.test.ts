@@ -115,11 +115,13 @@ describe("spectre-fsm", () => {
       "ConformanceReport",
       "Cvc5",
       "Machine",
+      "Network",
       "SmtBackend",
       "SmtProof",
       "SmtReport",
       "SymBool",
       "SymInt",
+      "System",
       "Z3",
       "checkLockOrder",
     ]);

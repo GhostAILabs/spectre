@@ -760,3 +760,99 @@ export declare class SmtProof {
     options: CheckConformanceOptions<S, E>
   ): ConformanceReport;
 }
+
+/** Options configuring a `Network` fault model and capacity bound. */
+export interface NetworkOptions {
+  maxInFlight?: number;
+  drop?: boolean;
+  duplicate?: boolean;
+  reorder?: boolean;
+  crash?: boolean;
+  partition?: boolean;
+}
+
+/** Fault model and capacity bounds for a multi-machine `System`. */
+export declare class Network {
+  readonly maxInFlight: number;
+  readonly drop: boolean;
+  readonly duplicate: boolean;
+  readonly reorder: boolean;
+  readonly crash: boolean;
+  readonly partition: boolean;
+
+  constructor(options?: NetworkOptions);
+
+  static fifo(
+    maxInFlight?: number,
+    options?: Omit<NetworkOptions, "maxInFlight">
+  ): Network;
+
+  static unreliable(
+    maxInFlight?: number,
+    options?: Omit<NetworkOptions, "maxInFlight">
+  ): Network;
+
+  withDrop(enabled: boolean): Network;
+  withDuplicate(enabled: boolean): Network;
+  withReorder(enabled: boolean): Network;
+  withCrash(enabled: boolean): Network;
+  withPartition(enabled: boolean): Network;
+}
+
+/** Per-node snapshot inside a `SystemState`. */
+export interface SystemNodeState<S = any> {
+  state: S;
+  alive: boolean;
+}
+
+/** In-flight network envelope inside a `SystemState`. */
+export interface SystemEnvelope<E = any> {
+  from: string;
+  to: string;
+  event: E;
+}
+
+/** Global snapshot of a multi-machine `System`. */
+export interface SystemState<S = any, E = any> {
+  nodes: Record<string, SystemNodeState<S>>;
+  network: SystemEnvelope<E>[];
+  partitioned: [string, string][];
+}
+
+/** Events applied to a multi-machine `System`. */
+export type SystemEvent<E = any> =
+  | { type: "inject"; to: string; event: E }
+  | { type: "deliver"; index: number }
+  | { type: "drop"; index: number }
+  | { type: "duplicate"; index: number }
+  | { type: "crash"; node: string }
+  | { type: "restart"; node: string }
+  | { type: "partition"; a: string; b: string }
+  | { type: "heal"; a: string; b: string };
+
+/** Specification for composing heterogeneous `Machine`s into a `System`. */
+export interface SystemSpec<S = any, E = any, Fx = any> {
+  machines: Record<string, Machine<any, any, any, any, any>>;
+  route: (sender: string, effect: Fx) => readonly (readonly [string, E])[];
+  network?: Network;
+  externalEvents?: readonly (readonly [string, E])[];
+  onCrash?: Record<string, (state: S) => S>;
+}
+
+/** Pure, deterministic multi-machine composer extending `Machine`. */
+export declare class System<
+  S = any,
+  E = any,
+  Fx = any,
+> extends Machine<
+  SystemState<S, E>,
+  SystemEvent<E>,
+  [string, Fx],
+  undefined,
+  string
+> {
+  constructor(spec: SystemSpec<S, E, Fx>);
+  static create<S = any, E = any, Fx = any>(
+    spec: SystemSpec<S, E, Fx>
+  ): System<S, E, Fx>;
+}

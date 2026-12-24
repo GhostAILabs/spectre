@@ -15,7 +15,7 @@ Install **`spectre-fsm`** on crates.io, PyPI or npm. The `spectre` packages are 
 
 ## [Core primitives](docs/spec/primitives.md#core-primitives)
 
-- **Runtime:** `Machine` computes the next state and effects without I/O. `Driver` supplies events and handles effects. `Actor` pairs the machine with an optional driver. Step synchronously and inspect `StepOutcome.accepted`, or attach a driver and await the actor.
+- **Runtime:** `Machine` computes the next state and effects without I/O. `Driver` supplies events and handles effects. `Actor` pairs the machine with an optional driver. `System` + `Network` compose multiple named machines over a deterministic network (FIFO or unreliable, with optional drops, duplicates, reordering, crashes, and partitions). Step synchronously and inspect `StepOutcome.accepted`, or attach a driver and await the actor.
 - **Explicit-state verification:** Rust's `spectre::verify::Proof` and the bindings' `machine.verify()` check concrete states and steps.
 - **Symbolic verification:** `SmtProof` checks induction over symbolic transitions. The Rust `smt` feature includes `verify`.
 
@@ -88,6 +88,7 @@ In production, a `Driver` supplies events and performs effects. An `Actor` runs 
 | Capability | Rust | Python | TypeScript |
 | --- | --- | --- | --- |
 | Exhaustive BFS & minimal counterexample shrinking | ✅ | ✅ | ✅ |
+| Multi-machine `System` + `Network` fault injection | ✅ | ✅ | ✅ |
 | Invariants, pre/postconditions, effect rules & liveness | ✅ | ✅ | ✅ |
 | Runtime `Actor` + `Driver` & lock-order verification | ✅ | ✅ | ✅ |
 | SMT inductive proofs (`BuiltIn`, `Z3`, `Cvc5`) | ✅ (`features = ["smt"]`) | ✅ | ✅ |

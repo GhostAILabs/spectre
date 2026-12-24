@@ -7,6 +7,7 @@
 | `Machine` | Compute `(state, event, ctx) → (next_state, effects)` deterministically, or reject with `None` / `null`. No I/O. Rust's `HasPhase` supplies `phase` and `is_terminal` on the state; the bindings use `phase` and `terminal` callbacks. |
 | `Driver` | Own all I/O. Supply inbound events via `next_event(state)` (`nextEvent` in TypeScript), perform outbound effects via `handle(effect)` and return follow-up events. |
 | `Actor` | Hold the current state and connect a machine to an optional driver. Step synchronously without a driver, or await the same actor type with a driver. Rust provides `IntoFuture` for `Actor<M, D>` when `D: Driver<M>`; Python and TypeScript use `await actor`. |
+| `System` & `Network` | Compose multiple named `Machine` nodes over a pure, deterministic in-flight message network with configurable faults (`fifo`, `unreliable`, `drop`, `duplicate`, `reorder`, `crash`/`restart` with optional `on_crash`, and `partition`/`heal`). `System` is itself a `Machine`, so `Actor`, `Proof`, `RuleSet`, and `PhaseGraph` work unchanged. |
 
 `actor.step(&event)` in Rust or `actor.step(event)` in the bindings returns a `StepOutcome`. Read `accepted`, not state equality: a self-loop can be accepted even without effects. Rejection leaves state unchanged and emits no effects.
 

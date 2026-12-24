@@ -9,11 +9,13 @@ import {
   ConformanceReport,
   Cvc5,
   Machine,
+  Network,
   SmtBackend,
   SmtProof,
   SmtReport,
   SymBool,
   SymInt,
+  System,
   Z3,
   checkLockOrder,
   type ConformanceMismatch,
@@ -544,4 +546,25 @@ void (null as unknown as _CompatReport);
   void confExh;
   void confMm;
   void confPretty;
+
+  const net: Network = Network.fifo(4).withCrash(true).withPartition(true);
+  const unrel: Network = Network.unreliable(4)
+    .withDrop(true)
+    .withDuplicate(true)
+    .withReorder(true);
+  const sys = System.create({
+    machines: { a: assumedMachine, b: assumedMachine },
+    route: () => [],
+    network: net,
+    externalEvents: [["a", 1]],
+    onCrash: { a: (s) => s },
+  }).invariant("has_nodes", (s) => "nodes" in s);
+  const sys2 = new System({
+    machines: { a: assumedMachine },
+    route: () => [],
+    network: unrel,
+  });
+  const sysReport = sys.verify(64);
+  void sys2;
+  void sysReport;
 }

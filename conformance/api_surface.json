@@ -4,6 +4,8 @@
       "Machine",
       "Driver",
       "Actor",
+      "System",
+      "Network",
       "VerifyReport",
       "Violation",
       "TraceStep",
@@ -95,6 +97,15 @@
   "conformance_report_methods": [
     "assert_ok",
     "format_pretty"
+  ],
+  "network_methods": [
+    "fifo",
+    "unreliable",
+    "with_drop",
+    "with_duplicate",
+    "with_reorder",
+    "with_crash",
+    "with_partition"
   ],
   "rule_methods": [
     "assume",
