@@ -1,10 +1,11 @@
 //! Pure, deterministic state machines with built-in formal verification.
 //!
-//! Model protocol or workflow logic as a pure transition function via [`Machine`],
-//! connect it to unverified I/O via [`Driver`], run the pair on any async runtime with
-//! [`Actor`] (`IntoFuture`) or synchronously via [`Actor::standalone`], and prove
-//! invariants, pre/post-conditions, phase reachability, and lock-order freedom with
-//! the `verify` feature.
+//! [`Machine`] computes transitions without I/O. [`Driver`] supplies events and
+//! performs effects. Use [`Actor::standalone`] to step synchronously and inspect
+//! [`StepOutcome::accepted`], or attach a driver with [`Actor::new`] and await the actor.
+//!
+//! Use `verify::Verifier` to check concrete states and transitions (`verify`),
+//! or `smt::SmtProof` to prove invariants by induction over symbolic transitions (`smt`).
 //!
 //! # Crate Features
 //!
@@ -12,7 +13,7 @@
 //! |----------|---------|-------------|
 //! | `derive` | Yes     | Re-exports `#[derive(Phase)]` from `spectre-macros`. |
 //! | `verify` | No      | Enables `verify`, `graph`, and `concurrency` model-checking modules. |
-//! | `smt`    | No      | Enables the zero-dep `smt` symbolic inductive prover (`backend::BuiltIn`, `backend::Z3`, `backend::Cvc5`, or custom `SmtBackend`). |
+//! | `smt`    | No      | Includes `verify` and enables the symbolic inductive prover (`backend::BuiltIn`, `backend::Z3`, `backend::Cvc5`, or custom `SmtBackend`). |
 //! | `tokio`  | No      | Enables `TokioDriver` for async Tokio event loops. |
 //!
 //! # Quick Example

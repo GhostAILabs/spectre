@@ -16,7 +16,7 @@ Paths in this table are relative to `crates/spectre/src/`.
 | --- | --- |
 | Public API and machine traits | `lib.rs`, `machine.rs` |
 | Running a machine | `driver/{mod,actor,closure,reconcile,tokio}.rs` |
-| Verification API and results | `verify/{mod,model,report}.rs` |
+| Verification API and results | `verify/{mod,verifier,report}.rs` |
 | Rules and diagnostics | `verify/rules/{mod,primitives,derived,lints}.rs`, `fmt_util.rs` |
 | Exploration and shrinking | `verify/engine/{mod,bfs,fuzz,shrink,fxhash}.rs`, `verify/engine/parallel/` |
 | Phase graphs and concurrency | `graph.rs`, `concurrency.rs` |
@@ -33,16 +33,16 @@ Paths in this table are relative to `crates/spectre/src/`.
 
 ## One API, three languages
 
-Rust defines the API: `Model::new(...).verify(...).assert_ok()` with `RuleSet`
-for checks and `Actor` + `Driver` for execution. Mirror it idiomatically in Python
+Rust defines `Machine`, `Driver` and `Actor` for execution. Check `RuleSet`
+with `Verifier::new(...).verify(...).assert_ok()`. Mirror it idiomatically in Python
 (`.verify(...).assert_ok()`) and TypeScript (`.verify(...).assertOk()`). Convert
 inputs at the boundary and call Rust immediately. Never reimplement verification,
 shrinking or diagnostic formatting in Python or JavaScript.
 
 | Adding a rule? | What to do |
 | --- | --- |
-| Layer 1: derived helper (start here) | Compose the seven primitives in `verify/rules/derived.rs`. Prove equivalence with a test in `crates/spectre/tests/primitive_completeness.rs`. |
-| Layer 0: primitive | Explain why the existing seven cannot express the check. Change `verify/rules/primitives.rs` and update [the primitive reference](docs/spec/primitives.md). |
+| Layer 1: derived helper (start here) | Compose the Layer 0 primitives in `verify/rules/derived.rs`. Prove equivalence with a test in `crates/spectre/tests/primitive_completeness.rs`. |
+| Layer 0: primitive | Explain why the existing primitives cannot express the check. Change `verify/rules/primitives.rs` and update [the primitive reference](docs/spec/primitives.md). |
 
 ## Design constraints
 
@@ -107,8 +107,8 @@ cargo test --workspace --all-features
   for name in concurrent_payments access_controls http_server; do
     bun run "examples/typescript/$name/$name.ts"
   done
-  node -e 'const {Model} = require("./bindings/typescript");
-    new Model({init: 0, transition: (s, e) => [s + e, []],
+  node -e 'const {Machine} = require("./bindings/typescript");
+    new Machine({init: 0, transition: (s, e) => [s + e, []],
       events: s => s < 2 ? [1] : [], phase: String}).verify(100).assertOk()'
 )
 ```

@@ -6,7 +6,7 @@ Install `spectre-fsm` for Node or Bun. The `spectre` package on npm is unrelated
 npm install spectre-fsm@alpha
 ```
 
-`Machine`, `Actor` and `replay` run in JavaScript. `verify()`, `graph()` and `checkLockOrder()` require the native Rust addon. Prebuilt addons ship for Linux (x64 & arm64, glibc & Alpine/musl), macOS (arm64), and Windows (x64). To build from source, install Rust and Node.js, then run `npm run build:release` in `bindings/typescript` in a repository checkout.
+`Machine`, `Actor` and `machine.replay(trace)` run in JavaScript. `verify()`, `graph()` and `checkLockOrder()` require the native Rust addon. Prebuilt addons ship for Linux (x64 & arm64, glibc & Alpine/musl), macOS (arm64), and Windows (x64). To build from source, install Rust and Node.js, then run `npm run build:release` in `bindings/typescript` in a repository checkout.
 
 ## Quickstart
 
@@ -37,9 +37,16 @@ const machine = new Machine({
   );
 
 machine.verify(100).assertOk();
+
+const actor = machine.actor();
+console.assert(actor.step("retry").accepted);
+console.assert(actor.step("retry").accepted);
+console.assert(!actor.step("retry").accepted);
 ```
 
 `machine.verify(100).assertOk()` throws if a rule breaks, the search stops before covering every reachable state, or any lint warning fires. Change `< 2` to `<= 2` to see the three retries that break the limit.
+
+`actor.step(event)` returns a `StepOutcome` with `accepted`, `state` and `effects`. Use `postAccepted` instead of `post` to skip rejected events. For I/O, `await machine.actor(driver)` runs the same machine with a `Driver` that supplies events via `nextEvent(state)` and performs effects via `handle(effect)`.
 
 ## State identity
 

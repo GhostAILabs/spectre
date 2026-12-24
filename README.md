@@ -13,6 +13,12 @@ spectre-fsm = { version = "0.0.1-alpha.3", features = ["verify"] } # MSRV 1.85; 
 
 Install **`spectre-fsm`** on crates.io, PyPI or npm. The `spectre` packages are unrelated. Prebuilt Python wheels and Node addons ship for Linux (x64 & arm64, glibc & Alpine/musl), macOS (arm64), and Windows (x64). On other platforms, build the bindings from source or use the pure JavaScript runtime without native verification.
 
+## [Core primitives](docs/spec/primitives.md#core-primitives)
+
+- **Runtime:** `Machine` computes the next state and effects without I/O. `Driver` supplies events and handles effects. `Actor` pairs the machine with an optional driver. Step synchronously and inspect `StepOutcome.accepted`, or attach a driver and await the actor.
+- **Explicit-state verification:** Rust's `spectre::verify::Verifier` and the bindings' `machine.verify()` check concrete states and steps.
+- **Symbolic verification:** `SmtProof` checks induction over symbolic transitions. The Rust `smt` feature includes `verify`.
+
 ## The job that retried three times
 
 A worker allows two retries. The first two work, so the happy-path test passes. What happens if the queue delivers one more `Retry`? Spectre prints the sequence that breaks the rule:

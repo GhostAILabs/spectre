@@ -20,7 +20,7 @@ stateDiagram-v2
 
 ## What the model checks
 
-### Part 1 — Exhaustive BFS (`spectre.Model`)
+### Part 1 — Exhaustive BFS (`spectre.Machine`)
 - Only a `Draft` payment can emit `Charge`, and only once.
 - Pending and completed refunds together never exceed the captured amount. `Refunded` requires an exact match.
 - `Cancelled` and `Refunded` ignore further events and emit no effects.

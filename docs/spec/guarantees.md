@@ -18,7 +18,7 @@ Use deterministic transitions, rules and event generation with fixed context. In
 
 ## The `state_key` contract
 
-`model.state_key(...)` changes which BFS states count as already visited. The first state for a key represents all others when generating future steps. Rules still see concrete states. `exhaustive` now describes the keyed graph.
+Rust's `verifier.state_key(...)` changes which BFS states count as already visited. The first state for a key represents all others when generating future steps. Rules still see concrete states. `exhaustive` now describes the keyed graph.
 
 Before merging two states, ask: **could any future input distinguish them in a way that matters?** They must agree on enabled events, rule outcomes, target membership and relevant observations. Corresponding steps must produce equivalent effects and the same successor keys. Omit a logging ID only if nothing checked reads it. Do not omit a retry count that changes when cancellation becomes available.
 
@@ -31,7 +31,7 @@ Before merging two states, ask: **could any future input distinguish them in a w
 
 ## Symbolic integer proofs (Rust, `smt` feature)
 
-Use `spectre::smt::SmtProof` for huge or unbounded integer domains with `smt::backend::BuiltIn` (zero-dependency pure Rust) or `smt::backend::Z3`. Write `I` for the declared bounds and invariants together. `SmtProof::verify::<B>()` checks two obligations without enumerating the reachable graph:
+Use `spectre::smt::SmtProof` for huge or unbounded integer domains with `smt::backend::BuiltIn` (zero-dependency pure Rust), `smt::backend::Z3` or `smt::backend::Cvc5`. Write `I` for the declared bounds and invariants together. `SmtProof::verify::<B>()` checks two obligations without enumerating the reachable graph:
 
 1. **`Init ⇒ I`**: every allowed initial assignment satisfies `I`.
 2. **`I && Step ⇒ I′`**: for each guarded transition, every assignment satisfying `I` and the guard still satisfies `I` after the updates.

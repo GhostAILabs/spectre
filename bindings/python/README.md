@@ -24,8 +24,8 @@ def transition(job, event):
     return None
 
 
-model = (
-    spectre.Model(
+machine = (
+    spectre.Machine(
         {"retries": 0, "done": False},
         transition=transition,
         events=["retry", "finish"],
@@ -35,7 +35,12 @@ model = (
     .invariant("retry_limit", lambda job: job["retries"] <= 2)
     .post("stay_done", lambda old, event, new, effects: not old["done"] or new == old)
 )
-report = model.verify(100).assert_ok()
+report = machine.verify(100).assert_ok()
+
+actor = machine.actor()
+assert actor.step("retry").accepted
+assert actor.step("retry").accepted
+assert not actor.step("retry").accepted
 ```
 
 `report.assert_ok()` fails if a rule breaks, the search hits `max_states` before covering every reachable state, or any lint warning fires. Change `< 2` to `<= 2` to see the three retries that break the limit.
@@ -46,7 +51,8 @@ By default, the verifier preserves dictionary insertion order. `{"a": 1, "b": 2}
 
 ## Running and inspecting the machine
 
-- `await model.actor(driver)` runs your verified model with a `Driver` object; `spectre.AsyncioDriver` runs your transition on events from an `asyncio.Queue` with `on_tick(interval_seconds, make_event)` for periodic events.
+- `machine.actor()` returns an `Actor`. `step(event)` returns a `StepOutcome` with `accepted`, `state` and `effects`. Use `post_accepted` instead of `post` to skip rejected events.
+- `await machine.actor(driver)` runs the same machine with a `Driver` that supplies events via `next_event(state)` and performs effects via `handle(effect)`.
 - `model.graph()` extracts a `PhaseGraph` with `.to_mermaid()`, `.to_dot()`, and `.to_latex()`.
 - `spectre.check_lock_order` returns a `LockOrderReport` with `ok`, `cycle`, `states_explored` and `is_exhaustive`. Require both `ok` and `is_exhaustive` to rule out cycles in the model.
 
