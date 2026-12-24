@@ -244,40 +244,30 @@ This only covers [modeled acquisition pairs](spec/guarantees.md#lock-order).
 
 ## Symbolic proofs with SMT
 
-To check a billion-order cap without visiting a billion states, use `SmtProof` (enable `features = ["smt"]` in Rust; built in for Python and TypeScript). Give `SmtProof` an initial count of zero and a transition that increments only below the cap.
+To check a billion-order cap without visiting a billion states, write your `Machine` once using Spectre's dual-mode `smt.*` types (`I64`, `U64`, `I32`, `U32`, `Int`, `Bool`, `Enum`) and guarded step combinators (`smt::when` / `smt::when_with` / `smt::run`), then derive an inductive proof directly via `SmtProof::for_machine` (`features = ["smt"]` in Rust; built in for Python and TypeScript).
 
-The zero-install `BuiltIn` backend checks that the initial count is in bounds and that every allowed step preserves the bound without an external solver; use `Z3` or `Cvc5` (with `Z3::ensure_installed()` / `Cvc5::ensure_installed()` in Rust, `Z3.ensure_installed()` / `Cvc5.ensure_installed()` in Python, or `Z3.ensureInstalled()` / `Cvc5.ensureInstalled()` in TypeScript to auto-download and SHA-256-verify a cached solver binary) for relational invariants. This proves a property of the symbolic transition, not its equivalence to your production code.
-
-Rust declares `smt = ["verify"]`, so enabling `smt` also enables explicit-state verification. Build guards with `SymBool` and arithmetic with `SymInt`. For `+`, `-`, `*`, `div` and `mod`, Rust supports `+`, `-`, `*`, `/` and `%`; Python and TypeScript expose `.div()` and `.mod()` for integer quotient and remainder.
-
-For example, split a fresh input into boxes and loose items on each step:
+The zero-install `BuiltIn` backend proves per-variable bounds via interval refinement; use `Z3` or `Cvc5` (with `Z3::ensure_installed()` / `Cvc5::ensure_installed()`, `Z3.ensure_installed()` / `Cvc5.ensure_installed()`, or `Z3.ensureInstalled()` / `Cvc5.ensureInstalled()`) for relational invariants.
 
 ```python
-from spectre import SmtProof, SymInt
+from spectre import Machine, SmtProof, smt
 
-items = SymInt.var("items")
-proof = (
-    SmtProof().var("boxes", 0, 10).var("loose", 0, 9)
-    .init((SymInt.var("boxes") == 0) & (SymInt.var("loose") == 0))
-    .invariant("loose items fit in one box", SymInt.var("loose") < 10)
-    .transition("pack", True, {"boxes": items.div(10), "loose": items.mod(10)},
-                params={"items": (1, 100)})
+pack_machine = Machine(
+    {"boxes": smt.U64(0), "loose": smt.U64(0)},
+    transition=lambda s, items: smt.run(
+        smt.when((items >= 1) & (items <= 100), {"boxes": items.div(10), "loose": items.mod(10)})
+    ),
+    events=lambda _s: (smt.U64(15),),
 )
-proof.verify().assert_ok()
+SmtProof.for_machine(pack_machine, events={"pack": smt.U64}).invariant(
+    "loose items fit in one box", lambda s: s["loose"] < 10
+).verify().assert_ok()
 ```
 
-`params` are inputs to one transition, not persistent state. TypeScript takes them as the fourth argument (`{ items: [1, 100] }`); Rust uses `transition_with_params(name, params, guard, updates)`.
+- **One source of truth:** the same `Machine` runs concretely in `Actor`, explores reachable states via BFS (`Proof` / `machine.verify()`), and derives an inductive `SmtProof` via `SmtProof::for_machine` (Python: `SmtProof.for_machine`, TypeScript: `SmtProof.forMachine`).
+- **Automatic integer bounds:** `smt::U64`, `I64`, `I32`, and `U32` enforce their exact bit-width bounds as implicit SMT invariants, catching overflow/underflow automatically.
+- **Opaque non-SMT field protection:** `#[derive(SmtState)]` (Rust) and opaque sentinels / `Proxy` (Python & TypeScript) prevent non-SMT metadata fields from leaking into symbolic extraction.
+- **Environment assumptions:** `.assume(name, pred)` conjoins assumptions into both initial states (reporting `Vacuous` if unsatisfiable) and every transition pre-state, and records them in `report.assumptions`.
 
-Use `.assume(name, expr)` on `SmtProof` to state named environment assumptions once rather than repeating them in every transition guard: assumptions are conjoined into both the initial-state query (`init ∧ assumptions` — reporting `Vacuous` if unsatisfiable) and every transition's pre-state query, and are recorded in `report.assumptions()` (Rust) / `report.assumptions` (Python & TypeScript) and `format_pretty()`.
-
-### Deriving an `SmtProof` directly from your `Machine` (`SmtProof::for_machine`)
-
-Instead of maintaining a separate symbolic model alongside your concrete `Machine`, write your state and transition once using Spectre's dual-mode `smt.*` types (`I64`, `U64`, `I32`, `U32`, `Int`, `Bool`, `Enum`) and guarded step combinators (`smt::when` / `smt::when_with` / `smt::run`):
-
-- **One source of truth:** the exact same `Machine` runs concretely in `Actor`, explores reachable states via explicit-state BFS (`Proof` / `machine.verify()`), and extracts an inductive `SmtProof` via `SmtProof::for_machine(...)` (Python: `SmtProof.for_machine(machine, events=...)`, TypeScript: `SmtProof.forMachine(machine, { events })`).
-- **Automatic integer bounds & overflow detection:** `smt::U64` enforces `[0, 2^64 - 1]` (and `I64`, `I32`, `U32` enforce their exact bit-width ranges) as implicit SMT invariants, catching arithmetic overflow/underflow automatically.
-- **Opaque non-SMT field protection:** in Rust `#[derive(SmtState)]` enforces at compile time that all state fields are `smt::*` types, and in Python & TypeScript an opaque sentinel / `Proxy` keeps metadata fields (like `order_id: str`) out of the symbolic model and throws `TypeError` immediately if a transition reads a non-SMT field during symbolic extraction.
-
-`report.is_inductive_step()` in Rust, `report.is_inductive_step` in Python and `report.isInductiveStep` in TypeScript identify a counterexample to the induction step. A failed induction step can start in an unreachable state. Check reachability before treating it as a production bug. `SmtOutcome::Vacuous` (`report.is_vacuous()` in Rust) is not a proof. Check for contradictory initial constraints or a missing invariant. `report.is_unknown()` means the prover couldn't decide.
+`report.is_inductive_step()` (Rust) / `report.is_inductive_step` (Python) / `report.isInductiveStep` (TypeScript) identifies a counterexample to the induction step. `SmtOutcome::Vacuous` (`report.is_vacuous()`) is not a proof; `report.is_unknown()` means the prover couldn't decide.
 
 **Next:** [Try the inventory proof](../examples/rust/inventory_management/inventory_management.rs), [explore Concurrent Payments (BFS + BuiltIn + Z3 + cvc5)](../examples/rust/concurrent_payments/concurrent_payments.rs), [review proof limits](spec/guarantees.md) or [browse all documentation](README.md).

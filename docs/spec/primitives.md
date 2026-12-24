@@ -14,7 +14,7 @@
 ## Verification engines
 
 - **Explicit-state verifier:** `spectre::verify::Proof` in Rust, `machine.verify()` in Python and TypeScript. Check concrete steps and paths using the rules below.
-- **Symbolic SMT prover:** `SmtProof` checks initial constraints and preservation of invariants under symbolic transitions with `BuiltIn`, `Z3` or `Cvc5`. It does not infer a symbolic transition from a `Machine`. See [proof obligations](guarantees.md#symbolic-integer-proofs-rust-python--typescript) and the [parameterized example](../guide.md#symbolic-proofs-with-smt).
+- **Symbolic SMT prover:** `SmtProof` checks initial constraints and preservation of invariants under symbolic transitions with `BuiltIn`, `Z3` or `Cvc5`. Use `SmtProof::for_machine` (`SmtProof.for_machine` / `SmtProof.forMachine`) with dual-mode `smt.*` types to derive the symbolic proof directly from your production `Machine`. See [proof obligations](guarantees.md#symbolic-integer-proofs-rust-python--typescript) and the [SMT guide](../guide.md#symbolic-proofs-with-smt).
 
 ## Layer 0: verification primitives
 

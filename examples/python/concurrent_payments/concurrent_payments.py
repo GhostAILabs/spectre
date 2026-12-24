@@ -189,103 +189,96 @@ class PaymentDriver:
 
 
 # ============================================================================
-# Part 2: Unbounded-Length SMT Inductive Proofs ($10B Ledger Conservation)
+# Part 2: Machine-Derived SMT Inductive Proofs ($10B Ledger Conservation)
 # ============================================================================
 
+from spectre import smt
 
-def payment_balance_bounds_proof() -> spectre.SmtProof:
-    balance = spectre.SymInt.var("balance")
-    return (
-        spectre.SmtProof()
-        .var("balance", 0, MAX_CENTS)
-        .init(balance == 0)
-        .invariant("balance stays within 0..=$10B", (balance >= 0) & (balance <= MAX_CENTS))
-        .transition("credit_dollar", balance <= (MAX_CENTS - 100), {"balance": balance + 100})
-        .transition("debit_dollar", balance >= 100, {"balance": balance - 100})
+
+def _escrow_step(s: dict, ev: str) -> smt.Step:
+    if ev == "credit_dollar":
+        return smt.when(s["balance"] <= (MAX_CENTS - 100), {"balance": s["balance"] + 100})
+    return smt.when(s["balance"] >= 100, {"balance": s["balance"] - 100})
+
+
+ESCROW_MACHINE = spectre.Machine(
+    {"balance": smt.U64(0)},
+    transition=lambda s, e: smt.run(_escrow_step(s, e)),
+    events=lambda _s: ("credit_dollar", "debit_dollar"),
+)
+
+
+def _ledger_step(s: dict, ev: dict) -> smt.Step:
+    kind, amt = ev["type"], ev["amount"]
+    if kind == "deposit":
+        return smt.when(
+            (amt >= 1) & ((s["total_deposited"] + amt) <= MAX_CENTS),
+            {**s, "available": s["available"] + amt, "total_deposited": s["total_deposited"] + amt},
+        )
+    if kind == "place_hold":
+        return smt.when(
+            (amt >= 1) & (s["available"] >= amt),
+            {**s, "available": s["available"] - amt, "reserved": s["reserved"] + amt},
+        )
+    if kind == "settle_hold":
+        return smt.when(
+            (amt >= 1) & (s["reserved"] >= amt),
+            {**s, "reserved": s["reserved"] - amt, "settled": s["settled"] + amt},
+        )
+    if kind == "release_hold":
+        return smt.when(
+            (amt >= 1) & (s["reserved"] >= amt),
+            {**s, "reserved": s["reserved"] - amt, "available": s["available"] + amt},
+        )
+    # BUG: omits `reserved >= amt` guard before debiting `reserved`!
+    return smt.when(
+        (s["available"] >= 100)
+        & (s["available"] <= MAX_CENTS - 100)
+        & (amt >= 1)
+        & ((s["settled"] + amt) <= MAX_CENTS),
+        {**s, "reserved": s["reserved"] - amt, "settled": s["settled"] + amt},
     )
 
 
-def payment_ledger_conservation_proof() -> spectre.SmtProof:
-    available = spectre.SymInt.var("available")
-    reserved = spectre.SymInt.var("reserved")
-    settled = spectre.SymInt.var("settled")
-    total_deposited = spectre.SymInt.var("total_deposited")
-    amount = spectre.SymInt.var("amount")
-    return (
-        spectre.SmtProof()
-        .var("available", 0, MAX_CENTS)
-        .var("reserved", 0, MAX_CENTS)
-        .var("settled", 0, MAX_CENTS)
-        .var("total_deposited", 0, MAX_CENTS)
-        .var("amount", 1, MAX_CENTS)
-        .init(
-            (available == 0)
-            & (reserved == 0)
-            & (settled == 0)
-            & (total_deposited == 0)
-            & (amount >= 1)
-            & (amount <= MAX_CENTS)
-        )
-        .invariant(
-            "ledger conservation: available + reserved + settled == total_deposited",
-            (available + reserved + settled) == total_deposited,
-        )
-        .transition(
-            "deposit",
-            (total_deposited + amount) <= MAX_CENTS,
-            {"available": available + amount, "total_deposited": total_deposited + amount},
-        )
-        .transition(
-            "place_hold",
-            available >= amount,
-            {"available": available - amount, "reserved": reserved + amount},
-        )
-        .transition(
-            "settle_hold",
-            reserved >= amount,
-            {"reserved": reserved - amount, "settled": settled + amount},
-        )
-        .transition(
-            "release_hold",
-            reserved >= amount,
-            {"reserved": reserved - amount, "available": available + amount},
-        )
+LEDGER_MACHINE = spectre.Machine(
+    {
+        "available": smt.U64(0),
+        "reserved": smt.U64(0),
+        "settled": smt.U64(0),
+        "total_deposited": smt.U64(0),
+    },
+    transition=lambda s, e: smt.run(_ledger_step(s, e)),
+    events=lambda _s: (),
+)
+
+
+def payment_balance_bounds_proof() -> spectre.SmtProofBuilder:
+    return spectre.SmtProof.for_machine(
+        ESCROW_MACHINE,
+        events={"credit_dollar": "credit_dollar", "debit_dollar": "debit_dollar"},
+    ).invariant("balance stays within 0..=$10B", lambda s: s["balance"] <= MAX_CENTS)
+
+
+def payment_ledger_conservation_proof() -> spectre.SmtProofBuilder:
+    return spectre.SmtProof.for_machine(
+        LEDGER_MACHINE,
+        events={
+            name: {"type": name, "amount": smt.U64}
+            for name in ("deposit", "place_hold", "settle_hold", "release_hold")
+        },
+    ).invariant(
+        "ledger conservation: available + reserved + settled == total_deposited",
+        lambda s: (s["available"] + s["reserved"] + s["settled"]).eq(s["total_deposited"]),
     )
 
 
-def buggy_payment_settle_proof() -> spectre.SmtProof:
-    available = spectre.SymInt.var("available")
-    reserved = spectre.SymInt.var("reserved")
-    settled = spectre.SymInt.var("settled")
-    total_deposited = spectre.SymInt.var("total_deposited")
-    amount = spectre.SymInt.var("amount")
-    return (
-        spectre.SmtProof()
-        .var("available", 0, MAX_CENTS)
-        .var("reserved", 0, MAX_CENTS)
-        .var("settled", 0, MAX_CENTS)
-        .var("total_deposited", 0, MAX_CENTS)
-        .var("amount", 1, MAX_CENTS)
-        .init(
-            (available == 0)
-            & (reserved == 0)
-            & (settled == 0)
-            & (total_deposited == 0)
-            & (amount >= 1)
-            & (amount <= MAX_CENTS)
-        )
-        .invariant(
-            "ledger conservation: available + reserved + settled == total_deposited",
-            (available + reserved + settled) == total_deposited,
-        )
-        # BUG: omits `reserved >= amount` guard before debiting `reserved`!
-        .transition(
-            "settle_unguarded",
-            (available >= 100)
-            & (available <= MAX_CENTS - 100)
-            & ((settled + amount) <= MAX_CENTS),
-            {"reserved": reserved - amount, "settled": settled + amount},
-        )
+def buggy_payment_settle_proof() -> spectre.SmtProofBuilder:
+    return spectre.SmtProof.for_machine(
+        LEDGER_MACHINE,
+        events={"settle_unguarded": {"type": "settle_unguarded", "amount": smt.U64}},
+    ).invariant(
+        "ledger conservation: available + reserved + settled == total_deposited",
+        lambda s: (s["available"] + s["reserved"] + s["settled"]).eq(s["total_deposited"]),
     )
 
 
@@ -309,7 +302,8 @@ def _verify_relational_backend(
     assert refuted.is_counterexample
     assert refuted.phase == "step:settle_unguarded"
     assert refuted.counterexample is not None
-    assert refuted.counterexample["reserved"] < refuted.counterexample["amount"]
+    amt_key = next(k for k in refuted.counterexample if k.endswith("amount"))
+    assert refuted.counterexample["reserved"] < refuted.counterexample[amt_key]
     print(f"PASS [SMT {expected_method} bug refutation]: {refuted.format_compact()}")
 
 

@@ -17,11 +17,13 @@
 //!   concrete relational counterexample.
 
 use spectre::smt::backend::{BuiltIn, Cvc5, SmtBackend, Z3};
-use spectre::smt::{SmtConfig, SmtOutcome, SmtProof, SymInt};
+use spectre::smt::{
+    self, SmtConfig, SmtEvent, SmtOutcome, SmtProof, SmtProofBuilder, SmtState, Symbolic,
+};
 use spectre::{Actor, HasPhase, Machine, Phase};
 const MAX_ATTEMPTS: u8 = 2;
 /// $10,000,000,000.00 represented in integer cents for unbounded SMT proofs.
-const MAX_CENTS: i128 = 1_000_000_000_000;
+const MAX_CENTS: u64 = 1_000_000_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PaymentLock {
@@ -129,137 +131,191 @@ impl Machine for PaymentMachine {
 }
 
 // ============================================================================
-// Part 2: Unbounded-Length SMT Inductive Proofs ($10B Ledger Conservation)
+// Part 2: Machine-Derived SMT Inductive Proofs ($10B Ledger Conservation)
 // ============================================================================
 
-/// Zero-install `BuiltIn` proof: a single escrow bucket stays within `0..=MAX_CENTS` ($10B)
-/// across unbounded $1 credit/debit steps without any external solver.
-fn payment_balance_bounds_proof() -> SmtProof {
-    let balance = SymInt::var("balance");
-
-    SmtProof::new()
-        .var("balance", 0, MAX_CENTS)
-        .init(balance.eq(0))
-        .invariant(
-            "balance stays within 0..=$10B",
-            balance.ge(0).and(balance.le(MAX_CENTS)),
-        )
-        .transition(
-            "credit_dollar",
-            balance.le(MAX_CENTS - 100),
-            [("balance", &balance + 100)],
-        )
-        .transition(
-            "debit_dollar",
-            balance.ge(100),
-            [("balance", &balance - 100)],
-        )
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SmtState)]
+struct EscrowState {
+    balance: smt::U64,
+}
+impl HasPhase for EscrowState {
+    type Phase = ();
+    fn phase(&self) {}
 }
 
-/// Relational conservation proof: `available + reserved + settled == total_deposited`
-/// across all balances up to $10B (`MAX_CENTS`) for unbounded execution lengths.
-fn payment_ledger_conservation_proof() -> SmtProof {
-    let available = SymInt::var("available");
-    let reserved = SymInt::var("reserved");
-    let settled = SymInt::var("settled");
-    let total_deposited = SymInt::var("total_deposited");
-    let amount = SymInt::var("amount");
-
-    SmtProof::new()
-        .var("available", 0, MAX_CENTS)
-        .var("reserved", 0, MAX_CENTS)
-        .var("settled", 0, MAX_CENTS)
-        .var("total_deposited", 0, MAX_CENTS)
-        .var("amount", 1, MAX_CENTS)
-        .init(
-            available
-                .eq(0)
-                .and(reserved.eq(0))
-                .and(settled.eq(0))
-                .and(total_deposited.eq(0))
-                .and(amount.ge(1))
-                .and(amount.le(MAX_CENTS)),
-        )
-        .invariant(
-            "ledger conservation: available + reserved + settled == total_deposited",
-            (&available + &reserved + &settled).eq(&total_deposited),
-        )
-        .transition(
-            "deposit",
-            (&total_deposited + &amount).le(MAX_CENTS),
-            [
-                ("available", &available + &amount),
-                ("total_deposited", &total_deposited + &amount),
-            ],
-        )
-        .transition(
-            "place_hold",
-            available.ge(&amount),
-            [
-                ("available", &available - &amount),
-                ("reserved", &reserved + &amount),
-            ],
-        )
-        .transition(
-            "settle_hold",
-            reserved.ge(&amount),
-            [
-                ("reserved", &reserved - &amount),
-                ("settled", &settled + &amount),
-            ],
-        )
-        .transition(
-            "release_hold",
-            reserved.ge(&amount),
-            [
-                ("reserved", &reserved - &amount),
-                ("available", &available + &amount),
-            ],
-        )
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SmtEvent)]
+enum EscrowEvent {
+    CreditDollar,
+    DebitDollar,
 }
 
-/// Deliberately buggy ledger where `settle_unguarded` omits the `reserved >= amount` guard
-/// (allowing `reserved` to go negative while crediting `settled` from thin air).
-fn buggy_payment_settle_proof() -> SmtProof {
-    let available = SymInt::var("available");
-    let reserved = SymInt::var("reserved");
-    let settled = SymInt::var("settled");
-    let total_deposited = SymInt::var("total_deposited");
-    let amount = SymInt::var("amount");
+struct EscrowMachine;
 
-    SmtProof::new()
-        .var("available", 0, MAX_CENTS)
-        .var("reserved", 0, MAX_CENTS)
-        .var("settled", 0, MAX_CENTS)
-        .var("total_deposited", 0, MAX_CENTS)
-        .var("amount", 1, MAX_CENTS)
-        .init(
-            available
-                .eq(0)
-                .and(reserved.eq(0))
-                .and(settled.eq(0))
-                .and(total_deposited.eq(0))
-                .and(amount.ge(1))
-                .and(amount.le(MAX_CENTS)),
+impl Symbolic for EscrowMachine {
+    fn step(s: &EscrowState, e: &EscrowEvent) -> smt::Step<EscrowState> {
+        match e {
+            EscrowEvent::CreditDollar => smt::when(
+                s.balance.le(MAX_CENTS - 100),
+                EscrowState {
+                    balance: &s.balance + 100u64,
+                },
+            ),
+            EscrowEvent::DebitDollar => smt::when(
+                s.balance.ge(100u64),
+                EscrowState {
+                    balance: &s.balance - 100u64,
+                },
+            ),
+        }
+    }
+}
+
+impl Machine for EscrowMachine {
+    type State = EscrowState;
+    type Event = EscrowEvent;
+    type Effect = ();
+    type Ctx = ();
+    fn transition(s: &Self::State, e: &Self::Event, _: &()) -> Option<(Self::State, Vec<()>)> {
+        smt::run(Self::step(s, e))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SmtState)]
+struct LedgerState {
+    available: smt::U64,
+    reserved: smt::U64,
+    settled: smt::U64,
+    total_deposited: smt::U64,
+}
+impl HasPhase for LedgerState {
+    type Phase = ();
+    fn phase(&self) {}
+}
+
+impl LedgerState {
+    fn zero() -> Self {
+        Self {
+            available: smt::U64::new(0),
+            reserved: smt::U64::new(0),
+            settled: smt::U64::new(0),
+            total_deposited: smt::U64::new(0),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SmtEvent)]
+enum LedgerEvent {
+    Deposit { amount: smt::U64 },
+    PlaceHold { amount: smt::U64 },
+    SettleHold { amount: smt::U64 },
+    ReleaseHold { amount: smt::U64 },
+}
+
+struct LedgerMachine;
+
+impl Symbolic for LedgerMachine {
+    fn step(s: &LedgerState, e: &LedgerEvent) -> smt::Step<LedgerState> {
+        match e {
+            LedgerEvent::Deposit { amount } => smt::when(
+                amount.ge(1u64) & (&s.total_deposited + amount).le(MAX_CENTS),
+                LedgerState {
+                    available: &s.available + amount,
+                    total_deposited: &s.total_deposited + amount,
+                    ..s.clone()
+                },
+            ),
+            LedgerEvent::PlaceHold { amount } => smt::when(
+                amount.ge(1u64) & s.available.ge(amount),
+                LedgerState {
+                    available: &s.available - amount,
+                    reserved: &s.reserved + amount,
+                    ..s.clone()
+                },
+            ),
+            LedgerEvent::SettleHold { amount } => smt::when(
+                amount.ge(1u64) & s.reserved.ge(amount),
+                LedgerState {
+                    reserved: &s.reserved - amount,
+                    settled: &s.settled + amount,
+                    ..s.clone()
+                },
+            ),
+            LedgerEvent::ReleaseHold { amount } => smt::when(
+                amount.ge(1u64) & s.reserved.ge(amount),
+                LedgerState {
+                    reserved: &s.reserved - amount,
+                    available: &s.available + amount,
+                    ..s.clone()
+                },
+            ),
+        }
+    }
+}
+
+impl Machine for LedgerMachine {
+    type State = LedgerState;
+    type Event = LedgerEvent;
+    type Effect = ();
+    type Ctx = ();
+    fn transition(s: &Self::State, e: &Self::Event, _: &()) -> Option<(Self::State, Vec<()>)> {
+        smt::run(Self::step(s, e))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SmtEvent)]
+enum BuggySettleEvent {
+    SettleUnguarded { amount: smt::U64 },
+}
+
+/// Deliberately buggy ledger where `SettleUnguarded` omits the `reserved >= amount` guard.
+struct BuggySettleMachine;
+
+impl Symbolic for BuggySettleMachine {
+    fn step(s: &LedgerState, e: &BuggySettleEvent) -> smt::Step<LedgerState> {
+        let BuggySettleEvent::SettleUnguarded { amount } = e;
+        smt::when(
+            s.available.ge(100u64)
+                & s.available.le(MAX_CENTS - 100)
+                & amount.ge(1u64)
+                & (&s.settled + amount).le(MAX_CENTS),
+            LedgerState {
+                reserved: &s.reserved - amount,
+                settled: &s.settled + amount,
+                ..s.clone()
+            },
         )
-        .invariant(
-            "ledger conservation: available + reserved + settled == total_deposited",
-            (&available + &reserved + &settled).eq(&total_deposited),
-        )
-        // BUG: omits `reserved.ge(&amount)` guard before debiting `reserved`!
-        // Guarding on an interior `available` range keeps Stage 1 corner sampling from hitting it
-        // trivially so Z3 and cvc5 themselves produce the relational counterexample.
-        .transition(
-            "settle_unguarded",
-            available
-                .ge(100)
-                .and(available.le(MAX_CENTS - 100))
-                .and((&settled + &amount).le(MAX_CENTS)),
-            [
-                ("reserved", &reserved - &amount),
-                ("settled", &settled + &amount),
-            ],
-        )
+    }
+}
+
+impl Machine for BuggySettleMachine {
+    type State = LedgerState;
+    type Event = BuggySettleEvent;
+    type Effect = ();
+    type Ctx = ();
+    fn transition(s: &Self::State, e: &Self::Event, _: &()) -> Option<(Self::State, Vec<()>)> {
+        smt::run(Self::step(s, e))
+    }
+}
+
+fn payment_balance_bounds_proof() -> SmtProofBuilder<EscrowMachine> {
+    SmtProof::for_machine::<EscrowMachine>(&EscrowState {
+        balance: smt::U64::new(0),
+    })
+    .invariant("balance stays within 0..=$10B", |s| s.balance.le(MAX_CENTS))
+}
+
+fn payment_ledger_conservation_proof() -> SmtProofBuilder<LedgerMachine> {
+    SmtProof::for_machine::<LedgerMachine>(&LedgerState::zero()).invariant(
+        "ledger conservation: available + reserved + settled == total_deposited",
+        |s| (&s.available + &s.reserved + &s.settled).eq(&s.total_deposited),
+    )
+}
+
+fn buggy_payment_settle_proof() -> SmtProofBuilder<BuggySettleMachine> {
+    SmtProof::for_machine::<BuggySettleMachine>(&LedgerState::zero()).invariant(
+        "ledger conservation: available + reserved + settled == total_deposited",
+        |s| (&s.available + &s.reserved + &s.settled).eq(&s.total_deposited),
+    )
 }
 
 fn is_runnable(bin: &str) -> bool {
@@ -316,9 +372,13 @@ fn assert_relational_backend<B: SmtBackend>(
     let buggy = buggy_payment_settle_proof().verify_with(backend, cfg);
     match &buggy.outcome {
         SmtOutcome::Counterexample { phase, values, .. } => {
-            assert_eq!(phase, "step:settle_unguarded");
+            assert_eq!(phase, "step:SettleUnguarded");
             let reserved = values["reserved"];
-            let amount = values["amount"];
+            let amount = *values
+                .iter()
+                .find(|(k, _)| k.ends_with("amount"))
+                .expect("counterexample must include amount parameter")
+                .1;
             assert!(
                 reserved < amount,
                 "{expected_method} counterexample must violate reserved >= amount, got reserved={reserved}, amount={amount}"
