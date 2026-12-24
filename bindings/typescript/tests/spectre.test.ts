@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import * as spectre from "../index";
 import { checkLockOrder, Model } from "../index";
 
@@ -1574,5 +1577,179 @@ describe("spectre-fsm", () => {
     const finalState = await actor.run();
     expect(finalState).toEqual({ total: 15, processed: [1, 2, 3, 4, 5] });
     expect(actor.pendingEvents).toEqual([]);
+  });
+
+  test("native addon resolution detects musl vs glibc and follows platform candidate order", () => {
+    const internalNative = (
+      require("../index.js") as Record<
+        symbol,
+        {
+          isMusl: (env?: Record<string, unknown>) => boolean;
+          getNativeCandidates: (
+            env?: Record<string, unknown>
+          ) => Array<{ path: string; useDlopen: boolean }>;
+          resolveNativeCandidate: (
+            env?: Record<string, unknown>
+          ) => { path: string; useDlopen: boolean } | null;
+        }
+      >
+    )[Symbol.for("spectre.internal.native")];
+
+    expect(internalNative).toBeDefined();
+
+    // Non-Linux platforms are never musl
+    expect(internalNative.isMusl({ platform: "darwin" })).toBe(false);
+    expect(internalNative.isMusl({ platform: "win32" })).toBe(false);
+
+    // Linux glibc detected via process.report header
+    expect(
+      internalNative.isMusl({
+        platform: "linux",
+        getReport: () => ({ header: { glibcVersionRuntime: "2.39" } }),
+        existsSync: () => true,
+      })
+    ).toBe(false);
+
+    // Linux musl detected via missing glibcVersionRuntime in process.report header
+    expect(
+      internalNative.isMusl({
+        platform: "linux",
+        getReport: () => ({ header: {} }),
+        existsSync: () => false,
+      })
+    ).toBe(true);
+
+    // Fallback to /etc/alpine-release when process.report is unavailable or throws
+    expect(
+      internalNative.isMusl({
+        platform: "linux",
+        getReport: () => {
+          throw new Error("report disabled");
+        },
+        existsSync: (p: string) => p === "/etc/alpine-release",
+      })
+    ).toBe(true);
+    expect(
+      internalNative.isMusl({
+        platform: "linux",
+        getReport: null,
+        existsSync: () => false,
+      })
+    ).toBe(false);
+
+    // Candidate order on Linux musl (x64 & arm64)
+    const muslX64 = internalNative
+      .getNativeCandidates({
+        platform: "linux",
+        arch: "x64",
+        baseDir: "/pkg",
+        getReport: () => ({ header: {} }),
+      })
+      .map((c) => path.relative("/pkg", c.path));
+    expect(muslX64).toEqual([
+      "spectre_js.linux-x64-musl.node",
+      "spectre_js.linux-x64.node",
+      "spectre_js.node",
+      path.join("target", "release", "libspectre_js.so"),
+      path.join("target", "debug", "libspectre_js.so"),
+    ]);
+
+    const muslArm64 = internalNative
+      .getNativeCandidates({
+        platform: "linux",
+        arch: "arm64",
+        baseDir: "/pkg",
+        getReport: () => ({ header: {} }),
+      })
+      .map((c) => path.relative("/pkg", c.path));
+    expect(muslArm64.slice(0, 3)).toEqual([
+      "spectre_js.linux-arm64-musl.node",
+      "spectre_js.linux-arm64.node",
+      "spectre_js.node",
+    ]);
+
+    // Candidate order on Linux glibc (x64 & arm64)
+    const glibcX64 = internalNative
+      .getNativeCandidates({
+        platform: "linux",
+        arch: "x64",
+        baseDir: "/pkg",
+        getReport: () => ({ header: { glibcVersionRuntime: "2.39" } }),
+      })
+      .map((c) => path.relative("/pkg", c.path));
+    expect(glibcX64).toEqual([
+      "spectre_js.linux-x64-gnu.node",
+      "spectre_js.linux-x64.node",
+      "spectre_js.node",
+      path.join("target", "release", "libspectre_js.so"),
+      path.join("target", "debug", "libspectre_js.so"),
+    ]);
+
+    // Candidate order on macOS arm64 & Windows x64
+    const darwinArm64 = internalNative
+      .getNativeCandidates({
+        platform: "darwin",
+        arch: "arm64",
+        baseDir: "/pkg",
+      })
+      .map((c) => path.relative("/pkg", c.path));
+    expect(darwinArm64).toEqual([
+      "spectre_js.darwin-arm64.node",
+      "spectre_js.node",
+      path.join("target", "release", "libspectre_js.dylib"),
+      path.join("target", "debug", "libspectre_js.dylib"),
+    ]);
+
+    const winX64 = internalNative
+      .getNativeCandidates({
+        platform: "win32",
+        arch: "x64",
+        baseDir: "/pkg",
+      })
+      .map((c) => path.relative("/pkg", c.path));
+    expect(winX64).toEqual([
+      "spectre_js.win32-x64.node",
+      "spectre_js.node",
+      path.join("target", "release", "spectre_js.dll"),
+      path.join("target", "debug", "spectre_js.dll"),
+    ]);
+
+    // Real filesystem resolution: musl prefers -musl.node while glibc ignores -musl.node and picks .node
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "spectre-native-test-"));
+    try {
+      const muslFile = path.join(tmpDir, "spectre_js.linux-x64-musl.node");
+      const glibcFile = path.join(tmpDir, "spectre_js.linux-x64.node");
+      fs.writeFileSync(muslFile, "");
+      fs.writeFileSync(glibcFile, "");
+
+      const muslResolved = internalNative.resolveNativeCandidate({
+        platform: "linux",
+        arch: "x64",
+        baseDir: tmpDir,
+        getReport: () => ({ header: {} }),
+      });
+      expect(muslResolved).toEqual({ path: muslFile, useDlopen: false });
+
+      const glibcResolved = internalNative.resolveNativeCandidate({
+        platform: "linux",
+        arch: "x64",
+        baseDir: tmpDir,
+        getReport: () => ({ header: { glibcVersionRuntime: "2.39" } }),
+      });
+      expect(glibcResolved).toEqual({ path: glibcFile, useDlopen: false });
+
+      // When -gnu.node is also present on glibc, -gnu.node takes precedence over plain linux-x64.node
+      const gnuFile = path.join(tmpDir, "spectre_js.linux-x64-gnu.node");
+      fs.writeFileSync(gnuFile, "");
+      const gnuResolved = internalNative.resolveNativeCandidate({
+        platform: "linux",
+        arch: "x64",
+        baseDir: tmpDir,
+        getReport: () => ({ header: { glibcVersionRuntime: "2.39" } }),
+      });
+      expect(gnuResolved).toEqual({ path: gnuFile, useDlopen: false });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

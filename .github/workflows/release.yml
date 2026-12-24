@@ -214,12 +214,34 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            artifact_name: linux-x64
+            artifact_name: linux-x64-glibc
             manylinux: auto
+            target: x86_64-unknown-linux-gnu
             sdist: true
+          - os: ubuntu-latest
+            artifact_name: linux-x64-musl
+            manylinux: musllinux_1_2
+            target: x86_64-unknown-linux-musl
+            sdist: false
+          - os: ubuntu-24.04-arm
+            artifact_name: linux-arm64-glibc
+            manylinux: auto
+            target: aarch64-unknown-linux-gnu
+            sdist: false
+          - os: ubuntu-24.04-arm
+            artifact_name: linux-arm64-musl
+            manylinux: musllinux_1_2
+            target: aarch64-unknown-linux-musl
+            sdist: false
           - os: macos-latest
             artifact_name: macos-arm64
             manylinux: ""
+            target: aarch64-apple-darwin
+            sdist: false
+          - os: windows-latest
+            artifact_name: windows-x64
+            manylinux: ""
+            target: x86_64-pc-windows-msvc
             sdist: false
     runs-on: ${{ matrix.os }}
     steps:
@@ -249,17 +271,19 @@ jobs:
           working-directory: bindings/python
           command: build
           args: --release --out dist
+          target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
 
       - name: Clean Rust build artifacts
         if: runner.os == 'Linux'
         run: sudo rm -rf target bindings/python/target
 
-      - name: Smoke-test built Python wheel
+      - name: Smoke-test built Python wheel (native Unix)
+        if: runner.os != 'Windows' && !startsWith(matrix.manylinux, 'musllinux')
         run: |
-          python3 -m venv /tmp/spectre-wheel-smoke
-          /tmp/spectre-wheel-smoke/bin/pip install --no-deps bindings/python/dist/*.whl
-          /tmp/spectre-wheel-smoke/bin/python - <<'PY'
+          python3 -m venv "${{ runner.temp }}/spectre-wheel-smoke"
+          "${{ runner.temp }}/spectre-wheel-smoke/bin/pip" install --no-deps bindings/python/dist/*.whl
+          "${{ runner.temp }}/spectre-wheel-smoke/bin/python" - <<'PY'
           import spectre
           report = spectre.Model(
               0,
@@ -270,6 +294,44 @@ jobs:
           ).invariant("bounded", lambda s: s <= 2).verify(100).assert_ok()
           assert report.exhaustive and report.states_explored == 3
           print(f"Python wheel smoke-test passed: {report.format_compact()}")
+          PY
+
+      - name: Smoke-test built Python wheel (Alpine musl container)
+        if: startsWith(matrix.manylinux, 'musllinux')
+        run: |
+          docker run --rm -v "${PWD}/bindings/python/dist:/dist:ro" python:3.12-alpine sh -eu -c '
+            pip install --no-deps /dist/*.whl
+            python3 - <<'"'"'PY'"'"'
+          import spectre
+          report = spectre.Model(
+              0,
+              transition=lambda s, ev: (s + ev, []),
+              events=lambda s: [1] if s < 2 else [],
+              phase=str,
+              terminal=lambda s: s == 2,
+          ).invariant("bounded", lambda s: s <= 2).verify(100).assert_ok()
+          assert report.exhaustive and report.states_explored == 3
+          print(f"Python musllinux wheel smoke-test passed: {report.format_compact()}")
+          PY
+          '
+
+      - name: Smoke-test built Python wheel (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          python -m venv "${RUNNER_TEMP}/spectre-wheel-smoke"
+          "${RUNNER_TEMP}/spectre-wheel-smoke/Scripts/pip.exe" install --no-deps bindings/python/dist/*.whl
+          "${RUNNER_TEMP}/spectre-wheel-smoke/Scripts/python.exe" - <<'PY'
+          import spectre
+          report = spectre.Model(
+              0,
+              transition=lambda s, ev: (s + ev, []),
+              events=lambda s: [1] if s < 2 else [],
+              phase=str,
+              terminal=lambda s: s == 2,
+          ).invariant("bounded", lambda s: s <= 2).verify(100).assert_ok()
+          assert report.exhaustive and report.states_explored == 3
+          print(f"Python Windows wheel smoke-test passed: {report.format_compact()}")
           PY
 
       - name: Upload Python wheel artifact
@@ -305,8 +367,12 @@ jobs:
       - name: Verify Python dist artifacts
         run: |
           ls -la dist
-          test -n "$(find dist -maxdepth 1 -name '*manylinux*.whl' -print -quit)"
+          test -n "$(find dist -maxdepth 1 -name '*manylinux*x86_64*.whl' -print -quit)"
+          test -n "$(find dist -maxdepth 1 -name '*musllinux*x86_64*.whl' -print -quit)"
+          test -n "$(find dist -maxdepth 1 -name '*manylinux*aarch64*.whl' -print -quit)"
+          test -n "$(find dist -maxdepth 1 -name '*musllinux*aarch64*.whl' -print -quit)"
           test -n "$(find dist -maxdepth 1 -name '*macosx*arm64*.whl' -print -quit)"
+          test -n "$(find dist -maxdepth 1 -name '*win_amd64*.whl' -print -quit)"
           test -n "$(find dist -maxdepth 1 -name '*.tar.gz' -print -quit)"
 
       - name: Publish to PyPI (skip existing files)
@@ -328,33 +394,77 @@ jobs:
           - os: ubuntu-latest
             platform_arch: linux-x64
             lib_name: libspectre_js.so
+            musl: false
+          - os: ubuntu-latest
+            platform_arch: linux-x64-musl
+            lib_name: libspectre_js.so
+            musl: true
+          - os: ubuntu-24.04-arm
+            platform_arch: linux-arm64
+            lib_name: libspectre_js.so
+            musl: false
+          - os: ubuntu-24.04-arm
+            platform_arch: linux-arm64-musl
+            lib_name: libspectre_js.so
+            musl: true
           - os: macos-latest
             platform_arch: darwin-arm64
             lib_name: libspectre_js.dylib
+            musl: false
+          - os: windows-latest
+            platform_arch: win32-x64
+            lib_name: spectre_js.dll
+            musl: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !matrix.musl }}
 
       - uses: actions/setup-node@v4
+        if: ${{ !matrix.musl }}
         with:
           node-version: "22"
 
       - uses: Swatinem/rust-cache@v2
+        if: ${{ !matrix.musl }}
         with:
           workspaces: bindings/typescript -> target
 
       - name: Build native addon (${{ matrix.platform_arch }})
+        if: ${{ !matrix.musl }}
+        shell: bash
         working-directory: bindings/typescript
         run: |
           cargo build --release
           cp "target/release/${{ matrix.lib_name }}" "spectre_js.${{ matrix.platform_arch }}.node"
 
       - name: Smoke-test native addon with Node
+        if: ${{ !matrix.musl }}
+        shell: bash
         working-directory: bindings/typescript
         run: |
           node -e "const { Model } = require('./index.js'); const r = new Model({ init: 0, transition: (s, ev) => [s + ev, []], events: (s) => s < 2 ? [1] : [], phase: String, terminal: (s) => s === 2 }).invariant('bounded', (s) => s <= 2).verify(100).assertOk(); if (!r.exhaustive || r.statesExplored !== 3) process.exit(1); console.log('Node smoke-test passed:', r.statesExplored, 'states');"
+
+      - name: Build & smoke-test musl native addon in Alpine container (${{ matrix.platform_arch }})
+        if: ${{ matrix.musl }}
+        shell: bash
+        run: |
+          docker run --rm \
+            -e "PLATFORM_ARCH=${{ matrix.platform_arch }}" \
+            -e "RUSTFLAGS=-C target-feature=-crt-static" \
+            -v "${PWD}:/work" \
+            -w /work \
+            rust:alpine \
+            sh -eu -c '
+              apk add --no-cache build-base nodejs
+              cargo build --release --manifest-path bindings/typescript/Cargo.toml --target-dir /tmp/spectre-musl-target
+              cp /tmp/spectre-musl-target/release/libspectre_js.so "bindings/typescript/spectre_js.${PLATFORM_ARCH}.node"
+              chmod 644 "bindings/typescript/spectre_js.${PLATFORM_ARCH}.node"
+              cd bindings/typescript
+              node -e "const { Model } = require(\"./index.js\"); const r = new Model({ init: 0, transition: (s, ev) => [s + ev, []], events: (s) => s < 2 ? [1] : [], phase: String, terminal: (s) => s === 2 }).invariant(\"bounded\", (s) => s <= 2).verify(100).assertOk(); if (!r.exhaustive || r.statesExplored !== 3) process.exit(1); console.log(\"Alpine musl Node smoke-test passed:\", r.statesExplored, \"states\");"
+            '
 
       - name: Upload native addon artifact
         uses: actions/upload-artifact@v4
@@ -390,7 +500,11 @@ jobs:
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/index.js"
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/index.d.ts"
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/spectre_js.linux-x64.node"
+          tar -tzf "/tmp/${TARBALL}" | grep -qx "package/spectre_js.linux-x64-musl.node"
+          tar -tzf "/tmp/${TARBALL}" | grep -qx "package/spectre_js.linux-arm64.node"
+          tar -tzf "/tmp/${TARBALL}" | grep -qx "package/spectre_js.linux-arm64-musl.node"
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/spectre_js.darwin-arm64.node"
+          tar -tzf "/tmp/${TARBALL}" | grep -qx "package/spectre_js.win32-x64.node"
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/LICENSE"
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/README.md"
           rm -f "/tmp/${TARBALL}"
