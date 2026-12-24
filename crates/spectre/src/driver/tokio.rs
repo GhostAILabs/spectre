@@ -5,6 +5,26 @@ use tokio::sync::mpsc::Receiver;
 
 use crate::{Actor, DriverError, Machine};
 
+use super::{AsyncEffectHandler, drive_bounded_async};
+
+struct ClosureEffectHandler<F>(F);
+
+impl<M, E, F, Fut> AsyncEffectHandler<M> for ClosureEffectHandler<F>
+where
+    M: Machine,
+    F: FnMut(M::Effect) -> Fut,
+    Fut: Future<Output = Result<Vec<M::Event>, E>>,
+{
+    type Error = E;
+
+    fn handle_effect(
+        &mut self,
+        effect: M::Effect,
+    ) -> impl Future<Output = Result<Vec<M::Event>, Self::Error>> {
+        (self.0)(effect)
+    }
+}
+
 type TickFactory<E> = Box<dyn FnMut() -> E + Send>;
 
 /// Async Tokio driver for a verified [`Machine`] with optional periodic tick events.
@@ -85,17 +105,39 @@ impl<M: Machine> TokioDriver<M> {
                     },
                     _ = interval.tick() => make_event(),
                 };
-                self.actor.run_async(event, &mut handle_effect).await?;
+                self.drive_event(event, &mut handle_effect).await?;
             }
         } else {
             while !self.actor.is_terminal() {
                 let Some(event) = rx.recv().await else {
                     break;
                 };
-                self.actor.run_async(event, &mut handle_effect).await?;
+                self.drive_event(event, &mut handle_effect).await?;
             }
         }
 
         Ok(self.actor.into_state())
+    }
+
+    async fn drive_event<E, F, Fut>(
+        &mut self,
+        event: M::Event,
+        handle_effect: &mut F,
+    ) -> Result<(), DriverError<E>>
+    where
+        F: FnMut(M::Effect) -> Fut,
+        Fut: Future<Output = Result<Vec<M::Event>, E>>,
+    {
+        let mut handler = ClosureEffectHandler(handle_effect);
+        drive_bounded_async::<M, _>(
+            &mut self.actor.state,
+            &mut self.actor.ctx,
+            &mut self.actor.pending_effects,
+            &mut self.actor.pending_events,
+            self.actor.max_effect_steps,
+            Some(event),
+            &mut handler,
+        )
+        .await
     }
 }

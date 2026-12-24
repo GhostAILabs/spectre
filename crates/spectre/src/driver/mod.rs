@@ -9,9 +9,8 @@
 //!    runtime (`tokio::spawn(actor.into_future())`, `smol::spawn(...)`, etc.) with zero hidden
 //!    spawning.
 //!
-//! For synchronous or single-event driving without a [`Driver<M>`] implementation, use
-//! [`Actor::standalone`] (`Actor<M, ()>`), which provides [`Actor::step`], [`Actor::drive`],
-//! [`Actor::try_drive`], and [`Actor::run_async`].
+//! For synchronous stepping without a [`Driver<M>`] implementation, use
+//! [`Actor::standalone`] (`Actor<M, ()>`), which provides [`Actor::step`].
 //!
 //! Additional specialized drivers live in this module:
 //! - [`ReconcileDriver`]: zero-dependency Kubernetes-style `Observe -> Verified Transition -> Act`
@@ -264,24 +263,6 @@ pub(super) trait AsyncEffectHandler<M: Machine> {
         &mut self,
         effect: M::Effect,
     ) -> impl Future<Output = Result<Vec<M::Event>, Self::Error>>;
-}
-
-pub(super) struct ClosureEffectHandler<F>(pub(super) F);
-
-impl<M, E, F, Fut> AsyncEffectHandler<M> for ClosureEffectHandler<F>
-where
-    M: Machine,
-    F: FnMut(M::Effect) -> Fut,
-    Fut: Future<Output = Result<Vec<M::Event>, E>>,
-{
-    type Error = E;
-
-    fn handle_effect(
-        &mut self,
-        effect: M::Effect,
-    ) -> impl Future<Output = Result<Vec<M::Event>, Self::Error>> {
-        (self.0)(effect)
-    }
 }
 
 pub(super) struct DriverEffectHandler<'a, D>(pub(super) &'a mut D);

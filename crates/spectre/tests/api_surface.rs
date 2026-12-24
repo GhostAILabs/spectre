@@ -8,7 +8,10 @@ use core::future::Future;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
+use std::collections::VecDeque;
+
 use spectre::concurrency::check_lock_order;
+use spectre::driver::fn_driver;
 use spectre::verify::engine::verify_parallel;
 use spectre::verify::{Proof, RuleSet, VerifyConfig, VerifyResultExt};
 use spectre::{Actor, Machine, Phase};
@@ -132,8 +135,8 @@ fn block_on_ready<F: Future>(fut: F) -> F::Output {
 }
 
 #[test]
-fn actor_standalone_step_try_drive_and_run_async() {
-    // step (accepted + rejected)
+fn actor_standalone_step_and_driver_into_future() {
+    // 1. Standalone actor: sync step (accepted + rejected)
     let mut a1 = Actor::<DriverJob>::standalone(Job::Running(0), ());
     let out = a1.step(&Event::Retry);
     assert!(out.accepted);
@@ -146,29 +149,24 @@ fn actor_standalone_step_try_drive_and_run_async() {
     assert!(!rejected.accepted);
     assert!(rejected.effects.is_empty());
 
-    // try_drive
-    let mut a2 = Actor::<DriverJob>::standalone(Job::Running(0), ());
-    a2.try_drive(Event::Retry, |eff| -> Result<Vec<Event>, ()> {
-        Ok(match eff {
-            DriverEffect::NextRetry => vec![Event::Retry],
-            DriverEffect::Complete => vec![Event::Finish],
-        })
-    })
-    .expect("sync actor try_drive must succeed");
-    assert!(a2.is_terminal());
-    assert_eq!(*a2.state(), Job::Done);
-
-    // run_async
-    let mut a3 = Actor::<DriverJob>::standalone(Job::Running(0), ());
-    block_on_ready(a3.run_async(Event::Retry, |eff| async move {
-        Ok::<Vec<Event>, ()>(match eff {
-            DriverEffect::NextRetry => vec![Event::Retry],
-            DriverEffect::Complete => vec![Event::Finish],
-        })
-    }))
-    .expect("async actor run_async must succeed");
-    assert!(a3.is_terminal());
-    assert_eq!(*a3.state(), Job::Done);
+    // 2. Driver-backed actor: async IntoFuture (`actor.await`)
+    let mut events = VecDeque::from([Event::Retry]);
+    let driver = fn_driver(
+        move |_state: &Job| {
+            let next = events.pop_front();
+            async move { next }
+        },
+        |eff: DriverEffect| async move {
+            Ok::<Vec<Event>, ()>(match eff {
+                DriverEffect::NextRetry => vec![Event::Retry],
+                DriverEffect::Complete => vec![Event::Finish],
+            })
+        },
+    );
+    let actor = Actor::<DriverJob, _>::new(Job::Running(0), (), driver);
+    let final_state =
+        block_on_ready(async move { actor.await }).expect("driver-backed actor.await must succeed");
+    assert_eq!(final_state, Job::Done);
 }
 
 #[test]

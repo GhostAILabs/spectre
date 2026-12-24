@@ -138,7 +138,7 @@ fn block_on_ready<F: Future>(fut: F) -> F::Output {
 }
 
 #[test]
-fn standalone_actor_step_and_try_drive_drains_followups_until_terminal() {
+fn standalone_actor_step_advances_state_and_reports_outcome() {
     let mut actor = Actor::<JobMachine>::standalone(
         JobState {
             count: 0,
@@ -154,25 +154,22 @@ fn standalone_actor_step_and_try_drive_drains_followups_until_terminal() {
     assert!(outcome.effects.is_empty());
     assert_eq!(actor.state().count, 1);
 
-    let mut seen = Vec::new();
-    actor
-        .try_drive(JobEvent::Step(1), |effect| -> Result<Vec<JobEvent>, ()> {
-            seen.push(effect.clone());
-            match effect {
-                JobEffect::EmitFollowUp(n) => Ok(vec![JobEvent::Step(n)]),
-                // Even if a follow-up is returned after entering terminal, Actor stops cleanly.
-                JobEffect::NotifyDone(_) => Ok(vec![JobEvent::Tick]),
-                JobEffect::Fail => Err(()),
-            }
-        })
-        .unwrap();
+    let outcome = actor.step(&JobEvent::Step(1));
+    assert!(outcome.accepted);
+    assert_eq!(outcome.effects, vec![JobEffect::EmitFollowUp(1)]);
+    assert_eq!(actor.state().count, 2);
 
+    let outcome = actor.step(&JobEvent::Step(1));
+    assert!(outcome.accepted);
+    assert_eq!(outcome.effects, vec![JobEffect::NotifyDone(3)]);
     assert!(actor.is_terminal());
     assert_eq!(actor.phase(), JobPhase::Done);
-    assert_eq!(
-        seen,
-        vec![JobEffect::EmitFollowUp(1), JobEffect::NotifyDone(3)]
-    );
+
+    // Terminal state rejects subsequent events without changing state.
+    let rejected = actor.step(&JobEvent::Tick);
+    assert!(!rejected.accepted);
+    assert!(rejected.effects.is_empty());
+
     let final_state = actor.into_state();
     assert_eq!(
         final_state,
@@ -184,162 +181,100 @@ fn standalone_actor_step_and_try_drive_drains_followups_until_terminal() {
 }
 
 #[test]
-fn standalone_actor_propagates_effect_error() {
-    let mut actor = Actor::<JobMachine>::standalone(
-        JobState {
-            count: 0,
-            done: false,
+fn fn_driver_propagates_errors_enforces_max_effect_steps_and_handles_multiple_followups() {
+    // 1. Multiple follow-up events returned from a single effect drain until terminal.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_fx = Arc::clone(&seen);
+    let mut events = VecDeque::from([JobEvent::Step(1)]);
+    let driver = fn_driver(
+        move |_state: &JobState| {
+            let next = events.pop_front();
+            async move { next }
         },
-        10,
-    );
-    let err = actor
-        .try_drive(JobEvent::Step(99), |effect| match effect {
-            JobEffect::Fail => Err("boom"),
-            _ => Ok(Vec::new()),
-        })
-        .unwrap_err();
-    assert_eq!(err, DriverError::Driver("boom"));
-}
-
-#[test]
-fn standalone_actor_enforces_max_effect_steps_across_drive_try_drive_and_run_async() {
-    let mut actor = Actor::<JobMachine>::standalone(
-        JobState {
-            count: 0,
-            done: false,
-        },
-        100,
-    )
-    .with_max_effect_steps(3);
-    let err = actor
-        .drive(JobEvent::Step(1), |_| Some(JobEvent::Step(1)))
-        .unwrap_err();
-    assert_eq!(err, DriverError::MaxEffectStepsExceeded { max_steps: 3 });
-
-    let mut actor = Actor::<JobMachine>::standalone(
-        JobState {
-            count: 0,
-            done: false,
-        },
-        100,
-    )
-    .with_max_effect_steps(2);
-    let err = actor
-        .try_drive::<&str, _>(JobEvent::Step(1), |_| Ok(vec![JobEvent::Step(1)]))
-        .unwrap_err();
-    assert_eq!(err, DriverError::MaxEffectStepsExceeded { max_steps: 2 });
-
-    let mut actor = Actor::<JobMachine>::standalone(
-        JobState {
-            count: 0,
-            done: false,
-        },
-        100,
-    )
-    .with_max_effect_steps(2);
-    let err = block_on_ready(
-        actor.run_async::<&str, _, _>(JobEvent::Step(1), |_| async { Ok(vec![JobEvent::Step(1)]) }),
-    )
-    .unwrap_err();
-    assert_eq!(err, DriverError::MaxEffectStepsExceeded { max_steps: 2 });
-}
-
-#[test]
-fn standalone_actor_drive_accepts_option_and_vec_followups() {
-    // Option<JobEvent> follow-ups (Some / None), stopping cleanly at terminal state
-    let mut opt_actor = Actor::<JobMachine>::standalone(
-        JobState {
-            count: 0,
-            done: false,
-        },
-        3,
-    );
-    let mut opt_seen = Vec::new();
-    opt_actor
-        .drive(JobEvent::Step(1), |effect| {
-            opt_seen.push(effect.clone());
-            match effect {
-                JobEffect::EmitFollowUp(n) => Some(JobEvent::Step(n)),
-                // Even if Some is returned after terminal, Actor::drive stops cleanly.
-                JobEffect::NotifyDone(_) => Some(JobEvent::Tick),
-                JobEffect::Fail => None,
+        move |effect: JobEffect| {
+            let seen = Arc::clone(&seen_fx);
+            async move {
+                seen.lock().unwrap().push(effect.clone());
+                match effect {
+                    JobEffect::EmitFollowUp(n) => {
+                        Ok::<_, &'static str>(vec![JobEvent::Tick, JobEvent::Step(n)])
+                    }
+                    JobEffect::NotifyDone(_) => Ok(vec![JobEvent::Tick]),
+                    JobEffect::Fail => Err("boom"),
+                }
             }
-        })
-        .unwrap();
-    assert!(opt_actor.is_terminal());
-    assert_eq!(opt_actor.state().count, 3);
-    assert_eq!(
-        opt_seen,
-        vec![
-            JobEffect::EmitFollowUp(1),
-            JobEffect::EmitFollowUp(1),
-            JobEffect::NotifyDone(3),
-        ]
+        },
     );
-
-    // Vec<JobEvent> follow-ups (multiple events from a single effect)
-    let mut vec_actor = Actor::<JobMachine>::standalone(
+    let actor = Actor::<JobMachine, _>::new(
         JobState {
             count: 0,
             done: false,
         },
         4,
+        driver,
     );
-    let mut vec_seen = Vec::new();
-    vec_actor
-        .drive(JobEvent::Step(1), |effect| {
-            vec_seen.push(effect.clone());
-            match effect {
-                JobEffect::EmitFollowUp(n) => vec![JobEvent::Tick, JobEvent::Step(n)],
-                JobEffect::NotifyDone(_) | JobEffect::Fail => Vec::new(),
-            }
-        })
-        .unwrap();
-    assert!(vec_actor.is_terminal());
-    assert_eq!(vec_actor.state().count, 4);
+    let final_state = block_on_ready(async move { actor.await }).unwrap();
     assert_eq!(
-        vec_seen,
+        final_state,
+        JobState {
+            count: 4,
+            done: true
+        }
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
         vec![
             JobEffect::EmitFollowUp(1),
             JobEffect::EmitFollowUp(1),
             JobEffect::NotifyDone(4),
         ]
     );
-}
 
-#[test]
-fn standalone_actor_run_async_works_without_tokio_runtime() {
-    let mut actor = Actor::<JobMachine>::standalone(
+    // 2. Effect handler errors propagate as DriverError::Driver.
+    let mut err_events = VecDeque::from([JobEvent::Step(99)]);
+    let err_driver = fn_driver(
+        move |_state: &JobState| {
+            let next = err_events.pop_front();
+            async move { next }
+        },
+        move |effect: JobEffect| async move {
+            match effect {
+                JobEffect::Fail => Err("boom"),
+                _ => Ok(Vec::new()),
+            }
+        },
+    );
+    let actor = Actor::<JobMachine, _>::new(
         JobState {
             count: 0,
             done: false,
         },
-        3,
+        10,
+        err_driver,
     );
-    let mut seen = Vec::new();
+    let err = block_on_ready(async move { actor.await }).unwrap_err();
+    assert_eq!(err, DriverError::Driver("boom"));
 
-    block_on_ready(actor.run_async(JobEvent::Step(1), |effect| {
-        seen.push(effect.clone());
-        async move {
-            match effect {
-                JobEffect::EmitFollowUp(n) => Ok::<_, &str>(vec![JobEvent::Step(n)]),
-                JobEffect::NotifyDone(_) => Ok(Vec::new()),
-                JobEffect::Fail => Err("async boom"),
-            }
-        }
-    }))
-    .unwrap();
-
-    assert!(actor.is_terminal());
-    assert_eq!(actor.state().count, 3);
-    assert_eq!(
-        seen,
-        vec![
-            JobEffect::EmitFollowUp(1),
-            JobEffect::EmitFollowUp(1),
-            JobEffect::NotifyDone(3),
-        ]
+    // 3. max_effect_steps guard catches runaway follow-up loops.
+    let mut loop_events = VecDeque::from([JobEvent::Step(1)]);
+    let loop_driver = fn_driver(
+        move |_state: &JobState| {
+            let next = loop_events.pop_front();
+            async move { next }
+        },
+        move |_effect: JobEffect| async move { Ok::<_, &'static str>(vec![JobEvent::Step(1)]) },
     );
+    let actor = Actor::<JobMachine, _>::new(
+        JobState {
+            count: 0,
+            done: false,
+        },
+        100,
+        loop_driver,
+    )
+    .with_max_effect_steps(2);
+    let err = block_on_ready(async move { actor.await }).unwrap_err();
+    assert_eq!(err, DriverError::MaxEffectStepsExceeded { max_steps: 2 });
 }
 
 #[test]

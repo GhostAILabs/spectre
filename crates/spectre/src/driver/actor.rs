@@ -1,4 +1,3 @@
-use core::convert::Infallible;
 use core::fmt;
 use core::future::{Future, IntoFuture};
 use core::pin::Pin;
@@ -7,8 +6,7 @@ use std::collections::VecDeque;
 use crate::{HasPhase, Machine, MachinePhase};
 
 use super::{
-    ClosureEffectHandler, DEFAULT_MAX_EFFECT_STEPS, Driver, DriverEffectHandler, DriverError,
-    drive_bounded_async, drive_bounded_sync,
+    DEFAULT_MAX_EFFECT_STEPS, Driver, DriverEffectHandler, DriverError, drive_bounded_async,
 };
 
 /// Result of applying a single event to an [`Actor`] via [`Actor::step`].
@@ -62,8 +60,8 @@ where
 ///   `impl Driver<M>`. `Actor<M, D>` implements [`core::future::IntoFuture`], so you can
 ///   `.await` it directly or spawn it onto any async runtime (`tokio::spawn(actor.into_future())`)
 ///   with zero hidden spawning.
-/// - Use [`Actor::standalone(init, ctx)`](Actor::standalone) for synchronous or single-event
-///   driving (`step`, `drive`, `try_drive`, `run_async`).
+/// - Use [`Actor::standalone(init, ctx)`](Actor::standalone) for synchronous stepping
+///   via [`Actor::step`].
 pub struct Actor<M: Machine, D = ()> {
     pub(super) state: M::State,
     pub(super) ctx: M::Ctx,
@@ -153,7 +151,7 @@ impl<M: Machine, D> Actor<M, D> {
     /// before [`Driver::handle`] is called: the in-flight effect currently being
     /// awaited is owned by `driver.handle`, while all remaining queued effects
     /// stay in `pending_effects()` and are automatically drained on the next
-    /// [`Actor::run`] (or [`Actor::run_async`]) call.
+    /// [`Actor::run`] call.
     pub fn pending_effects(&self) -> &VecDeque<M::Effect> {
         &self.pending_effects
     }
@@ -165,15 +163,15 @@ impl<M: Machine, D> Actor<M, D> {
     /// cancelled stays at the front of this queue. If a subsequent effect fails,
     /// `on_commit` fails, or [`Actor::run`] is cancelled mid-batch, all queued
     /// events remain in `pending_events()` and are processed on the next
-    /// [`Actor::run`] (or [`Actor::run_async`]) call.
+    /// [`Actor::run`] call.
     pub fn pending_events(&self) -> &VecDeque<M::Event> {
         &self.pending_events
     }
 }
 
 impl<M: Machine> Actor<M, ()> {
-    /// Creates a standalone actor (without an attached [`Driver`]) for synchronous or
-    /// single-event driving (`step`, `drive`, `try_drive`, `run_async`).
+    /// Creates a standalone actor (without an attached [`Driver`]) for synchronous
+    /// stepping via [`Actor::step`].
     pub fn standalone(state: M::State, ctx: M::Ctx) -> Self {
         Self {
             state,
@@ -204,80 +202,6 @@ impl<M: Machine> Actor<M, ()> {
                 effects: Vec::new(),
             },
         }
-    }
-
-    /// Drives `event` and any follow-up events returned by `handle_effect`
-    /// (e.g. `Option<M::Event>`, `Vec<M::Event>`, or `[M::Event; N]`) until the queue
-    /// drains, the machine reaches a terminal state, or `max_effect_steps` is exceeded.
-    pub fn drive<I, F>(&mut self, event: M::Event, mut handle_effect: F) -> Result<(), DriverError>
-    where
-        I: IntoIterator<Item = M::Event>,
-        F: FnMut(M::Effect) -> I,
-    {
-        drive_bounded_sync::<M, _, Infallible, _>(
-            &mut self.state,
-            &self.ctx,
-            self.max_effect_steps,
-            event,
-            |effect| Ok(handle_effect(effect)),
-        )?;
-        Ok(())
-    }
-
-    /// Fallibly drives `event` and any follow-up events produced by `handle_effect` until
-    /// the queue drains, the machine reaches a terminal state, an effect handler fails,
-    /// or `max_effect_steps` is exceeded.
-    ///
-    /// State advances *before* effects execute. If `handle_effect` returns `Err(e)`,
-    /// remaining effects from that transition and any queued follow-ups are halted and
-    /// `Err(DriverError::Driver(e))` is returned with the actor in the post-transition state.
-    pub fn try_drive<E, F>(
-        &mut self,
-        event: M::Event,
-        handle_effect: F,
-    ) -> Result<(), DriverError<E>>
-    where
-        F: FnMut(M::Effect) -> Result<Vec<M::Event>, E>,
-    {
-        drive_bounded_sync::<M, _, E, _>(
-            &mut self.state,
-            &self.ctx,
-            self.max_effect_steps,
-            event,
-            handle_effect,
-        )?;
-        Ok(())
-    }
-
-    /// Runtime-agnostic async variant of [`Self::try_drive`].
-    ///
-    /// Drives `event` and any follow-up events produced by awaiting `handle_effect`
-    /// until the queue drains, the machine reaches a terminal state, an effect handler
-    /// fails, or `max_effect_steps` is exceeded.
-    ///
-    /// State advances *before* effects execute. If `handle_effect` returns `Err(e)`,
-    /// remaining effects from that transition and any queued follow-ups are halted and
-    /// `Err(DriverError::Driver(e))` is returned with the actor in the post-transition state.
-    pub async fn run_async<E, F, Fut>(
-        &mut self,
-        event: M::Event,
-        handle_effect: F,
-    ) -> Result<(), DriverError<E>>
-    where
-        F: FnMut(M::Effect) -> Fut,
-        Fut: Future<Output = Result<Vec<M::Event>, E>>,
-    {
-        let mut handler = ClosureEffectHandler(handle_effect);
-        drive_bounded_async::<M, _>(
-            &mut self.state,
-            &mut self.ctx,
-            &mut self.pending_effects,
-            &mut self.pending_events,
-            self.max_effect_steps,
-            Some(event),
-            &mut handler,
-        )
-        .await
     }
 }
 
