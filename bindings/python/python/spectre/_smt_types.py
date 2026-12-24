@@ -29,6 +29,10 @@ _SYMBOLIC_MODE: contextvars.ContextVar[bool] = contextvars.ContextVar(
 
 _I32_MIN, _I32_MAX, _U32_MAX = -(1 << 31), (1 << 31) - 1, (1 << 32) - 1
 _I64_MIN, _I64_MAX, _U64_MAX = -(1 << 63), (1 << 63) - 1, (1 << 64) - 1
+_READONLY_MSG = (
+    "SmtProof.for_machine: symbolic state is read-only; "
+    "return a new state instead of mutating it in place"
+)
 
 
 def _opaque_error(name: Any) -> TypeError:
@@ -543,31 +547,12 @@ class _SymStateDict(dict):  # type: ignore[type-arg]
         return super().get(key, default)
 
     def _readonly(self, *_args: Any, **_kwargs: Any) -> Any:
-        raise TypeError(
-            "SmtProof.for_machine: symbolic state is read-only; return a new state instead of mutating it in place"
-        )
+        raise TypeError(_READONLY_MSG)
 
     __setitem__ = __delitem__ = pop = popitem = clear = update = setdefault = _readonly  # type: ignore[assignment]
 
 
-class _SymStateProxy:
-    def __init__(self, template: Any, smt_fields: dict[str, _SmtValue], opaque_keys: set[str]) -> None:
-        object.__setattr__(self, "_template", template)
-        object.__setattr__(self, "_smt_fields", smt_fields)
-        object.__setattr__(self, "_opaque_keys", frozenset(opaque_keys))
-
-    def __getattr__(self, name: str) -> Any:
-        if name in object.__getattribute__(self, "_opaque_keys"):
-            raise _opaque_error(name)
-        fields = object.__getattribute__(self, "_smt_fields")
-        if name in fields:
-            return fields[name]
-        raise AttributeError(name)
-
-
 def _extract_state_fields(state: Any) -> dict[str, Any]:
-    if isinstance(state, _SymStateProxy):
-        return dict(object.__getattribute__(state, "_smt_fields"))
     if isinstance(state, Mapping):
         return dict(state)
     if dataclasses.is_dataclass(state) and not isinstance(state, type):
@@ -787,15 +772,11 @@ class SmtProof(_NativeSmtProof):
 
                 def _readonly(self, *_args: Any, **_kwargs: Any) -> Any:
                     if getattr(self, "_spectre_frozen", False):
-                        raise TypeError(
-                            "SmtProof.for_machine: symbolic state is read-only; return a new state instead of mutating it in place"
-                        )
+                        raise TypeError(_READONLY_MSG)
                     object.__setattr__(self, _args[0], _args[1])
 
                 def _del_readonly(self, _name: str) -> Any:
-                    raise TypeError(
-                        "SmtProof.for_machine: symbolic state is read-only; return a new state instead of mutating it in place"
-                    )
+                    raise TypeError(_READONLY_MSG)
 
                 __eq__ = __ne__ = _eq_fail  # type: ignore[assignment]
                 __setattr__ = _readonly  # type: ignore[assignment]

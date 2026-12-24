@@ -2945,9 +2945,17 @@ class SmtProof {
           );
         }
 
-        const liveBranches = res._branches.filter(
-          (b) => !(!b.guard.isSymbolic && !b.guard.get())
-        );
+        const liveBranches = [];
+        for (const b of res._branches) {
+          if (!b.guard.isSymbolic) {
+            if (b.guard.get()) {
+              liveBranches.push(b);
+              break;
+            }
+            continue;
+          }
+          liveBranches.push(b);
+        }
         const multi = liveBranches.length > 1;
         let priorNeg = null;
 
