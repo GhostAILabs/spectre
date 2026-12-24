@@ -310,9 +310,8 @@ where
     // Expand early / narrow BFS waves inline on the current thread so small machines
     // and early levels never pay thread-spawn overhead.
     while !frontier.is_empty() && (max_threads <= 1 || frontier.len() < PARALLEL_MIN_FRONTIER) {
-        states_explored += frontier.len();
-
         if config.max_depth.is_some_and(|limit| current_depth >= limit) {
+            states_explored += frontier.len();
             for (_, state) in &frontier {
                 if flags.track_maxima {
                     rules.record_state_maxima(&mut maxima, state);
@@ -338,6 +337,7 @@ where
 
         let mut next_frontier = Vec::new();
         for (node_idx, state) in frontier.drain(..) {
+            states_explored += 1;
             if flags.track_maxima {
                 rules.record_state_maxima(&mut maxima, &state);
             }

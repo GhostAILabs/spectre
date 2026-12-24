@@ -19,6 +19,7 @@ pub(crate) fn verify_fuzz_parallel_seeds<M, F>(
     rules: &RuleSet<M>,
     events: &F,
     config: FuzzOptions,
+    mut phases: FxHashSet<MachinePhase<M>>,
 ) -> SeededRunResult<M>
 where
     M: Machine,
@@ -29,16 +30,13 @@ where
     F: Fn(&M::State) -> Vec<M::Event> + Sync,
 {
     if seeds.is_empty() {
-        return Ok((
-            VerifyReport::default(),
-            FxHashSet::default(),
-            RunDiagnostics::default(),
-        ));
+        return Ok((VerifyReport::default(), phases, RunDiagnostics::default()));
     }
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
         if let Err(mut violation) = rules.check_invariants(seed) {
             violation.seed_index = seed_idx;
+            violation.phases_covered = phases.len();
             violation.fuzz_repro = Some(FuzzRepro {
                 runs: config.iterations,
                 max_steps: config.max_steps,
@@ -48,7 +46,6 @@ where
         }
     }
 
-    let mut phases: FxHashSet<MachinePhase<M>> = FxHashSet::default();
     let mut seed_maxima = vec![0u64; rules.state_maxima.len()];
     let mut seed_phase_hits = rules.init_phase_hits();
     let track_maxima = rules.has_state_maxima();

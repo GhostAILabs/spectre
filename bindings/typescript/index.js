@@ -576,10 +576,6 @@ function buildMachineBridge(opts, callerName = "Model") {
     opts.invariants && opts.invariants.length > 0 ? opts.invariants : null;
   const rawPre = opts.pre && opts.pre.length > 0 ? opts.pre : null;
   const rawPost = opts.post && opts.post.length > 0 ? opts.post : null;
-  const rawPostAccepted =
-    opts.postAccepted && opts.postAccepted.length > 0
-      ? opts.postAccepted
-      : null;
 
   const wrapInv = (fn) => (stateId) => fn(states.get(stateId));
   const wrapPost = (fn) => (prevId, eventId, nextId, effectIds) =>
@@ -595,8 +591,14 @@ function buildMachineBridge(opts, callerName = "Model") {
     opts.pre,
     (fn) => (stateId, eventId) => fn(states.get(stateId), events.get(eventId))
   );
-  const post = normalizeRules(opts.post, wrapPost);
-  const postAccepted = normalizeRules(opts.postAccepted, wrapPost);
+  const post =
+    opts.post && opts.post.length > 0
+      ? opts.post.map((entry) => ({
+          name: entry.name,
+          check: wrapPost(entry.check),
+          acceptedOnly: Boolean(entry.acceptedOnly),
+        }))
+      : undefined;
 
   const inPhase = normalizePhaseRules(opts.inPhase, phases, wrapInv);
   const onEnter = normalizePhaseRules(opts.onEnter, phases, wrapPost);
@@ -647,6 +649,13 @@ function buildMachineBridge(opts, callerName = "Model") {
 
   const expandBatch = (stateIds) => {
     let outLen = 0;
+    const collectBatchPhases = () => {
+      const ps = [];
+      for (let k = 3; k < outLen; k += 4) {
+        ps.push(batchBuf[k]);
+      }
+      return ps;
+    };
     const batchLen = stateIds.length;
     for (let i = 0; i < batchLen; i++) {
       const stateId = stateIds[i];
@@ -678,6 +687,7 @@ function buildMachineBridge(opts, callerName = "Model") {
                 rule: rule.name,
                 message: msg,
                 batchTransitions: outLen >>> 2,
+                batchPhases: collectBatchPhases(),
               };
             }
           }
@@ -692,6 +702,7 @@ function buildMachineBridge(opts, callerName = "Model") {
           if (rawPost !== null) {
             for (let r = 0; r < rawPost.length; r++) {
               const rule = rawPost[r];
+              if (rule.acceptedOnly) continue;
               const msg = evalRuleJs(
                 rule.check(state, ev, state, EMPTY_ARRAY),
                 rule.name
@@ -704,6 +715,7 @@ function buildMachineBridge(opts, callerName = "Model") {
                   rule: rule.name,
                   message: msg,
                   batchTransitions: outLen >>> 2,
+                  batchPhases: collectBatchPhases(),
                 };
               }
             }
@@ -738,25 +750,7 @@ function buildMachineBridge(opts, callerName = "Model") {
                 rule: rule.name,
                 message: msg,
                 batchTransitions: outLen >>> 2,
-              };
-            }
-          }
-        }
-        if (rawPostAccepted !== null) {
-          for (let r = 0; r < rawPostAccepted.length; r++) {
-            const rule = rawPostAccepted[r];
-            const msg = evalRuleJs(
-              rule.check(state, ev, nextState, fxList),
-              rule.name
-            );
-            if (msg !== null) {
-              return {
-                batchIdx: i,
-                eventId: evId,
-                kind: "post",
-                rule: rule.name,
-                message: msg,
-                batchTransitions: outLen >>> 2,
+                batchPhases: collectBatchPhases(),
               };
             }
           }
@@ -773,6 +767,7 @@ function buildMachineBridge(opts, callerName = "Model") {
                 rule: rule.name,
                 message: msg,
                 batchTransitions: outLen >>> 2,
+                batchPhases: collectBatchPhases(),
               };
             }
           }
@@ -817,7 +812,6 @@ function buildMachineBridge(opts, callerName = "Model") {
     invariants,
     pre,
     post,
-    postAccepted,
     inPhase,
     onEnter,
     onExit,
@@ -1256,7 +1250,6 @@ class Model {
     this._invariants = [];
     this._pre = [];
     this._post = [];
-    this._postAccepted = [];
     this._inPhase = [];
     this._onEnter = [];
     this._onExit = [];
@@ -1312,7 +1305,7 @@ class Model {
     if (typeof fn !== "function") {
       throw new TypeError("post: check must be a function");
     }
-    this._post.push({ name, check: fn });
+    this._post.push({ name, check: fn, acceptedOnly: false });
     return this;
   }
 
@@ -1320,7 +1313,7 @@ class Model {
     if (typeof fn !== "function") {
       throw new TypeError("postAccepted: check must be a function");
     }
-    this._postAccepted.push({ name, check: fn });
+    this._post.push({ name, check: fn, acceptedOnly: true });
     return this;
   }
 
@@ -1574,7 +1567,6 @@ class Model {
         invariants: this._invariants,
         pre: this._pre,
         post: this._post,
-        postAccepted: this._postAccepted,
         inPhase: this._inPhase,
         onEnter: this._onEnter,
         onExit: this._onExit,
@@ -1633,7 +1625,6 @@ class Model {
       invariants: bridge.invariants,
       pre: bridge.pre,
       post: bridge.post,
-      postAccepted: bridge.postAccepted,
       inPhase: bridge.inPhase,
       onEnter: bridge.onEnter,
       onExit: bridge.onExit,
@@ -1827,6 +1818,7 @@ class Model {
       if (checkRules) {
         for (let i = 0; i < self._post.length; i++) {
           const rule = self._post[i];
+          if (rule.acceptedOnly && rejected) continue;
           const msg = evalRuleJs(
             rule.check(currentState, event, nextState, fxList),
             rule.name
@@ -1835,21 +1827,6 @@ class Model {
             throw new Error(
               formatRunnerViolation("post", rule.name, msg, failTrace())
             );
-          }
-        }
-
-        if (!rejected) {
-          for (let i = 0; i < self._postAccepted.length; i++) {
-            const rule = self._postAccepted[i];
-            const msg = evalRuleJs(
-              rule.check(currentState, event, nextState, fxList),
-              rule.name
-            );
-            if (msg !== null) {
-              throw new Error(
-                formatRunnerViolation("post", rule.name, msg, failTrace())
-              );
-            }
           }
         }
 

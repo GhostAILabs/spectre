@@ -12,6 +12,23 @@ pub(crate) struct NamedRule {
     pub(crate) callback: Py<PyAny>,
 }
 
+pub(crate) struct PostRule {
+    pub(crate) name: String,
+    pub(crate) callback: Py<PyAny>,
+    pub(crate) accepted_only: bool,
+}
+
+pub(crate) fn clone_post_rules(py: Python<'_>, rules: &[PostRule]) -> Vec<PostRule> {
+    rules
+        .iter()
+        .map(|r| PostRule {
+            name: r.name.clone(),
+            callback: r.callback.clone_ref(py),
+            accepted_only: r.accepted_only,
+        })
+        .collect()
+}
+
 pub(crate) struct PhaseRule {
     pub(crate) phase: Py<PyAny>,
     pub(crate) name: String,
@@ -184,8 +201,7 @@ fn make_py_post_closure(
 pub(crate) fn build_ruleset(
     inv_rules: Vec<NamedRule>,
     pre_rules: Vec<NamedRule>,
-    post_rules: Vec<NamedRule>,
-    post_accepted_rules: Vec<NamedRule>,
+    post_rules: Vec<PostRule>,
     in_phase_rules: Vec<InternedPhaseRule>,
     on_enter_rules: Vec<InternedPhaseRule>,
     on_exit_rules: Vec<InternedPhaseRule>,
@@ -248,12 +264,12 @@ pub(crate) fn build_ruleset(
 
     for rule in post_rules {
         let rule_name = rule.name.clone();
-        rules = rules.post(rule.name, make_py_post_closure(rule_name, rule.callback));
-    }
-
-    for rule in post_accepted_rules {
-        let rule_name = rule.name.clone();
-        rules = rules.post_accepted(rule.name, make_py_post_closure(rule_name, rule.callback));
+        let cb = make_py_post_closure(rule_name, rule.callback);
+        rules = if rule.accepted_only {
+            rules.post_accepted(rule.name, cb)
+        } else {
+            rules.post(rule.name, cb)
+        };
     }
 
     for rule in in_phase_rules {

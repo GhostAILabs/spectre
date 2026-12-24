@@ -21,10 +21,11 @@ use crate::report::{
     PyPhaseGraph, PyVerifyReport, build_py_trace_steps, finalize_verify_result, parse_fuzz_option,
 };
 use crate::rules::{
-    EffectRequiresRule, NamedRule, PhaseRule, PyAllowPhaseTransitionsRule, PyForbidPhaseRule,
-    PyNeverRule, TransitionRule, build_ruleset, clone_effect_requires_rules, clone_named_rules,
-    clone_phase_rules, clone_transition_rules, intern_phase_rules, intern_transition_rules,
-    interpret_rule_result, parse_allowed_phases, validate_phase,
+    EffectRequiresRule, NamedRule, PhaseRule, PostRule, PyAllowPhaseTransitionsRule,
+    PyForbidPhaseRule, PyNeverRule, TransitionRule, build_ruleset, clone_effect_requires_rules,
+    clone_named_rules, clone_phase_rules, clone_post_rules, clone_transition_rules,
+    intern_phase_rules, intern_transition_rules, interpret_rule_result, parse_allowed_phases,
+    validate_phase,
 };
 use crate::runner::{PyRunner, check_py_invariants, next_runner_id};
 
@@ -83,6 +84,25 @@ fn make_py_rule_list<'py>(py: Python<'py>, rules: &[NamedRule]) -> PyResult<Boun
     Ok(list)
 }
 
+fn make_py_post_rule_list<'py>(
+    py: Python<'py>,
+    rules: &[PostRule],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for r in rules {
+        let triple = PyTuple::new(
+            py,
+            [
+                PyString::new(py, &r.name).into_any(),
+                r.callback.bind(py).clone(),
+                r.accepted_only.into_pyobject(py)?.to_owned().into_any(),
+            ],
+        )?;
+        list.append(triple)?;
+    }
+    Ok(list)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_batched_bfs_py(
     py: Python<'_>,
@@ -93,8 +113,7 @@ fn run_batched_bfs_py(
     phase_fn: &Bound<'_, PyAny>,
     inv_rules: &[NamedRule],
     pre_rules: &[NamedRule],
-    post_rules: &[NamedRule],
-    post_accepted_rules: &[NamedRule],
+    post_rules: &[PostRule],
     max_states: usize,
     max_depth: Option<usize>,
 ) -> PyResult<Result<SpectreVerifyReport<PyMachine>, BfsFailure>> {
@@ -134,22 +153,14 @@ fn run_batched_bfs_py(
     }
 
     let helpers = get_batch_helpers(py)?;
-    let has_rules = !inv_rules.is_empty()
-        || !pre_rules.is_empty()
-        || !post_rules.is_empty()
-        || !post_accepted_rules.is_empty();
+    let has_rules = !inv_rules.is_empty() || !pre_rules.is_empty() || !post_rules.is_empty();
     let py_pre = if has_rules {
         Some(make_py_rule_list(py, pre_rules)?)
     } else {
         None
     };
     let py_post = if has_rules {
-        Some(make_py_rule_list(py, post_rules)?)
-    } else {
-        None
-    };
-    let py_post_accepted = if has_rules {
-        Some(make_py_rule_list(py, post_accepted_rules)?)
+        Some(make_py_post_rule_list(py, post_rules)?)
     } else {
         None
     };
@@ -293,7 +304,6 @@ fn run_batched_bfs_py(
                 helpers.check_unmutated.bind(py),
                 py_pre.as_ref().unwrap(),
                 py_post.as_ref().unwrap(),
-                py_post_accepted.as_ref().unwrap(),
                 py_inv.as_ref().unwrap(),
             ))?;
             let tuple = res.cast::<PyTuple>()?;
@@ -457,8 +467,7 @@ fn verify_impl(
     is_terminal: Option<Bound<'_, PyAny>>,
     inv_rules: Vec<NamedRule>,
     pre_rules: Vec<NamedRule>,
-    post_rules: Vec<NamedRule>,
-    post_accepted_rules: Vec<NamedRule>,
+    post_rules: Vec<PostRule>,
     in_phase_rules: Vec<PhaseRule>,
     on_enter_rules: Vec<PhaseRule>,
     on_exit_rules: Vec<PhaseRule>,
@@ -561,7 +570,6 @@ fn verify_impl(
             inv_rules,
             pre_rules,
             post_rules,
-            post_accepted_rules,
             in_phase_interned,
             on_enter_interned,
             on_exit_interned,
@@ -635,7 +643,6 @@ fn verify_impl(
             inv_rules,
             pre_rules,
             post_rules,
-            post_accepted_rules,
             in_phase_interned,
             on_enter_interned,
             on_exit_interned,
@@ -731,10 +738,15 @@ fn verify_impl(
                     combined
                 })
                 .map_err(|mut violation| {
+                    let union_phases = ACTIVE_CTX.with(|slot| {
+                        slot.borrow().as_ref().map_or(
+                            violation.phases_covered.max(bfs_report.phases_covered),
+                            |c| c.observed_phases.len(),
+                        )
+                    });
                     violation.states_explored += bfs_report.states_explored;
                     violation.transitions_checked += bfs_report.transitions_checked;
-                    violation.phases_covered =
-                        violation.phases_covered.max(bfs_report.phases_covered);
+                    violation.phases_covered = union_phases;
                     violation
                 })
             }
@@ -765,7 +777,6 @@ fn verify_impl(
         &inv_rules,
         &pre_rules,
         &post_rules,
-        &post_accepted_rules,
         max_states,
         max_depth,
     )?;
@@ -787,7 +798,6 @@ fn verify_impl(
                 inv_rules,
                 pre_rules,
                 post_rules,
-                post_accepted_rules,
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -865,8 +875,7 @@ fn verify_impl(
                 let rules = build_ruleset(
                     clone_named_rules(py, &inv_rules),
                     clone_named_rules(py, &pre_rules),
-                    clone_named_rules(py, &post_rules),
-                    clone_named_rules(py, &post_accepted_rules),
+                    clone_post_rules(py, &post_rules),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -1152,8 +1161,7 @@ pub struct PyModel {
     terminal: Option<Py<PyAny>>,
     invariants: Vec<NamedRule>,
     pre: Vec<NamedRule>,
-    post: Vec<NamedRule>,
-    post_accepted: Vec<NamedRule>,
+    post: Vec<PostRule>,
     lints: Vec<NamedRule>,
     in_phase: Vec<PhaseRule>,
     on_enter: Vec<PhaseRule>,
@@ -1305,7 +1313,6 @@ impl PyModel {
             invariants: Vec::new(),
             pre: Vec::new(),
             post: Vec::new(),
-            post_accepted: Vec::new(),
             lints: Vec::new(),
             in_phase: Vec::new(),
             on_enter: Vec::new(),
@@ -1364,9 +1371,10 @@ impl PyModel {
         check: Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
         ensure_callable(&check, "post")?;
-        slf.post.push(NamedRule {
+        slf.post.push(PostRule {
             name,
             callback: check.unbind(),
+            accepted_only: false,
         });
         Ok(slf)
     }
@@ -1377,9 +1385,10 @@ impl PyModel {
         check: Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
         ensure_callable(&check, "post_accepted")?;
-        slf.post_accepted.push(NamedRule {
+        slf.post.push(PostRule {
             name,
             callback: check.unbind(),
+            accepted_only: true,
         });
         Ok(slf)
     }
@@ -1696,9 +1705,10 @@ impl PyModel {
             )?
             .into_any()
         };
-        slf.post.push(NamedRule {
+        slf.post.push(PostRule {
             name: "allow_phase_transitions".to_owned(),
             callback: rule_obj,
+            accepted_only: false,
         });
         Ok(slf)
     }
@@ -1811,8 +1821,7 @@ impl PyModel {
             self.terminal.as_ref().map(|cb| cb.bind(py).clone()),
             clone_named_rules(py, &self.invariants),
             clone_named_rules(py, &self.pre),
-            clone_named_rules(py, &self.post),
-            clone_named_rules(py, &self.post_accepted),
+            clone_post_rules(py, &self.post),
             clone_phase_rules(py, &self.in_phase),
             clone_phase_rules(py, &self.on_enter),
             clone_phase_rules(py, &self.on_exit),
@@ -1970,8 +1979,7 @@ impl PyModel {
             is_terminal: self.terminal.as_ref().map(|cb| cb.clone_ref(py)),
             invariants: clone_named_rules(py, &self.invariants),
             pre: clone_named_rules(py, &self.pre),
-            post: clone_named_rules(py, &self.post),
-            post_accepted: clone_named_rules(py, &self.post_accepted),
+            post: clone_post_rules(py, &self.post),
             in_phase: clone_phase_rules(py, &self.in_phase),
             on_enter: clone_phase_rules(py, &self.on_enter),
             on_exit: clone_phase_rules(py, &self.on_exit),

@@ -177,22 +177,20 @@ pub(crate) fn verify_fuzz_seeds<M, F>(
     rules: &RuleSet<M>,
     events: F,
     config: FuzzOptions,
+    mut phases: FxHashSet<MachinePhase<M>>,
 ) -> SeededRunResult<M>
 where
     M: Machine,
     F: Fn(&M::State) -> Vec<M::Event>,
 {
     if seeds.is_empty() {
-        return Ok((
-            VerifyReport::default(),
-            FxHashSet::default(),
-            RunDiagnostics::default(),
-        ));
+        return Ok((VerifyReport::default(), phases, RunDiagnostics::default()));
     }
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
         if let Err(mut violation) = rules.check_invariants(seed) {
             violation.seed_index = seed_idx;
+            violation.phases_covered = phases.len();
             violation.fuzz_repro = Some(FuzzRepro {
                 runs: config.iterations,
                 max_steps: config.max_steps,
@@ -202,7 +200,6 @@ where
         }
     }
 
-    let mut phases: FxHashSet<MachinePhase<M>> = FxHashSet::default();
     let mut local_counters = vec![0u64; rules.transition_counters.len()];
     let mut local_maxima = vec![0u64; rules.state_maxima.len()];
     let mut local_phase_hits = rules.init_phase_hits();
