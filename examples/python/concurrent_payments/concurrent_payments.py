@@ -1,16 +1,25 @@
 """Concurrent payments and refund state machine (Python).
 
-Proves:
+Part 1 — Exhaustive BFS (`spectre.Model`):
 - At most one `Charge` effect is emitted per payment (only on initial `Submit` from `Draft`).
 - Cancelling an in-flight authorization emits a compensating `Void` effect.
 - Refunded + pending amounts never exceed the captured amount, and `Refunded` equals the full capture.
 - Every reachable state can reach `Refunded` or `Cancelled`, and terminal states are immutable.
+
+Part 2 — Unbounded-Length SMT Inductive Proof (`spectre.SmtProof`):
+- Zero-install `BuiltIn` proves $10B per-variable balance bounds by interval refinement.
+- `Z3` and `Cvc5` prove the relational conservation invariant
+  `available + reserved + settled == total_deposited` over $10B balances for unbounded execution
+  lengths, and refute a buggy unguarded `settle_unguarded` transition with a concrete
+  counterexample.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import pathlib
+import shutil
 import sys
 
 try:
@@ -18,6 +27,8 @@ try:
 except ImportError:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "bindings/python/python"))
     import spectre
+
+MAX_CENTS = 1_000_000_000_000  # $10,000,000,000.00 in integer cents
 
 ALL_PHASES = ("Draft", "Authorizing", "Cancelling", "Captured", "Refunding", "Refunded", "Cancelled")
 TERMINAL = frozenset({"Refunded", "Cancelled"})
@@ -164,7 +175,8 @@ class PaymentDriver:
         self._events = iter(script)
         self.effects: list[dict] = []
 
-    def next_event(self, _state: dict) -> dict | None:
+    def next_event(self, state: dict) -> dict | None:
+        del state
         return next(self._events, None)
 
     def handle(self, effect: dict) -> list[dict]:
@@ -176,10 +188,164 @@ class PaymentDriver:
         return []
 
 
+# ============================================================================
+# Part 2: Unbounded-Length SMT Inductive Proofs ($10B Ledger Conservation)
+# ============================================================================
+
+
+def payment_balance_bounds_proof() -> spectre.SmtProof:
+    balance = spectre.SymInt.var("balance")
+    return (
+        spectre.SmtProof()
+        .var("balance", 0, MAX_CENTS)
+        .init(balance == 0)
+        .invariant("balance stays within 0..=$10B", (balance >= 0) & (balance <= MAX_CENTS))
+        .transition("credit_dollar", balance <= (MAX_CENTS - 100), {"balance": balance + 100})
+        .transition("debit_dollar", balance >= 100, {"balance": balance - 100})
+    )
+
+
+def payment_ledger_conservation_proof() -> spectre.SmtProof:
+    available = spectre.SymInt.var("available")
+    reserved = spectre.SymInt.var("reserved")
+    settled = spectre.SymInt.var("settled")
+    total_deposited = spectre.SymInt.var("total_deposited")
+    amount = spectre.SymInt.var("amount")
+    return (
+        spectre.SmtProof()
+        .var("available", 0, MAX_CENTS)
+        .var("reserved", 0, MAX_CENTS)
+        .var("settled", 0, MAX_CENTS)
+        .var("total_deposited", 0, MAX_CENTS)
+        .var("amount", 1, MAX_CENTS)
+        .init(
+            (available == 0)
+            & (reserved == 0)
+            & (settled == 0)
+            & (total_deposited == 0)
+            & (amount >= 1)
+            & (amount <= MAX_CENTS)
+        )
+        .invariant(
+            "ledger conservation: available + reserved + settled == total_deposited",
+            (available + reserved + settled) == total_deposited,
+        )
+        .transition(
+            "deposit",
+            (total_deposited + amount) <= MAX_CENTS,
+            {"available": available + amount, "total_deposited": total_deposited + amount},
+        )
+        .transition(
+            "place_hold",
+            available >= amount,
+            {"available": available - amount, "reserved": reserved + amount},
+        )
+        .transition(
+            "settle_hold",
+            reserved >= amount,
+            {"reserved": reserved - amount, "settled": settled + amount},
+        )
+        .transition(
+            "release_hold",
+            reserved >= amount,
+            {"reserved": reserved - amount, "available": available + amount},
+        )
+    )
+
+
+def buggy_payment_settle_proof() -> spectre.SmtProof:
+    available = spectre.SymInt.var("available")
+    reserved = spectre.SymInt.var("reserved")
+    settled = spectre.SymInt.var("settled")
+    total_deposited = spectre.SymInt.var("total_deposited")
+    amount = spectre.SymInt.var("amount")
+    return (
+        spectre.SmtProof()
+        .var("available", 0, MAX_CENTS)
+        .var("reserved", 0, MAX_CENTS)
+        .var("settled", 0, MAX_CENTS)
+        .var("total_deposited", 0, MAX_CENTS)
+        .var("amount", 1, MAX_CENTS)
+        .init(
+            (available == 0)
+            & (reserved == 0)
+            & (settled == 0)
+            & (total_deposited == 0)
+            & (amount >= 1)
+            & (amount <= MAX_CENTS)
+        )
+        .invariant(
+            "ledger conservation: available + reserved + settled == total_deposited",
+            (available + reserved + settled) == total_deposited,
+        )
+        # BUG: omits `reserved >= amount` guard before debiting `reserved`!
+        .transition(
+            "settle_unguarded",
+            (available >= 100)
+            & (available <= MAX_CENTS - 100)
+            & ((settled + amount) <= MAX_CENTS),
+            {"reserved": reserved - amount, "settled": settled + amount},
+        )
+    )
+
+
+def _has_local_solver(env_var: str, exe_name: str, cached_path: str | None) -> bool:
+    if os.environ.get(env_var):
+        return True
+    if shutil.which(exe_name) is not None:
+        return True
+    if cached_path is not None and pathlib.Path(cached_path).is_file():
+        return True
+    return False
+
+
+def _verify_relational_backend(
+    backend: spectre.Z3 | spectre.Cvc5, expected_method: str
+) -> None:
+    cfg = spectre.SmtConfig(timeout_ms=5_000)
+    proved = payment_ledger_conservation_proof().verify(backend, config=cfg).assert_proved()
+    assert proved.is_proved and proved.method == expected_method
+    print(f"PASS [SMT {expected_method} conservation]: {proved.format_compact()}")
+
+    refuted = buggy_payment_settle_proof().verify(backend, config=cfg)
+    assert refuted.is_counterexample
+    assert refuted.phase == "step:settle_unguarded"
+    assert refuted.counterexample is not None
+    assert refuted.counterexample["reserved"] < refuted.counterexample["amount"]
+    print(f"PASS [SMT {expected_method} bug refutation]: {refuted.format_compact()}")
+
+
+def verify_smt() -> None:
+    bounds = payment_balance_bounds_proof().verify(spectre.BuiltIn()).assert_proved()
+    assert bounds.is_proved and bounds.method == "interval-refinement"
+    print(f"PASS [SMT BuiltIn bounds]: {bounds.format_compact()}")
+
+    relational_builtin = payment_ledger_conservation_proof().verify(spectre.BuiltIn())
+    assert relational_builtin.is_unknown
+    buggy_builtin = buggy_payment_settle_proof().verify(spectre.BuiltIn())
+    assert buggy_builtin.is_unknown
+    print(f"INFO [SMT BuiltIn relational boundary]: {relational_builtin.format_compact()}")
+
+    if os.environ.get("SPECTRE_REQUIRE_Z3") == "1":
+        _verify_relational_backend(spectre.Z3.ensure_installed(), "z3")
+    elif _has_local_solver("SPECTRE_Z3_BIN", "z3", spectre.Z3.cached_binary_path()):
+        _verify_relational_backend(spectre.Z3(), "z3")
+    else:
+        print("SKIP [SMT z3]: `z3` not found (set SPECTRE_REQUIRE_Z3=1 to auto-install)")
+
+    if os.environ.get("SPECTRE_REQUIRE_CVC5") == "1":
+        _verify_relational_backend(spectre.Cvc5.ensure_installed(), "cvc5")
+    elif _has_local_solver("SPECTRE_CVC5_BIN", "cvc5", spectre.Cvc5.cached_binary_path()):
+        _verify_relational_backend(spectre.Cvc5(), "cvc5")
+    else:
+        print("SKIP [SMT cvc5]: `cvc5` not found (set SPECTRE_REQUIRE_CVC5=1 to auto-install)")
+
+
 async def main() -> None:
+    # Part 1: Exhaustive BFS + Actor execution
     report = MODEL.verify(10_000).assert_ok()
     assert report.phases_reached == 7
-    print(f"PASS [Concurrent Payments]: {report.format_compact()}")
+    print(f"PASS [Concurrent Payments BFS]: {report.format_compact()}")
 
     driver = PaymentDriver([
         {"type": "Submit"},
@@ -192,6 +358,9 @@ async def main() -> None:
     assert final_state["status"] == "Refunded" and final_state["refunded_cents"] == 100
     assert len(driver.effects) == 3
     print(f"Actor finished: {final_state['status']} ({len(driver.effects)} effects)")
+
+    # Part 2: Unbounded-length SMT inductive proofs ($10B balances)
+    verify_smt()
 
 
 if __name__ == "__main__":

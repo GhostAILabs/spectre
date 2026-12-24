@@ -1,14 +1,27 @@
-//! Concurrent payment and refund state machine built with `Machine` + `Actor`.
-//! Verifies:
+//! Concurrent payment and refund state machine built with `Machine` + `Actor`,
+//! paired with unbounded-length SMT inductive proofs (`BuiltIn`, `Z3`, `Cvc5`).
+//!
+//! **Part 1 — Exhaustive BFS (`Machine` + `Model::verify`):**
 //! - Refunded amount never exceeds captured amount.
 //! - Authorization attempts never exceed `MAX_ATTEMPTS`.
 //! - At most one `Charge` effect per transition, emitted only on `Submit` or `AuthFail` retry.
 //! - Cancelling an in-flight authorization emits a compensating `Void` effect.
 //! - Every reachable state can reach `Refunded` or `Cancelled`, and terminals are immutable.
 //! - Lock acquisitions follow `Account < Ledger < Audit`.
+//!
+//! **Part 2 — Unbounded-Length SMT Inductive Proof (`SmtProof`):**
+//! - Zero-install `BuiltIn` proves $10B per-variable balance bounds by interval refinement.
+//! - `Z3` and `Cvc5` prove the relational conservation invariant
+//!   `available + reserved + settled == total_deposited` across $10B balances for unbounded
+//!   execution lengths, and refute a buggy unguarded `settle_unguarded` transition with a
+//!   concrete relational counterexample.
 
+use spectre::smt::backend::{BuiltIn, Cvc5, SmtBackend, Z3};
+use spectre::smt::{SmtConfig, SmtOutcome, SmtProof, SymInt};
 use spectre::{Actor, HasPhase, Machine, Phase};
 const MAX_ATTEMPTS: u8 = 2;
+/// $10,000,000,000.00 represented in integer cents for unbounded SMT proofs.
+const MAX_CENTS: i128 = 1_000_000_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PaymentLock {
@@ -115,14 +128,251 @@ impl Machine for PaymentMachine {
     }
 }
 
+// ============================================================================
+// Part 2: Unbounded-Length SMT Inductive Proofs ($10B Ledger Conservation)
+// ============================================================================
+
+/// Zero-install `BuiltIn` proof: a single escrow bucket stays within `0..=MAX_CENTS` ($10B)
+/// across unbounded $1 credit/debit steps without any external solver.
+fn payment_balance_bounds_proof() -> SmtProof {
+    let balance = SymInt::var("balance");
+
+    SmtProof::new()
+        .var("balance", 0, MAX_CENTS)
+        .init(balance.eq(0))
+        .invariant(
+            "balance stays within 0..=$10B",
+            balance.ge(0).and(balance.le(MAX_CENTS)),
+        )
+        .transition(
+            "credit_dollar",
+            balance.le(MAX_CENTS - 100),
+            [("balance", &balance + 100)],
+        )
+        .transition(
+            "debit_dollar",
+            balance.ge(100),
+            [("balance", &balance - 100)],
+        )
+}
+
+/// Relational conservation proof: `available + reserved + settled == total_deposited`
+/// across all balances up to $10B (`MAX_CENTS`) for unbounded execution lengths.
+fn payment_ledger_conservation_proof() -> SmtProof {
+    let available = SymInt::var("available");
+    let reserved = SymInt::var("reserved");
+    let settled = SymInt::var("settled");
+    let total_deposited = SymInt::var("total_deposited");
+    let amount = SymInt::var("amount");
+
+    SmtProof::new()
+        .var("available", 0, MAX_CENTS)
+        .var("reserved", 0, MAX_CENTS)
+        .var("settled", 0, MAX_CENTS)
+        .var("total_deposited", 0, MAX_CENTS)
+        .var("amount", 1, MAX_CENTS)
+        .init(
+            available
+                .eq(0)
+                .and(reserved.eq(0))
+                .and(settled.eq(0))
+                .and(total_deposited.eq(0))
+                .and(amount.ge(1))
+                .and(amount.le(MAX_CENTS)),
+        )
+        .invariant(
+            "ledger conservation: available + reserved + settled == total_deposited",
+            (&available + &reserved + &settled).eq(&total_deposited),
+        )
+        .transition(
+            "deposit",
+            (&total_deposited + &amount).le(MAX_CENTS),
+            [
+                ("available", &available + &amount),
+                ("total_deposited", &total_deposited + &amount),
+            ],
+        )
+        .transition(
+            "place_hold",
+            available.ge(&amount),
+            [
+                ("available", &available - &amount),
+                ("reserved", &reserved + &amount),
+            ],
+        )
+        .transition(
+            "settle_hold",
+            reserved.ge(&amount),
+            [
+                ("reserved", &reserved - &amount),
+                ("settled", &settled + &amount),
+            ],
+        )
+        .transition(
+            "release_hold",
+            reserved.ge(&amount),
+            [
+                ("reserved", &reserved - &amount),
+                ("available", &available + &amount),
+            ],
+        )
+}
+
+/// Deliberately buggy ledger where `settle_unguarded` omits the `reserved >= amount` guard
+/// (allowing `reserved` to go negative while crediting `settled` from thin air).
+fn buggy_payment_settle_proof() -> SmtProof {
+    let available = SymInt::var("available");
+    let reserved = SymInt::var("reserved");
+    let settled = SymInt::var("settled");
+    let total_deposited = SymInt::var("total_deposited");
+    let amount = SymInt::var("amount");
+
+    SmtProof::new()
+        .var("available", 0, MAX_CENTS)
+        .var("reserved", 0, MAX_CENTS)
+        .var("settled", 0, MAX_CENTS)
+        .var("total_deposited", 0, MAX_CENTS)
+        .var("amount", 1, MAX_CENTS)
+        .init(
+            available
+                .eq(0)
+                .and(reserved.eq(0))
+                .and(settled.eq(0))
+                .and(total_deposited.eq(0))
+                .and(amount.ge(1))
+                .and(amount.le(MAX_CENTS)),
+        )
+        .invariant(
+            "ledger conservation: available + reserved + settled == total_deposited",
+            (&available + &reserved + &settled).eq(&total_deposited),
+        )
+        // BUG: omits `reserved.ge(&amount)` guard before debiting `reserved`!
+        // Guarding on an interior `available` range keeps Stage 1 corner sampling from hitting it
+        // trivially so Z3 and cvc5 themselves produce the relational counterexample.
+        .transition(
+            "settle_unguarded",
+            available
+                .ge(100)
+                .and(available.le(MAX_CENTS - 100))
+                .and((&settled + &amount).le(MAX_CENTS)),
+            [
+                ("reserved", &reserved - &amount),
+                ("settled", &settled + &amount),
+            ],
+        )
+}
+
+fn is_runnable(bin: &str) -> bool {
+    std::process::Command::new(bin)
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn resolve_z3() -> Option<Z3> {
+    let default = Z3::default();
+    if is_runnable(default.binary()) {
+        Some(default)
+    } else if std::env::var("SPECTRE_REQUIRE_Z3").as_deref() == Ok("1") {
+        Some(
+            Z3::ensure_installed()
+                .expect("SPECTRE_REQUIRE_Z3=1 is set, but `z3` could not be located or installed"),
+        )
+    } else {
+        None
+    }
+}
+
+fn resolve_cvc5() -> Option<Cvc5> {
+    let default = Cvc5::default();
+    if is_runnable(default.binary()) {
+        Some(default)
+    } else if std::env::var("SPECTRE_REQUIRE_CVC5").as_deref() == Ok("1") {
+        Some(
+            Cvc5::ensure_installed().expect(
+                "SPECTRE_REQUIRE_CVC5=1 is set, but `cvc5` could not be located or installed",
+            ),
+        )
+    } else {
+        None
+    }
+}
+
+fn assert_relational_backend<B: SmtBackend>(
+    backend: &B,
+    expected_method: &'static str,
+) -> (spectre::smt::SmtReport, spectre::smt::SmtReport) {
+    let cfg = SmtConfig::default().with_timeout_ms(5_000);
+
+    let ledger = payment_ledger_conservation_proof().verify_with(backend, cfg.clone());
+    assert_eq!(
+        ledger.outcome,
+        SmtOutcome::Proved {
+            method: expected_method,
+        }
+    );
+
+    let buggy = buggy_payment_settle_proof().verify_with(backend, cfg);
+    match &buggy.outcome {
+        SmtOutcome::Counterexample { phase, values, .. } => {
+            assert_eq!(phase, "step:settle_unguarded");
+            let reserved = values["reserved"];
+            let amount = values["amount"];
+            assert!(
+                reserved < amount,
+                "{expected_method} counterexample must violate reserved >= amount, got reserved={reserved}, amount={amount}"
+            );
+        }
+        other => panic!("expected {expected_method} Counterexample, got {other:?}"),
+    }
+
+    (ledger, buggy)
+}
+
 fn main() {
     use Ev::*;
+
+    // Part 1: Production payment actor driven through submit, duplicate submit, and refunds.
+    println!("=== Part 1: Exhaustive BFS Payment Actor ===");
     let mut actor = Actor::<PaymentMachine>::standalone(S::Draft(100), ());
     for ev in [Submit, Submit, Refund(40), Refund(80), Refund(60)] {
         actor
             .drive(ev, |fx| matches!(fx, Fx::Charge(_)).then_some(AuthOk))
             .expect("payment effect loop should be bounded");
         println!("{ev:?} -> {:?}", actor.state());
+    }
+
+    // Part 2: Unbounded-length SMT inductive proofs over $10B balances.
+    println!("\n=== Part 2: Unbounded-Length SMT Inductive Proofs ($10B Ledger) ===");
+    let bounds_builtin = payment_balance_bounds_proof().verify::<BuiltIn>();
+    assert!(bounds_builtin.is_proved());
+    println!(
+        "BuiltIn (bounds):       {}",
+        bounds_builtin.format_compact()
+    );
+
+    let conservation_builtin = payment_ledger_conservation_proof().verify::<BuiltIn>();
+    assert!(conservation_builtin.is_unknown());
+    println!(
+        "BuiltIn (conservation): {}",
+        conservation_builtin.format_compact()
+    );
+
+    if let Some(z3) = resolve_z3() {
+        let (proved, refuted) = assert_relational_backend(&z3, "z3");
+        println!("Z3 (conservation):      {}", proved.format_compact());
+        println!("Z3 (bug refutation):    {}", refuted.format_compact());
+    } else {
+        println!("Z3:   skipped (install `z3` or set SPECTRE_REQUIRE_Z3=1 to auto-install)");
+    }
+
+    if let Some(cvc5) = resolve_cvc5() {
+        let (proved, refuted) = assert_relational_backend(&cvc5, "cvc5");
+        println!("cvc5 (conservation):    {}", proved.format_compact());
+        println!("cvc5 (bug refutation):  {}", refuted.format_compact());
+    } else {
+        println!("cvc5: skipped (install `cvc5` or set SPECTRE_REQUIRE_CVC5=1 to auto-install)");
     }
 }
 
@@ -259,6 +509,49 @@ mod tests {
             "cancelling in-flight authorization emits compensating Void"
         );
         assert_eq!(cancel_violation.trace, vec![Ev::Submit, Ev::Cancel]);
+    }
+
+    #[test]
+    fn verify_smt_builtin_bounds_and_relational_boundary() {
+        let bounds = payment_balance_bounds_proof().verify::<BuiltIn>();
+        assert!(
+            bounds.is_proved(),
+            "expected BuiltIn to prove $10B per-variable bounds, got: {:?}",
+            bounds.outcome
+        );
+
+        let relational = payment_ledger_conservation_proof().verify::<BuiltIn>();
+        assert!(
+            relational.is_unknown(),
+            "expected BuiltIn to return Unknown on relational conservation, got: {:?}",
+            relational.outcome
+        );
+
+        let buggy = buggy_payment_settle_proof().verify::<BuiltIn>();
+        assert!(
+            buggy.is_unknown(),
+            "expected BuiltIn to return Unknown on interior relational bug, got: {:?}",
+            buggy.outcome
+        );
+    }
+
+    #[test]
+    fn verify_smt_z3_and_cvc5_conservation_and_bug_refutation() {
+        if let Some(z3) = resolve_z3() {
+            assert_relational_backend(&z3, "z3");
+        } else {
+            eprintln!(
+                "skipping Z3 concurrent_payments check: `z3` not found and SPECTRE_REQUIRE_Z3!=1"
+            );
+        }
+
+        if let Some(cvc5) = resolve_cvc5() {
+            assert_relational_backend(&cvc5, "cvc5");
+        } else {
+            eprintln!(
+                "skipping cvc5 concurrent_payments check: `cvc5` not found and SPECTRE_REQUIRE_CVC5!=1"
+            );
+        }
     }
 
     #[test]
