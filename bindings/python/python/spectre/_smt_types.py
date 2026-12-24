@@ -578,9 +578,12 @@ def _iter_slots(cls: type) -> list[str]:
     for base in cls.__mro__:
         raw = base.__dict__.get("__slots__", ())
         for s in (raw,) if isinstance(raw, str) else raw:
-            if s not in ("__dict__", "__weakref__") and s not in seen:
-                seen.add(s)
-                result.append(s)
+            if s in ("__dict__", "__weakref__"):
+                continue
+            attr = f"_{base.__name__.lstrip('_')}{s}" if s.startswith("__") and not s.endswith("__") else s
+            if attr not in seen:
+                seen.add(attr)
+                result.append(attr)
     return result
 
 
@@ -609,6 +612,7 @@ def _build_symbolic_event(
 ) -> tuple[Any, list[tuple[str, tuple[int, int] | None]]]:
     params: list[tuple[str, tuple[int, int] | None]] = []
     used: set[str] = set()
+    active: set[int] = set()
 
     def _fresh(path: str) -> str:
         base = f"{tr_name}__{path}" if path else f"{tr_name}__arg"
@@ -629,36 +633,47 @@ def _build_symbolic_event(
             pname = _fresh(path)
             params.append((pname, val._smt_bounds()))
             return val._smt_make_sym(pname)
-        if isinstance(val, tuple):
-            return tuple(_convert(v, f"{path}_{i}" if path else str(i)) for i, v in enumerate(val))
-        if isinstance(val, list):
-            return [_convert(v, f"{path}_{i}" if path else str(i)) for i, v in enumerate(val)]
-        if isinstance(val, Mapping):
-            return {k: _convert(v, f"{path}_{k}" if path else str(k)) for k, v in val.items()}
-        if dataclasses.is_dataclass(val) and not isinstance(val, type):
-            return type(val)(
-                **{
-                    f.name: _convert(getattr(val, f.name), f"{path}_{f.name}" if path else f.name)
-                    for f in dataclasses.fields(val)
-                    if f.init
-                }
+        if isinstance(val, (str, bytes, int, float, bool, type(None), type)):
+            return val
+        obj_id = id(val)
+        if obj_id in active:
+            raise ValueError(
+                f"SmtProof.for_machine: cyclic event template for {tr_name!r} is not supported"
             )
-        if not isinstance(val, type) and _contains_smt(val):
-            has_dict, slots = hasattr(val, "__dict__"), _iter_slots(type(val))
-            if has_dict or slots:
-                cloned = object.__new__(type(val))
-                if has_dict:
-                    for k, v in vars(val).items():
-                        object.__setattr__(cloned, k, _convert(v, f"{path}_{k}" if path else str(k)))
-                for s in slots:
-                    if hasattr(val, s):
-                        object.__setattr__(cloned, s, _convert(getattr(val, s), f"{path}_{s}" if path else str(s)))
-                return cloned
-            raise TypeError(
-                f"SmtProof.for_machine: event object of type {type(val).__name__} contains "
-                "smt.* values but cannot be reconstructed symbolically; use a dict, tuple, or dataclass"
-            )
-        return val
+        active.add(obj_id)
+        try:
+            if isinstance(val, tuple):
+                return tuple(_convert(v, f"{path}_{i}" if path else str(i)) for i, v in enumerate(val))
+            if isinstance(val, list):
+                return [_convert(v, f"{path}_{i}" if path else str(i)) for i, v in enumerate(val)]
+            if isinstance(val, Mapping):
+                return {k: _convert(v, f"{path}_{k}" if path else str(k)) for k, v in val.items()}
+            if dataclasses.is_dataclass(val) and not isinstance(val, type):
+                return type(val)(
+                    **{
+                        f.name: _convert(getattr(val, f.name), f"{path}_{f.name}" if path else f.name)
+                        for f in dataclasses.fields(val)
+                        if f.init
+                    }
+                )
+            if _contains_smt(val):
+                has_dict, slots = hasattr(val, "__dict__"), _iter_slots(type(val))
+                if has_dict or slots:
+                    cloned = object.__new__(type(val))
+                    if has_dict:
+                        for k, v in vars(val).items():
+                            object.__setattr__(cloned, k, _convert(v, f"{path}_{k}" if path else str(k)))
+                    for s in slots:
+                        if hasattr(val, s):
+                            object.__setattr__(cloned, s, _convert(getattr(val, s), f"{path}_{s}" if path else str(s)))
+                    return cloned
+                raise TypeError(
+                    f"SmtProof.for_machine: event object of type {type(val).__name__} contains "
+                    "smt.* values but cannot be reconstructed symbolically; use a dict, tuple, or dataclass"
+                )
+            return val
+        finally:
+            active.discard(obj_id)
 
     return _convert(template, ""), params
 
