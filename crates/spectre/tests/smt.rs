@@ -1454,3 +1454,281 @@ fn bool_var_and_symbool_var_across_builtin_and_smtlib2() {
         "expected BuiltIn probe to refute buggy bool_var transition, got {refuted:?}"
     );
 }
+
+#[test]
+fn check_conformance_passes_and_catches_concrete_bugs() {
+    use spectre::smt::SymBool;
+    use spectre::{HasPhase, Machine};
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct LedgerState {
+        balance: i64,
+        fees: i64,
+        active: bool,
+    }
+
+    impl HasPhase for LedgerState {
+        type Phase = bool;
+        fn phase(&self) -> bool {
+            self.active
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum LedgerEvent {
+        Activate,
+        Deposit(i64),
+        Withdraw(i64),
+        Noop,
+    }
+
+    struct GoodLedger;
+    impl Machine for GoodLedger {
+        type State = LedgerState;
+        type Event = LedgerEvent;
+        type Effect = ();
+        type Ctx = i64; // fee per withdrawal
+
+        fn transition(
+            s: &Self::State,
+            e: &Self::Event,
+            fee: &Self::Ctx,
+        ) -> Option<(Self::State, Vec<Self::Effect>)> {
+            match e {
+                LedgerEvent::Activate if !s.active => {
+                    Some((LedgerState { active: true, ..*s }, vec![]))
+                }
+                LedgerEvent::Deposit(amt)
+                    if s.active && *amt >= 1 && *amt <= 5 && s.balance <= 5 =>
+                {
+                    Some((
+                        LedgerState {
+                            balance: s.balance + *amt,
+                            ..*s
+                        },
+                        vec![],
+                    ))
+                }
+                LedgerEvent::Withdraw(amt)
+                    if s.active && *amt >= 1 && *amt <= 5 && s.balance >= 6 && s.fees <= 9 =>
+                {
+                    Some((
+                        LedgerState {
+                            balance: s.balance - *amt - *fee,
+                            fees: s.fees + *fee,
+                            ..*s
+                        },
+                        vec![],
+                    ))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    let balance = SymInt::var("balance");
+    let fees = SymInt::var("fees");
+    let active = SymBool::var("active");
+    let amt = SymInt::var("amt");
+
+    let proof = SmtProof::new()
+        .var("balance", 0, 10)
+        .var("fees", 0, 10)
+        .bool_var("active")
+        .init(balance.eq(0).and(fees.eq(0)).and(active.not()))
+        .assume("fees_non_neg", fees.ge(0))
+        .invariant("balance_non_neg", balance.ge(0))
+        .transition("activate", active.not(), [("active", SymInt::constant(1))])
+        .transition_with_params(
+            "deposit",
+            [("amt", Some((1, 5)))],
+            active.and(balance.le(5)),
+            [("balance", &balance + &amt)],
+        )
+        .transition_with_params(
+            "withdraw",
+            [("amt", Some((1, 5)))],
+            active.and(balance.ge(6)).and(fees.le(9)),
+            [("balance", &balance - &amt - 1), ("fees", &fees + 1)],
+        );
+
+    proof.verify::<BuiltIn>().assert_ok();
+
+    let extract = |s: &LedgerState| {
+        BTreeMap::from([
+            ("balance".to_string(), s.balance),
+            ("fees".to_string(), s.fees),
+            ("active".to_string(), i64::from(s.active)),
+        ])
+    };
+    let map_event = |e: &LedgerEvent| match e {
+        LedgerEvent::Activate => Some(("activate".to_string(), BTreeMap::new())),
+        LedgerEvent::Deposit(a) => Some((
+            "deposit".to_string(),
+            BTreeMap::from([("amt".to_string(), *a)]),
+        )),
+        LedgerEvent::Withdraw(a) => Some((
+            "withdraw".to_string(),
+            BTreeMap::from([("amt".to_string(), *a)]),
+        )),
+        LedgerEvent::Noop => None,
+    };
+
+    let init = LedgerState {
+        balance: 0,
+        fees: 0,
+        active: false,
+    };
+    let events = vec![
+        LedgerEvent::Activate,
+        LedgerEvent::Deposit(3),
+        LedgerEvent::Deposit(5),
+        LedgerEvent::Withdraw(2),
+        LedgerEvent::Noop,
+    ];
+
+    // 1. Sound concrete Machine passes exhaustive conformance check.
+    let ok_report = proof.check_conformance::<GoodLedger, _, _>(
+        init.clone(),
+        1,
+        &events,
+        extract,
+        map_event,
+        1_000,
+    );
+    ok_report.assert_ok();
+    assert!(ok_report.ok);
+    assert!(ok_report.exhaustive);
+    assert!(ok_report.states_checked > 1);
+    assert!(ok_report.transitions_checked > 0);
+    assert!(ok_report.mismatch.is_none());
+    assert!(ok_report.format_pretty().contains("ok[smt-conformance]"));
+
+    // 2. Concrete update bug (off-by-1 fee: ctx = 2 instead of 1) is caught!
+    let fee_bug = proof.check_conformance::<GoodLedger, _, _>(
+        init.clone(),
+        2,
+        &events,
+        extract,
+        map_event,
+        1_000,
+    );
+    assert!(!fee_bug.ok);
+    let m = fee_bug.mismatch.as_ref().expect("expected mismatch");
+    assert_eq!(m.transition.as_deref(), Some("withdraw"));
+    assert!(
+        m.reason.contains("expected SMT value"),
+        "unexpected reason: {}",
+        m.reason
+    );
+
+    // 3. Frame condition bug (unmentioned state var mutated during deposit) is caught!
+    struct FrameBugLedger;
+    impl Machine for FrameBugLedger {
+        type State = LedgerState;
+        type Event = LedgerEvent;
+        type Effect = ();
+        type Ctx = ();
+
+        fn transition(
+            s: &Self::State,
+            e: &Self::Event,
+            _ctx: &(),
+        ) -> Option<(Self::State, Vec<()>)> {
+            match e {
+                LedgerEvent::Activate if !s.active => {
+                    Some((LedgerState { active: true, ..*s }, vec![]))
+                }
+                LedgerEvent::Deposit(amt) if s.active && s.balance + *amt <= 10 => Some((
+                    LedgerState {
+                        balance: s.balance + *amt,
+                        fees: s.fees + 1, // BUG: fees not in SMT deposit updates!
+                        ..*s
+                    },
+                    vec![],
+                )),
+                _ => None,
+            }
+        }
+    }
+
+    let frame_bug = proof.check_conformance::<FrameBugLedger, _, _>(
+        init.clone(),
+        (),
+        &events,
+        extract,
+        map_event,
+        1_000,
+    );
+    assert!(!frame_bug.ok);
+    let fm = frame_bug.mismatch.as_ref().expect("expected mismatch");
+    assert_eq!(fm.transition.as_deref(), Some("deposit"));
+    assert!(
+        fm.reason.contains("frame condition violated"),
+        "unexpected reason: {}",
+        fm.reason
+    );
+
+    // 4. Guard bug (concrete accepts deposit when !active, violating SMT guard) is caught!
+    struct GuardBugLedger;
+    impl Machine for GuardBugLedger {
+        type State = LedgerState;
+        type Event = LedgerEvent;
+        type Effect = ();
+        type Ctx = ();
+
+        fn transition(
+            s: &Self::State,
+            e: &Self::Event,
+            _ctx: &(),
+        ) -> Option<(Self::State, Vec<()>)> {
+            match e {
+                LedgerEvent::Deposit(amt) if s.balance + *amt <= 10 => Some((
+                    LedgerState {
+                        balance: s.balance + *amt,
+                        ..*s
+                    },
+                    vec![],
+                )),
+                _ => None,
+            }
+        }
+    }
+
+    let guard_bug = proof.check_conformance::<GuardBugLedger, _, _>(
+        init.clone(),
+        (),
+        &events,
+        extract,
+        map_event,
+        1_000,
+    );
+    assert!(!guard_bug.ok);
+    let gm = guard_bug.mismatch.as_ref().expect("expected mismatch");
+    assert_eq!(gm.transition.as_deref(), Some("deposit"));
+    assert!(
+        gm.reason.contains("SMT guard is false"),
+        "unexpected reason: {}",
+        gm.reason
+    );
+
+    // 5. Vacuous 0-transition conformance fails closed on assert_ok().
+    let vacuous = proof.check_conformance::<GoodLedger, _, _>(
+        init,
+        1,
+        &[LedgerEvent::Noop],
+        extract,
+        map_event,
+        1_000,
+    );
+    assert!(vacuous.ok);
+    assert_eq!(vacuous.transitions_checked, 0);
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        vacuous.assert_ok();
+    }));
+    assert!(
+        panic_res.is_err(),
+        "expected assert_ok() to panic on vacuous 0-transition conformance"
+    );
+}

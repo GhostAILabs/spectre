@@ -34,15 +34,15 @@ pub(super) struct VarDecl {
 }
 
 #[derive(Clone, Debug)]
-struct Invariant {
-    name: String,
-    cond: BoolExpr,
+pub(super) struct Invariant {
+    pub(super) name: String,
+    pub(super) cond: BoolExpr,
 }
 
 #[derive(Clone, Debug)]
-struct Assumption {
-    name: String,
-    cond: BoolExpr,
+pub(super) struct Assumption {
+    pub(super) name: String,
+    pub(super) cond: BoolExpr,
 }
 
 #[derive(Clone, Debug)]
@@ -74,11 +74,11 @@ pub(super) struct Transition {
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct SmtProof {
-    vars: Vec<VarDecl>,
-    inits: Vec<BoolExpr>,
-    assumptions: Vec<Assumption>,
-    invariants: Vec<Invariant>,
-    transitions: Vec<Transition>,
+    pub(super) vars: Vec<VarDecl>,
+    pub(super) inits: Vec<BoolExpr>,
+    pub(super) assumptions: Vec<Assumption>,
+    pub(super) invariants: Vec<Invariant>,
+    pub(super) transitions: Vec<Transition>,
 }
 
 /// Configuration for [`SmtProof::verify_with`].
@@ -855,7 +855,7 @@ impl SmtProof {
         )
     }
 
-    fn validate(&self) -> Result<(), String> {
+    pub(super) fn validate(&self) -> Result<(), String> {
         // 1. Check AST depth iteratively first so subsequent traversals cannot stack-overflow.
         for init in &self.inits {
             check_bool_depth(init, MAX_EXPR_DEPTH)?;

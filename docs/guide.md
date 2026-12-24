@@ -260,6 +260,14 @@ proof.verify().assert_ok()
 
 Use `.assume(name, expr)` on `SmtProof` to state named environment assumptions once rather than repeating them in every transition guard: assumptions are conjoined into both the initial-state query (`init ∧ assumptions` — reporting `Vacuous` if unsatisfiable) and every transition's pre-state query, and are recorded in `report.assumptions()` (Rust) / `report.assumptions` (Python & TypeScript) and `format_pretty()`.
 
+### Linking a concrete `Machine` to `SmtProof` (`check_conformance`)
+
+An inductive `SmtProof` proves properties of the symbolic model; to check that your concrete `Machine` actually refines that symbolic model, call `proof.check_conformance(...)` (Rust / Python) or `proof.checkConformance(machine, { extract, mapEvent, maxStates })` (TypeScript):
+
+- Verifies the concrete initial state satisfies declared bounds, `init`, `assume`, and `invariant` constraints.
+- Explores reachable concrete states via BFS up to `max_states` and, for every accepted transition mapped by `map_event(event) -> Some((tx_name, params))`, verifies parameter bounds, the SMT guard, every symbolic update, the frame condition (unmentioned state variables remain unchanged), and post-state bounds.
+- Call `.assert_ok()` / `.assertOk()` on the returned `ConformanceReport` — it fails closed on any mismatch **or** vacuous 0-transition conformance.
+
 `report.is_inductive_step()` in Rust, `report.is_inductive_step` in Python and `report.isInductiveStep` in TypeScript identify a counterexample to the induction step. A failed induction step can start in an unreachable state. Check reachability before treating it as a production bug. `SmtOutcome::Vacuous` (`report.is_vacuous()` in Rust) is not a proof. Check for contradictory initial constraints or a missing invariant. `report.is_unknown()` means the prover couldn't decide.
 
 **Next:** [Try the inventory proof](../examples/rust/inventory_management/inventory_management.rs), [explore Concurrent Payments (BFS + BuiltIn + Z3 + cvc5)](../examples/rust/concurrent_payments/concurrent_payments.rs), [review proof limits](spec/guarantees.md) or [browse all documentation](README.md).

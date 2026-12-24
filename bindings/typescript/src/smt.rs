@@ -1,9 +1,16 @@
 //! N-API bindings for [`spectre::smt`] symbolic inductive safety prover.
 
-use napi::{Error, JsBoolean, JsObject, JsString, JsUnknown, Result, Status, ValueType};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+
+use napi::{
+    Env, Error, JsBoolean, JsFunction, JsObject, JsString, JsUnknown, Result, Status, ValueType,
+};
 use napi_derive::napi;
 use spectre::smt::backend::{BuiltIn, Cvc5, Z3};
-use spectre::smt::{SmtConfig, SmtOutcome, SmtProof, SmtReport, SymBool, SymInt};
+use spectre::smt::{
+    ConformanceChecker, ConformanceReport, SmtConfig, SmtOutcome, SmtProof, SmtReport, SymBool,
+    SymInt,
+};
 
 /// Maximum AST depth accepted by `to_smtlib2_*` (matching Rust's `MAX_EXPR_DEPTH`).
 const MAX_SMTLIB_AST_DEPTH: usize = 256;
@@ -20,6 +27,26 @@ const MAX_JS_AST_NODES: usize = 65_536;
 pub struct JsSmtCounterexampleEntry {
     pub name: String,
     pub value: String,
+}
+
+#[napi(object)]
+pub struct JsConformanceMismatch {
+    pub reason: String,
+    pub transition: Option<String>,
+    pub concrete_state: String,
+    pub concrete_event: Option<String>,
+    pub pre_vars: Vec<JsSmtCounterexampleEntry>,
+    pub post_vars: Option<Vec<JsSmtCounterexampleEntry>>,
+}
+
+#[napi(object)]
+pub struct JsConformanceReport {
+    pub ok: bool,
+    pub states_checked: u32,
+    pub transitions_checked: u32,
+    pub exhaustive: bool,
+    pub mismatch: Option<JsConformanceMismatch>,
+    pub pretty: String,
 }
 
 #[napi(object)]
@@ -676,4 +703,193 @@ pub fn smt_ensure_installed_raw(solver: String) -> Result<String> {
             .map_err(|e| Error::new(Status::GenericFailure, e)),
         other => Err(type_err(format!("unknown external SMT solver '{other}'"))),
     }
+}
+
+fn convert_var_entries(vars: &BTreeMap<String, i64>) -> Vec<JsSmtCounterexampleEntry> {
+    vars.iter()
+        .map(|(k, v)| JsSmtCounterexampleEntry {
+            name: k.clone(),
+            value: v.to_string(),
+        })
+        .collect()
+}
+
+fn convert_conformance_report(report: &ConformanceReport) -> JsConformanceReport {
+    let mismatch = report.mismatch.as_ref().map(|m| JsConformanceMismatch {
+        reason: m.reason.clone(),
+        transition: m.transition.clone(),
+        concrete_state: m.concrete_state.clone(),
+        concrete_event: m.concrete_event.clone(),
+        pre_vars: convert_var_entries(&m.pre_vars),
+        post_vars: m.post_vars.as_ref().map(convert_var_entries),
+    });
+    JsConformanceReport {
+        ok: report.ok,
+        states_checked: report.states_checked as u32,
+        transitions_checked: report.transitions_checked as u32,
+        exhaustive: report.exhaustive,
+        mismatch,
+        pretty: report.format_pretty(),
+    }
+}
+
+fn parse_var_entries_array(arr: &JsObject, context: &str) -> Result<BTreeMap<String, i64>> {
+    let len = arr.get_array_length()?;
+    let mut map = BTreeMap::new();
+    for i in 0..len {
+        let entry: JsObject = arr.get_element(i)?;
+        let name = get_string_prop(&entry, "name")?;
+        let val_str = get_string_prop(&entry, "value")?;
+        let val = val_str.parse::<i64>().map_err(|_| {
+            type_err(format!(
+                "{context}[{name:?}]: expected integer within i64 range, got '{val_str}'"
+            ))
+        })?;
+        map.insert(name, val);
+    }
+    Ok(map)
+}
+
+fn call_extract_vars(
+    env: &Env,
+    extract_fn: &JsFunction,
+    state_id: u32,
+    context: &str,
+) -> Result<BTreeMap<String, i64>> {
+    let id_js = env.create_uint32(state_id)?.into_unknown();
+    let res: JsUnknown = extract_fn.call(None, &[id_js])?;
+    let arr: JsObject = res.coerce_to_object()?;
+    parse_var_entries_array(&arr, context)
+}
+
+fn call_describe_state(env: &Env, describe_fn: &JsFunction, state_id: u32) -> Result<String> {
+    let id_js = env.create_uint32(state_id)?.into_unknown();
+    let res: JsUnknown = describe_fn.call(None, &[id_js])?;
+    let s = res.coerce_to_string()?;
+    let utf8 = s.into_utf8()?;
+    Ok(utf8.as_str()?.to_owned())
+}
+
+#[napi]
+#[allow(clippy::too_many_arguments)]
+pub fn smt_check_conformance_raw(
+    env: Env,
+    spec: JsObject,
+    max_states: u32,
+    init_key: String,
+    init_desc: String,
+    extract_fn: JsFunction,
+    expand_fn: JsFunction,
+    describe_fn: JsFunction,
+) -> Result<JsConformanceReport> {
+    let (proof, _) = parse_proof_spec(&spec, MAX_JS_AST_DEPTH)?;
+    let max_states = max_states as usize;
+
+    let checker = match ConformanceChecker::new(&proof, &init_desc) {
+        Ok(c) => c,
+        Err(mismatch) => {
+            return Ok(convert_conformance_report(&ConformanceReport {
+                ok: false,
+                states_checked: 0,
+                transitions_checked: 0,
+                exhaustive: false,
+                mismatch: Some(*mismatch),
+            }));
+        }
+    };
+
+    if max_states == 0 {
+        return Ok(convert_conformance_report(&ConformanceReport {
+            ok: true,
+            states_checked: 0,
+            transitions_checked: 0,
+            exhaustive: false,
+            mismatch: None,
+        }));
+    }
+
+    let v0 = call_extract_vars(&env, &extract_fn, 0, "extract(init)")?;
+    if let Err(mismatch) = checker.check_init(&init_desc, &v0) {
+        return Ok(convert_conformance_report(&ConformanceReport {
+            ok: false,
+            states_checked: 1,
+            transitions_checked: 0,
+            exhaustive: false,
+            mismatch: Some(*mismatch),
+        }));
+    }
+
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<(u32, Option<BTreeMap<String, i64>>)> = VecDeque::new();
+    visited.insert(init_key);
+    queue.push_back((0, Some(v0)));
+
+    let mut states_checked = 1usize;
+    let mut transitions_checked = 0usize;
+    let mut hit_limit = false;
+
+    while let Some((state_id, mut cached_v_s)) = queue.pop_front() {
+        let id_js = env.create_uint32(state_id)?.into_unknown();
+        let steps_unknown: JsUnknown = expand_fn.call(None, &[id_js])?;
+        let steps_arr: JsObject = steps_unknown.coerce_to_object()?;
+        let step_count = steps_arr.get_array_length()?;
+
+        for idx in 0..step_count {
+            let step: JsObject = steps_arr.get_element(idx)?;
+            let next_id: u32 = step.get_named_property("nextStateId")?;
+            let next_key = get_string_prop(&step, "nextKey")?;
+            let tx_name = get_opt_string_prop(&step, "txName")?;
+
+            let mut extracted_next: Option<BTreeMap<String, i64>> = None;
+
+            if let Some(tx_name) = tx_name {
+                let v_s = match &mut cached_v_s {
+                    Some(v) => v,
+                    None => cached_v_s.insert(call_extract_vars(
+                        &env,
+                        &extract_fn,
+                        state_id,
+                        "extract(state)",
+                    )?),
+                };
+                let params_arr: JsObject = get_obj_prop(&step, "params")?;
+                let params = parse_var_entries_array(&params_arr, "mapEvent params")?;
+                let v_next = call_extract_vars(&env, &extract_fn, next_id, "extract(nextState)")?;
+                let pre_desc = call_describe_state(&env, &describe_fn, state_id)?;
+                let event_desc = get_string_prop(&step, "eventDesc")?;
+
+                if let Err(mismatch) =
+                    checker.check_step(&pre_desc, &event_desc, &tx_name, &params, v_s, &v_next)
+                {
+                    return Ok(convert_conformance_report(&ConformanceReport {
+                        ok: false,
+                        states_checked,
+                        transitions_checked,
+                        exhaustive: false,
+                        mismatch: Some(*mismatch),
+                    }));
+                }
+                transitions_checked += 1;
+                extracted_next = Some(v_next);
+            }
+
+            if !visited.contains(&next_key) {
+                if visited.len() < max_states {
+                    visited.insert(next_key);
+                    states_checked += 1;
+                    queue.push_back((next_id, extracted_next));
+                } else {
+                    hit_limit = true;
+                }
+            }
+        }
+    }
+
+    Ok(convert_conformance_report(&ConformanceReport {
+        ok: true,
+        states_checked,
+        transitions_checked,
+        exhaustive: !hit_limit && queue.is_empty(),
+        mismatch: None,
+    }))
 }

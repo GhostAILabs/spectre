@@ -850,6 +850,57 @@ class SmtReport:
     def __repr__(self) -> str: ...
 
 
+class ConformanceMismatch:
+    """Concrete mismatch witnessed by `SmtProof.check_conformance`."""
+
+    @property
+    def reason(self) -> str: ...
+
+    @property
+    def transition(self) -> str | None: ...
+
+    @property
+    def concrete_state(self) -> str: ...
+
+    @property
+    def concrete_event(self) -> str | None: ...
+
+    @property
+    def pre_vars(self) -> dict[str, int]: ...
+
+    @property
+    def post_vars(self) -> dict[str, int] | None: ...
+
+    def __repr__(self) -> str: ...
+
+
+class ConformanceReport:
+    """Summary report returned by `SmtProof.check_conformance`."""
+
+    @property
+    def ok(self) -> bool: ...
+
+    @property
+    def states_checked(self) -> int: ...
+
+    @property
+    def transitions_checked(self) -> int: ...
+
+    @property
+    def exhaustive(self) -> bool: ...
+
+    @property
+    def mismatch(self) -> ConformanceMismatch | None: ...
+
+    def assert_ok(self) -> ConformanceReport: ...
+
+    def format_pretty(self) -> str: ...
+
+    def __str__(self) -> str: ...
+
+    def __repr__(self) -> str: ...
+
+
 class SmtProof:
     """Inductive safety proof builder over symbolic integer and boolean variables."""
 
@@ -896,6 +947,14 @@ class SmtProof:
         rng_seed: int | None = None,
     ) -> SmtReport: ...
 
+    def check_conformance(
+        self,
+        machine: Machine[S, E, Any, Any, Any],
+        extract: Callable[[S], Mapping[str, int]],
+        map_event: Callable[[E], tuple[str, Mapping[str, int]] | None],
+        max_states: int = 10_000,
+    ) -> ConformanceReport: ...
+
 
 class smt:
     """Namespace grouping Spectre's SMT symbolic inductive prover types and backends."""
@@ -905,6 +964,8 @@ class smt:
     SmtProof: type[SmtProof]
     SmtReport: type[SmtReport]
     SmtConfig: type[SmtConfig]
+    ConformanceReport: type[ConformanceReport]
+    ConformanceMismatch: type[ConformanceMismatch]
     BuiltIn: type[BuiltIn]
     Z3: type[Z3]
     Cvc5: type[Cvc5]

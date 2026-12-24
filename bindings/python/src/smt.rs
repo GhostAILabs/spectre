@@ -1,11 +1,19 @@
 //! PyO3 bindings for [`spectre::smt`] symbolic inductive safety prover.
 
+use std::collections::{BTreeMap, HashSet, VecDeque};
+
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyAssertionError, PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyIterator, PyString};
 use spectre::smt::backend::{BuiltIn, Cvc5, SmtBackend, Z3};
-use spectre::smt::{SmtConfig, SmtOutcome, SmtProof, SmtReport, SymBool, SymInt};
+use spectre::smt::{
+    ConformanceChecker, ConformanceMismatch, ConformanceReport, SmtConfig, SmtOutcome, SmtProof,
+    SmtReport, SymBool, SymInt,
+};
+
+use crate::convert::{canonical_key_py, ensure_callable};
+use crate::model::PyModel;
 
 /// Maximum expression depth formatted recursively in `__repr__`.
 const MAX_REPR_DEPTH: usize = 64;
@@ -1044,6 +1052,216 @@ impl PySmtReport {
     }
 }
 
+/// Concrete mismatch witnessed by [`SmtProof::check_conformance`].
+#[pyclass(name = "ConformanceMismatch", module = "spectre", frozen)]
+#[derive(Clone)]
+pub struct PyConformanceMismatch {
+    inner: ConformanceMismatch,
+}
+
+#[pymethods]
+impl PyConformanceMismatch {
+    #[getter]
+    fn reason(&self) -> &str {
+        &self.inner.reason
+    }
+
+    #[getter]
+    fn transition(&self) -> Option<&str> {
+        self.inner.transition.as_deref()
+    }
+
+    #[getter]
+    fn concrete_state(&self) -> &str {
+        &self.inner.concrete_state
+    }
+
+    #[getter]
+    fn concrete_event(&self) -> Option<&str> {
+        self.inner.concrete_event.as_deref()
+    }
+
+    #[getter]
+    fn pre_vars(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let dict = PyDict::new(py);
+        for (k, v) in &self.inner.pre_vars {
+            dict.set_item(k, *v)?;
+        }
+        Ok(dict.unbind())
+    }
+
+    #[getter]
+    fn post_vars(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
+        match &self.inner.post_vars {
+            Some(vars) => {
+                let dict = PyDict::new(py);
+                for (k, v) in vars {
+                    dict.set_item(k, *v)?;
+                }
+                Ok(Some(dict.unbind()))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ConformanceMismatch(reason={:?}, transition={:?}, concrete_state={:?})",
+            self.inner.reason, self.inner.transition, self.inner.concrete_state
+        )
+    }
+}
+
+/// Summary report returned by [`SmtProof::check_conformance`].
+#[pyclass(name = "ConformanceReport", module = "spectre", frozen)]
+#[derive(Clone)]
+pub struct PyConformanceReport {
+    inner: ConformanceReport,
+}
+
+#[pymethods]
+impl PyConformanceReport {
+    #[getter]
+    fn ok(&self) -> bool {
+        self.inner.ok
+    }
+
+    #[getter]
+    fn states_checked(&self) -> usize {
+        self.inner.states_checked
+    }
+
+    #[getter]
+    fn transitions_checked(&self) -> usize {
+        self.inner.transitions_checked
+    }
+
+    #[getter]
+    fn exhaustive(&self) -> bool {
+        self.inner.exhaustive
+    }
+
+    #[getter]
+    fn mismatch(&self) -> Option<PyConformanceMismatch> {
+        self.inner
+            .mismatch
+            .clone()
+            .map(|inner| PyConformanceMismatch { inner })
+    }
+
+    fn assert_ok<'py>(slf: PyRef<'py, Self>) -> PyResult<PyRef<'py, Self>> {
+        if !slf.inner.ok || slf.inner.transitions_checked == 0 {
+            return Err(PyAssertionError::new_err(format!(
+                "SMT conformance check failed:\n{}",
+                slf.inner.format_pretty()
+            )));
+        }
+        Ok(slf)
+    }
+
+    fn format_pretty(&self) -> String {
+        self.inner.format_pretty()
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.format_pretty()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ConformanceReport(ok={}, states_checked={}, transitions_checked={}, exhaustive={})",
+            self.inner.ok,
+            self.inner.states_checked,
+            self.inner.transitions_checked,
+            self.inner.exhaustive
+        )
+    }
+}
+
+fn extract_i64_or_bool(obj: &Bound<'_, PyAny>, context: &str) -> PyResult<i64> {
+    if obj.is_instance_of::<PyBool>() {
+        return Ok(if obj.extract::<bool>()? { 1 } else { 0 });
+    }
+    obj.extract::<i64>()
+        .map_err(|_| PyTypeError::new_err(format!("{context} must be an int within i64 range")))
+}
+
+fn extract_var_map(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    context: &str,
+) -> PyResult<BTreeMap<String, i64>> {
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        let mut map = BTreeMap::new();
+        for (k, v) in dict.iter() {
+            let key: String = k
+                .extract()
+                .map_err(|_| PyTypeError::new_err(format!("{context}: keys must be str")))?;
+            let val = extract_i64_or_bool(&v, &format!("{context}[{key:?}]"))?;
+            map.insert(key, val);
+        }
+        return Ok(map);
+    }
+
+    let mapping_abc = py.import("collections.abc")?.getattr("Mapping")?;
+    if !obj.is_instance(&mapping_abc)? {
+        return Err(PyTypeError::new_err(format!(
+            "{context} must return a mapping of str -> int"
+        )));
+    }
+    let items = obj.call_method0("items")?;
+    let iter = PyIterator::from_object(&items)?;
+    let mut map = BTreeMap::new();
+    for item in iter {
+        let item = item?;
+        let (k, v): (String, Bound<'_, PyAny>) = item.extract().map_err(|_| {
+            PyTypeError::new_err(format!("{context}: entries must be (str, int) pairs"))
+        })?;
+        let val = extract_i64_or_bool(&v, &format!("{context}[{k:?}]"))?;
+        map.insert(k, val);
+    }
+    Ok(map)
+}
+
+fn parse_map_event_result(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<Option<(String, BTreeMap<String, i64>)>> {
+    if obj.is_none() {
+        return Ok(None);
+    }
+    let (tx_name, params_obj): (String, Bound<'_, PyAny>) = obj.extract().map_err(|_| {
+        PyTypeError::new_err(
+            "map_event(event) must return None or a (transition_name: str, params: Mapping[str, int]) tuple",
+        )
+    })?;
+    let params = if params_obj.is_none() {
+        BTreeMap::new()
+    } else {
+        extract_var_map(py, &params_obj, "map_event params")?
+    };
+    Ok(Some((tx_name, params)))
+}
+
+fn state_dedup_key(
+    py: Python<'_>,
+    state: &Bound<'_, PyAny>,
+    state_key_fn: Option<&Bound<'_, PyAny>>,
+) -> PyResult<String> {
+    if let Some(sk) = state_key_fn {
+        let keyed = sk.call1((state,))?;
+        canonical_key_py(py, &keyed)
+    } else {
+        canonical_key_py(py, state)
+    }
+}
+
+fn py_debug_repr(obj: &Bound<'_, PyAny>) -> String {
+    obj.repr()
+        .and_then(|s| s.extract::<String>())
+        .unwrap_or_else(|_| "<unrepresentable>".to_string())
+}
+
 enum ResolvedBackend {
     BuiltIn,
     Z3(Z3),
@@ -1264,5 +1482,151 @@ impl PySmtProof {
             ResolvedBackend::Cvc5(cvc5) => proof.verify_with(&cvc5, cfg),
         });
         Ok(PySmtReport { inner: report })
+    }
+
+    /// Check refinement conformance between a concrete `Machine` and this `SmtProof`
+    /// via BFS over reachable concrete states up to `max_states`.
+    #[pyo3(signature = (machine, extract, map_event, max_states=10_000))]
+    fn check_conformance(
+        &self,
+        py: Python<'_>,
+        machine: PyRef<'_, PyModel>,
+        extract: &Bound<'_, PyAny>,
+        map_event: &Bound<'_, PyAny>,
+        max_states: usize,
+    ) -> PyResult<PyConformanceReport> {
+        ensure_callable(extract, "extract")?;
+        ensure_callable(map_event, "map_event")?;
+
+        let (init_py, transition_fn, events_fn, state_key_fn) = machine.conformance_parts(py);
+        let init_debug = py_debug_repr(&init_py);
+
+        let checker = match ConformanceChecker::new(&self.inner, &init_debug) {
+            Ok(c) => c,
+            Err(mismatch) => {
+                return Ok(PyConformanceReport {
+                    inner: ConformanceReport {
+                        ok: false,
+                        states_checked: 0,
+                        transitions_checked: 0,
+                        exhaustive: false,
+                        mismatch: Some(*mismatch),
+                    },
+                });
+            }
+        };
+
+        if max_states == 0 {
+            return Ok(PyConformanceReport {
+                inner: ConformanceReport {
+                    ok: true,
+                    states_checked: 0,
+                    transitions_checked: 0,
+                    exhaustive: false,
+                    mismatch: None,
+                },
+            });
+        }
+
+        let v0_obj = extract.call1((&init_py,))?;
+        let v0 = extract_var_map(py, &v0_obj, "extract(init)")?;
+        if let Err(mismatch) = checker.check_init(&init_debug, &v0) {
+            return Ok(PyConformanceReport {
+                inner: ConformanceReport {
+                    ok: false,
+                    states_checked: 1,
+                    transitions_checked: 0,
+                    exhaustive: false,
+                    mismatch: Some(*mismatch),
+                },
+            });
+        }
+
+        type PyConformanceQueueItem = (Py<PyAny>, Option<BTreeMap<String, i64>>);
+        let init_key = state_dedup_key(py, &init_py, state_key_fn.as_ref())?;
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<PyConformanceQueueItem> = VecDeque::new();
+        visited.insert(init_key);
+        queue.push_back((init_py.unbind(), Some(v0)));
+
+        let mut states_checked = 1usize;
+        let mut transitions_checked = 0usize;
+        let mut hit_limit = false;
+
+        while let Some((state_obj, mut cached_v_s)) = queue.pop_front() {
+            let s = state_obj.bind(py);
+            let ev_iterable = events_fn.call1((s,))?;
+            let ev_iter = PyIterator::from_object(&ev_iterable)?;
+
+            for ev_item in ev_iter {
+                let ev = ev_item?;
+                let res = transition_fn.call1((s, &ev))?;
+                if res.is_none() {
+                    continue;
+                }
+                let (s_next, _effects): (Bound<'_, PyAny>, Bound<'_, PyAny>) =
+                    res.extract().map_err(|_| {
+                        PyTypeError::new_err(
+                            "transition(state, event) must return None or a (next_state, effects) 2-tuple",
+                        )
+                    })?;
+
+                let mut extracted_next: Option<BTreeMap<String, i64>> = None;
+
+                let mapped_obj = map_event.call1((&ev,))?;
+                if let Some((tx_name, params)) = parse_map_event_result(py, &mapped_obj)? {
+                    let v_s = match &mut cached_v_s {
+                        Some(v) => v,
+                        None => {
+                            let obj = extract.call1((s,))?;
+                            cached_v_s.insert(extract_var_map(py, &obj, "extract(state)")?)
+                        }
+                    };
+                    let v_next_obj = extract.call1((&s_next,))?;
+                    let v_next = extract_var_map(py, &v_next_obj, "extract(next_state)")?;
+                    if let Err(mismatch) = checker.check_step(
+                        &py_debug_repr(s),
+                        &py_debug_repr(&ev),
+                        &tx_name,
+                        &params,
+                        v_s,
+                        &v_next,
+                    ) {
+                        return Ok(PyConformanceReport {
+                            inner: ConformanceReport {
+                                ok: false,
+                                states_checked,
+                                transitions_checked,
+                                exhaustive: false,
+                                mismatch: Some(*mismatch),
+                            },
+                        });
+                    }
+                    transitions_checked += 1;
+                    extracted_next = Some(v_next);
+                }
+
+                let next_key = state_dedup_key(py, &s_next, state_key_fn.as_ref())?;
+                if !visited.contains(&next_key) {
+                    if visited.len() < max_states {
+                        visited.insert(next_key);
+                        states_checked += 1;
+                        queue.push_back((s_next.unbind(), extracted_next));
+                    } else {
+                        hit_limit = true;
+                    }
+                }
+            }
+        }
+
+        Ok(PyConformanceReport {
+            inner: ConformanceReport {
+                ok: true,
+                states_checked,
+                transitions_checked,
+                exhaustive: !hit_limit && queue.is_empty(),
+                mismatch: None,
+            },
+        })
     }
 }

@@ -696,6 +696,40 @@ export declare class SmtReport {
   toString(): string;
 }
 
+/** Concrete mismatch witnessed by `SmtProof.checkConformance`. */
+export interface ConformanceMismatch {
+  readonly reason: string;
+  readonly transition: string | null;
+  readonly concreteState: string;
+  readonly concreteEvent: string | null;
+  readonly preVars: Record<string, number | bigint>;
+  readonly postVars: Record<string, number | bigint> | null;
+}
+
+/** Summary report returned by `SmtProof.checkConformance`. */
+export declare class ConformanceReport {
+  private constructor();
+
+  readonly ok: boolean;
+  readonly statesChecked: number;
+  readonly transitionsChecked: number;
+  readonly exhaustive: boolean;
+  readonly mismatch: ConformanceMismatch | null;
+
+  assertOk(): this;
+  formatPretty(): string;
+  toString(): string;
+}
+
+/** Options for `SmtProof.checkConformance`. */
+export interface CheckConformanceOptions<S, E> {
+  extract: (state: S) => Record<string, number | bigint | boolean>;
+  mapEvent: (
+    event: E
+  ) => [string, Record<string, number | bigint | boolean>] | null | undefined;
+  maxStates?: number;
+}
+
 /** Inductive safety proof builder over symbolic integer and boolean variables. */
 export declare class SmtProof {
   constructor();
@@ -721,4 +755,8 @@ export declare class SmtProof {
   toSmtlib2Base(): string;
   toSmtlib2Step(transitionIdx: number): string;
   verify(backend?: SmtBackend, config?: SmtConfig): SmtReport;
+  checkConformance<S, E, Fx = unknown, Ctx = undefined, Phase = unknown>(
+    machine: Machine<S, E, Fx, Ctx, Phase>,
+    options: CheckConformanceOptions<S, E>
+  ): ConformanceReport;
 }

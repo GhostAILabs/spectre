@@ -32,6 +32,8 @@
 //! [`SmtOutcome::Unknown`].
 
 pub mod backend;
+#[cfg(feature = "verify")]
+mod conformance;
 mod expr;
 mod interval;
 mod probe;
@@ -39,5 +41,10 @@ mod proof;
 mod smtlib;
 
 pub use backend::SmtBackend;
+#[cfg(feature = "verify")]
+#[doc(hidden)]
+pub use conformance::ConformanceChecker;
+#[cfg(feature = "verify")]
+pub use conformance::{ConformanceMismatch, ConformanceReport};
 pub use expr::{SymBool, SymInt};
 pub use proof::{SmtConfig, SmtOutcome, SmtProof, SmtReport};

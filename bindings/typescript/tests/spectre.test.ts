@@ -112,6 +112,7 @@ describe("spectre-fsm", () => {
     expect(exportedKeys).toEqual([
       "Actor",
       "BuiltIn",
+      "ConformanceReport",
       "Cvc5",
       "Machine",
       "SmtBackend",

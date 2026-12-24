@@ -8,6 +8,8 @@ from typing import Any, Literal, Protocol, Union
 
 from ._native import (
     BuiltIn,
+    ConformanceMismatch,
+    ConformanceReport,
     Cvc5,
     FuzzOptions,
     LintWarning,
@@ -42,6 +44,8 @@ class smt:
     SmtProof = SmtProof
     SmtReport = SmtReport
     SmtConfig = SmtConfig
+    ConformanceReport = ConformanceReport
+    ConformanceMismatch = ConformanceMismatch
     BuiltIn = BuiltIn
     Z3 = Z3
     Cvc5 = Cvc5
@@ -540,6 +544,8 @@ __all__ = [
     "Actor",
     "AsyncioDriver",
     "BuiltIn",
+    "ConformanceMismatch",
+    "ConformanceReport",
     "Cvc5",
     "Driver",
     "FuzzOptions",

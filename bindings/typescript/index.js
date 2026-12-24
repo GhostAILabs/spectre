@@ -2566,6 +2566,87 @@ class SmtReport {
   }
 }
 
+function buildVarRecord(entries) {
+  const out = {};
+  for (const entry of entries) {
+    Object.defineProperty(out, entry.name, {
+      value: parseCounterexampleValue(entry.value),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return out;
+}
+
+function serializeVarMap(obj, context) {
+  const proto = obj !== null && typeof obj === "object" ? Object.getPrototypeOf(obj) : undefined;
+  if (
+    obj === null ||
+    typeof obj !== "object" ||
+    Array.isArray(obj) ||
+    (proto !== Object.prototype && proto !== null)
+  ) {
+    throw new TypeError(`${context} must return a plain object mapping variable names to integers`);
+  }
+  const entries = [];
+  for (const [k, v] of Object.entries(obj)) {
+    let valStr;
+    if (typeof v === "boolean") {
+      valStr = v ? "1" : "0";
+    } else if (typeof v === "bigint") {
+      valStr = v.toString();
+    } else if (typeof v === "number" && Number.isSafeInteger(v)) {
+      valStr = String(v);
+    } else {
+      throw new TypeError(
+        `${context}[${JSON.stringify(k)}] must be a safe integer, bigint, or boolean`
+      );
+    }
+    entries.push({ name: k, value: valStr });
+  }
+  return entries;
+}
+
+class ConformanceReport {
+  constructor(raw) {
+    this.ok = raw.ok;
+    this.statesChecked = raw.statesChecked;
+    this.transitionsChecked = raw.transitionsChecked;
+    this.exhaustive = raw.exhaustive;
+    if (raw.mismatch) {
+      this.mismatch = {
+        reason: raw.mismatch.reason,
+        transition: raw.mismatch.transition ?? null,
+        concreteState: raw.mismatch.concreteState,
+        concreteEvent: raw.mismatch.concreteEvent ?? null,
+        preVars: buildVarRecord(raw.mismatch.preVars),
+        postVars: Array.isArray(raw.mismatch.postVars)
+          ? buildVarRecord(raw.mismatch.postVars)
+          : null,
+      };
+    } else {
+      this.mismatch = null;
+    }
+    this._pretty = raw.pretty;
+  }
+
+  assertOk() {
+    if (!this.ok || this.transitionsChecked === 0) {
+      throw new Error(`SMT conformance check failed:\n${this._pretty}`);
+    }
+    return this;
+  }
+
+  formatPretty() {
+    return this._pretty;
+  }
+
+  toString() {
+    return this._pretty;
+  }
+}
+
 function resolveSmtBackend(backend) {
   if (backend === undefined || backend === null || backend instanceof BuiltIn) {
     return { kind: "builtin", binary: undefined };
@@ -2796,6 +2877,113 @@ class SmtProof {
     );
     return new SmtReport(raw);
   }
+
+  checkConformance(machine, opts) {
+    if (!(machine instanceof Machine)) {
+      throw new TypeError("SmtProof.checkConformance(machine, opts): machine must be a Machine");
+    }
+    if (!opts || typeof opts !== "object") {
+      throw new TypeError(
+        "SmtProof.checkConformance(machine, opts): opts must be an object with { extract, mapEvent, maxStates? }"
+      );
+    }
+    const { extract, mapEvent, maxStates = 10_000 } = opts;
+    if (typeof extract !== "function") {
+      throw new TypeError("SmtProof.checkConformance: opts.extract must be a function");
+    }
+    if (typeof mapEvent !== "function") {
+      throw new TypeError("SmtProof.checkConformance: opts.mapEvent must be a function");
+    }
+    if (
+      typeof maxStates !== "number" ||
+      !Number.isInteger(maxStates) ||
+      maxStates < 0 ||
+      maxStates > 0xffffffff
+    ) {
+      throw new TypeError(
+        "SmtProof.checkConformance: opts.maxStates must be a non-negative 32-bit integer"
+      );
+    }
+    if (typeof machine._events !== "function") {
+      throw new TypeError("SmtProof.checkConformance: machine must define `events`");
+    }
+
+    const stateTable = [machine._init];
+    const keyOf = (state) => {
+      const k = machine._stateKey ? machine._stateKey(state) : state;
+      return canonicalize(k);
+    };
+    const describeVal = (val) => {
+      try {
+        return JSON.stringify(val);
+      } catch {
+        return String(val);
+      }
+    };
+
+    const initKey = keyOf(machine._init);
+    const initDesc = describeVal(machine._init);
+
+    const extractFn = (stateId) =>
+      serializeVarMap(extract(stateTable[stateId]), "extract(state)");
+    const describeFn = (stateId) => describeVal(stateTable[stateId]);
+
+    const expandFn = (stateId) => {
+      const state = stateTable[stateId];
+      const events = machine._events(state);
+      const steps = [];
+      for (const ev of events) {
+        const res = machine._transition(state, ev, machine._ctx);
+        if (res === null || res === undefined) {
+          continue;
+        }
+        if (!Array.isArray(res) || res.length !== 2) {
+          throw new TypeError(
+            "transition(state, event, ctx) must return null/undefined or [nextState, effects]"
+          );
+        }
+        const nextState = res[0];
+        const nextStateId = stateTable.length;
+        stateTable.push(nextState);
+        const nextKey = keyOf(nextState);
+
+        const mapped = mapEvent(ev);
+        if (mapped === null || mapped === undefined) {
+          steps.push({ nextStateId, nextKey });
+        } else {
+          if (!Array.isArray(mapped) || mapped.length !== 2 || typeof mapped[0] !== "string") {
+            throw new TypeError(
+              "mapEvent(event) must return null/undefined or [transitionName, params]"
+            );
+          }
+          const [txName, paramsObj] = mapped;
+          const params =
+            paramsObj === null || paramsObj === undefined
+              ? []
+              : serializeVarMap(paramsObj, "mapEvent params");
+          steps.push({
+            nextStateId,
+            nextKey,
+            txName,
+            params,
+            eventDesc: describeVal(ev),
+          });
+        }
+      }
+      return steps;
+    };
+
+    const raw = getNative().smtCheckConformanceRaw(
+      this._buildSpec(),
+      maxStates,
+      initKey,
+      initDesc,
+      extractFn,
+      expandFn,
+      describeFn
+    );
+    return new ConformanceReport(raw);
+  }
 }
 
 module.exports = {
@@ -2806,6 +2994,7 @@ module.exports = {
   SymBool,
   SmtProof,
   SmtReport,
+  ConformanceReport,
   SmtBackend,
   BuiltIn,
   Z3,

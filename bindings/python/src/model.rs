@@ -1237,6 +1237,26 @@ pub struct PyModel {
     state_key: Option<Py<PyAny>>,
 }
 
+impl PyModel {
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn conformance_parts<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> (
+        Bound<'py, PyAny>,
+        Bound<'py, PyAny>,
+        Bound<'py, PyAny>,
+        Option<Bound<'py, PyAny>>,
+    ) {
+        (
+            self.init.bind(py).clone(),
+            self.transition.bind(py).clone(),
+            self.events.bind(py).clone(),
+            self.state_key.as_ref().map(|sk| sk.bind(py).clone()),
+        )
+    }
+}
+
 #[pymethods]
 impl PyModel {
     #[new]

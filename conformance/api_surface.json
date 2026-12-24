@@ -12,6 +12,8 @@
       "SmtProof",
       "SmtReport",
       "SmtConfig",
+      "ConformanceReport",
+      "ConformanceMismatch",
       "SymInt",
       "SymBool",
       "BuiltIn",
@@ -80,7 +82,19 @@
     "transition_always",
     "to_smtlib2_base",
     "to_smtlib2_step",
-    "verify"
+    "verify",
+    "check_conformance"
+  ],
+  "conformance_report_fields": [
+    "ok",
+    "states_checked",
+    "transitions_checked",
+    "exhaustive",
+    "mismatch"
+  ],
+  "conformance_report_methods": [
+    "assert_ok",
+    "format_pretty"
   ],
   "rule_methods": [
     "assume",
@@ -125,7 +139,7 @@
     "verifier.verify",
     "verifier.state_key",
     "verify::Runner",
-    "transitions_checked",
+    "VerifyReport.transitions_checked",
     "phases_covered"
   ]
 }

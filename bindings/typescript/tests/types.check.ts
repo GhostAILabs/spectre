@@ -6,6 +6,7 @@
 import {
   Actor,
   BuiltIn,
+  ConformanceReport,
   Cvc5,
   Machine,
   SmtBackend,
@@ -15,6 +16,7 @@ import {
   SymInt,
   Z3,
   checkLockOrder,
+  type ConformanceMismatch,
   type Driver,
   type LintReport,
   type NarrowState,
@@ -519,4 +521,27 @@ void (null as unknown as _CompatReport);
   }).assume("small", (_s, ev) => ev <= 1);
   const bfsAssumptions: string[] = assumedMachine.verify(10).assumptions;
   void bfsAssumptions;
+
+  const confReport: ConformanceReport = new SmtProof()
+    .var("count", 0, 10)
+    .init(count.eq(0))
+    .invariant("non_negative", count.ge(0))
+    .transition("inc", count.lt(10), { count: count.add(1) })
+    .checkConformance(assumedMachine, {
+      extract: (s) => ({ count: s }),
+      mapEvent: (ev) => (ev === 1 ? ["inc", {}] : null),
+      maxStates: 100,
+    });
+  const confOk: boolean = confReport.ok;
+  const confStates: number = confReport.statesChecked;
+  const confTxs: number = confReport.transitionsChecked;
+  const confExh: boolean = confReport.exhaustive;
+  const confMm: ConformanceMismatch | null = confReport.mismatch;
+  const confPretty: string = confReport.formatPretty();
+  void confOk;
+  void confStates;
+  void confTxs;
+  void confExh;
+  void confMm;
+  void confPretty;
 }
