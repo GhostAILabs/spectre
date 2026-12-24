@@ -360,6 +360,7 @@ def check_banned_terms(banned: list[str], errors: list[str]) -> None:
                 )
 
     # Also block class-scoped reintroduction of retired `Class.member` declarations.
+    rust_src = load_rust_sources()
     py_init = ROOT / "bindings" / "python" / "python" / "spectre" / "__init__.py"
     ts_js = ROOT / "bindings" / "typescript" / "index.js"
     py_files = [
@@ -376,6 +377,15 @@ def check_banned_terms(banned: list[str], errors: list[str]) -> None:
         cls_name, member = term.split(".", 1)
         if not cls_name or not cls_name[0].isupper():
             continue
+        # Rust struct fields and impl methods on `cls_name`
+        rust_cls_bodies = "\n".join(
+            extract_brace_blocks(
+                rust_src,
+                rf"^(?:pub\s+struct|impl(?:<[^>]*>)?)\s+{re.escape(cls_name)}\b[^{{]*\{{",
+            )
+        )
+        if re.search(rf"\bpub\s+(?:fn\s+)?{re.escape(member)}\b", rust_cls_bodies):
+            errors.append(f"Banned member `{term}` declared in Rust `{cls_name}`")
         for path, classes in py_files:
             if member in classes.get(cls_name, set()):
                 errors.append(
@@ -385,10 +395,15 @@ def check_banned_terms(banned: list[str], errors: list[str]) -> None:
         for path, text in ts_files:
             cls_bodies = "\n".join(
                 extract_brace_blocks(
-                    text, rf"^(?:export\s+)?(?:declare\s+)?class\s+{re.escape(cls_name)}\b[^{{]*\{{"
+                    text,
+                    rf"^(?:export\s+)?(?:declare\s+)?(?:class|interface)\s+{re.escape(cls_name)}\w*\b[^{{]*\{{",
                 )
             )
-            if re.search(rf"^\s*(?:async\s+)?{re.escape(ts_member)}\s*[<(]", cls_bodies, re.M):
+            if re.search(
+                rf"^\s*(?:readonly\s+|async\s+)?{re.escape(ts_member)}\??\s*(?:[:<(])",
+                cls_bodies,
+                re.M,
+            ):
                 errors.append(
                     f"Banned member `{term}` declared in {path.relative_to(ROOT)}"
                 )

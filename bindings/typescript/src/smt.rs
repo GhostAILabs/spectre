@@ -1,10 +1,8 @@
 //! N-API bindings for [`spectre::smt`] symbolic inductive safety prover.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::BTreeMap;
 
-use napi::{
-    Env, Error, JsBoolean, JsFunction, JsObject, JsString, JsUnknown, Result, Status, ValueType,
-};
+use napi::{Error, JsBoolean, JsObject, JsString, JsUnknown, Result, Status, ValueType};
 use napi_derive::napi;
 use spectre::smt::backend::{BuiltIn, Cvc5, Z3};
 use spectre::smt::{
@@ -733,163 +731,181 @@ fn convert_conformance_report(report: &ConformanceReport) -> JsConformanceReport
     }
 }
 
-fn parse_var_entries_array(arr: &JsObject, context: &str) -> Result<BTreeMap<String, i64>> {
-    let len = arr.get_array_length()?;
+fn parse_var_entries_vec(
+    entries: Vec<JsSmtCounterexampleEntry>,
+    context: &str,
+) -> Result<BTreeMap<String, i64>> {
     let mut map = BTreeMap::new();
-    for i in 0..len {
-        let entry: JsObject = arr.get_element(i)?;
-        let name = get_string_prop(&entry, "name")?;
-        let val_str = get_string_prop(&entry, "value")?;
-        let val = val_str.parse::<i64>().map_err(|_| {
+    for entry in entries {
+        let val = entry.value.parse::<i64>().map_err(|_| {
             type_err(format!(
-                "{context}[{name:?}]: expected integer within i64 range, got '{val_str}'"
+                "{context}[{:?}]: expected integer within i64 range, got '{}'",
+                entry.name, entry.value
             ))
         })?;
-        map.insert(name, val);
+        map.insert(entry.name, val);
     }
     Ok(map)
 }
 
-fn call_extract_vars(
-    env: &Env,
-    extract_fn: &JsFunction,
-    state_id: u32,
-    context: &str,
-) -> Result<BTreeMap<String, i64>> {
-    let id_js = env.create_uint32(state_id)?.into_unknown();
-    let res: JsUnknown = extract_fn.call(None, &[id_js])?;
-    let arr: JsObject = res.coerce_to_object()?;
-    parse_var_entries_array(&arr, context)
-}
-
-fn call_describe_state(env: &Env, describe_fn: &JsFunction, state_id: u32) -> Result<String> {
-    let id_js = env.create_uint32(state_id)?.into_unknown();
-    let res: JsUnknown = describe_fn.call(None, &[id_js])?;
-    let s = res.coerce_to_string()?;
-    let utf8 = s.into_utf8()?;
-    Ok(utf8.as_str()?.to_owned())
+/// Rust-backed per-step conformance session so each N-API call runs in its own
+/// handle scope (zero temporary JS handle retention across large traversals)
+/// while keeping 100% of SMT checking and diagnostic formatting in Rust.
+#[napi]
+pub struct SmtConformanceSession {
+    proof: SmtProof,
+    invalid_mismatch: Option<JsConformanceReport>,
 }
 
 #[napi]
-#[allow(clippy::too_many_arguments)]
-pub fn smt_check_conformance_raw(
-    env: Env,
-    spec: JsObject,
-    max_states: u32,
-    init_key: String,
-    init_desc: String,
-    extract_fn: JsFunction,
-    expand_fn: JsFunction,
-    describe_fn: JsFunction,
-) -> Result<JsConformanceReport> {
-    let (proof, _) = parse_proof_spec(&spec, MAX_JS_AST_DEPTH)?;
-    let max_states = max_states as usize;
-
-    let checker = match ConformanceChecker::new(&proof, &init_desc) {
-        Ok(c) => c,
-        Err(mismatch) => {
-            return Ok(convert_conformance_report(&ConformanceReport {
+impl SmtConformanceSession {
+    #[napi(constructor)]
+    pub fn new(spec: JsObject, init_desc: String) -> Result<Self> {
+        let (proof, _) = parse_proof_spec(&spec, MAX_JS_AST_DEPTH)?;
+        let invalid_mismatch = match ConformanceChecker::new(&proof, &init_desc) {
+            Ok(_) => None,
+            Err(mismatch) => Some(convert_conformance_report(&ConformanceReport {
                 ok: false,
                 states_checked: 0,
                 transitions_checked: 0,
                 exhaustive: false,
                 mismatch: Some(*mismatch),
+            })),
+        };
+        Ok(Self {
+            proof,
+            invalid_mismatch,
+        })
+    }
+
+    #[napi]
+    pub fn check_init(
+        &self,
+        init_desc: String,
+        vars: Vec<JsSmtCounterexampleEntry>,
+    ) -> Result<Option<JsConformanceReport>> {
+        if let Some(ref rep) = self.invalid_mismatch {
+            return Ok(Some(JsConformanceReport {
+                ok: rep.ok,
+                states_checked: rep.states_checked,
+                transitions_checked: rep.transitions_checked,
+                exhaustive: rep.exhaustive,
+                mismatch: rep.mismatch.as_ref().map(|m| JsConformanceMismatch {
+                    reason: m.reason.clone(),
+                    transition: m.transition.clone(),
+                    concrete_state: m.concrete_state.clone(),
+                    concrete_event: m.concrete_event.clone(),
+                    pre_vars: m
+                        .pre_vars
+                        .iter()
+                        .map(|e| JsSmtCounterexampleEntry {
+                            name: e.name.clone(),
+                            value: e.value.clone(),
+                        })
+                        .collect(),
+                    post_vars: m.post_vars.as_ref().map(|pv| {
+                        pv.iter()
+                            .map(|e| JsSmtCounterexampleEntry {
+                                name: e.name.clone(),
+                                value: e.value.clone(),
+                            })
+                            .collect()
+                    }),
+                }),
+                pretty: rep.pretty.clone(),
             }));
         }
-    };
-
-    if max_states == 0 {
-        return Ok(convert_conformance_report(&ConformanceReport {
-            ok: true,
-            states_checked: 0,
-            transitions_checked: 0,
-            exhaustive: false,
-            mismatch: None,
-        }));
-    }
-
-    let v0 = call_extract_vars(&env, &extract_fn, 0, "extract(init)")?;
-    if let Err(mismatch) = checker.check_init(&init_desc, &v0) {
-        return Ok(convert_conformance_report(&ConformanceReport {
-            ok: false,
-            states_checked: 1,
-            transitions_checked: 0,
-            exhaustive: false,
-            mismatch: Some(*mismatch),
-        }));
-    }
-
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<(u32, Option<BTreeMap<String, i64>>)> = VecDeque::new();
-    visited.insert(init_key);
-    queue.push_back((0, Some(v0)));
-
-    let mut states_checked = 1usize;
-    let mut transitions_checked = 0usize;
-    let mut hit_limit = false;
-
-    while let Some((state_id, mut cached_v_s)) = queue.pop_front() {
-        let id_js = env.create_uint32(state_id)?.into_unknown();
-        let steps_unknown: JsUnknown = expand_fn.call(None, &[id_js])?;
-        let steps_arr: JsObject = steps_unknown.coerce_to_object()?;
-        let step_count = steps_arr.get_array_length()?;
-
-        for idx in 0..step_count {
-            let step: JsObject = steps_arr.get_element(idx)?;
-            let next_id: u32 = step.get_named_property("nextStateId")?;
-            let next_key = get_string_prop(&step, "nextKey")?;
-            let tx_name = get_opt_string_prop(&step, "txName")?;
-
-            let mut extracted_next: Option<BTreeMap<String, i64>> = None;
-
-            if let Some(tx_name) = tx_name {
-                let v_s = match &mut cached_v_s {
-                    Some(v) => v,
-                    None => cached_v_s.insert(call_extract_vars(
-                        &env,
-                        &extract_fn,
-                        state_id,
-                        "extract(state)",
-                    )?),
-                };
-                let params_arr: JsObject = get_obj_prop(&step, "params")?;
-                let params = parse_var_entries_array(&params_arr, "mapEvent params")?;
-                let v_next = call_extract_vars(&env, &extract_fn, next_id, "extract(nextState)")?;
-                let pre_desc = call_describe_state(&env, &describe_fn, state_id)?;
-                let event_desc = get_string_prop(&step, "eventDesc")?;
-
-                if let Err(mismatch) =
-                    checker.check_step(&pre_desc, &event_desc, &tx_name, &params, v_s, &v_next)
-                {
-                    return Ok(convert_conformance_report(&ConformanceReport {
-                        ok: false,
-                        states_checked,
-                        transitions_checked,
-                        exhaustive: false,
-                        mismatch: Some(*mismatch),
-                    }));
-                }
-                transitions_checked += 1;
-                extracted_next = Some(v_next);
-            }
-
-            if !visited.contains(&next_key) {
-                if visited.len() < max_states {
-                    visited.insert(next_key);
-                    states_checked += 1;
-                    queue.push_back((next_id, extracted_next));
-                } else {
-                    hit_limit = true;
-                }
-            }
+        let v0 = parse_var_entries_vec(vars, "extract(init)")?;
+        let checker = ConformanceChecker::new(&self.proof, &init_desc)
+            .expect("proof already validated in constructor");
+        match checker.check_init(&init_desc, &v0) {
+            Ok(()) => Ok(None),
+            Err(mismatch) => Ok(Some(convert_conformance_report(&ConformanceReport {
+                ok: false,
+                states_checked: 1,
+                transitions_checked: 0,
+                exhaustive: false,
+                mismatch: Some(*mismatch),
+            }))),
         }
     }
 
-    Ok(convert_conformance_report(&ConformanceReport {
-        ok: true,
-        states_checked,
-        transitions_checked,
-        exhaustive: !hit_limit && queue.is_empty(),
-        mismatch: None,
-    }))
+    #[napi]
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_step(
+        &self,
+        pre_desc: String,
+        event_desc: String,
+        tx_name: String,
+        params: Vec<JsSmtCounterexampleEntry>,
+        pre_vars: Vec<JsSmtCounterexampleEntry>,
+        post_vars: Vec<JsSmtCounterexampleEntry>,
+        states_checked: u32,
+        transitions_checked: u32,
+    ) -> Result<Option<JsConformanceReport>> {
+        let params_map = parse_var_entries_vec(params, "mapEvent params")?;
+        let pre_map = parse_var_entries_vec(pre_vars, "extract(state)")?;
+        let post_map = parse_var_entries_vec(post_vars, "extract(nextState)")?;
+        let checker = ConformanceChecker::new(&self.proof, &pre_desc)
+            .expect("proof already validated in constructor");
+        match checker.check_step(
+            &pre_desc,
+            &event_desc,
+            &tx_name,
+            &params_map,
+            &pre_map,
+            &post_map,
+        ) {
+            Ok(()) => Ok(None),
+            Err(mismatch) => Ok(Some(convert_conformance_report(&ConformanceReport {
+                ok: false,
+                states_checked: states_checked as usize,
+                transitions_checked: transitions_checked as usize,
+                exhaustive: false,
+                mismatch: Some(*mismatch),
+            }))),
+        }
+    }
+
+    #[napi]
+    pub fn check_stutter(
+        &self,
+        pre_desc: String,
+        event_desc: String,
+        pre_vars: Vec<JsSmtCounterexampleEntry>,
+        post_vars: Vec<JsSmtCounterexampleEntry>,
+        states_checked: u32,
+        transitions_checked: u32,
+    ) -> Result<Option<JsConformanceReport>> {
+        let pre_map = parse_var_entries_vec(pre_vars, "extract(state)")?;
+        let post_map = parse_var_entries_vec(post_vars, "extract(nextState)")?;
+        let checker = ConformanceChecker::new(&self.proof, &pre_desc)
+            .expect("proof already validated in constructor");
+        match checker.check_stutter(&pre_desc, &event_desc, &pre_map, &post_map) {
+            Ok(()) => Ok(None),
+            Err(mismatch) => Ok(Some(convert_conformance_report(&ConformanceReport {
+                ok: false,
+                states_checked: states_checked as usize,
+                transitions_checked: transitions_checked as usize,
+                exhaustive: false,
+                mismatch: Some(*mismatch),
+            }))),
+        }
+    }
+
+    #[napi]
+    pub fn finish_ok(
+        &self,
+        states_checked: u32,
+        transitions_checked: u32,
+        exhaustive: bool,
+    ) -> JsConformanceReport {
+        convert_conformance_report(&ConformanceReport {
+            ok: true,
+            states_checked: states_checked as usize,
+            transitions_checked: transitions_checked as usize,
+            exhaustive,
+            mismatch: None,
+        })
+    }
 }

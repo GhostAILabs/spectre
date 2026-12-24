@@ -12,8 +12,11 @@ use spectre::smt::{
     SmtReport, SymBool, SymInt,
 };
 
-use crate::convert::{canonical_key_py, ensure_callable};
+use crate::convert::{
+    canonical_key_py, ensure_callable, snapshot_state_key, verify_state_unmutated,
+};
 use crate::model::PyModel;
+use crate::rules::interpret_rule_result;
 
 /// Maximum expression depth formatted recursively in `__repr__`.
 const MAX_REPR_DEPTH: usize = 64;
@@ -1498,7 +1501,8 @@ impl PySmtProof {
         ensure_callable(extract, "extract")?;
         ensure_callable(map_event, "map_event")?;
 
-        let (init_py, transition_fn, events_fn, state_key_fn) = machine.conformance_parts(py);
+        let (init_py, transition_fn, events_fn, state_key_fn, assumptions) =
+            machine.conformance_parts(py);
         let init_debug = py_debug_repr(&init_py);
 
         let checker = match ConformanceChecker::new(&self.inner, &init_debug) {
@@ -1516,18 +1520,6 @@ impl PySmtProof {
             }
         };
 
-        if max_states == 0 {
-            return Ok(PyConformanceReport {
-                inner: ConformanceReport {
-                    ok: true,
-                    states_checked: 0,
-                    transitions_checked: 0,
-                    exhaustive: false,
-                    mismatch: None,
-                },
-            });
-        }
-
         let v0_obj = extract.call1((&init_py,))?;
         let v0 = extract_var_map(py, &v0_obj, "extract(init)")?;
         if let Err(mismatch) = checker.check_init(&init_debug, &v0) {
@@ -1538,6 +1530,18 @@ impl PySmtProof {
                     transitions_checked: 0,
                     exhaustive: false,
                     mismatch: Some(*mismatch),
+                },
+            });
+        }
+
+        if max_states == 0 {
+            return Ok(PyConformanceReport {
+                inner: ConformanceReport {
+                    ok: true,
+                    states_checked: 0,
+                    transitions_checked: 0,
+                    exhaustive: false,
+                    mismatch: None,
                 },
             });
         }
@@ -1560,7 +1564,22 @@ impl PySmtProof {
 
             for ev_item in ev_iter {
                 let ev = ev_item?;
+
+                let mut assumed = true;
+                for (name, rule_cb) in &assumptions {
+                    let out = rule_cb.call1((s, &ev))?;
+                    if interpret_rule_result(name, &out)?.is_err() {
+                        assumed = false;
+                        break;
+                    }
+                }
+                if !assumed {
+                    continue;
+                }
+
+                let before_key = snapshot_state_key(py, s)?;
                 let res = transition_fn.call1((s, &ev))?;
+                verify_state_unmutated(py, s, before_key.as_deref())?;
                 if res.is_none() {
                     continue;
                 }
@@ -1571,19 +1590,18 @@ impl PySmtProof {
                         )
                     })?;
 
-                let mut extracted_next: Option<BTreeMap<String, i64>> = None;
+                let v_s = match &mut cached_v_s {
+                    Some(v) => v,
+                    None => {
+                        let obj = extract.call1((s,))?;
+                        cached_v_s.insert(extract_var_map(py, &obj, "extract(state)")?)
+                    }
+                };
+                let v_next_obj = extract.call1((&s_next,))?;
+                let v_next = extract_var_map(py, &v_next_obj, "extract(next_state)")?;
 
                 let mapped_obj = map_event.call1((&ev,))?;
                 if let Some((tx_name, params)) = parse_map_event_result(py, &mapped_obj)? {
-                    let v_s = match &mut cached_v_s {
-                        Some(v) => v,
-                        None => {
-                            let obj = extract.call1((s,))?;
-                            cached_v_s.insert(extract_var_map(py, &obj, "extract(state)")?)
-                        }
-                    };
-                    let v_next_obj = extract.call1((&s_next,))?;
-                    let v_next = extract_var_map(py, &v_next_obj, "extract(next_state)")?;
                     if let Err(mismatch) = checker.check_step(
                         &py_debug_repr(s),
                         &py_debug_repr(&ev),
@@ -1603,7 +1621,18 @@ impl PySmtProof {
                         });
                     }
                     transitions_checked += 1;
-                    extracted_next = Some(v_next);
+                } else if let Err(mismatch) =
+                    checker.check_stutter(&py_debug_repr(s), &py_debug_repr(&ev), v_s, &v_next)
+                {
+                    return Ok(PyConformanceReport {
+                        inner: ConformanceReport {
+                            ok: false,
+                            states_checked,
+                            transitions_checked,
+                            exhaustive: false,
+                            mismatch: Some(*mismatch),
+                        },
+                    });
                 }
 
                 let next_key = state_dedup_key(py, &s_next, state_key_fn.as_ref())?;
@@ -1611,7 +1640,7 @@ impl PySmtProof {
                     if visited.len() < max_states {
                         visited.insert(next_key);
                         states_checked += 1;
-                        queue.push_back((s_next.unbind(), extracted_next));
+                        queue.push_back((s_next.unbind(), Some(v_next)));
                     } else {
                         hit_limit = true;
                     }

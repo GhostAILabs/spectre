@@ -88,11 +88,11 @@ impl ConformanceReport {
                 out.push_str("\n  = pre_vars: ");
                 write_vars_inline(&m.pre_vars, &mut out);
             }
-            if let Some(post) = &m.post_vars
-                && !post.is_empty()
-            {
-                out.push_str("\n  = post_vars: ");
-                write_vars_inline(post, &mut out);
+            if let Some(post) = &m.post_vars {
+                if !post.is_empty() {
+                    out.push_str("\n  = post_vars: ");
+                    write_vars_inline(post, &mut out);
+                }
             }
         } else {
             out.push_str("error[smt-conformance]: conformance check failed");
@@ -135,13 +135,13 @@ fn check_vars_and_bounds(
             ));
         };
         let v128 = i128::from(val);
-        if let Some((lo, hi)) = decl.bounds
-            && (v128 < lo || v128 > hi)
-        {
-            return Err(format!(
-                "{kind} '{}' = {val} violates declared SMT bounds [{lo}, {hi}]",
-                decl.name
-            ));
+        if let Some((lo, hi)) = decl.bounds {
+            if v128 < lo || v128 > hi {
+                return Err(format!(
+                    "{kind} '{}' = {val} violates declared SMT bounds [{lo}, {hi}]",
+                    decl.name
+                ));
+            }
         }
         env.insert(decl.name.clone(), v128);
     }
@@ -301,6 +301,24 @@ impl<'a> ConformanceChecker<'a> {
         let mut step_env = check_vars_and_bounds(&self.proof.vars, pre_vars, "state variable")
             .map_err(&make_err)?;
 
+        for assumption in &self.proof.assumptions {
+            match eval_bool_concrete(&assumption.cond, &step_env) {
+                Some(true) => {}
+                Some(false) => {
+                    return Err(make_err(format!(
+                        "concrete pre-state does not satisfy SMT assumption '{}'",
+                        assumption.name
+                    )));
+                }
+                None => {
+                    return Err(make_err(format!(
+                        "failed to evaluate SMT assumption '{}' on concrete pre-state (division by zero or integer overflow)",
+                        assumption.name
+                    )));
+                }
+            }
+        }
+
         let param_env =
             check_vars_and_bounds(&tx.params, params, "transition parameter").map_err(&make_err)?;
         step_env.extend(param_env);
@@ -347,6 +365,45 @@ impl<'a> ConformanceChecker<'a> {
                         decl.name
                     )));
                 }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Verify that an unmapped accepted transition (`map_event(e) == None`) is a stutter step
+    /// that leaves all declared SMT state variables unchanged.
+    pub fn check_stutter(
+        &self,
+        pre_state_debug: &str,
+        event_debug: &str,
+        pre_vars: &BTreeMap<String, i64>,
+        post_vars: &BTreeMap<String, i64>,
+    ) -> Result<(), Box<ConformanceMismatch>> {
+        let make_err = |reason: String| {
+            Box::new(ConformanceMismatch {
+                reason,
+                transition: None,
+                concrete_state: pre_state_debug.to_string(),
+                concrete_event: Some(event_debug.to_string()),
+                pre_vars: pre_vars.clone(),
+                post_vars: Some(post_vars.clone()),
+            })
+        };
+
+        let pre_env = check_vars_and_bounds(&self.proof.vars, pre_vars, "state variable")
+            .map_err(&make_err)?;
+        let post_env = check_vars_and_bounds(&self.proof.vars, post_vars, "post-state variable")
+            .map_err(&make_err)?;
+
+        for decl in &self.proof.vars {
+            let before = pre_env[&decl.name];
+            let after = post_env[&decl.name];
+            if after != before {
+                return Err(make_err(format!(
+                    "unmapped accepted transition changed SMT state variable '{}' from {before} to {after} (unmapped transitions must be stutter steps)",
+                    decl.name
+                )));
             }
         }
 
@@ -404,16 +461,6 @@ impl SmtProof {
             }
         };
 
-        if max_states == 0 {
-            return ConformanceReport {
-                ok: true,
-                states_checked: 0,
-                transitions_checked: 0,
-                exhaustive: false,
-                mismatch: None,
-            };
-        }
-
         let v0 = extract(&init);
         if let Err(mismatch) = checker.check_init(&init_debug, &v0) {
             return ConformanceReport {
@@ -422,6 +469,16 @@ impl SmtProof {
                 transitions_checked: 0,
                 exhaustive: false,
                 mismatch: Some(*mismatch),
+            };
+        }
+
+        if max_states == 0 {
+            return ConformanceReport {
+                ok: true,
+                states_checked: 0,
+                transitions_checked: 0,
+                exhaustive: false,
+                mismatch: None,
             };
         }
 
@@ -440,11 +497,10 @@ impl SmtProof {
                     continue;
                 };
 
-                let mut extracted_next: Option<VarMap> = None;
+                let v_s = cached_v_s.get_or_insert_with(|| extract(&s));
+                let v_next = extract(&s_next);
 
                 if let Some((tx_name, params)) = map_event(e) {
-                    let v_s = cached_v_s.get_or_insert_with(|| extract(&s));
-                    let v_next = extract(&s_next);
                     if let Err(mismatch) = checker.check_step(
                         &format!("{s:?}"),
                         &format!("{e:?}"),
@@ -462,14 +518,23 @@ impl SmtProof {
                         };
                     }
                     transitions_checked += 1;
-                    extracted_next = Some(v_next);
+                } else if let Err(mismatch) =
+                    checker.check_stutter(&format!("{s:?}"), &format!("{e:?}"), v_s, &v_next)
+                {
+                    return ConformanceReport {
+                        ok: false,
+                        states_checked,
+                        transitions_checked,
+                        exhaustive: false,
+                        mismatch: Some(*mismatch),
+                    };
                 }
 
                 if !visited.contains(&s_next) {
                     if visited.len() < max_states {
                         visited.insert(s_next.clone());
                         states_checked += 1;
-                        queue.push_back((s_next, extracted_next));
+                        queue.push_back((s_next, Some(v_next)));
                     } else {
                         hit_limit = true;
                     }

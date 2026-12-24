@@ -1247,12 +1247,19 @@ impl PyModel {
         Bound<'py, PyAny>,
         Bound<'py, PyAny>,
         Option<Bound<'py, PyAny>>,
+        Vec<(String, Bound<'py, PyAny>)>,
     ) {
+        let assumptions = self
+            .assumptions
+            .iter()
+            .map(|r| (r.name.clone(), r.callback.bind(py).clone()))
+            .collect();
         (
             self.init.bind(py).clone(),
             self.transition.bind(py).clone(),
             self.events.bind(py).clone(),
             self.state_key.as_ref().map(|sk| sk.bind(py).clone()),
+            assumptions,
         )
     }
 }

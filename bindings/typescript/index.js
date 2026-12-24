@@ -2908,48 +2908,109 @@ class SmtProof {
       throw new TypeError("SmtProof.checkConformance: machine must define `events`");
     }
 
-    const stateTable = [machine._init];
     const keyOf = (state) => {
       const k = machine._stateKey ? machine._stateKey(state) : state;
       return canonicalize(k);
     };
     const describeVal = (val) => {
       try {
-        return JSON.stringify(val);
+        return canonicalize(val);
       } catch {
         return String(val);
       }
     };
 
-    const initKey = keyOf(machine._init);
     const initDesc = describeVal(machine._init);
+    const { SmtConformanceSession } = getNative();
+    const session = new SmtConformanceSession(this._buildSpec(), initDesc);
 
-    const extractFn = (stateId) =>
-      serializeVarMap(extract(stateTable[stateId]), "extract(state)");
-    const describeFn = (stateId) => describeVal(stateTable[stateId]);
+    const v0 = serializeVarMap(extract(machine._init), "extract(init)");
+    const initErr = session.checkInit(initDesc, v0);
+    if (initErr) {
+      return new ConformanceReport(initErr);
+    }
 
-    const expandFn = (stateId) => {
-      const state = stateTable[stateId];
+    if (maxStates === 0) {
+      return new ConformanceReport(session.finishOk(0, 0, false));
+    }
+
+    const assumptions =
+      Array.isArray(machine._assumptions) && machine._assumptions.length > 0
+        ? machine._assumptions
+        : null;
+
+    const visited = new Set([keyOf(machine._init)]);
+    const queue = [{ state: machine._init, vars: v0 }];
+    let qHead = 0;
+    let statesChecked = 1;
+    let transitionsChecked = 0;
+    let hitLimit = false;
+
+    while (qHead < queue.length) {
+      const entry = queue[qHead++];
+      const state = entry.state;
+      let cachedVars = entry.vars;
       const events = machine._events(state);
-      const steps = [];
+      if (!Array.isArray(events)) {
+        throw new TypeError("events(state) must return an array");
+      }
+
       for (const ev of events) {
+        if (assumptions) {
+          let assumed = true;
+          for (const rule of assumptions) {
+            const out = rule.check(state, ev);
+            if (out === false || typeof out === "string") {
+              assumed = false;
+              break;
+            }
+            if (out !== true) {
+              throw new TypeError(
+                `assume rule '${rule.name}' must return a boolean or failure string`
+              );
+            }
+          }
+          if (!assumed) {
+            continue;
+          }
+        }
+
+        const beforeKey = canonicalize(state);
         const res = machine._transition(state, ev, machine._ctx);
+        if (canonicalize(state) !== beforeKey) {
+          throw new TypeError(
+            "transition mutated input state in place; return a new state instead"
+          );
+        }
         if (res === null || res === undefined) {
           continue;
         }
-        if (!Array.isArray(res) || res.length !== 2) {
+        if (!Array.isArray(res) || res.length < 1 || res.length > 2) {
           throw new TypeError(
-            "transition(state, event, ctx) must return null/undefined or [nextState, effects]"
+            "transition(state, event, ctx) must return null/undefined or [nextState, effects?]"
           );
         }
         const nextState = res[0];
-        const nextStateId = stateTable.length;
-        stateTable.push(nextState);
-        const nextKey = keyOf(nextState);
+        if (!cachedVars) {
+          cachedVars = serializeVarMap(extract(state), "extract(state)");
+        }
+        const nextVars = serializeVarMap(extract(nextState), "extract(nextState)");
+        const preDesc = describeVal(state);
+        const eventDesc = describeVal(ev);
 
         const mapped = mapEvent(ev);
         if (mapped === null || mapped === undefined) {
-          steps.push({ nextStateId, nextKey });
+          const stutterErr = session.checkStutter(
+            preDesc,
+            eventDesc,
+            cachedVars,
+            nextVars,
+            statesChecked,
+            transitionsChecked
+          );
+          if (stutterErr) {
+            return new ConformanceReport(stutterErr);
+          }
         } else {
           if (!Array.isArray(mapped) || mapped.length !== 2 || typeof mapped[0] !== "string") {
             throw new TypeError(
@@ -2961,28 +3022,38 @@ class SmtProof {
             paramsObj === null || paramsObj === undefined
               ? []
               : serializeVarMap(paramsObj, "mapEvent params");
-          steps.push({
-            nextStateId,
-            nextKey,
+          const stepErr = session.checkStep(
+            preDesc,
+            eventDesc,
             txName,
             params,
-            eventDesc: describeVal(ev),
-          });
+            cachedVars,
+            nextVars,
+            statesChecked,
+            transitionsChecked
+          );
+          if (stepErr) {
+            return new ConformanceReport(stepErr);
+          }
+          transitionsChecked += 1;
+        }
+
+        const nextKey = keyOf(nextState);
+        if (!visited.has(nextKey)) {
+          if (visited.size < maxStates) {
+            visited.add(nextKey);
+            statesChecked += 1;
+            queue.push({ state: nextState, vars: nextVars });
+          } else {
+            hitLimit = true;
+          }
         }
       }
-      return steps;
-    };
+    }
 
-    const raw = getNative().smtCheckConformanceRaw(
-      this._buildSpec(),
-      maxStates,
-      initKey,
-      initDesc,
-      extractFn,
-      expandFn,
-      describeFn
+    return new ConformanceReport(
+      session.finishOk(statesChecked, transitionsChecked, !hitLimit && qHead === queue.length)
     );
-    return new ConformanceReport(raw);
   }
 }
 
