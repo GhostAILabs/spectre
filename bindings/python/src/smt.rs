@@ -1,0 +1,1096 @@
+//! PyO3 bindings for [`spectre::smt`] symbolic inductive safety prover.
+
+use pyo3::basic::CompareOp;
+use pyo3::exceptions::{PyAssertionError, PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyDict, PyIterator, PyString};
+use spectre::smt::backend::{BuiltIn, Cvc5, SmtBackend, Z3};
+use spectre::smt::{SmtConfig, SmtOutcome, SmtProof, SmtReport, SymBool, SymInt};
+
+/// Maximum expression depth formatted recursively in `__repr__`.
+const MAX_REPR_DEPTH: usize = 64;
+
+/// Maximum expression depth allowed in `to_smtlib2_base` / `to_smtlib2_step`
+/// (matching Rust `spectre::smt`'s `MAX_EXPR_DEPTH`).
+const MAX_SMTLIB_DEPTH: usize = 256;
+
+fn extract_i128(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<i128> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be an int, not bool"
+        )));
+    }
+    obj.extract::<i128>()
+        .map_err(|_| PyTypeError::new_err(format!("{name} must be an int within i128 range")))
+}
+
+fn try_extract_sym_int(obj: &Bound<'_, PyAny>) -> Option<(SymInt, usize)> {
+    if let Ok(sym) = obj.extract::<PyRef<'_, PySymInt>>() {
+        return Some((sym.inner.clone(), sym.depth));
+    }
+    if obj.is_instance_of::<PyBool>() {
+        return None;
+    }
+    obj.extract::<i128>().ok().map(|v| (SymInt::constant(v), 1))
+}
+
+fn extract_sym_int(obj: &Bound<'_, PyAny>, context: &str) -> PyResult<(SymInt, usize)> {
+    try_extract_sym_int(obj)
+        .ok_or_else(|| PyTypeError::new_err(format!("{context}: expected SymInt or int")))
+}
+
+fn try_extract_sym_bool(obj: &Bound<'_, PyAny>) -> Option<(SymBool, usize)> {
+    if let Ok(sym) = obj.extract::<PyRef<'_, PySymBool>>() {
+        return Some((sym.inner.clone(), sym.depth));
+    }
+    if obj.is_instance_of::<PyBool>() {
+        return obj
+            .extract::<bool>()
+            .ok()
+            .map(|b| (SymBool::constant(b), 1));
+    }
+    None
+}
+
+fn extract_sym_bool(obj: &Bound<'_, PyAny>, context: &str) -> PyResult<(SymBool, usize)> {
+    try_extract_sym_bool(obj)
+        .ok_or_else(|| PyTypeError::new_err(format!("{context}: expected SymBool or bool")))
+}
+
+fn extract_update_expr(obj: &Bound<'_, PyAny>) -> PyResult<(SymInt, usize)> {
+    if let Ok(sym) = obj.extract::<PyRef<'_, PySymInt>>() {
+        return Ok((sym.inner.clone(), sym.depth));
+    }
+    if let Ok(sym_b) = obj.extract::<PyRef<'_, PySymBool>>() {
+        return Ok((
+            SymInt::ite(sym_b.inner.clone(), 1, 0),
+            sym_b.depth.saturating_add(1),
+        ));
+    }
+    if obj.is_instance_of::<PyBool>() {
+        let b = obj.extract::<bool>()?;
+        return Ok((SymInt::constant(if b { 1 } else { 0 }), 1));
+    }
+    if let Ok(val) = obj.extract::<i128>() {
+        return Ok((SymInt::constant(val), 1));
+    }
+    Err(PyTypeError::new_err(
+        "transition update value must be SymInt, SymBool, int, or bool",
+    ))
+}
+
+fn extract_updates(
+    py: Python<'_>,
+    updates: &Bound<'_, PyAny>,
+) -> PyResult<(Vec<(String, SymInt)>, usize)> {
+    if let Ok(dict) = updates.cast::<PyDict>() {
+        let mut out = Vec::with_capacity(dict.len());
+        let mut max_depth = 0usize;
+        for (k, v) in dict.iter() {
+            let key: String = k
+                .extract()
+                .map_err(|_| PyTypeError::new_err("transition update keys must be str"))?;
+            let (expr, depth) = extract_update_expr(&v)?;
+            max_depth = max_depth.max(depth);
+            out.push((key, expr));
+        }
+        return Ok((out, max_depth));
+    }
+
+    let mapping_abc = py.import("collections.abc")?.getattr("Mapping")?;
+    let source = if updates.is_instance(&mapping_abc)? {
+        updates.call_method0("items")?
+    } else {
+        updates.clone()
+    };
+
+    let iter = PyIterator::from_object(&source).map_err(|_| {
+        PyTypeError::new_err(
+            "transition updates must be a mapping or iterable of (str, expr) pairs",
+        )
+    })?;
+    let mut out = Vec::new();
+    let mut max_depth = 0usize;
+    for item in iter {
+        let item = item?;
+        let (k, v): (String, Bound<'_, PyAny>) = item.extract().map_err(|_| {
+            PyTypeError::new_err("each transition update entry must be a (str, expr) pair")
+        })?;
+        let (expr, depth) = extract_update_expr(&v)?;
+        max_depth = max_depth.max(depth);
+        out.push((k, expr));
+    }
+    Ok((out, max_depth))
+}
+
+/// Symbolic integer expression over unbounded mathematical integers (`Int`).
+#[pyclass(name = "SymInt", module = "spectre", frozen)]
+#[derive(Clone)]
+pub struct PySymInt {
+    pub(crate) inner: SymInt,
+    pub(crate) depth: usize,
+}
+
+#[pymethods]
+impl PySymInt {
+    /// Reference a symbolic integer state variable by name.
+    #[staticmethod]
+    fn var(name: String) -> Self {
+        Self {
+            inner: SymInt::var(name),
+            depth: 1,
+        }
+    }
+
+    /// Construct a symbolic integer constant.
+    #[staticmethod]
+    fn r#const(val: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let v = extract_i128(val, "val")?;
+        Ok(Self {
+            inner: SymInt::constant(v),
+            depth: 1,
+        })
+    }
+
+    /// Alias for `SymInt.const(val)` matching Rust's `SymInt::constant`.
+    #[staticmethod]
+    fn constant(val: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Self::r#const(val)
+    }
+
+    /// Conditional expression: `then_expr` if `cond` else `else_expr`.
+    #[staticmethod]
+    fn ite(
+        cond: &Bound<'_, PyAny>,
+        then_expr: &Bound<'_, PyAny>,
+        else_expr: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let (c, cd) = extract_sym_bool(cond, "SymInt.ite(cond)")?;
+        let (t, td) = extract_sym_int(then_expr, "SymInt.ite(then_expr)")?;
+        let (e, ed) = extract_sym_int(else_expr, "SymInt.ite(else_expr)")?;
+        Ok(Self {
+            inner: SymInt::ite(c, t, e),
+            depth: cd.max(td).max(ed).saturating_add(1),
+        })
+    }
+
+    /// Minimum of two symbolic integers.
+    #[staticmethod]
+    fn min(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (lhs, ld) = extract_sym_int(a, "SymInt.min(a)")?;
+        let (rhs, rd) = extract_sym_int(b, "SymInt.min(b)")?;
+        Ok(Self {
+            inner: SymInt::min(lhs, rhs),
+            depth: ld.max(rd).saturating_add(1),
+        })
+    }
+
+    /// Maximum of two symbolic integers.
+    #[staticmethod]
+    fn max(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (lhs, ld) = extract_sym_int(a, "SymInt.max(a)")?;
+        let (rhs, rd) = extract_sym_int(b, "SymInt.max(b)")?;
+        Ok(Self {
+            inner: SymInt::max(lhs, rhs),
+            depth: ld.max(rd).saturating_add(1),
+        })
+    }
+
+    fn add(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (rhs, rd) = extract_sym_int(other, "SymInt.add")?;
+        Ok(Self {
+            inner: &self.inner + rhs,
+            depth: self.depth.max(rd).saturating_add(1),
+        })
+    }
+
+    fn sub(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (rhs, rd) = extract_sym_int(other, "SymInt.sub")?;
+        Ok(Self {
+            inner: &self.inner - rhs,
+            depth: self.depth.max(rd).saturating_add(1),
+        })
+    }
+
+    fn mul(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (rhs, rd) = extract_sym_int(other, "SymInt.mul")?;
+        Ok(Self {
+            inner: &self.inner * rhs,
+            depth: self.depth.max(rd).saturating_add(1),
+        })
+    }
+
+    fn neg(&self) -> Self {
+        Self {
+            inner: -&self.inner,
+            depth: self.depth.saturating_add(1),
+        }
+    }
+
+    fn eq(&self, other: &Bound<'_, PyAny>) -> PyResult<PySymBool> {
+        let (rhs, rd) = extract_sym_int(other, "SymInt.eq")?;
+        Ok(PySymBool {
+            inner: self.inner.eq(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
+        })
+    }
+
+    fn ne(&self, other: &Bound<'_, PyAny>) -> PyResult<PySymBool> {
+        let (rhs, rd) = extract_sym_int(other, "SymInt.ne")?;
+        Ok(PySymBool {
+            inner: self.inner.ne(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
+        })
+    }
+
+    fn lt(&self, other: &Bound<'_, PyAny>) -> PyResult<PySymBool> {
+        let (rhs, rd) = extract_sym_int(other, "SymInt.lt")?;
+        Ok(PySymBool {
+            inner: self.inner.lt(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
+        })
+    }
+
+    fn le(&self, other: &Bound<'_, PyAny>) -> PyResult<PySymBool> {
+        let (rhs, rd) = extract_sym_int(other, "SymInt.le")?;
+        Ok(PySymBool {
+            inner: self.inner.le(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
+        })
+    }
+
+    fn gt(&self, other: &Bound<'_, PyAny>) -> PyResult<PySymBool> {
+        let (rhs, rd) = extract_sym_int(other, "SymInt.gt")?;
+        Ok(PySymBool {
+            inner: self.inner.gt(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
+        })
+    }
+
+    fn ge(&self, other: &Bound<'_, PyAny>) -> PyResult<PySymBool> {
+        let (rhs, rd) = extract_sym_int(other, "SymInt.ge")?;
+        Ok(PySymBool {
+            inner: self.inner.ge(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
+        })
+    }
+
+    fn __add__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some((rhs, rd)) = try_extract_sym_int(other) else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(Py::new(
+            py,
+            Self {
+                inner: &self.inner + rhs,
+                depth: self.depth.max(rd).saturating_add(1),
+            },
+        )?
+        .into_any())
+    }
+
+    fn __radd__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some((lhs, ld)) = try_extract_sym_int(other) else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(Py::new(
+            py,
+            Self {
+                inner: lhs + &self.inner,
+                depth: self.depth.max(ld).saturating_add(1),
+            },
+        )?
+        .into_any())
+    }
+
+    fn __sub__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some((rhs, rd)) = try_extract_sym_int(other) else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(Py::new(
+            py,
+            Self {
+                inner: &self.inner - rhs,
+                depth: self.depth.max(rd).saturating_add(1),
+            },
+        )?
+        .into_any())
+    }
+
+    fn __rsub__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some((lhs, ld)) = try_extract_sym_int(other) else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(Py::new(
+            py,
+            Self {
+                inner: lhs - &self.inner,
+                depth: self.depth.max(ld).saturating_add(1),
+            },
+        )?
+        .into_any())
+    }
+
+    fn __mul__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some((rhs, rd)) = try_extract_sym_int(other) else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(Py::new(
+            py,
+            Self {
+                inner: &self.inner * rhs,
+                depth: self.depth.max(rd).saturating_add(1),
+            },
+        )?
+        .into_any())
+    }
+
+    fn __rmul__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some((lhs, ld)) = try_extract_sym_int(other) else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(Py::new(
+            py,
+            Self {
+                inner: lhs * &self.inner,
+                depth: self.depth.max(ld).saturating_add(1),
+            },
+        )?
+        .into_any())
+    }
+
+    fn __neg__(&self) -> Self {
+        Self {
+            inner: -&self.inner,
+            depth: self.depth.saturating_add(1),
+        }
+    }
+
+    fn __richcmp__(
+        &self,
+        py: Python<'_>,
+        other: &Bound<'_, PyAny>,
+        op: CompareOp,
+    ) -> PyResult<Py<PyAny>> {
+        let Some((rhs, rd)) = try_extract_sym_int(other) else {
+            return Err(PyTypeError::new_err(
+                "SymInt comparisons require SymInt or int (not bool or other types)",
+            ));
+        };
+        let b = match op {
+            CompareOp::Eq => self.inner.eq(rhs),
+            CompareOp::Ne => self.inner.ne(rhs),
+            CompareOp::Lt => self.inner.lt(rhs),
+            CompareOp::Le => self.inner.le(rhs),
+            CompareOp::Gt => self.inner.gt(rhs),
+            CompareOp::Ge => self.inner.ge(rhs),
+        };
+        Ok(Py::new(
+            py,
+            PySymBool {
+                inner: b,
+                depth: self.depth.max(rd).saturating_add(1),
+            },
+        )?
+        .into_any())
+    }
+
+    fn __bool__(&self) -> PyResult<bool> {
+        Err(PyTypeError::new_err(
+            "SymInt cannot be coerced to Python bool; compare it explicitly with ==, !=, <, <=, >, >=",
+        ))
+    }
+
+    fn __repr__(&self) -> String {
+        if self.depth > MAX_REPR_DEPTH {
+            return format!("SymInt(<deep expression, depth={}>)", self.depth);
+        }
+        format!("{:?}", self.inner)
+    }
+}
+
+/// Symbolic boolean formula over [`SymInt`] expressions.
+#[pyclass(name = "SymBool", module = "spectre", frozen)]
+#[derive(Clone)]
+pub struct PySymBool {
+    pub(crate) inner: SymBool,
+    pub(crate) depth: usize,
+}
+
+#[pymethods]
+impl PySymBool {
+    /// Construct a boolean constant (`True` or `False`).
+    #[staticmethod]
+    fn r#const(val: bool) -> Self {
+        Self {
+            inner: SymBool::constant(val),
+            depth: 1,
+        }
+    }
+
+    /// Alias for `SymBool.const(val)` matching Rust's `SymBool::constant`.
+    #[staticmethod]
+    fn constant(val: bool) -> Self {
+        Self {
+            inner: SymBool::constant(val),
+            depth: 1,
+        }
+    }
+
+    /// Reference a symbolic boolean variable declared with `SmtProof.bool_var(name)`.
+    #[staticmethod]
+    fn var(name: String) -> Self {
+        Self {
+            inner: SymInt::var(name).eq(1),
+            depth: 2,
+        }
+    }
+
+    fn and_(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (rhs, rd) = extract_sym_bool(other, "SymBool.and_")?;
+        Ok(Self {
+            inner: self.inner.and(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
+        })
+    }
+
+    fn or_(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (rhs, rd) = extract_sym_bool(other, "SymBool.or_")?;
+        Ok(Self {
+            inner: self.inner.or(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
+        })
+    }
+
+    fn not_(&self) -> Self {
+        Self {
+            inner: self.inner.not(),
+            depth: self.depth.saturating_add(1),
+        }
+    }
+
+    fn implies(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (rhs, rd) = extract_sym_bool(other, "SymBool.implies")?;
+        Ok(Self {
+            inner: self.inner.implies(rhs),
+            depth: self.depth.max(rd).saturating_add(1),
+        })
+    }
+
+    fn __and__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some((rhs, rd)) = try_extract_sym_bool(other) else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(Py::new(
+            py,
+            Self {
+                inner: self.inner.and(rhs),
+                depth: self.depth.max(rd).saturating_add(1),
+            },
+        )?
+        .into_any())
+    }
+
+    fn __rand__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some((lhs, ld)) = try_extract_sym_bool(other) else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(Py::new(
+            py,
+            Self {
+                inner: lhs.and(&self.inner),
+                depth: self.depth.max(ld).saturating_add(1),
+            },
+        )?
+        .into_any())
+    }
+
+    fn __or__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some((rhs, rd)) = try_extract_sym_bool(other) else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(Py::new(
+            py,
+            Self {
+                inner: self.inner.or(rhs),
+                depth: self.depth.max(rd).saturating_add(1),
+            },
+        )?
+        .into_any())
+    }
+
+    fn __ror__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some((lhs, ld)) = try_extract_sym_bool(other) else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(Py::new(
+            py,
+            Self {
+                inner: lhs.or(&self.inner),
+                depth: self.depth.max(ld).saturating_add(1),
+            },
+        )?
+        .into_any())
+    }
+
+    fn __invert__(&self) -> Self {
+        Self {
+            inner: self.inner.not(),
+            depth: self.depth.saturating_add(1),
+        }
+    }
+
+    fn __richcmp__(
+        &self,
+        py: Python<'_>,
+        other: &Bound<'_, PyAny>,
+        op: CompareOp,
+    ) -> PyResult<Py<PyAny>> {
+        let Some((rhs, rd)) = try_extract_sym_bool(other) else {
+            return Err(PyTypeError::new_err(
+                "SymBool comparisons require SymBool or bool",
+            ));
+        };
+        let (expr, depth) = match op {
+            CompareOp::Eq => {
+                // a <=> b  ===  (a => b) && (b => a)
+                let iff = self.inner.implies(&rhs).and(rhs.implies(&self.inner));
+                (iff, self.depth.max(rd).saturating_add(2))
+            }
+            CompareOp::Ne => {
+                // a != b  ===  !((a => b) && (b => a))
+                let xor = self.inner.implies(&rhs).and(rhs.implies(&self.inner)).not();
+                (xor, self.depth.max(rd).saturating_add(3))
+            }
+            _ => {
+                return Err(PyTypeError::new_err(
+                    "SymBool only supports == and != comparisons",
+                ));
+            }
+        };
+        Ok(Py::new(py, Self { inner: expr, depth })?.into_any())
+    }
+
+    fn __bool__(&self) -> PyResult<bool> {
+        Err(PyTypeError::new_err(
+            "SymBool cannot be coerced to Python bool; use &, |, ~ or .and_(), .or_(), .not_()",
+        ))
+    }
+
+    fn __repr__(&self) -> String {
+        if self.depth > MAX_REPR_DEPTH {
+            return format!("SymBool(<deep expression, depth={}>)", self.depth);
+        }
+        format!("{:?}", self.inner)
+    }
+}
+
+/// Pure-Rust, zero-dependency SMT solver backend.
+#[pyclass(name = "BuiltIn", module = "spectre", frozen)]
+#[derive(Clone, Default)]
+pub struct PyBuiltIn;
+
+#[pymethods]
+impl PyBuiltIn {
+    #[new]
+    fn new() -> Self {
+        Self
+    }
+
+    #[getter]
+    fn name(&self) -> &'static str {
+        BuiltIn.name()
+    }
+
+    fn __repr__(&self) -> &'static str {
+        "BuiltIn()"
+    }
+}
+
+/// External Z3 solver backend (`z3 -in -smt2`).
+#[pyclass(name = "Z3", module = "spectre", frozen)]
+#[derive(Clone)]
+pub struct PyZ3 {
+    pub(crate) inner: Z3,
+}
+
+#[pymethods]
+impl PyZ3 {
+    #[new]
+    #[pyo3(signature = (binary=None))]
+    fn new(binary: Option<String>) -> Self {
+        let inner = match binary {
+            Some(bin) => Z3::with_binary(bin),
+            None => Z3::default(),
+        };
+        Self { inner }
+    }
+
+    #[staticmethod]
+    fn with_binary(binary: String) -> Self {
+        Self {
+            inner: Z3::with_binary(binary),
+        }
+    }
+
+    #[staticmethod]
+    fn cached_binary_path() -> Option<String> {
+        Z3::cached_binary_path().map(|p| p.to_string_lossy().into_owned())
+    }
+
+    #[staticmethod]
+    fn ensure_installed(py: Python<'_>) -> PyResult<Self> {
+        let inner = py
+            .detach(Z3::ensure_installed)
+            .map_err(PyRuntimeError::new_err)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    #[getter]
+    fn binary(&self) -> &str {
+        self.inner.binary()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Z3(binary={:?})", self.inner.binary())
+    }
+}
+
+/// External cvc5 solver backend (`cvc5 --lang smt2 --produce-models`).
+#[pyclass(name = "Cvc5", module = "spectre", frozen)]
+#[derive(Clone)]
+pub struct PyCvc5 {
+    pub(crate) inner: Cvc5,
+}
+
+#[pymethods]
+impl PyCvc5 {
+    #[new]
+    #[pyo3(signature = (binary=None))]
+    fn new(binary: Option<String>) -> Self {
+        let inner = match binary {
+            Some(bin) => Cvc5::with_binary(bin),
+            None => Cvc5::default(),
+        };
+        Self { inner }
+    }
+
+    #[staticmethod]
+    fn with_binary(binary: String) -> Self {
+        Self {
+            inner: Cvc5::with_binary(binary),
+        }
+    }
+
+    #[staticmethod]
+    fn cached_binary_path() -> Option<String> {
+        Cvc5::cached_binary_path().map(|p| p.to_string_lossy().into_owned())
+    }
+
+    #[staticmethod]
+    fn ensure_installed(py: Python<'_>) -> PyResult<Self> {
+        let inner = py
+            .detach(Cvc5::ensure_installed)
+            .map_err(PyRuntimeError::new_err)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    #[getter]
+    fn binary(&self) -> &str {
+        self.inner.binary()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Cvc5(binary={:?})", self.inner.binary())
+    }
+}
+
+/// Configuration for [`SmtProof::verify`].
+#[pyclass(name = "SmtConfig", module = "spectre")]
+#[derive(Clone)]
+pub struct PySmtConfig {
+    #[pyo3(get, set)]
+    pub timeout_ms: u64,
+    #[pyo3(get, set)]
+    pub heuristic_probes: usize,
+    #[pyo3(get, set)]
+    pub rng_seed: u64,
+}
+
+#[pymethods]
+impl PySmtConfig {
+    #[new]
+    #[pyo3(signature = (*, timeout_ms=5_000, heuristic_probes=256, rng_seed=0x5EED_5A17))]
+    fn new(timeout_ms: u64, heuristic_probes: usize, rng_seed: u64) -> Self {
+        Self {
+            timeout_ms,
+            heuristic_probes,
+            rng_seed,
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SmtConfig(timeout_ms={}, heuristic_probes={}, rng_seed={:#x})",
+            self.timeout_ms, self.heuristic_probes, self.rng_seed
+        )
+    }
+}
+
+impl PySmtConfig {
+    fn to_rust(&self) -> SmtConfig {
+        SmtConfig::default()
+            .with_timeout_ms(self.timeout_ms)
+            .with_heuristic_probes(self.heuristic_probes)
+            .with_rng_seed(self.rng_seed)
+    }
+}
+
+/// Summary report returned by [`SmtProof::verify`].
+#[pyclass(name = "SmtReport", module = "spectre", frozen)]
+#[derive(Clone)]
+pub struct PySmtReport {
+    inner: SmtReport,
+}
+
+#[pymethods]
+impl PySmtReport {
+    #[getter]
+    fn status(&self) -> &'static str {
+        match &self.inner.outcome {
+            SmtOutcome::Proved { .. } => "proved",
+            SmtOutcome::Counterexample { .. } => "counterexample",
+            SmtOutcome::Vacuous { .. } => "vacuous",
+            SmtOutcome::Unknown { .. } => "unknown",
+            _ => "unknown",
+        }
+    }
+
+    #[getter]
+    fn is_proved(&self) -> bool {
+        self.inner.is_proved()
+    }
+
+    #[getter]
+    fn is_counterexample(&self) -> bool {
+        self.inner.is_counterexample()
+    }
+
+    #[getter]
+    fn is_vacuous(&self) -> bool {
+        self.inner.is_vacuous()
+    }
+
+    #[getter]
+    fn is_unknown(&self) -> bool {
+        self.inner.is_unknown()
+    }
+
+    #[getter]
+    fn method(&self) -> Option<&'static str> {
+        match &self.inner.outcome {
+            SmtOutcome::Proved { method } | SmtOutcome::Counterexample { method, .. } => {
+                Some(*method)
+            }
+            _ => None,
+        }
+    }
+
+    #[getter]
+    fn phase(&self) -> Option<String> {
+        match &self.inner.outcome {
+            SmtOutcome::Counterexample { phase, .. } | SmtOutcome::Unknown { phase, .. } => {
+                Some(phase.clone())
+            }
+            SmtOutcome::Vacuous { .. } => Some("init".to_string()),
+            _ => None,
+        }
+    }
+
+    #[getter]
+    fn invariant(&self) -> Option<String> {
+        match &self.inner.outcome {
+            SmtOutcome::Counterexample { invariant, .. }
+            | SmtOutcome::Unknown { invariant, .. } => Some(invariant.clone()),
+            _ => None,
+        }
+    }
+
+    #[getter]
+    fn reason(&self) -> Option<String> {
+        match &self.inner.outcome {
+            SmtOutcome::Vacuous { reason } | SmtOutcome::Unknown { reason, .. } => {
+                Some(reason.clone())
+            }
+            _ => None,
+        }
+    }
+
+    #[getter]
+    fn counterexample(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
+        match &self.inner.outcome {
+            SmtOutcome::Counterexample { values, .. } => {
+                let dict = PyDict::new(py);
+                for (k, v) in values {
+                    dict.set_item(k, *v)?;
+                }
+                Ok(Some(dict.unbind()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    #[getter]
+    fn obligations_checked(&self) -> usize {
+        self.inner.obligations_checked
+    }
+
+    #[getter]
+    fn elapsed_ms(&self) -> u64 {
+        self.inner.elapsed_ms
+    }
+
+    fn assert_proved<'py>(slf: PyRef<'py, Self>) -> PyResult<PyRef<'py, Self>> {
+        if !slf.inner.is_proved() {
+            return Err(PyAssertionError::new_err(format!(
+                "SMT proof failed:\n{}",
+                slf.inner.format_pretty()
+            )));
+        }
+        Ok(slf)
+    }
+
+    fn format_pretty(&self) -> String {
+        self.inner.format_pretty()
+    }
+
+    fn format_compact(&self) -> String {
+        self.inner.format_compact()
+    }
+
+    fn format_json(&self) -> String {
+        self.inner.format_json()
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.format_pretty()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SmtReport(status={:?}, obligations_checked={}, elapsed_ms={})",
+            self.status(),
+            self.inner.obligations_checked,
+            self.inner.elapsed_ms
+        )
+    }
+}
+
+enum ResolvedBackend {
+    BuiltIn,
+    Z3(Z3),
+    Cvc5(Cvc5),
+}
+
+fn resolve_backend(backend: Option<&Bound<'_, PyAny>>) -> PyResult<ResolvedBackend> {
+    let Some(obj) = backend else {
+        return Ok(ResolvedBackend::BuiltIn);
+    };
+    if obj.is_none() {
+        return Ok(ResolvedBackend::BuiltIn);
+    }
+    if obj.extract::<PyRef<'_, PyBuiltIn>>().is_ok() {
+        return Ok(ResolvedBackend::BuiltIn);
+    }
+    if let Ok(z3) = obj.extract::<PyRef<'_, PyZ3>>() {
+        return Ok(ResolvedBackend::Z3(z3.inner.clone()));
+    }
+    if let Ok(cvc5) = obj.extract::<PyRef<'_, PyCvc5>>() {
+        return Ok(ResolvedBackend::Cvc5(cvc5.inner.clone()));
+    }
+    if let Ok(s) = obj.cast::<PyString>() {
+        let name = s.to_cow()?;
+        return match name.as_ref() {
+            "builtin" | "built-in" => Ok(ResolvedBackend::BuiltIn),
+            "z3" => Ok(ResolvedBackend::Z3(Z3::default())),
+            "cvc5" => Ok(ResolvedBackend::Cvc5(Cvc5::default())),
+            other => Err(PyValueError::new_err(format!(
+                "unknown SMT backend {other:?}; expected 'builtin', 'z3', 'cvc5', BuiltIn(), Z3(), or Cvc5()"
+            ))),
+        };
+    }
+    Err(PyTypeError::new_err(
+        "backend must be 'builtin', 'z3', 'cvc5', BuiltIn(), Z3(), or Cvc5()",
+    ))
+}
+
+/// Inductive safety proof builder over symbolic integer and boolean variables.
+#[pyclass(name = "SmtProof", module = "spectre")]
+#[derive(Clone, Default)]
+pub struct PySmtProof {
+    inner: SmtProof,
+    transition_count: usize,
+    max_expr_depth: usize,
+}
+
+#[pymethods]
+impl PySmtProof {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: SmtProof::new(),
+            transition_count: 0,
+            max_expr_depth: 0,
+        }
+    }
+
+    /// Declare a bounded integer variable (`min <= name <= max`).
+    fn var<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        name: String,
+        min: &Bound<'py, PyAny>,
+        max: &Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let lo = extract_i128(min, "min")?;
+        let hi = extract_i128(max, "max")?;
+        slf.inner = std::mem::take(&mut slf.inner).var(name, lo, hi);
+        Ok(slf)
+    }
+
+    /// Declare an unbounded integer variable (`-∞ < name < +∞`).
+    fn unbounded_var(mut slf: PyRefMut<'_, Self>, name: String) -> PyRefMut<'_, Self> {
+        slf.inner = std::mem::take(&mut slf.inner).unbounded_var(name);
+        slf
+    }
+
+    /// Declare a boolean variable encoded as a `0..=1` bounded integer variable.
+    fn bool_var(mut slf: PyRefMut<'_, Self>, name: String) -> PyRefMut<'_, Self> {
+        let v = SymInt::var(&name);
+        let domain = v.ge(0).and(v.le(1));
+        slf.inner = std::mem::take(&mut slf.inner).var(name, 0, 1).init(domain);
+        slf.max_expr_depth = slf.max_expr_depth.max(3);
+        slf
+    }
+
+    /// Add an initial-state constraint. Multiple calls are conjoined.
+    fn init<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        expr: &Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let (cond, depth) = extract_sym_bool(expr, "SmtProof.init")?;
+        slf.inner = std::mem::take(&mut slf.inner).init(cond);
+        slf.max_expr_depth = slf.max_expr_depth.max(depth);
+        Ok(slf)
+    }
+
+    /// Add a named safety invariant to prove inductively.
+    fn invariant<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        name: String,
+        expr: &Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let (cond, depth) = extract_sym_bool(expr, "SmtProof.invariant")?;
+        slf.inner = std::mem::take(&mut slf.inner).invariant(name, cond);
+        slf.max_expr_depth = slf.max_expr_depth.max(depth);
+        Ok(slf)
+    }
+
+    /// Add a named symbolic transition with a guard and variable updates.
+    fn transition<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        name: String,
+        guard: &Bound<'py, PyAny>,
+        updates: &Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let (g, g_depth) = extract_sym_bool(guard, "SmtProof.transition(guard)")?;
+        let (ups, up_depth) = extract_updates(py, updates)?;
+        slf.inner = std::mem::take(&mut slf.inner).transition(name, g, ups);
+        slf.transition_count += 1;
+        slf.max_expr_depth = slf.max_expr_depth.max(g_depth).max(up_depth);
+        Ok(slf)
+    }
+
+    /// Add an unguarded named symbolic transition (`guard = True`).
+    fn transition_always<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        name: String,
+        updates: &Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let (ups, up_depth) = extract_updates(py, updates)?;
+        slf.inner = std::mem::take(&mut slf.inner).transition_always(name, ups);
+        slf.transition_count += 1;
+        slf.max_expr_depth = slf.max_expr_depth.max(up_depth);
+        Ok(slf)
+    }
+
+    /// Emit a standalone SMT-LIB2 script checking the base case.
+    fn to_smtlib2_base(&self) -> PyResult<String> {
+        if self.max_expr_depth > MAX_SMTLIB_DEPTH {
+            return Err(PyValueError::new_err(format!(
+                "expression depth ({}) exceeded maximum ({MAX_SMTLIB_DEPTH})",
+                self.max_expr_depth
+            )));
+        }
+        Ok(self.inner.to_smtlib2_base())
+    }
+
+    /// Emit a standalone SMT-LIB2 script checking the inductive step for `transition_idx`.
+    fn to_smtlib2_step(&self, transition_idx: isize) -> PyResult<String> {
+        if transition_idx < 0 || (transition_idx as usize) >= self.transition_count {
+            return Err(PyIndexError::new_err(format!(
+                "transition_idx {transition_idx} out of range (have {} transitions)",
+                self.transition_count
+            )));
+        }
+        if self.max_expr_depth > MAX_SMTLIB_DEPTH {
+            return Err(PyValueError::new_err(format!(
+                "expression depth ({}) exceeded maximum ({MAX_SMTLIB_DEPTH})",
+                self.max_expr_depth
+            )));
+        }
+        Ok(self.inner.to_smtlib2_step(transition_idx as usize))
+    }
+
+    /// Execute the inductive safety verification pipeline.
+    #[pyo3(signature = (backend=None, *, config=None, timeout_ms=None, heuristic_probes=None, rng_seed=None))]
+    fn verify(
+        &self,
+        py: Python<'_>,
+        backend: Option<&Bound<'_, PyAny>>,
+        config: Option<PyRef<'_, PySmtConfig>>,
+        timeout_ms: Option<u64>,
+        heuristic_probes: Option<usize>,
+        rng_seed: Option<u64>,
+    ) -> PyResult<PySmtReport> {
+        let resolved = resolve_backend(backend)?;
+        let mut cfg = config.map(|c| c.to_rust()).unwrap_or_default();
+        if let Some(t) = timeout_ms {
+            cfg = cfg.with_timeout_ms(t);
+        }
+        if let Some(p) = heuristic_probes {
+            cfg = cfg.with_heuristic_probes(p);
+        }
+        if let Some(s) = rng_seed {
+            cfg = cfg.with_rng_seed(s);
+        }
+        let proof = self.inner.clone();
+        let report = py.detach(move || match resolved {
+            ResolvedBackend::BuiltIn => proof.verify_with(&BuiltIn, cfg),
+            ResolvedBackend::Z3(z3) => proof.verify_with(&z3, cfg),
+            ResolvedBackend::Cvc5(cvc5) => proof.verify_with(&cvc5, cfg),
+        });
+        Ok(PySmtReport { inner: report })
+    }
+}

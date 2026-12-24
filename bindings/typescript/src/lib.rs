@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 
+mod smt;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 

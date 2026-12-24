@@ -1,0 +1,298 @@
+import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import { spawnSync } from "node:child_process";
+
+import {
+  BuiltIn,
+  Cvc5,
+  SmtBackend,
+  SmtProof,
+  SmtReport,
+  SymBool,
+  SymInt,
+  Z3,
+} from "../index";
+
+function hasLocalSolver(
+  envVar: string,
+  exeName: string,
+  cachedPath: string | null
+): boolean {
+  if (process.env[envVar]) {
+    return true;
+  }
+  const probe = spawnSync(exeName, ["--version"], { stdio: "ignore" });
+  if (!probe.error && probe.status === 0) {
+    return true;
+  }
+  if (cachedPath !== null && fs.existsSync(cachedPath)) {
+    return true;
+  }
+  return false;
+}
+
+function conservationProof(): SmtProof {
+  const a = SymInt.var("a");
+  const b = SymInt.var("b");
+  const total = 1_000_000_000;
+  return new SmtProof()
+    .var("a", 0, total)
+    .var("b", 0, total)
+    .init(a.eq(total).and(b.eq(0)))
+    .invariant("conservation", a.add(b).eq(total))
+    .transition("transfer_ab", a.gt(0), { a: a.sub(1), b: b.add(1) })
+    .transition("transfer_ba", b.gt(0), { a: a.add(1), b: b.sub(1) });
+}
+
+function buggyConservationProof(): SmtProof {
+  const a = SymInt.var("a");
+  const b = SymInt.var("b");
+  return new SmtProof()
+    .var("a", 0, 1_000)
+    .var("b", 0, 1_000)
+    .init(a.eq(500).and(b.eq(500)))
+    .invariant("conservation", a.add(b).eq(1_000))
+    .transition("mint_bug", a.gt(0).and(b.le(998)), {
+      a: a.sub(1),
+      b: b.add(2),
+    });
+}
+
+describe("SMT BuiltIn backend", () => {
+  test("exports SmtBackend namespace and classes", () => {
+    expect(SmtBackend.BuiltIn).toBe(BuiltIn);
+    expect(SmtBackend.Z3).toBe(Z3);
+    expect(SmtBackend.Cvc5).toBe(Cvc5);
+    expect(new BuiltIn().name).toBe("built-in");
+    expect(Z3.withBinary("z3").name).toBe("z3");
+    expect(Cvc5.withBinary("cvc5").name).toBe("cvc5");
+  });
+
+  test("proves bounded counter over huge domain", () => {
+    const count = SymInt.var("count");
+    const limit = 1_000_000_000;
+    const report = new SmtProof()
+      .var("count", 0, limit)
+      .init(count.eq(0))
+      .invariant("non_negative", count.ge(0))
+      .invariant("within_limit", count.le(limit))
+      .transition("inc", count.lt(limit), { count: count.add(1) })
+      .transition("dec", count.gt(0), { count: count.sub(1) })
+      .verify(new BuiltIn())
+      .assertProved();
+
+    expect(report).toBeInstanceOf(SmtReport);
+    expect(report.isProved).toBe(true);
+    expect(report.isCounterexample).toBe(false);
+    expect(report.isVacuous).toBe(false);
+    expect(report.isUnknown).toBe(false);
+    expect(report.status).toBe("proved");
+    expect(report.method).toBe("interval-refinement");
+    expect(report.counterexample).toBeNull();
+    expect(report.obligationsChecked).toBeGreaterThan(0);
+    expect(report.formatPretty()).toContain("proved");
+    expect(report.formatCompact()).toContain("PASS");
+    expect(JSON.parse(report.formatJson()).status).toBe("proved");
+  });
+
+  test("supports default and string backend names plus bigint bounds", () => {
+    const x = SymInt.var("x");
+    const bigLimit = 10_000_000_000_000_000_000n;
+    const proof = new SmtProof()
+      .var("x", 0n, bigLimit)
+      .init(x.eq(0n))
+      .invariant("bounded", x.ge(0n).and(x.le(bigLimit)))
+      .transition("step", x.lt(bigLimit), { x: x.add(1n) });
+
+    expect(proof.verify().isProved).toBe(true);
+    expect(proof.verify("builtin").isProved).toBe(true);
+    expect(proof.verify("built-in").isProved).toBe(true);
+  });
+
+  test("supports boolVar and SymBool combinators", () => {
+    const active = SymBool.var("active");
+    const count = SymInt.var("count");
+    const report = new SmtProof()
+      .boolVar("active")
+      .var("count", 0, 10)
+      .init(active.not().and(count.eq(0)))
+      .invariant("inactive_implies_zero", active.not().implies(count.eq(0)))
+      .transition("activate", active.not(), { active: true })
+      .transition("inc", active.and(count.lt(10)), { count: count.add(1) })
+      .transition("reset", active, { active: false, count: 0 })
+      .verify(new BuiltIn())
+      .assertProved();
+
+    expect(report.isProved).toBe(true);
+  });
+
+  test("supports ite, min, max, mul, and neg", () => {
+    const x = SymInt.var("x");
+    const clamped = SymInt.ite(
+      x.lt(10),
+      SymInt.min(x.add(1), 10),
+      SymInt.max(0, SymInt.const(10).sub(SymInt.const(0).mul(2).neg()))
+    );
+    const report = new SmtProof()
+      .var("x", 0, 10)
+      .init(x.eq(SymInt.const(0)))
+      .invariant("in_range", x.ge(0).and(x.le(10)))
+      .transitionAlways("clamp_inc", { x: clamped })
+      .verify(new BuiltIn())
+      .assertProved();
+
+    expect(report.isProved).toBe(true);
+  });
+
+  test("refutes counterexample and assertProved throws", () => {
+    const count = SymInt.var("count");
+    const report = new SmtProof()
+      .var("count", 0, 10)
+      .init(count.eq(0))
+      .invariant("non_negative", count.ge(0))
+      .transition("bad_dec", SymBool.const(true), { count: count.sub(1) })
+      .verify(new BuiltIn());
+
+    expect(report.isProved).toBe(false);
+    expect(report.isCounterexample).toBe(true);
+    expect(report.status).toBe("counterexample");
+    expect(report.phase).toBe("step:bad_dec");
+    expect(report.counterexample).not.toBeNull();
+    expect(report.counterexample?.count).toBe(0);
+    expect(() => report.assertProved()).toThrow("SMT proof failed");
+  });
+
+  test("detects vacuous init", () => {
+    const x = SymInt.var("x");
+    const report = new SmtProof()
+      .var("x", 0, 10)
+      .init(x.eq(1).and(x.eq(2)))
+      .invariant("always_ok", x.ge(0))
+      .verify(new BuiltIn());
+
+    expect(report.isVacuous).toBe(true);
+    expect(report.status).toBe("vacuous");
+    expect(report.reason).not.toBeNull();
+    expect(() => report.assertProved()).toThrow();
+  });
+
+  test("returns unknown for relational invariant under BuiltIn", () => {
+    const report = conservationProof().verify(new BuiltIn());
+    expect(report.isUnknown).toBe(true);
+    expect(report.status).toBe("unknown");
+    expect(report.reason).not.toBeNull();
+  });
+
+  test("emits SMT-LIB2 scripts and validates step index", () => {
+    const proof = conservationProof();
+    expect(proof.toSmtlib2Base()).toContain("(check-sat)");
+    expect(proof.toSmtlib2Step(0)).toContain("(check-sat)");
+    expect(() => proof.toSmtlib2Step(99)).toThrow();
+    expect(() => proof.toSmtlib2Step(-1)).toThrow();
+  });
+
+  test("validates config and backend arguments", () => {
+    const x = SymInt.var("x");
+    const proof = new SmtProof()
+      .var("x", 0, 10)
+      .init(x.eq(0))
+      .invariant("ok", x.ge(0));
+
+    const r = proof.verify(new BuiltIn(), {
+      timeoutMs: 2_000,
+      heuristicProbes: 64,
+      rngSeed: 42n,
+    });
+    expect(r.isProved).toBe(true);
+
+    expect(() => proof.verify("bogus" as unknown as SmtBackend)).toThrow();
+    expect(() => SymInt.const(1.5)).toThrow();
+    expect(() =>
+      new SmtProof()
+        .var("x", 0, 10)
+        .transition("bad_map", true, new Map([["x", 1]]) as unknown as Record<string, number>)
+    ).toThrow(TypeError);
+  });
+
+  test("preserves __proto__ variable name in counterexample", () => {
+    const p = SymInt.var("__proto__");
+    const report = new SmtProof()
+      .var("__proto__", 0, 10)
+      .init(p.eq(0))
+      .invariant("non_negative", p.ge(0))
+      .transition("dec", true, { ["__proto__"]: p.sub(1) })
+      .verify(new BuiltIn());
+
+    expect(report.isCounterexample).toBe(true);
+    expect(report.counterexample).not.toBeNull();
+    expect(Object.prototype.hasOwnProperty.call(report.counterexample, "__proto__")).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(report.counterexample, "__proto__")?.value).toBe(0);
+  });
+
+  test("rejects exponential DAG expansion cleanly", () => {
+    let e = SymInt.var("x");
+    for (let i = 0; i < 20; i++) {
+      e = e.add(e);
+    }
+    const proof = new SmtProof()
+      .var("x", 0, 10)
+      .init(SymInt.var("x").eq(0))
+      .invariant("blowup", e.eq(0));
+    expect(() => proof.verify(new BuiltIn())).toThrow("node count exceeded");
+    expect(() => proof.toSmtlib2Base()).toThrow("node count exceeded");
+  });
+});
+
+describe("SMT external backends (Z3 & cvc5)", () => {
+  test("Z3 proves relational conservation and refutes buggy transfer", () => {
+    const requireZ3 = process.env.SPECTRE_REQUIRE_Z3 === "1";
+    let backend: Z3;
+    if (requireZ3) {
+      backend = Z3.ensureInstalled();
+    } else if (hasLocalSolver("SPECTRE_Z3_BIN", "z3", Z3.cachedBinaryPath())) {
+      backend = new Z3();
+    } else {
+      return;
+    }
+
+    const proved = conservationProof().verify(backend).assertProved();
+    expect(proved.isProved).toBe(true);
+    expect(proved.method).toBe("z3");
+
+    const refuted = buggyConservationProof().verify(backend);
+    expect(refuted.isCounterexample).toBe(true);
+    expect(refuted.phase).toBe("step:mint_bug");
+    expect(refuted.invariant).toBe("conservation");
+    expect(refuted.counterexample).not.toBeNull();
+    const a = Number(refuted.counterexample!.a);
+    const b = Number(refuted.counterexample!.b);
+    expect(a + b).toBe(1_000);
+  });
+
+  test("cvc5 proves relational conservation and refutes buggy transfer", () => {
+    const requireCvc5 = process.env.SPECTRE_REQUIRE_CVC5 === "1";
+    let backend: Cvc5;
+    if (requireCvc5) {
+      backend = Cvc5.ensureInstalled();
+    } else if (
+      hasLocalSolver("SPECTRE_CVC5_BIN", "cvc5", Cvc5.cachedBinaryPath())
+    ) {
+      backend = new Cvc5();
+    } else {
+      return;
+    }
+
+    const proved = conservationProof().verify(backend).assertProved();
+    expect(proved.isProved).toBe(true);
+    expect(proved.method).toBe("cvc5");
+
+    const refuted = buggyConservationProof().verify(backend);
+    expect(refuted.isCounterexample).toBe(true);
+    expect(refuted.phase).toBe("step:mint_bug");
+    expect(refuted.invariant).toBe("conservation");
+    expect(refuted.counterexample).not.toBeNull();
+    const a = Number(refuted.counterexample!.a);
+    const b = Number(refuted.counterexample!.b);
+    expect(a + b).toBe(1_000);
+  });
+});

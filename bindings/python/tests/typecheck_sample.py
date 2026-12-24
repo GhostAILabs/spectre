@@ -14,15 +14,25 @@ from typing import Any
 import spectre
 from spectre import (
     Actor,
+    BuiltIn,
+    Cvc5,
     Driver,
     FuzzOptions,
     Model,
     RuleResult,
     Runner,
+    SmtConfig,
+    SmtProof,
+    SmtReport,
+    SmtStatus,
+    SymBool,
+    SymInt,
     TransitionFn,
     VerifyReport,
     Violation,
     ViolationKind,
+    Z3,
+    smt,
 )
 
 
@@ -119,6 +129,30 @@ async def check_actor(model: Model) -> Any:
     return await actor.run()
 
 
+def check_smt() -> SmtReport:
+    count: SymInt = SymInt.var("count")
+    active: SymBool = SymBool.var("active")
+    cfg = SmtConfig(timeout_ms=2_000)
+    proof = (
+        SmtProof()
+        .var("count", 0, 1_000)
+        .bool_var("active")
+        .init((count == 0) & (~active))
+        .invariant("non_negative", count >= 0)
+        .transition("activate", ~active, {"active": True})
+        .transition("inc", active & (count < 1_000), {"count": count + 1})
+    )
+    report: SmtReport = proof.verify(BuiltIn(), config=cfg).assert_proved()
+    _status: SmtStatus = report.status
+    _cex: dict[str, int] | None = report.counterexample
+    _pretty: str = report.format_pretty()
+    _z3_bin: str = Z3().binary
+    _cvc5_bin: str = Cvc5().binary
+    _ns_proof: type[SmtProof] = smt.SmtProof
+    _, _, _, _, _, _ = _status, _cex, _pretty, _z3_bin, _cvc5_bin, _ns_proof
+    return report
+
+
 def _verify_runtime_exports() -> None:
     _tr: TransitionFn = _transition
     _rr: RuleResult = True
@@ -127,6 +161,9 @@ def _verify_runtime_exports() -> None:
     assert hasattr(spectre, "ViolationKind")
     assert hasattr(spectre, "RuleResult")
     assert hasattr(spectre, "TransitionFn")
+    assert hasattr(spectre, "SmtProof")
+    assert hasattr(spectre, "SmtStatus")
+    assert hasattr(spectre, "smt")
     _, _, _ = _tr, _rr, _vk
 
 
@@ -139,3 +176,5 @@ if __name__ == "__main__":
     assert _runner.phase == "done"
     _final = asyncio.run(check_actor(_model))
     assert _final["done"] is True
+    _smt_report = check_smt()
+    assert _smt_report.is_proved

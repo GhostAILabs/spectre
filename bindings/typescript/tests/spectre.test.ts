@@ -105,11 +105,23 @@ const PAYMENT_EVENTS: PaymentEvent[] = [
 ];
 
 describe("spectre-fsm", () => {
-  test("public exports are strictly minimal (Model, Actor, checkLockOrder)", () => {
+  test("public exports are strictly minimal (Model, Actor, checkLockOrder, and SMT prover)", () => {
     const exportedKeys = Object.keys(spectre)
       .filter((k) => k !== "default")
       .sort();
-    expect(exportedKeys).toEqual(["Actor", "Model", "checkLockOrder"]);
+    expect(exportedKeys).toEqual([
+      "Actor",
+      "BuiltIn",
+      "Cvc5",
+      "Model",
+      "SmtBackend",
+      "SmtProof",
+      "SmtReport",
+      "SymBool",
+      "SymInt",
+      "Z3",
+      "checkLockOrder",
+    ]);
   });
 
   test("Model.verify exhaustively verifies a valid Payment state machine", () => {
