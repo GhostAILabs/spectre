@@ -145,13 +145,40 @@ def check_parity(surface: dict, errors: list[str]) -> None:
         extract_brace_blocks(rust_src, r"^impl(?:<[^>]*>)?\s+RuleSet\b[^{]*\{")
     )
 
-    # Scoped TypeScript type/class bodies
-    ts_verify_report_body = "\n".join(
-        extract_brace_blocks(
-            ts_dts,
-            r"^export\s+(?:interface|class)\s+(?:LintReport|VerifyReport(?:Base|Ok|Fail)?)\b[^{]*\{",
-        )
+    # Scoped TypeScript type/class bodies (with explicit inheritance checks)
+    ts_lint_report_body = "\n".join(
+        extract_brace_blocks(ts_dts, r"^export\s+interface\s+LintReport\b[^{]*\{")
     )
+    ts_verify_report_base_body = "\n".join(
+        extract_brace_blocks(ts_dts, r"^export\s+interface\s+VerifyReportBase\b[^{]*\{")
+    )
+    ts_verify_report_ok_body = "\n".join(
+        extract_brace_blocks(ts_dts, r"^export\s+interface\s+VerifyReportOk\b[^{]*\{")
+    )
+    ts_verify_report_fail_body = "\n".join(
+        extract_brace_blocks(ts_dts, r"^export\s+interface\s+VerifyReportFail\b[^{]*\{")
+    )
+    if not re.search(
+        r"^export\s+interface\s+VerifyReportBase\b[^{]*\bextends\s+LintReport\b",
+        ts_dts,
+        re.M | re.S,
+    ):
+        errors.append("TypeScript: VerifyReportBase must extend LintReport")
+    for variant in ("VerifyReportOk", "VerifyReportFail"):
+        if not re.search(
+            rf"^export\s+interface\s+{variant}\b[^{{]*\bextends\s+VerifyReportBase\b",
+            ts_dts,
+            re.M | re.S,
+        ):
+            errors.append(f"TypeScript: {variant} must extend VerifyReportBase")
+    ts_verify_report_variants = {
+        "VerifyReportOk": "\n".join(
+            [ts_lint_report_body, ts_verify_report_base_body, ts_verify_report_ok_body]
+        ),
+        "VerifyReportFail": "\n".join(
+            [ts_lint_report_body, ts_verify_report_base_body, ts_verify_report_fail_body]
+        ),
+    }
     ts_smt_report_body = "\n".join(
         extract_brace_blocks(
             ts_dts, r"^export\s+(?:declare\s+)?(?:interface|class)\s+SmtReport\b[^{]*\{"
@@ -200,7 +227,7 @@ def check_parity(surface: dict, errors: list[str]) -> None:
     # 2. ViolationKind exact string parity
     check_violation_kinds(surface["violation_kinds"], rust_report, py_stub, ts_dts, errors)
 
-    # 3. VerifyReport fields & methods (scoped to VerifyReport)
+    # 3. VerifyReport fields & methods (scoped to VerifyReport; checked on each TS variant)
     py_verify_report = py_classes.get("VerifyReport", set())
     for field in surface["verify_report_fields"]:
         ts_field = to_camel(field)
@@ -208,8 +235,9 @@ def check_parity(surface: dict, errors: list[str]) -> None:
             errors.append(f"Rust VerifyReport: missing pub field `{field}`")
         if field not in py_verify_report:
             errors.append(f"Python VerifyReport: missing property `{field}`")
-        if not re.search(rf"\b{ts_field}\??\s*:", ts_verify_report_body):
-            errors.append(f"TypeScript VerifyReport: missing field `{ts_field}`")
+        for variant_name, variant_body in ts_verify_report_variants.items():
+            if not re.search(rf"\b{ts_field}\??\s*:", variant_body):
+                errors.append(f"TypeScript {variant_name}: missing field `{ts_field}`")
 
     for method in surface["verify_report_methods"]:
         ts_method = to_camel(method)
@@ -217,8 +245,9 @@ def check_parity(surface: dict, errors: list[str]) -> None:
             errors.append(f"Rust VerifyReport: missing pub fn `{method}`")
         if method not in py_verify_report:
             errors.append(f"Python VerifyReport: missing method `{method}`")
-        if not re.search(rf"\b{ts_method}\s*(?:<[^\n]*>)?\s*(?:\(|:)", ts_verify_report_body):
-            errors.append(f"TypeScript VerifyReport: missing member `{ts_method}`")
+        for variant_name, variant_body in ts_verify_report_variants.items():
+            if not re.search(rf"\b{ts_method}\s*(?:<[^\n]*>)?\s*(?:\(|:)", variant_body):
+                errors.append(f"TypeScript {variant_name}: missing member `{ts_method}`")
 
     # 4. Rust VerifyResultExt methods (scoped to VerifyResultExt)
     for method in surface["rust_verify_result_ext_methods"]:
@@ -294,6 +323,40 @@ def check_banned_terms(banned: list[str], errors: list[str]) -> None:
                 rel = path.relative_to(ROOT)
                 errors.append(
                     f"Banned term `{m.group(0)}` found in {rel}:{lineno}: {line.strip()}"
+                )
+
+    # Also block class-scoped reintroduction of retired `Class.member` declarations.
+    py_init = ROOT / "bindings" / "python" / "python" / "spectre" / "__init__.py"
+    ts_js = ROOT / "bindings" / "typescript" / "index.js"
+    py_files = [
+        (PY_STUB, parse_python_classes(PY_STUB.read_text(encoding="utf-8"))),
+        (py_init, parse_python_classes(py_init.read_text(encoding="utf-8"))),
+    ]
+    ts_files = [
+        (TS_DTS, TS_DTS.read_text(encoding="utf-8")),
+        (ts_js, ts_js.read_text(encoding="utf-8")),
+    ]
+    for term in banned:
+        if "." not in term:
+            continue
+        cls_name, member = term.split(".", 1)
+        if not cls_name or not cls_name[0].isupper():
+            continue
+        for path, classes in py_files:
+            if member in classes.get(cls_name, set()):
+                errors.append(
+                    f"Banned member `{term}` declared in {path.relative_to(ROOT)}"
+                )
+        ts_member = to_camel(member)
+        for path, text in ts_files:
+            cls_bodies = "\n".join(
+                extract_brace_blocks(
+                    text, rf"^(?:export\s+)?(?:declare\s+)?class\s+{re.escape(cls_name)}\b[^{{]*\{{"
+                )
+            )
+            if re.search(rf"^\s*(?:async\s+)?{re.escape(ts_member)}\s*[<(]", cls_bodies, re.M):
+                errors.append(
+                    f"Banned member `{term}` declared in {path.relative_to(ROOT)}"
                 )
 
 
