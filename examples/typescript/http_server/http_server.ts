@@ -410,13 +410,17 @@ function boundedBody(s: HttpState, maxBody: number): boolean {
 }
 
 function mandatoryHostAndNoTe(
-  _prev: HttpState,
+  prev: HttpState,
   _ev: HttpEvent,
   next: HttpState
 ): boolean {
   if (next.phase === "Closed") return true;
   if (next.phase === "WritingResponse" && next.status === 400) return true;
-  return next.host !== null && next.transferEncoding === null;
+  return (
+    next.host !== null &&
+    prev.transferEncoding === null &&
+    next.transferEncoding === null
+  );
 }
 
 function makeModel(
