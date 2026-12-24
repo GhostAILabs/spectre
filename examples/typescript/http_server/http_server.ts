@@ -410,13 +410,13 @@ function boundedBody(s: HttpState, maxBody: number): boolean {
 }
 
 function mandatoryHostAndNoTe(
-  prev: HttpState,
+  _prev: HttpState,
   _ev: HttpEvent,
   next: HttpState
 ): boolean {
   if (next.phase === "Closed") return true;
   if (next.phase === "WritingResponse" && next.status === 400) return true;
-  return prev.host !== null && prev.transferEncoding === null;
+  return next.host !== null && next.transferEncoding === null;
 }
 
 function makeModel(
@@ -632,7 +632,12 @@ function startHttpServer(
 ): Promise<net.Server> {
   const serverModel = makeModel(maxBody);
   const server = net.createServer((socket) => {
-    void serverModel.actor(new HttpConnDriver(socket)).run();
+    void serverModel
+      .actor(new HttpConnDriver(socket))
+      .run()
+      .catch(() => {
+        socket.destroy();
+      });
   });
   return new Promise((resolve, reject) => {
     server.once("error", reject);

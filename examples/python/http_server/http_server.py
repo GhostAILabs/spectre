@@ -405,13 +405,13 @@ def _bounded_body(s: dict[str, Any], max_body: int) -> bool:
 
 
 def _mandatory_host_and_no_te(
-    prev: dict[str, Any], _ev: dict[str, Any], nxt: dict[str, Any], _fx: list[dict[str, Any]]
+    _prev: dict[str, Any], _ev: dict[str, Any], nxt: dict[str, Any], _fx: list[dict[str, Any]]
 ) -> bool:
     if nxt["phase"] == "Closed":
         return True
     if nxt["phase"] == "WritingResponse" and nxt["status"] == 400:
         return True
-    return prev["host"] is not None and prev["transfer_encoding"] is None
+    return nxt["host"] is not None and nxt["transfer_encoding"] is None
 
 
 def make_model(

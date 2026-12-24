@@ -309,7 +309,15 @@ class Actor:
                 raise ValueError(
                     "pass either a Machine or explicit transition/transitions, not both"
                 )
-            resolved_init = pos_init if pos_init is not None else machine.init
+            if pos_init is not None and init is not None:
+                raise ValueError(
+                    "pass init either positionally or as a keyword argument, not both"
+                )
+            resolved_init = (
+                pos_init
+                if pos_init is not None
+                else (init if init is not None else machine.init)
+            )
             if driver is None:
                 driver = _NoOpDriver()
             core = machine._create_actor_core(
@@ -321,6 +329,10 @@ class Actor:
                 machine.terminal if explicit_terminal is None else explicit_terminal
             )
         elif len(args) == 2:
+            if init is not None:
+                raise ValueError(
+                    "pass init either positionally or as a keyword argument, not both"
+                )
             resolved_init, driver = args
             if driver is None:
                 driver = _NoOpDriver()
@@ -365,7 +377,11 @@ class Actor:
     @property
     def phase(self) -> Any:
         if self._core is not None:
-            return self._core.phase
+            return (
+                self._phase(self._core.state)
+                if self._phase is not None
+                else self._core.phase
+            )
         return self._phase(self._state) if self._phase is not None else None
 
     @property
@@ -391,23 +407,25 @@ class Actor:
     def pending_events(self) -> list[Any]:
         return list(self._pending_events)
 
-    def step(self, event: Any) -> StepOutcome:
-        if self._core is not None:
-            return self._core.step(event)
-        res = self._transition(self._state, event)
-        if res is None:
-            if self._history_limit > 0:
-                if len(self._trace) >= self._history_limit:
-                    del self._trace[: len(self._trace) - self._history_limit + 1]
-                self._trace.append(event)
-            return StepOutcome(False, self._state, [])
-        next_state, effects = res
-        effects_list = list(effects)
-        self._state = next_state
+    def _record_trace(self, event: Any) -> None:
         if self._history_limit > 0:
             if len(self._trace) >= self._history_limit:
                 del self._trace[: len(self._trace) - self._history_limit + 1]
             self._trace.append(event)
+
+    def step(self, event: Any) -> StepOutcome:
+        if self._running:
+            raise RuntimeError("cannot mutate Actor while run() is in progress")
+        if self._core is not None:
+            return self._core.step(event)
+        res = self._transition(self._state, event)
+        if res is None:
+            self._record_trace(event)
+            return StepOutcome(False, self._state, [])
+        next_state, effects = res
+        effects_list = list(effects)
+        self._state = next_state
+        self._record_trace(event)
         return StepOutcome(True, next_state, effects_list)
 
     def preview(self, event: Any) -> Preview:
@@ -416,12 +434,18 @@ class Actor:
         raise RuntimeError("Actor.preview() requires an Actor created from a Machine")
 
     def commit(self, preview: Preview) -> None:
+        if self._running:
+            raise RuntimeError("cannot mutate Actor while run() is in progress")
         if self._core is not None:
             self._core.commit(preview)
             return
         raise RuntimeError("Actor.commit() requires an Actor created from a Machine")
 
     def rollback(self, prev_state: Any) -> None:
+        if self._running:
+            raise RuntimeError("cannot mutate Actor while run() is in progress")
+        self._pending_effects.clear()
+        self._pending_events.clear()
         if self._core is not None:
             self._core.rollback(prev_state)
             return
@@ -459,8 +483,13 @@ class Actor:
 
             current_ev = self._pending_events[0]
             if self._core is not None:
-                prev = self._core.preview(current_ev)
+                try:
+                    prev = self._core.preview(current_ev)
+                except Exception:
+                    self._pending_events.popleft()
+                    raise
                 if not prev.accepted:
+                    self._core.commit(prev)
                     self._pending_events.popleft()
                     continue
                 next_state = prev.next
@@ -469,12 +498,17 @@ class Actor:
                     commit_res = on_commit(next_state, effects_list)
                     if inspect.isawaitable(commit_res):
                         await commit_res
-                self._pending_events.popleft()
                 self._core.commit(prev)
+                self._pending_events.popleft()
                 self._pending_effects.extend(effects_list)
             else:
-                res = self._transition(self._state, current_ev)
+                try:
+                    res = self._transition(self._state, current_ev)
+                except Exception:
+                    self._pending_events.popleft()
+                    raise
                 if res is None:
+                    self._record_trace(current_ev)
                     self._pending_events.popleft()
                     continue
                 next_state, effects = res
@@ -483,8 +517,9 @@ class Actor:
                     commit_res = on_commit(next_state, effects_list)
                     if inspect.isawaitable(commit_res):
                         await commit_res
-                self._pending_events.popleft()
                 self._state = next_state
+                self._record_trace(current_ev)
+                self._pending_events.popleft()
                 self._pending_effects.extend(effects_list)
 
     async def run(self) -> Any:

@@ -1224,7 +1224,7 @@ impl PyModel {
     ) -> PyResult<Self> {
         let events = events
             .filter(|e| !e.is_none())
-            .ok_or_else(|| PyTypeError::new_err("Model() missing required argument: 'events'"))?;
+            .ok_or_else(|| PyTypeError::new_err("Machine() missing required argument: 'events'"))?;
         let has_explicit_phase = phase.as_ref().is_some_and(|p| !p.is_none());
         let phase_bound = match phase.filter(|p| !p.is_none()) {
             Some(p) => {

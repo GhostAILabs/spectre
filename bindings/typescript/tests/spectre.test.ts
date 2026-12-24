@@ -1855,4 +1855,85 @@ describe("spectre-fsm", () => {
     expect(report.transitionsExplored).toBe(2);
     expect(report.phasesReached).toBe(2);
   });
+
+  test("Actor run() guards against concurrent sync mutation, drops failing events, and rollback clears queues", async () => {
+    const machine = new Machine<
+      { n: number; done: boolean },
+      "inc" | "noop" | "bad" | "finish",
+      "e1" | "e2"
+    >({
+      init: { n: 0, done: false },
+      transition(s, ev) {
+        if (ev === "noop") return null;
+        if (ev === "inc") return [{ n: s.n + 1, done: false }, ["e1", "e2"]];
+        return [{ n: s.n, done: true }, []];
+      },
+      events: ["inc", "noop", "bad", "finish"],
+      phase: (s) => (s.done ? "done" : "open"),
+      terminal: (s) => s.done,
+    }).pre("no_bad", (_s, ev) => ev !== "bad");
+
+    // 1. Rule violation during run() drops offending event so later run() proceeds
+    const queue: Array<"inc" | "noop" | "bad" | "finish"> = [
+      "bad",
+      "noop",
+      "finish",
+    ];
+    const actor = machine.actor({
+      nextEvent: () => queue.shift() ?? null,
+      handle: () => {},
+    });
+    await expect(actor.run()).rejects.toThrow(/FAIL \[pre\] no_bad/);
+    expect(actor.pendingEvents).toEqual([]);
+    const finalState = await actor.start();
+    expect(finalState.done).toBe(true);
+    expect(actor.trace).toEqual(["noop", "finish"]);
+
+    // 2. step/commit/rollback are rejected while run() is in progress
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let enteredResolve!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      enteredResolve = resolve;
+    });
+    let sent = false;
+    const guarded = machine.actor({
+      async nextEvent() {
+        if (sent) return null;
+        sent = true;
+        enteredResolve();
+        await gate;
+        return "finish";
+      },
+      handle: () => {},
+    });
+    const running = guarded.run();
+    await entered;
+    expect(() => guarded.step("inc")).toThrow(/while run\(\) is in progress/);
+    expect(() => guarded.rollback({ n: 0, done: false })).toThrow(
+      /while run\(\) is in progress/
+    );
+    release();
+    await running;
+
+    // 3. rollback() clears pendingEffects and pendingEvents
+    let sentRb = false;
+    const rb = machine.actor({
+      nextEvent() {
+        if (sentRb) return null;
+        sentRb = true;
+        return "inc";
+      },
+      handle(fx) {
+        if (fx === "e1") throw new Error("boom");
+      },
+    });
+    await expect(rb.run()).rejects.toThrow(/boom/);
+    expect(rb.pendingEffects).toEqual(["e2"]);
+    rb.rollback({ n: 0, done: false });
+    expect(rb.pendingEffects).toEqual([]);
+    expect(rb.pendingEvents).toEqual([]);
+  });
 });

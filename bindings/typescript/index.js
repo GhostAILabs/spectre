@@ -456,7 +456,7 @@ function resolveTransition(opts, callerName) {
   };
 }
 
-function buildMachineBridge(opts, callerName = "Model") {
+function buildMachineBridge(opts, callerName = "Machine") {
   if (typeof opts.events !== "function") {
     throw new TypeError(
       `${callerName}: \`events\` is required for verification and graph extraction (pass a function (state) => Event[] or an array of events)`
@@ -1383,6 +1383,9 @@ class Actor {
   }
 
   step(event) {
+    if (this._running) {
+      throw new Error("cannot mutate Actor while run() is in progress");
+    }
     const { accepted, next, effects } = this._evaluate(event);
     this._state = next;
     this._revision += 1;
@@ -1402,7 +1405,7 @@ class Actor {
     };
   }
 
-  commit(preview) {
+  _commitPreview(preview) {
     if (
       !preview ||
       typeof preview !== "object" ||
@@ -1427,7 +1430,19 @@ class Actor {
     this._recordEvent(preview.event);
   }
 
+  commit(preview) {
+    if (this._running) {
+      throw new Error("cannot mutate Actor while run() is in progress");
+    }
+    this._commitPreview(preview);
+  }
+
   rollback(prevState) {
+    if (this._running) {
+      throw new Error("cannot mutate Actor while run() is in progress");
+    }
+    this._pendingEffects.length = 0;
+    this._pendingEvents.length = 0;
     this._state = prevState;
     this._history.length = 0;
     this._revision += 1;
@@ -1472,20 +1487,25 @@ class Actor {
       }
 
       const ev = this._pendingEvents[0];
-      const evaluated = this._evaluate(ev);
-      if (!evaluated.accepted) {
+      let preview;
+      try {
+        preview = this.preview(ev);
+      } catch (err) {
+        this._pendingEvents.shift();
+        throw err;
+      }
+      if (!preview.accepted) {
+        this._commitPreview(preview);
         this._pendingEvents.shift();
         continue;
       }
-      const nextState = evaluated.next;
-      const effectsList = evaluated.effects.slice();
+      const nextState = preview.next;
+      const effectsList = preview.effects.slice();
       if (onCommit !== null) {
         await onCommit(nextState, effectsList);
       }
+      this._commitPreview(preview);
       this._pendingEvents.shift();
-      this._state = nextState;
-      this._revision += 1;
-      this._recordEvent(ev);
       if (effectsList.length > 0) {
         this._pendingEffects.push(...effectsList);
       }
@@ -1536,13 +1556,13 @@ class Machine {
     }
     const resolvedPhase = resolvePhaseFn(spec.phase);
     if (spec.phase !== undefined && typeof resolvedPhase !== "function") {
-      throw new TypeError("Model: phase must be a function or state property key");
+      throw new TypeError("Machine: phase must be a function or state property key");
     }
     if (spec.terminal !== undefined && typeof spec.terminal !== "function") {
-      throw new TypeError("Model: terminal must be a function");
+      throw new TypeError("Machine: terminal must be a function");
     }
     if (spec.stateKey !== undefined && typeof spec.stateKey !== "function") {
-      throw new TypeError("Model: stateKey must be a function");
+      throw new TypeError("Machine: stateKey must be a function");
     }
 
     this._init = spec.init;
@@ -1550,7 +1570,7 @@ class Machine {
     this._phase = resolvedPhase || (() => "default");
     this._terminal = spec.terminal;
     this._stateKey = spec.stateKey;
-    this._transition = resolveTransition(spec, "Model");
+    this._transition = resolveTransition(spec, "Machine");
 
     if (spec.events === undefined) {
       this._events = undefined;
@@ -1561,7 +1581,7 @@ class Machine {
       this._events = () => staticEvents;
     } else {
       throw new TypeError(
-        "Model: events must be a function (state) => Event[] or an array of events"
+        "Machine: events must be a function (state) => Event[] or an array of events"
       );
     }
 
@@ -1569,7 +1589,7 @@ class Machine {
       spec.phases !== undefined
         ? (() => {
             if (typeof spec.phases === "string" || !Array.isArray(spec.phases)) {
-              throw new TypeError("Model: phases must be an array of phases");
+              throw new TypeError("Machine: phases must be an array of phases");
             }
             return new Set(spec.phases.map(canonicalize));
           })()
@@ -1890,7 +1910,7 @@ class Machine {
       options = opts;
     } else {
       throw new TypeError(
-        "Model.verify: expected a maxStates number or options object"
+        "Machine.verify: expected a maxStates number or options object"
       );
     }
     const fuzz = normalizeFuzzOption(options.fuzz);
@@ -1923,7 +1943,7 @@ class Machine {
         trackMax: this._trackMax,
         trackObservedEvents: Boolean(expectedDeadEvents && expectedDeadEvents.length > 0),
       },
-      "Model.verify"
+      "Machine.verify"
     );
 
     const requirePhases =
@@ -2008,7 +2028,7 @@ class Machine {
         ctx: this._ctx,
         stateKey: this._stateKey,
       },
-      "Model.graph"
+      "Machine.graph"
     );
 
     const raw = getNative().graphRaw({

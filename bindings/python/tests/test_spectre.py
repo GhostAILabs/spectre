@@ -1708,6 +1708,112 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(AssertionError, r"FAIL \[post\] no_reach_two"):
             actor.step("accept")
 
+    async def test_actor_run_safety_guards(self) -> None:
+        machine = (
+            spectre.Machine(
+                init={"n": 0, "done": False},
+                transition=lambda s, ev: (
+                    None
+                    if ev == "noop"
+                    else ({"n": s["n"] + 1, "done": False}, ["e1", "e2"])
+                    if ev == "inc"
+                    else ({"n": s["n"], "done": True}, [])
+                ),
+                events=["inc", "noop", "bad", "finish"],
+                phase=lambda s: "done" if s["done"] else "open",
+                terminal=lambda s: s["done"],
+            )
+            .pre("no_bad", lambda _s, ev: ev != "bad")
+        )
+
+        # 1. Rule violation during run() drops offending event instead of wedging future runs.
+        events = ["bad", "noop", "finish"]
+
+        class RecoverDriver:
+            def next_event(self, _s: Any) -> Any:
+                return events.pop(0) if events else None
+
+            def handle(self, _fx: Any) -> None:
+                return None
+
+        actor = machine.actor(RecoverDriver())
+        with self.assertRaisesRegex(AssertionError, r"FAIL \[pre\] no_bad"):
+            await actor.run()
+        self.assertEqual(actor.pending_events, [])
+        final_state = await actor.run()
+        self.assertTrue(final_state["done"])
+        self.assertEqual(actor.trace, ["noop", "finish"])
+
+        # 2. step/commit/rollback are rejected while run() is in progress.
+        gate = asyncio.Event()
+        entered = asyncio.Event()
+
+        class GuardDriver:
+            def __init__(self) -> None:
+                self.sent = False
+
+            async def next_event(self, _s: Any) -> Any:
+                if self.sent:
+                    return None
+                self.sent = True
+                entered.set()
+                await gate.wait()
+                return "finish"
+
+            def handle(self, _fx: Any) -> None:
+                return None
+
+        guarded = machine.actor(GuardDriver())
+        task = asyncio.create_task(guarded.run())
+        await entered.wait()
+        with self.assertRaisesRegex(RuntimeError, r"while run\(\) is in progress"):
+            guarded.step("inc")
+        with self.assertRaisesRegex(RuntimeError, r"while run\(\) is in progress"):
+            guarded.rollback({"n": 0, "done": False})
+        gate.set()
+        await task
+
+        # 3. rollback() clears pending_effects and pending_events.
+        class FailFirstEffect:
+            def __init__(self) -> None:
+                self.sent = False
+
+            def next_event(self, _s: Any) -> Any:
+                if self.sent:
+                    return None
+                self.sent = True
+                return "inc"
+
+            def handle(self, fx: Any) -> None:
+                if fx == "e1":
+                    raise RuntimeError("boom")
+
+        rb = machine.actor(FailFirstEffect())
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            await rb.run()
+        self.assertEqual(rb.pending_effects, ["e2"])
+        rb.rollback({"n": 0, "done": False})
+        self.assertEqual(rb.pending_effects, [])
+        self.assertEqual(rb.pending_events, [])
+
+        # 4. Explicit-transition actor records trace during run().
+        ev2 = ["inc", "noop"]
+
+        class TraceDriver:
+            def next_event(self, _s: Any) -> Any:
+                return ev2.pop(0) if ev2 else None
+
+            def handle(self, _fx: Any) -> None:
+                return None
+
+        explicit = spectre.Actor(
+            0,
+            TraceDriver(),
+            transition=lambda s, e: (s + 1, []) if e == "inc" else None,
+        )
+        self.assertEqual(await explicit, 1)
+        self.assertEqual(explicit.trace, ["inc", "noop"])
+
 
 if __name__ == "__main__":
     unittest.main()
