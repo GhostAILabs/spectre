@@ -1,6 +1,6 @@
 # Spectre
 
-[![CI](https://github.com/GhostAILabs/spectre/actions/workflows/ci.yml/badge.svg)](https://github.com/GhostAILabs/spectre/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/spectre-fsm.svg)](https://crates.io/crates/spectre-fsm) [![PyPI](https://img.shields.io/pypi/v/spectre-fsm.svg)](https://pypi.org/project/spectre-fsm/) [![npm](https://img.shields.io/npm/v/spectre-fsm.svg)](https://www.npmjs.com/package/spectre-fsm) [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/GhostAILabs/spectre/actions/workflows/ci.yml/badge.svg)](https://github.com/GhostAILabs/spectre/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/spectre-fsm.svg?include_prereleases)](https://crates.io/crates/spectre-fsm) [![PyPI](https://img.shields.io/pypi/v/spectre-fsm.svg?include_prereleases)](https://pypi.org/project/spectre-fsm/) [![npm](https://img.shields.io/npm/v/spectre-fsm/alpha.svg)](https://www.npmjs.com/package/spectre-fsm) [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 Spectre tests the same state machine you run in production. Give it a starting state, possible events and rules to check. The Rust verifier explores reachable states and shows the sequence of events that breaks a rule.
 
@@ -77,6 +77,16 @@ fn retries_are_bounded() {
 
 In production, a `Driver` supplies events and performs effects. An `Actor` runs it with the same `Machine`. Test the driver's I/O separately: verification checks which effects the machine requests, not whether the driver delivers them.
 
+## Languages & Capabilities
+
+| Capability | Rust | Python | TypeScript |
+| --- | --- | --- | --- |
+| Exhaustive BFS & minimal counterexample shrinking | ✅ | ✅ | ✅ |
+| Invariants, pre/postconditions, effect rules & liveness | ✅ | ✅ | ✅ |
+| Runtime `Actor` + `Driver` & lock-order verification | ✅ | ✅ | ✅ |
+| SMT inductive proofs (`BuiltIn`, `Z3`, `Cvc5`) | ✅ (`features = ["smt"]`) | Roadmap | Roadmap |
+| Prebuilt distribution | crates.io source | Linux x64 & macOS arm64 wheels | Linux x64 & macOS arm64 `.node` addons |
+
 ## Examples
 
 | Example | Rust | Python | TypeScript |
@@ -84,8 +94,8 @@ In production, a `Driver` supplies events and performs effects. An `Actor` runs 
 | Concurrent Payments | [Rust](examples/rust/concurrent_payments/concurrent_payments.rs) | [Python](examples/python/concurrent_payments/concurrent_payments.py) | [TypeScript](examples/typescript/concurrent_payments/concurrent_payments.ts) |
 | Access Controls | [Rust](examples/rust/access_controls/access_controls.rs) | [Python](examples/python/access_controls/access_controls.py) | [TypeScript](examples/typescript/access_controls/access_controls.ts) |
 | HTTP Server | [Rust](examples/rust/http_server/http_server.rs) | [Python](examples/python/http_server/README.md) | [TypeScript](examples/typescript/http_server/README.md) |
-| Inventory Management (`smt`) | [Rust](examples/rust/inventory_management/inventory_management.rs) | — | — |
-| SMT Ledger & Risk Ceiling (`smt`, Z3/cvc5) | [Rust](examples/rust/smt_ledger/smt_ledger.rs) | — | — |
+| Inventory Management | [Rust (`smt`)](examples/rust/inventory_management/inventory_management.rs) | [Python](examples/python/inventory_management/inventory_management.py) | [TypeScript](examples/typescript/inventory_management/inventory_management.ts) |
+| SMT Ledger & Risk Ceiling (`smt`, Z3/cvc5) | [Rust](examples/rust/smt_ledger/smt_ledger.rs) | — *(Rust-only SMT)* | — *(Rust-only SMT)* |
 
 **Exhaustive BFS + Symbolic SMT:** Explicit-state BFS (`verify`) checks protocol control flow, effect contracts, terminal immutability, lock order, and liveness across concrete reachable states. When a domain involves large numeric state spaces (such as ledger balances up to $10B), pair it with the `smt` feature to prove invariants inductively for unbounded execution lengths: `smt::backend::BuiltIn` proves per-variable bounds with zero dependencies, while `smt::backend::Z3` and `smt::backend::Cvc5` prove relational invariants such as `available + reserved + settled == total_deposited` (with `Z3::ensure_installed()` / `Cvc5::ensure_installed()` for SHA-256-verified auto-install, or implement `SmtBackend` for another SMT-LIB2 solver).
 
