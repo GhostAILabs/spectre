@@ -328,6 +328,8 @@ class System:
         self._ensure_mutable()
         if not isinstance(node_id, str) or not node_id:
             raise TypeError(f"System node_id must be a non-empty str, got {node_id!r}")
+        if isinstance(machine, System):
+            machine = machine.to_machine()
         if not isinstance(machine, Machine):
             raise TypeError(
                 f"System node {node_id!r} must be a Machine, got {type(machine).__name__}"
@@ -827,4 +829,13 @@ class System:
         return m
 
     def __getattr__(self, name: str) -> Any:
+        if name.startswith("_") or not hasattr(Machine, name):
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+        if self._machine is not None:
+            return getattr(self._machine, name)
+        cls_attr = getattr(Machine, name)
+        if callable(cls_attr):
+            def _deferred(*args: Any, **kwargs: Any) -> Any:
+                return getattr(self.to_machine(), name)(*args, **kwargs)
+            return _deferred
         return getattr(self.to_machine(), name)

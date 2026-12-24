@@ -295,7 +295,9 @@ pub fn select_weighted_event<T>(
     };
     let fault_sum = w_drop + w_dup + w_crash + w_part;
     let w_normal = if counts[0] > 0 {
-        (1.0 - fault_sum).max(0.0)
+        // Keep a small positive floor so high fault rates (sum >= 1.0) never completely
+        // starve normal protocol progress (Inject, Deliver, Restart, Heal).
+        (1.0 - fault_sum).max(0.01)
     } else {
         0.0
     };

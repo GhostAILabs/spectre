@@ -63,21 +63,27 @@ function createSystemModule({ Machine, canonicalize }) {
         options.duplicateRate === undefined
           ? 0.0
           : validateRate("duplicate", options.duplicateRate);
-      const reorderEnabled = Boolean(options.reorder);
+      const rawReorder =
+        options.reorder !== undefined ? options.reorder : options.reorderEnabled;
+      const reorderEnabled = Boolean(rawReorder);
       const crashRate =
         options.crashRate === undefined ? 0.0 : validateRate("crash", options.crashRate);
       const partitionRate =
         options.partitionRate === undefined
           ? 0.0
           : validateRate("partition", options.partitionRate);
+      const rawMaxInFlight =
+        options.maxInFlight !== undefined ? options.maxInFlight : options.inFlightLimit;
       const inFlightLimit =
-        options.maxInFlight === undefined
+        rawMaxInFlight === undefined
           ? DEFAULT_MAX_IN_FLIGHT
-          : validateNonNegativeInt("maxInFlight", options.maxInFlight);
+          : validateNonNegativeInt("maxInFlight", rawMaxInFlight);
+      const rawMaxFaults =
+        options.maxFaults !== undefined ? options.maxFaults : options.faultLimit;
       const faultLimit =
-        options.maxFaults === undefined
+        rawMaxFaults === undefined
           ? undefined
-          : validateNonNegativeInt("maxFaults", options.maxFaults);
+          : validateNonNegativeInt("maxFaults", rawMaxFaults);
 
       this.dropRate = dropRate;
       this.duplicateRate = duplicateRate;
