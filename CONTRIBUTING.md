@@ -8,6 +8,21 @@ From the repository root, run `cargo test` for a quick check. To exercise the
 verifier and examples too, run `cargo test --workspace --all-features`.
 See [local checks](#local-checks) for the full pre-commit commands.
 
+## Scope and philosophy
+
+Spectre should stay complete and compact, not sprawling. Its core vocabulary
+(`Machine`, `Driver`, `Actor`, `Proof`, `SmtProof`, `System`, `Network`) is
+intentionally small. Aim for net-zero—or net-negative—changes: before adding
+code, options, or abstractions, look for what can be simplified, factored, or
+removed. Keep shared behavior in Rust; don't duplicate logic across Rust,
+Python, and TypeScript.
+
+What we want most:
+
+- **Bug fixes** — soundness fixes, better counterexample traces, and binding edge cases.
+- **Performance improvements** — faster exploration, shrinking, and SMT, plus lower memory usage; measure with `./scripts/bench.sh`.
+- **Ergonomic add-ons** — small, composable utilities or clearer diagnostics that layer cleanly on the existing core without adding core concepts.
+
 ## Where to work
 
 Paths in this table are relative to `crates/spectre/src/`.
@@ -120,3 +135,4 @@ cargo test --workspace --all-features
 - [ ] Keep bindings, examples and documented guarantees in sync.
 - [ ] List the checks you ran and flag any you skipped.
 - [ ] For performance changes, run `./scripts/bench.sh` before and after on the same machine. Include the workload and results.
+- [ ] Keep the diff lean and close to net-zero where possible; justify any new public surface or core complexity.
