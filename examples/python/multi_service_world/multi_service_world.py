@@ -11,9 +11,10 @@ Part 1 (Buggy — no fencing token check):
 Part 2 (Fixed — monotonic fencing token + convergence):
 - Proves Safety: store.last_token is strictly monotonic; no stale write overwrites
   a higher-token commit; rejected stale writes never mutate the store.
-- Proves Eventual Consistency / Liveness (can_always_reach): despite arbitrary pauses,
-  crashes, lease expirations, delayed/duplicate deliveries, and retries, both services'
-  views always converge to the same consistent committed store state.
+- Proves Convergence Reachability (can_always_reach): from every reachable state — despite
+  arbitrary pauses, crashes, lease expirations, delayed/duplicate deliveries, and retries —
+  there is always a finite recovery path where both services' views converge to the same
+  consistent committed store state (no deadlock or irrecoverable split-brain).
 """
 
 from __future__ import annotations
@@ -151,12 +152,12 @@ def _apply_store_write(
             store["last_token"] = token
             store["last_writer"] = svc
             store["committed_value"] = _write_value(svc)
-            if nxt[sk]["held_token"] == token:
+            if not nxt[sk]["paused"] and nxt[sk]["held_token"] == token:
                 nxt[sk]["held_token"] = 0
                 if nxt["lease_holder"] == svc:
                     nxt["lease_holder"] = None
             return [("Committed", svc, token)]
-        if nxt[sk]["held_token"] == token:
+        if not nxt[sk]["paused"] and nxt[sk]["held_token"] == token:
             nxt[sk]["held_token"] = 0
             if nxt["lease_holder"] == svc:
                 nxt["lease_holder"] = None
@@ -165,7 +166,7 @@ def _apply_store_write(
     # Buggy store: deduplicates identical retries, but omits the monotonic fencing-token
     # check (`token > store.last_token`), allowing a stale writer to overwrite a newer commit.
     if store["last_token"] == token and store["last_writer"] == svc:
-        if nxt[sk]["held_token"] == token:
+        if not nxt[sk]["paused"] and nxt[sk]["held_token"] == token:
             nxt[sk]["held_token"] = 0
             if nxt["lease_holder"] == svc:
                 nxt["lease_holder"] = None
@@ -175,7 +176,7 @@ def _apply_store_write(
     store["last_token"] = token
     store["last_writer"] = svc
     store["committed_value"] = _write_value(svc)
-    if nxt[sk]["held_token"] == token:
+    if not nxt[sk]["paused"] and nxt[sk]["held_token"] == token:
         nxt[sk]["held_token"] = 0
         if nxt["lease_holder"] == svc:
             nxt["lease_holder"] = None
@@ -336,7 +337,7 @@ def make_model(*, enforce_fencing: bool) -> spectre.Model:
             lambda prev, _ev, nxt: nxt["store"] == prev["store"],
         )
         .can_always_reach(
-            "services always converge to consistent committed state",
+            "services can always converge to a consistent committed state",
             is_converged,
         )
         .require_phases(ALL_PHASES)

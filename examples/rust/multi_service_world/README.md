@@ -35,7 +35,7 @@ stateDiagram-v2
   5. `Write(A)` — Stale Service A wakes up and overwrites Service B's newer write (`store.last_token` drops from `2` to `1`).
 - **Part 2 (Fixed — monotonic fencing token + convergence):**
   - **Safety:** `store.last_token` is strictly monotonic, no stale write can overwrite a higher-token commit, `Committed` is only emitted on strictly newer tokens, and `RejectedStale` never mutates the store.
-  - **Eventual Consistency / Liveness (`can_always_reach`):** Despite arbitrary pauses, crashes, lease expirations, delayed/duplicate deliveries, and retries, both services' views always converge to the same consistent committed store state.
+  - **Convergence Reachability / Recoverability (`can_always_reach`):** From every reachable state — despite arbitrary pauses, crashes, lease expirations, delayed/duplicate deliveries, and retries — there is always a finite recovery path where both services' views converge to the same consistent committed store state (no deadlock or irrecoverable split-brain).
 
 ## Verify & Run
 

@@ -12,9 +12,10 @@
  * Part 2 (Fixed — monotonic fencing token + convergence):
  * - Proves Safety: store.lastToken is strictly monotonic; no stale write overwrites
  *   a higher-token commit; rejected stale writes never mutate the store.
- * - Proves Eventual Consistency / Liveness (canAlwaysReach): despite arbitrary pauses,
- *   crashes, lease expirations, delayed/duplicate deliveries, and retries, both services'
- *   views always converge to the same consistent committed store state.
+ * - Proves Convergence Reachability (canAlwaysReach): from every reachable state — despite
+ *   arbitrary pauses, crashes, lease expirations, delayed/duplicate deliveries, and retries —
+ *   there is always a finite recovery path where both services' views converge to the same
+ *   consistent committed store state (no deadlock or irrecoverable split-brain).
  */
 
 import assert from "node:assert/strict";
@@ -182,13 +183,13 @@ const applyStoreWrite = (
       next.store.lastToken = token;
       next.store.lastWriter = svc;
       next.store.committedValue = writeValue(svc);
-      if (st.heldToken === token) {
+      if (!st.paused && st.heldToken === token) {
         st.heldToken = 0;
         if (next.leaseHolder === svc) next.leaseHolder = null;
       }
       return [{ kind: "Committed", svc, token }];
     }
-    if (st.heldToken === token) {
+    if (!st.paused && st.heldToken === token) {
       st.heldToken = 0;
       if (next.leaseHolder === svc) next.leaseHolder = null;
     }
@@ -198,7 +199,7 @@ const applyStoreWrite = (
   // Buggy store: deduplicates identical retries, but omits the monotonic fencing-token
   // check (`token > store.lastToken`), allowing a stale writer to overwrite a newer commit.
   if (next.store.lastToken === token && next.store.lastWriter === svc) {
-    if (st.heldToken === token) {
+    if (!st.paused && st.heldToken === token) {
       st.heldToken = 0;
       if (next.leaseHolder === svc) next.leaseHolder = null;
     }
@@ -209,7 +210,7 @@ const applyStoreWrite = (
   next.store.lastToken = token;
   next.store.lastWriter = svc;
   next.store.committedValue = writeValue(svc);
-  if (st.heldToken === token) {
+  if (!st.paused && st.heldToken === token) {
     st.heldToken = 0;
     if (next.leaseHolder === svc) next.leaseHolder = null;
   }
@@ -364,7 +365,7 @@ const makeModel = (enforceFencing: boolean) =>
       (fx) => fx.kind === "RejectedStale",
       (prev, _ev, next) => storesEqual(next.store, prev.store),
     )
-    .canAlwaysReach("services always converge to consistent committed state", isConverged)
+    .canAlwaysReach("services can always converge to a consistent committed state", isConverged)
     .requirePhases(ALL_PHASES);
 
 const buggyModel = makeModel(false);

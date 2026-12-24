@@ -8,7 +8,7 @@ A 2-service distributed contention world (**Service A** and **Service B**) compe
   `AcquireLease(A) -> Pause(A) -> AcquireLease(B) -> Write(B) -> Write(A)` (`store.last_token` drops from `2` to `1`).
 - **Part 2 (Fixed — monotonic fencing token + convergence):**
   - **Safety:** `store.last_token` is strictly monotonic, no stale write overwrites a higher-token commit, `Committed` is only emitted on strictly newer tokens, and `RejectedStale` never mutates the store.
-  - **Eventual Consistency / Liveness (`can_always_reach`):** Despite arbitrary pauses, crashes, lease expirations, delayed/duplicate deliveries, and retries, both services' views always converge to the same consistent committed store state.
+  - **Convergence Reachability / Recoverability (`can_always_reach`):** From every reachable state — despite arbitrary pauses, crashes, lease expirations, delayed/duplicate deliveries, and retries — there is always a finite recovery path where both services' views converge to the same consistent committed store state (no deadlock or irrecoverable split-brain).
 - Runs the verified machine end-to-end with `FENCED_MODEL.actor(driver)`.
 
 ## Run

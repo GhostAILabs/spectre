@@ -15,9 +15,10 @@
 //! Part 2 (Fixed — monotonic fencing token + convergence):
 //! - Proves Safety: `store.last_token` is strictly monotonic; no stale write can ever overwrite
 //!   a higher-token commit; rejected stale writes never mutate the store.
-//! - Proves Eventual Consistency / Liveness (`can_always_reach`): despite arbitrary pauses,
-//!   crashes, lease expirations, delayed/duplicate deliveries, and retries, both services'
-//!   views always converge to the same consistent committed store state.
+//! - Proves Convergence Reachability (`can_always_reach`): from every reachable state — despite
+//!   arbitrary pauses, crashes, lease expirations, delayed/duplicate deliveries, and retries —
+//!   there is always a finite recovery path where both services' views converge to the same
+//!   consistent committed store state (no deadlock or irrecoverable split-brain).
 
 use spectre::{Actor, HasPhase, Machine};
 
@@ -220,7 +221,7 @@ fn apply_store_write(
             next.store.last_token = token;
             next.store.last_writer = Some(svc);
             next.store.committed_value = svc.write_value();
-            if next.service(svc).held_token == token {
+            if !next.service(svc).paused && next.service(svc).held_token == token {
                 next.service_mut(svc).held_token = 0;
                 if next.lease_holder == Some(svc) {
                     next.lease_holder = None;
@@ -228,7 +229,7 @@ fn apply_store_write(
             }
             vec![WorldEffect::Committed(svc, token)]
         } else {
-            if next.service(svc).held_token == token {
+            if !next.service(svc).paused && next.service(svc).held_token == token {
                 next.service_mut(svc).held_token = 0;
                 if next.lease_holder == Some(svc) {
                     next.lease_holder = None;
@@ -240,7 +241,7 @@ fn apply_store_write(
         // Buggy store: deduplicates identical retries, but omits the monotonic fencing-token
         // check (`token > store.last_token`), allowing a stale writer to overwrite a newer commit!
         if next.store.last_token == token && next.store.last_writer == Some(svc) {
-            if next.service(svc).held_token == token {
+            if !next.service(svc).paused && next.service(svc).held_token == token {
                 next.service_mut(svc).held_token = 0;
                 if next.lease_holder == Some(svc) {
                     next.lease_holder = None;
@@ -252,7 +253,7 @@ fn apply_store_write(
         next.store.last_token = token;
         next.store.last_writer = Some(svc);
         next.store.committed_value = svc.write_value();
-        if next.service(svc).held_token == token {
+        if !next.service(svc).paused && next.service(svc).held_token == token {
             next.service_mut(svc).held_token = 0;
             if next.lease_holder == Some(svc) {
                 next.lease_holder = None;
@@ -499,7 +500,7 @@ mod tests {
                 |prev, _, next| next.store == prev.store,
             )
             .can_always_reach(
-                "services always converge to consistent committed state",
+                "services can always converge to a consistent committed state",
                 WorldState::is_converged,
             )
             .require_phases(WorldPhase::ALL)
