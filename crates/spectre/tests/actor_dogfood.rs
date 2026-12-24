@@ -5,9 +5,9 @@
 //! Models the exact `Actor::run` / `drive_bounded_async` commit, effect-drain,
 //! follow-up, cancellation, error, `max_effect_steps`, and resume protocol as a
 //! Spectre [`Machine`] and exhaustively verifies its safety, work-conservation,
-//! and liveness guarantees using [`Verifier::verify`].
+//! and liveness guarantees using [`Proof::verify`].
 
-use spectre::verify::{RuleSet, Verifier, VerifyConfig, VerifyResultExt};
+use spectre::verify::{Proof, RuleSet, VerifyConfig, VerifyResultExt};
 use spectre::{HasPhase, Machine};
 
 const MAX_COMMITS: u8 = 2;
@@ -355,7 +355,7 @@ fn actor_lifecycle_protocol_is_exhaustively_verified() {
         ])
         .warn_vacuous_rules();
 
-    let report = Verifier::new(init, events, rules)
+    let report = Proof::new(init, events, rules)
         .verify(VerifyConfig::exhaustive(10_000))
         .assert_ok();
 

@@ -301,7 +301,7 @@ def _verify_relational_backend(
     backend: spectre.Z3 | spectre.Cvc5, expected_method: str
 ) -> None:
     cfg = spectre.SmtConfig(timeout_ms=5_000)
-    proved = payment_ledger_conservation_proof().verify(backend, config=cfg).assert_proved()
+    proved = payment_ledger_conservation_proof().verify(backend, config=cfg).assert_ok()
     assert proved.is_proved and proved.method == expected_method
     print(f"PASS [SMT {expected_method} conservation]: {proved.format_compact()}")
 
@@ -314,7 +314,7 @@ def _verify_relational_backend(
 
 
 def verify_smt() -> None:
-    bounds = payment_balance_bounds_proof().verify(spectre.BuiltIn()).assert_proved()
+    bounds = payment_balance_bounds_proof().verify(spectre.BuiltIn()).assert_ok()
     assert bounds.is_proved and bounds.method == "interval-refinement"
     print(f"PASS [SMT BuiltIn bounds]: {bounds.format_compact()}")
 

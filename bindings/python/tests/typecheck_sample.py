@@ -145,7 +145,7 @@ def check_smt() -> SmtReport:
         .transition("activate", ~active, {"active": True})
         .transition("inc", active & (count < 1_000), {"count": count + 1})
     )
-    report: SmtReport = proof.verify(BuiltIn(), config=cfg).assert_proved()
+    report: SmtReport = proof.verify(BuiltIn(), config=cfg).assert_ok()
     _status: SmtStatus = report.status
     _cex: dict[str, int] | None = report.counterexample
     _pretty: str = report.format_pretty()

@@ -408,7 +408,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spectre::verify::{RuleSet, Verifier, VerifyResultExt};
+    use spectre::verify::{Proof, RuleSet, VerifyResultExt};
 
     struct BuggyWorld;
 
@@ -511,7 +511,7 @@ mod tests {
         use ServiceId::{A, B};
         use WorldEvent::*;
 
-        let violation = Verifier::new(WorldState::init(), all_events, world_rules::<BuggyWorld>())
+        let violation = Proof::new(WorldState::init(), all_events, world_rules::<BuggyWorld>())
             .verify(50_000)
             .expect_err("buggy store without fencing token check must fail");
         assert_eq!(violation.rule, "store fencing token is strictly monotonic");
@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn fenced_world_proves_safety_and_convergence() {
-        let report = Verifier::new(WorldState::init(), all_events, world_rules::<FencedWorld>())
+        let report = Proof::new(WorldState::init(), all_events, world_rules::<FencedWorld>())
             .verify(50_000)
             .assert_ok();
         assert!(report.exhaustive);
@@ -538,7 +538,7 @@ mod tests {
 
     #[test]
     fn readme_mermaid_matches_phase_graph() {
-        let mermaid = Verifier::new(
+        let mermaid = Proof::new(
             WorldState::init(),
             all_events,
             RuleSet::<FencedWorld>::new(),

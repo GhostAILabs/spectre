@@ -16,7 +16,7 @@ Install **`spectre-fsm`** on crates.io, PyPI or npm. The `spectre` packages are 
 ## [Core primitives](docs/spec/primitives.md#core-primitives)
 
 - **Runtime:** `Machine` computes the next state and effects without I/O. `Driver` supplies events and handles effects. `Actor` pairs the machine with an optional driver. Step synchronously and inspect `StepOutcome.accepted`, or attach a driver and await the actor.
-- **Explicit-state verification:** Rust's `spectre::verify::Verifier` and the bindings' `machine.verify()` check concrete states and steps.
+- **Explicit-state verification:** Rust's `spectre::verify::Proof` and the bindings' `machine.verify()` check concrete states and steps.
 - **Symbolic verification:** `SmtProof` checks induction over symbolic transitions. The Rust `smt` feature includes `verify`.
 
 ## The job that retried three times
@@ -42,7 +42,7 @@ Save as `tests/retry.rs` and run `cargo test --test retry`:
 
 ```rust
 use spectre::{Machine, Phase};
-use spectre::verify::{RuleSet, Verifier, VerifyResultExt};
+use spectre::verify::{RuleSet, Proof, VerifyResultExt};
 
 #[derive(Clone, Debug)]
 enum Event { Retry, Finish }
@@ -73,8 +73,8 @@ fn retries_are_bounded() {
             if matches!(s, Job::Running(3..)) { Err("too many retries") } else { Ok(()) }
         })
         .terminal_immutable();
-    let verifier = Verifier::new(Job::Running(0), |_| vec![Event::Retry, Event::Finish], rules);
-    let report = verifier.verify(100).assert_ok();
+    let proof = Proof::new(Job::Running(0), |_| vec![Event::Retry, Event::Finish], rules);
+    let report = proof.verify(100).assert_ok();
     assert!(report.exhaustive);
 }
 ```

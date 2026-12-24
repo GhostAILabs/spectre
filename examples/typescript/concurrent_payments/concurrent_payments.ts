@@ -299,7 +299,7 @@ function isRunnable(binary: string): boolean {
 function verifyRelationalBackend(backend: Z3 | Cvc5, expectedMethod: "z3" | "cvc5"): void {
   const proved = paymentLedgerConservationProof()
     .verify(backend, { timeoutMs: 5_000 })
-    .assertProved();
+    .assertOk();
   assert.equal(proved.isProved, true);
   assert.equal(proved.method, expectedMethod);
   console.log(`PASS [SMT ${expectedMethod} conservation]: ${proved.formatCompact()}`);
@@ -315,7 +315,7 @@ function verifyRelationalBackend(backend: Z3 | Cvc5, expectedMethod: "z3" | "cvc
   console.log(`PASS [SMT ${expectedMethod} bug refutation]: ${refuted.formatCompact()}`);
 }
 
-const boundsReport = paymentBalanceBoundsProof().verify(new BuiltIn()).assertProved();
+const boundsReport = paymentBalanceBoundsProof().verify(new BuiltIn()).assertOk();
 assert.equal(boundsReport.isProved, true);
 assert.equal(boundsReport.method, "interval-refinement");
 console.log(`PASS [SMT BuiltIn bounds]: ${boundsReport.formatCompact()}`);

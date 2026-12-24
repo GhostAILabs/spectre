@@ -1,7 +1,7 @@
 //! Concurrent payment and refund state machine built with `Machine` + `Actor`,
 //! paired with unbounded-length SMT inductive proofs (`BuiltIn`, `Z3`, `Cvc5`).
 //!
-//! **Part 1 — Exhaustive BFS (`Machine` + `Verifier::verify`):**
+//! **Part 1 — Exhaustive BFS (`Machine` + `Proof::verify`):**
 //! - Refunded amount never exceeds captured amount.
 //! - Authorization attempts never exceed `MAX_ATTEMPTS`.
 //! - At most one `Charge` effect per transition, emitted only on `Submit` or `AuthFail` retry.
@@ -379,7 +379,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{PaymentMachine as M, *};
-    use spectre::verify::{RuleSet, Verifier, VerifyResultExt};
+    use spectre::verify::{Proof, RuleSet, VerifyResultExt};
     const INIT: S = S::Draft(100);
 
     fn events(_: &S) -> Vec<Ev> {
@@ -448,7 +448,7 @@ mod tests {
 
     #[test]
     fn verify_concurrent_payments() {
-        let report = Verifier::new(INIT, events, payment_rules::<M>())
+        let report = Proof::new(INIT, events, payment_rules::<M>())
             .verify(10_000)
             .assert_ok();
         assert_eq!(report.phases_covered, PaymentPhase::ALL.len());
@@ -478,7 +478,7 @@ mod tests {
             }
         }
 
-        let violation = Verifier::new(INIT, events, payment_rules::<DoubleChargeMachine>())
+        let violation = Proof::new(INIT, events, payment_rules::<DoubleChargeMachine>())
             .verify(10_000)
             .expect_err("must catch duplicate Charge effect on Submit");
         assert_eq!(violation.rule, "at most one Charge per transition");
@@ -501,10 +501,9 @@ mod tests {
             }
         }
 
-        let cancel_violation =
-            Verifier::new(INIT, events, payment_rules::<UnvoidedCancelMachine>())
-                .verify(10_000)
-                .expect_err("must catch cancel-during-authorization without compensating Void");
+        let cancel_violation = Proof::new(INIT, events, payment_rules::<UnvoidedCancelMachine>())
+            .verify(10_000)
+            .expect_err("must catch cancel-during-authorization without compensating Void");
         assert_eq!(
             cancel_violation.rule,
             "cancelling in-flight authorization emits compensating Void"
@@ -557,7 +556,7 @@ mod tests {
 
     #[test]
     fn readme_mermaid_matches_phase_graph() {
-        let mermaid = Verifier::new(INIT, events, RuleSet::<M>::new())
+        let mermaid = Proof::new(INIT, events, RuleSet::<M>::new())
             .graph()
             .to_mermaid();
         let expected = format!("```mermaid\n{mermaid}```");

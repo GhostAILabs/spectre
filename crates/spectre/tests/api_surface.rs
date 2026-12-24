@@ -10,7 +10,7 @@ use core::task::{Context, Poll, Waker};
 
 use spectre::concurrency::check_lock_order;
 use spectre::verify::engine::verify_parallel;
-use spectre::verify::{RuleSet, Verifier, VerifyConfig, VerifyResultExt};
+use spectre::verify::{Proof, RuleSet, VerifyConfig, VerifyResultExt};
 use spectre::{Actor, Machine, Phase};
 
 // Exact README `Job` machine
@@ -60,7 +60,7 @@ fn job_events(_: &Job) -> Vec<Event> {
 
 #[test]
 fn readme_job_machine_and_phase_graph_mermaid() {
-    let verifier = Verifier::new(Job::Running(0), job_events, job_rules());
+    let verifier = Proof::new(Job::Running(0), job_events, job_rules());
 
     let report = verifier.verify(100).assert_ok();
     assert!(report.exhaustive);
@@ -73,7 +73,7 @@ fn readme_job_machine_and_phase_graph_mermaid() {
 
 #[test]
 fn ruleset_works_with_verify_and_verify_parallel() {
-    let verifier = Verifier::new(Job::Running(0), job_events, job_rules());
+    let verifier = Proof::new(Job::Running(0), job_events, job_rules());
 
     let seq = verifier.verify(100).expect("sequential verify must pass");
     let par = verify_parallel(
@@ -207,6 +207,6 @@ fn check_lock_order_reports_exhaustiveness() {
 #[test]
 #[should_panic(expected = "verification explored 0 states (no initial seeds provided)")]
 fn empty_seeds_assert_ok_has_clear_panic_message() {
-    let verifier = Verifier::new(Job::Running(0), job_events, RuleSet::<Job>::new());
+    let verifier = Proof::new(Job::Running(0), job_events, RuleSet::<Job>::new());
     let _ = verifier.verify_from_seeds(&[], 100).assert_ok();
 }

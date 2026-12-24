@@ -1,7 +1,7 @@
 //! Low-level verification engine primitives and counterexample trace shrinking.
 //!
-//! Most callers should prefer [`super::Verifier::verify`] and
-//! [`super::Verifier::verify_from_seeds`].
+//! Most callers should prefer [`super::Proof::verify`] and
+//! [`super::Proof::verify_from_seeds`].
 //! This module exposes the lower-level multi-seed engine entry points (`verify`,
 //! `verify_with_key`, `verify_parallel`) and trace shrinkers (`shrink_trace`,
 //! `shrink_trace_with_events`) directly for custom harnesses and bindings.

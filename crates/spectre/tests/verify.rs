@@ -1075,20 +1075,17 @@ fn post_accepted_skips_rejected_transitions_and_checks_accepted_ones() {
     assert_eq!(fail_par.rule, "no_reach_two");
     assert!(fail_par.states_explored > 0);
 
-    // Runner also skips `post_accepted` on rejected steps and enforces it on accepted steps.
-    let model = spectre::verify::Verifier::new(Gate(0), events, accepted_only_fail);
-    let mut runner = model.runner().expect("init valid");
-    runner
-        .step(GateEvent::Rejected)
-        .expect("rejected step must not trigger post_accepted");
-    runner
-        .step(GateEvent::Accept)
-        .expect("0 -> 1 accepted and satisfies post_accepted");
-    let runner_err = runner
-        .step(GateEvent::Accept)
-        .expect_err("1 -> 2 accepted and violates post_accepted");
-    assert_eq!(runner_err.kind, ViolationKind::PostCondition);
-    assert_eq!(runner_err.rule, "no_reach_two");
+    // Replay also skips `post_accepted` on rejected steps and enforces it on accepted steps.
+    let model = spectre::verify::Proof::new(Gate(0), events, accepted_only_fail);
+    let ok_replay = model
+        .replay(&[GateEvent::Rejected, GateEvent::Accept])
+        .expect("rejected step + 0 -> 1 accepted satisfies post_accepted");
+    assert_eq!(ok_replay.state, Gate(1));
+    let replay_err = model
+        .replay(&[GateEvent::Rejected, GateEvent::Accept, GateEvent::Accept])
+        .expect_err("1 -> 2 accepted violates post_accepted");
+    assert_eq!(replay_err.kind, ViolationKind::PostCondition);
+    assert_eq!(replay_err.rule, "no_reach_two");
 }
 
 #[test]

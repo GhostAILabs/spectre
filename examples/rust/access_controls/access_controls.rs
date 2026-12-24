@@ -70,7 +70,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{AccessControlMachine as M, *};
-    use spectre::verify::{RuleSet, Verifier, VerifyResultExt};
+    use spectre::verify::{Proof, RuleSet, VerifyResultExt};
 
     fn events(_: &S) -> Vec<Ev> {
         use Ev::*;
@@ -87,7 +87,7 @@ mod tests {
             .can_always_reach_terminal()
             .terminal_immutable()
             .require_phases(SessionPhase::ALL);
-        let report = Verifier::new(S::SignedOut, events, rules)
+        let report = Proof::new(S::SignedOut, events, rules)
             .verify(10_000)
             .assert_ok();
         assert_eq!(report.phases_covered, SessionPhase::ALL.len());
@@ -95,7 +95,7 @@ mod tests {
 
     #[test]
     fn readme_mermaid_matches_phase_graph() {
-        let mermaid = Verifier::new(S::SignedOut, events, RuleSet::<M>::new())
+        let mermaid = Proof::new(S::SignedOut, events, RuleSet::<M>::new())
             .graph()
             .to_mermaid();
         let expected = format!("```mermaid\n{mermaid}```");

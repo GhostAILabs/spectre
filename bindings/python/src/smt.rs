@@ -1003,7 +1003,7 @@ impl PySmtReport {
         self.inner.elapsed_ms
     }
 
-    fn assert_proved<'py>(slf: PyRef<'py, Self>) -> PyResult<PyRef<'py, Self>> {
+    fn assert_ok<'py>(slf: PyRef<'py, Self>) -> PyResult<PyRef<'py, Self>> {
         if !slf.inner.is_proved() {
             return Err(PyAssertionError::new_err(format!(
                 "SMT proof failed:\n{}",

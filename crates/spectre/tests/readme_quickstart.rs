@@ -3,7 +3,7 @@
 //! Compile- and run-tests the exact Rust quickstart snippet in the repository `README.md`
 //! so documentation can never silently drift from the current API.
 
-use spectre::verify::{RuleSet, Verifier, VerifyReport, VerifyResultExt};
+use spectre::verify::{Proof, RuleSet, VerifyReport, VerifyResultExt};
 use spectre::{Machine, Phase};
 
 #[derive(Clone, Debug)]
@@ -48,12 +48,12 @@ fn readme_quickstart_compiles_and_passes() {
         })
         .terminal_immutable();
 
-    let verifier = Verifier::new(
+    let proof = Proof::new(
         Job::Running(0),
         |_| vec![Event::Retry, Event::Finish],
         rules,
     );
-    let report = verifier.verify(100).assert_ok();
+    let report = proof.verify(100).assert_ok();
     assert!(report.exhaustive);
     assert!(!report.used_state_key);
     assert_eq!(report.phases_covered, 2);
@@ -66,13 +66,13 @@ fn readme_quickstart_compiles_and_passes() {
     );
     assert!(
         readme.contains(
-            "let verifier = Verifier::new(Job::Running(0), |_| vec![Event::Retry, Event::Finish], rules);"
+            "let proof = Proof::new(Job::Running(0), |_| vec![Event::Retry, Event::Finish], rules);"
         ),
-        "README.md quickstart drifted from Verifier::new(init, events, rules)"
+        "README.md quickstart drifted from Proof::new(init, events, rules)"
     );
     assert!(
-        readme.contains("verifier.verify(100).assert_ok();"),
-        "README.md quickstart drifted from verifier.verify(100).assert_ok()"
+        readme.contains("proof.verify(100).assert_ok();"),
+        "README.md quickstart drifted from proof.verify(100).assert_ok()"
     );
 }
 
@@ -108,7 +108,7 @@ fn readme_quickstart_buggy_guard_matches_documented_counterexample() {
         .terminal_immutable();
 
     let report = VerifyReport::from_result(
-        Verifier::new(
+        Proof::new(
             Job::Running(0),
             |_| vec![Event::Retry, Event::Finish],
             rules,

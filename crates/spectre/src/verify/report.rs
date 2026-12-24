@@ -218,13 +218,13 @@ pub struct Violation<M: Machine> {
     pub shrunk_from: Option<usize>,
     /// Fuzzing reproducibility parameters when found by fuzzing.
     pub fuzz_repro: Option<FuzzRepro>,
-    /// Number of states explored before this violation was found (`0` for direct rule/runner checks).
+    /// Number of states explored before this violation was found (`0` for direct rule/replay checks).
     pub states_explored: usize,
-    /// Number of transitions checked before this violation was found (`0` for direct rule/runner checks).
+    /// Number of transitions checked before this violation was found (`0` for direct rule/replay checks).
     pub transitions_checked: usize,
-    /// Number of distinct phases reached before this violation was found (`0` for direct rule/runner checks).
+    /// Number of distinct phases reached before this violation was found (`0` for direct rule/replay checks).
     pub phases_covered: usize,
-    /// Deduplicated list of phases reached before this violation was found (empty for direct rule/runner checks).
+    /// Deduplicated list of phases reached before this violation was found (empty for direct rule/replay checks).
     pub reached_phases: Vec<MachinePhase<M>>,
 }
 

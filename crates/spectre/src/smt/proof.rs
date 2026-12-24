@@ -47,7 +47,7 @@ pub(super) struct Transition {
     pub(super) updates: BTreeMap<String, IntExpr>,
 }
 
-/// Inductive safety proof builder over symbolic integer variables.
+/// Inductive safety verifier over symbolic integer and boolean variables.
 ///
 /// # Example
 ///
@@ -63,7 +63,7 @@ pub(super) struct Transition {
 ///     .transition("inc", count.lt(1_000_000), [("count", &count + 1)])
 ///     .transition("dec", count.gt(0), [("count", &count - 1)])
 ///     .verify::<BuiltIn>()
-///     .assert_proved();
+///     .assert_ok();
 /// assert!(report.is_proved());
 /// ```
 #[derive(Clone, Debug, Default)]
@@ -205,7 +205,7 @@ impl SmtReport {
     ///
     /// Panics if `self.outcome` is not [`SmtOutcome::Proved`].
     #[track_caller]
-    pub fn assert_proved(self) -> Self {
+    pub fn assert_ok(self) -> Self {
         if !self.is_proved() {
             panic!("SMT proof failed:\n{}", self.format_pretty());
         }

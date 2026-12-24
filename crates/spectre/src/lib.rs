@@ -4,7 +4,7 @@
 //! performs effects. Use [`Actor::standalone`] to step synchronously and inspect
 //! [`StepOutcome::accepted`], or attach a driver with [`Actor::new`] and await the actor.
 //!
-//! Use `verify::Verifier` to check concrete states and transitions (`verify`),
+//! Use `verify::Proof` to check concrete states and transitions (`verify`),
 //! or `smt::SmtProof` to prove invariants by induction over symbolic transitions (`smt`).
 //!
 //! # Crate Features

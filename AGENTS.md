@@ -9,7 +9,7 @@ Never edit `README.md` or `CONTRIBUTING.md` unless the user explicitly requests 
   `verify/`, `graph.rs` and `concurrency.rs` behind `verify`, and `smt/` behind `smt`.
 - No `unsafe`, hidden `tokio::spawn` or overhead for disabled checks. Keep
   `--no-default-features` dependency-free with and without `--features smt`.
-- Rust defines `Machine`, `Driver` and `Actor`. Check `RuleSet` with `Verifier::new(...).verify(...).assert_ok()`.
+- Rust defines `Machine`, `Driver` and `Actor`. Check `RuleSet` with `Proof::new(...).verify(...).assert_ok()`.
   Mirror the API in Python and TypeScript (`.verify(...).assertOk()` in TypeScript).
   Delegate verification, shrinking and diagnostic formatting to Rust. Test parity
   in the shared conformance suite.

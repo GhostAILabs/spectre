@@ -79,7 +79,7 @@ describe("SMT BuiltIn backend", () => {
       .transition("inc", count.lt(limit), { count: count.add(1) })
       .transition("dec", count.gt(0), { count: count.sub(1) })
       .verify(new BuiltIn())
-      .assertProved();
+      .assertOk();
 
     expect(report).toBeInstanceOf(SmtReport);
     expect(report.isProved).toBe(true);
@@ -121,7 +121,7 @@ describe("SMT BuiltIn backend", () => {
       .transition("inc", active.and(count.lt(10)), { count: count.add(1) })
       .transition("reset", active, { active: false, count: 0 })
       .verify(new BuiltIn())
-      .assertProved();
+      .assertOk();
 
     expect(report.isProved).toBe(true);
   });
@@ -139,12 +139,12 @@ describe("SMT BuiltIn backend", () => {
       .invariant("in_range", x.ge(0).and(x.le(10)))
       .transitionAlways("clamp_inc", { x: clamped })
       .verify(new BuiltIn())
-      .assertProved();
+      .assertOk();
 
     expect(report.isProved).toBe(true);
   });
 
-  test("refutes counterexample and assertProved throws", () => {
+  test("refutes counterexample and assertOk throws", () => {
     const count = SymInt.var("count");
     const report = new SmtProof()
       .var("count", 0, 10)
@@ -159,7 +159,7 @@ describe("SMT BuiltIn backend", () => {
     expect(report.phase).toBe("step:bad_dec");
     expect(report.counterexample).not.toBeNull();
     expect(report.counterexample?.count).toBe(0);
-    expect(() => report.assertProved()).toThrow("SMT proof failed");
+    expect(() => report.assertOk()).toThrow("SMT proof failed");
   });
 
   test("detects vacuous init", () => {
@@ -173,7 +173,7 @@ describe("SMT BuiltIn backend", () => {
     expect(report.isVacuous).toBe(true);
     expect(report.status).toBe("vacuous");
     expect(report.reason).not.toBeNull();
-    expect(() => report.assertProved()).toThrow();
+    expect(() => report.assertOk()).toThrow();
   });
 
   test("returns unknown for relational invariant under BuiltIn", () => {
@@ -255,7 +255,7 @@ describe("SMT external backends (Z3 & cvc5)", () => {
       return;
     }
 
-    const proved = conservationProof().verify(backend).assertProved();
+    const proved = conservationProof().verify(backend).assertOk();
     expect(proved.isProved).toBe(true);
     expect(proved.method).toBe("z3");
 
@@ -282,7 +282,7 @@ describe("SMT external backends (Z3 & cvc5)", () => {
       return;
     }
 
-    const proved = conservationProof().verify(backend).assertProved();
+    const proved = conservationProof().verify(backend).assertOk();
     expect(proved.isProved).toBe(true);
     expect(proved.method).toBe("cvc5");
 
@@ -308,7 +308,7 @@ describe("SMT external backends (Z3 & cvc5)", () => {
       .transition("advance", SymBool.const(true), {
         bucket: bucket.add(3).mod(8),
       });
-    const bRep = bucketProof.verify(new BuiltIn()).assertProved();
+    const bRep = bucketProof.verify(new BuiltIn()).assertOk();
     expect(bRep.isInductiveStep).toBe(false);
 
     const sender = SymInt.var("sender");
@@ -343,11 +343,11 @@ describe("SMT external backends (Z3 & cvc5)", () => {
     expect(feeProof.toSmtlib2Step(0)).toContain("(div ");
 
     if (hasLocalSolver("SPECTRE_Z3_BIN", "z3", Z3.cachedBinaryPath())) {
-      const z3Rep = feeProof.verify(new Z3()).assertProved();
+      const z3Rep = feeProof.verify(new Z3()).assertOk();
       expect(z3Rep.method).toBe("z3");
     }
     if (hasLocalSolver("SPECTRE_CVC5_BIN", "cvc5", Cvc5.cachedBinaryPath())) {
-      const cvc5Rep = feeProof.verify(new Cvc5()).assertProved();
+      const cvc5Rep = feeProof.verify(new Cvc5()).assertOk();
       expect(cvc5Rep.method).toBe("cvc5");
     }
   });
