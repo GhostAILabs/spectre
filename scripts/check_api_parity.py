@@ -150,6 +150,10 @@ def check_parity(surface: dict, errors: list[str]) -> None:
     rust_conformance_report_impls = "\n".join(
         extract_brace_blocks(rust_smt_conformance, r"^impl\s+ConformanceReport\b[^{]*\{")
     )
+    rust_system = (RUST_SRC / "system.rs").read_text(encoding="utf-8")
+    rust_network_impls = "\n".join(
+        extract_brace_blocks(rust_system, r"^impl\s+Network\b[^{]*\{")
+    )
     rust_ruleset_impls = "\n".join(
         extract_brace_blocks(rust_src, r"^impl(?:<[^>]*>)?\s+RuleSet\b[^{]*\{")
     )
@@ -206,6 +210,11 @@ def check_parity(surface: dict, errors: list[str]) -> None:
     ts_machine_body = "\n".join(
         extract_brace_blocks(
             ts_dts, r"^export\s+(?:declare\s+)?class\s+Machine\b[^{]*\{"
+        )
+    )
+    ts_network_body = "\n".join(
+        extract_brace_blocks(
+            ts_dts, r"^export\s+(?:declare\s+)?class\s+Network\b[^{]*\{"
         )
     )
 
@@ -318,6 +327,17 @@ def check_parity(surface: dict, errors: list[str]) -> None:
             errors.append(f"Python ConformanceReport: missing method `{method}`")
         if not re.search(rf"\b{ts_method}\s*(?:<[^\n]*>)?\s*\(", ts_conformance_report_body):
             errors.append(f"TypeScript ConformanceReport: missing method `{ts_method}`")
+
+    # 6c. Network methods (scoped to Network)
+    py_network = py_classes.get("Network", set())
+    for method in surface.get("network_methods", []):
+        ts_method = to_camel(method)
+        if not re.search(rf"\bpub\s+(?:const\s+)?fn\s+{method}\b", rust_network_impls):
+            errors.append(f"Rust Network: missing pub fn `{method}`")
+        if method not in py_network:
+            errors.append(f"Python Network: missing method `{method}`")
+        if not re.search(rf"^\s*(?:static\s+)?{ts_method}\s*[<(]", ts_network_body, re.M):
+            errors.append(f"TypeScript Network: missing method `{ts_method}`")
 
     # 7. Rule methods (scoped to RuleSet in Rust, Machine in Python/TypeScript)
     py_machine = py_classes.get("Machine", set())

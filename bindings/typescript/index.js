@@ -3063,9 +3063,529 @@ class SmtProof {
   }
 }
 
+function canonicalPair(a, b) {
+  return a <= b ? [a, b] : [b, a];
+}
+
+function isPartitionedPair(partitioned, a, b) {
+  if (a === b || partitioned.length === 0) {
+    return false;
+  }
+  const [lo, hi] = canonicalPair(a, b);
+  for (let i = 0; i < partitioned.length; i++) {
+    if (partitioned[i][0] === lo && partitioned[i][1] === hi) {
+      return true;
+    }
+  }
+  return false;
+}
+
+class Network {
+  constructor(options = {}) {
+    if (!options || typeof options !== "object") {
+      throw new TypeError("Network options must be an object");
+    }
+    const maxInFlight =
+      options.maxInFlight === undefined ? 4 : options.maxInFlight;
+    if (
+      typeof maxInFlight !== "number" ||
+      !Number.isInteger(maxInFlight) ||
+      maxInFlight < 0
+    ) {
+      throw new RangeError("Network.maxInFlight must be a non-negative integer");
+    }
+    this.maxInFlight = maxInFlight;
+    this.drop = Boolean(options.drop);
+    this.duplicate = Boolean(options.duplicate);
+    this.reorder = Boolean(options.reorder);
+    this.crash = Boolean(options.crash);
+    this.partition = Boolean(options.partition);
+    Object.freeze(this);
+  }
+
+  static fifo(maxInFlight = 4, options = {}) {
+    return new Network({
+      maxInFlight,
+      drop: false,
+      duplicate: false,
+      reorder: false,
+      crash: false,
+      partition: false,
+      ...options,
+    });
+  }
+
+  static unreliable(maxInFlight = 4, options = {}) {
+    return new Network({
+      maxInFlight,
+      drop: true,
+      duplicate: true,
+      reorder: true,
+      crash: false,
+      partition: false,
+      ...options,
+    });
+  }
+
+  withDrop(enabled) {
+    return new Network({ ...this, drop: Boolean(enabled) });
+  }
+
+  withDuplicate(enabled) {
+    return new Network({ ...this, duplicate: Boolean(enabled) });
+  }
+
+  withReorder(enabled) {
+    return new Network({ ...this, reorder: Boolean(enabled) });
+  }
+
+  withCrash(enabled) {
+    return new Network({ ...this, crash: Boolean(enabled) });
+  }
+
+  withPartition(enabled) {
+    return new Network({ ...this, partition: Boolean(enabled) });
+  }
+}
+
+class System extends Machine {
+  constructor(spec) {
+    if (!spec || typeof spec !== "object") {
+      throw new TypeError("new System(spec) requires a specification object");
+    }
+    const { machines, route } = spec;
+    if (!machines || typeof machines !== "object" || Array.isArray(machines)) {
+      throw new TypeError("System: `machines` must be a non-empty object of nodeId -> Machine");
+    }
+    const sortedIds = Object.keys(machines).sort();
+    if (sortedIds.length === 0) {
+      throw new RangeError("System: `machines` must contain at least one Machine");
+    }
+    if (typeof route !== "function") {
+      throw new TypeError("System: `route` must be a function (sender, effect) => [dest, event][]");
+    }
+    const net = spec.network === undefined ? Network.fifo() : spec.network;
+    if (!(net instanceof Network)) {
+      throw new TypeError("System: `network` must be a Network instance");
+    }
+
+    const initNodes = Object.create(null);
+    const nodeMachines = new Map();
+    for (const nid of sortedIds) {
+      const m = machines[nid];
+      if (!(m instanceof Machine)) {
+        throw new TypeError(`System: machines[${JSON.stringify(nid)}] must be a Machine`);
+      }
+      nodeMachines.set(nid, m);
+      Object.defineProperty(initNodes, nid, {
+        value: { state: m._init, alive: true },
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+
+    const crashHandlers = new Map();
+    if (spec.onCrash !== undefined) {
+      if (!spec.onCrash || typeof spec.onCrash !== "object" || Array.isArray(spec.onCrash)) {
+        throw new TypeError("System: `onCrash` must be an object of nodeId -> (state) => state");
+      }
+      for (const nid of Object.keys(spec.onCrash)) {
+        if (!nodeMachines.has(nid)) {
+          throw new Error(`System: onCrash references unknown node ${JSON.stringify(nid)}`);
+        }
+        if (typeof spec.onCrash[nid] !== "function") {
+          throw new TypeError(`System: onCrash[${JSON.stringify(nid)}] must be a function`);
+        }
+        crashHandlers.set(nid, spec.onCrash[nid]);
+      }
+    }
+
+    const extEvents = [];
+    if (spec.externalEvents !== undefined) {
+      if (!Array.isArray(spec.externalEvents)) {
+        throw new TypeError("System: `externalEvents` must be an array of [nodeId, event] tuples");
+      }
+      for (const item of spec.externalEvents) {
+        if (!Array.isArray(item) || item.length !== 2) {
+          throw new TypeError("System: each externalEvents entry must be a [nodeId, event] tuple");
+        }
+        const to = String(item[0]);
+        if (!nodeMachines.has(to)) {
+          throw new Error(`System: externalEvents references unknown node ${JSON.stringify(to)}`);
+        }
+        extEvents.push([to, item[1]]);
+      }
+    }
+
+    function cloneNodesWith(nodes, nid, value) {
+      const copy = Object.create(null);
+      for (let i = 0; i < sortedIds.length; i++) {
+        const id = sortedIds[i];
+        Object.defineProperty(copy, id, {
+          value: id === nid ? value : nodes[id],
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return copy;
+    }
+
+    function cloneNodes(nodes) {
+      const copy = Object.create(null);
+      for (let i = 0; i < sortedIds.length; i++) {
+        const id = sortedIds[i];
+        Object.defineProperty(copy, id, {
+          value: nodes[id],
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return copy;
+    }
+
+    const {
+      maxInFlight,
+      drop: allowDrop,
+      duplicate: allowDup,
+      reorder: allowReorder,
+      crash: allowCrash,
+      partition: allowPartition,
+    } = net;
+
+    function collectRouted(sender, effects) {
+      const out = [];
+      for (let i = 0; i < effects.length; i++) {
+        const routed = route(sender, effects[i]);
+        if (!routed) continue;
+        for (const pair of routed) {
+          const dest = pair[0];
+          if (!nodeMachines.has(dest)) {
+            throw new Error(
+              `System: route returned unknown destination node ${JSON.stringify(dest)}`
+            );
+          }
+          out.push({ from: sender, to: dest, event: pair[1] });
+        }
+      }
+      return out;
+    }
+
+    function sysTransition(state, event) {
+      if (!event || typeof event !== "object") {
+        return null;
+      }
+      const { nodes, network: inFlight, partitioned } = state;
+
+      switch (event.type) {
+        case "inject": {
+          const { to, event: ev } = event;
+          if (!nodeMachines.has(to)) return null;
+          const node = nodes[to];
+          if (!node || !node.alive) return null;
+          const m = nodeMachines.get(to);
+          const res = m._transition(node.state, ev, m._ctx);
+          if (res === null || res === undefined) return null;
+          const [nextNodeState, effects] = res;
+          const effectsArr =
+            effects === undefined || effects === null ? [] : Array.from(effects);
+          const routed = collectRouted(to, effectsArr);
+          if (inFlight.length + routed.length > maxInFlight) {
+            return null;
+          }
+          const nextNodes = cloneNodesWith(nodes, to, { state: nextNodeState, alive: true });
+          const nextNet = inFlight.concat(routed);
+          return [
+            { nodes: nextNodes, network: nextNet, partitioned: partitioned.slice() },
+            effectsArr.map((eff) => [to, eff]),
+          ];
+        }
+
+        case "deliver": {
+          const idx = event.index;
+          if (!Number.isInteger(idx) || idx < 0 || idx >= inFlight.length) return null;
+          const env = inFlight[idx];
+          if (!allowReorder) {
+            for (let i = 0; i < idx; i++) {
+              if (inFlight[i].from === env.from && inFlight[i].to === env.to) {
+                return null;
+              }
+            }
+          }
+          if (isPartitionedPair(partitioned, env.from, env.to)) return null;
+          if (!nodeMachines.has(env.to)) return null;
+          const node = nodes[env.to];
+          if (!node || !node.alive) return null;
+          const m = nodeMachines.get(env.to);
+          const res = m._transition(node.state, env.event, m._ctx);
+          if (res === null || res === undefined) {
+            const nextNet = inFlight.slice();
+            nextNet.splice(idx, 1);
+            return [{ nodes: cloneNodes(nodes), network: nextNet, partitioned: partitioned.slice() }, []];
+          }
+          const [nextNodeState, effects] = res;
+          const effectsArr =
+            effects === undefined || effects === null ? [] : Array.from(effects);
+          const routed = collectRouted(env.to, effectsArr);
+          if (inFlight.length - 1 + routed.length > maxInFlight) {
+            return null;
+          }
+          const nextNet = inFlight.slice();
+          nextNet.splice(idx, 1);
+          nextNet.push(...routed);
+          const nextNodes = cloneNodesWith(nodes, env.to, {
+            state: nextNodeState,
+            alive: true,
+          });
+          return [
+            { nodes: nextNodes, network: nextNet, partitioned: partitioned.slice() },
+            effectsArr.map((eff) => [env.to, eff]),
+          ];
+        }
+
+        case "drop": {
+          const idx = event.index;
+          if (!allowDrop || !Number.isInteger(idx) || idx < 0 || idx >= inFlight.length) {
+            return null;
+          }
+          const nextNet = inFlight.slice();
+          nextNet.splice(idx, 1);
+          return [{ nodes: cloneNodes(nodes), network: nextNet, partitioned: partitioned.slice() }, []];
+        }
+
+        case "duplicate": {
+          const idx = event.index;
+          if (
+            !allowDup ||
+            !Number.isInteger(idx) ||
+            idx < 0 ||
+            idx >= inFlight.length ||
+            inFlight.length >= maxInFlight
+          ) {
+            return null;
+          }
+          const nextNet = inFlight.slice();
+          nextNet.splice(idx + 1, 0, { ...inFlight[idx] });
+          return [{ nodes: cloneNodes(nodes), network: nextNet, partitioned: partitioned.slice() }, []];
+        }
+
+        case "crash": {
+          const nid = event.node;
+          if (!allowCrash || !nodeMachines.has(nid)) return null;
+          const node = nodes[nid];
+          if (!node || !node.alive) return null;
+          const handler = crashHandlers.get(nid);
+          const crashedState = handler ? handler(node.state) : node.state;
+          const nextNodes = cloneNodesWith(nodes, nid, { state: crashedState, alive: false });
+          return [
+            { nodes: nextNodes, network: inFlight.slice(), partitioned: partitioned.slice() },
+            [],
+          ];
+        }
+
+        case "restart": {
+          const nid = event.node;
+          if (!allowCrash || !nodeMachines.has(nid)) return null;
+          const node = nodes[nid];
+          if (!node || node.alive) return null;
+          const nextNodes = cloneNodesWith(nodes, nid, { state: node.state, alive: true });
+          return [
+            { nodes: nextNodes, network: inFlight.slice(), partitioned: partitioned.slice() },
+            [],
+          ];
+        }
+
+        case "partition": {
+          const { a, b } = event;
+          if (!allowPartition || a === b || !nodeMachines.has(a) || !nodeMachines.has(b)) {
+            return null;
+          }
+          if (isPartitionedPair(partitioned, a, b)) return null;
+          const pair = canonicalPair(a, b);
+          const nextPart = partitioned.concat([pair]).sort((p1, p2) =>
+            p1[0] !== p2[0] ? (p1[0] < p2[0] ? -1 : 1) : p1[1] < p2[1] ? -1 : p1[1] > p2[1] ? 1 : 0
+          );
+          return [
+            { nodes: cloneNodes(nodes), network: inFlight.slice(), partitioned: nextPart },
+            [],
+          ];
+        }
+
+        case "heal": {
+          const { a, b } = event;
+          if (!allowPartition || a === b) return null;
+          if (!isPartitionedPair(partitioned, a, b)) return null;
+          const [lo, hi] = canonicalPair(a, b);
+          const nextPart = partitioned.filter((p) => !(p[0] === lo && p[1] === hi));
+          return [
+            { nodes: cloneNodes(nodes), network: inFlight.slice(), partitioned: nextPart },
+            [],
+          ];
+        }
+
+        default:
+          return null;
+      }
+    }
+
+    function sysEvents(state) {
+      const evts = [];
+      const { nodes, network: inFlight, partitioned } = state;
+
+      for (let i = 0; i < extEvents.length; i++) {
+        const [to, ev] = extEvents[i];
+        const node = nodeMachines.has(to) ? nodes[to] : undefined;
+        if (node && node.alive) {
+          evts.push({ type: "inject", to, event: ev });
+        }
+      }
+
+      if (allowReorder) {
+        for (let idx = 0; idx < inFlight.length; idx++) {
+          const env = inFlight[idx];
+          const node = nodeMachines.has(env.to) ? nodes[env.to] : undefined;
+          if (node && node.alive && !isPartitionedPair(partitioned, env.from, env.to)) {
+            evts.push({ type: "deliver", index: idx });
+          }
+        }
+      } else {
+        const seenLinks = new Set();
+        for (let idx = 0; idx < inFlight.length; idx++) {
+          const env = inFlight[idx];
+          const linkKey = JSON.stringify([env.from, env.to]);
+          if (seenLinks.has(linkKey)) continue;
+          seenLinks.add(linkKey);
+          const node = nodeMachines.has(env.to) ? nodes[env.to] : undefined;
+          if (node && node.alive && !isPartitionedPair(partitioned, env.from, env.to)) {
+            evts.push({ type: "deliver", index: idx });
+          }
+        }
+      }
+
+      if (allowDrop) {
+        for (let idx = 0; idx < inFlight.length; idx++) {
+          evts.push({ type: "drop", index: idx });
+        }
+      }
+
+      if (allowDup && inFlight.length < maxInFlight) {
+        for (let idx = 0; idx < inFlight.length; idx++) {
+          evts.push({ type: "duplicate", index: idx });
+        }
+      }
+
+      if (allowCrash) {
+        for (let i = 0; i < sortedIds.length; i++) {
+          const nid = sortedIds[i];
+          if (nodes[nid].alive) {
+            evts.push({ type: "crash", node: nid });
+          } else {
+            evts.push({ type: "restart", node: nid });
+          }
+        }
+      }
+
+      if (allowPartition) {
+        for (let i = 0; i < sortedIds.length; i++) {
+          for (let j = i + 1; j < sortedIds.length; j++) {
+            const a = sortedIds[i];
+            const b = sortedIds[j];
+            if (isPartitionedPair(partitioned, a, b)) {
+              evts.push({ type: "heal", a, b });
+            } else {
+              evts.push({ type: "partition", a, b });
+            }
+          }
+        }
+      }
+
+      return evts;
+    }
+
+    function sysIsTerminal(state) {
+      if (state.network.length > 0) return false;
+      for (let i = 0; i < sortedIds.length; i++) {
+        const nid = sortedIds[i];
+        const node = state.nodes[nid];
+        if (!node.alive) return false;
+        const termFn = nodeMachines.get(nid)._terminal;
+        if (!termFn || !termFn(node.state)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    function sysPhase(state) {
+      if (sysIsTerminal(state)) return "terminal";
+      let anyCrashed = false;
+      for (let i = 0; i < sortedIds.length; i++) {
+        if (!state.nodes[sortedIds[i]].alive) {
+          anyCrashed = true;
+          break;
+        }
+      }
+      const anyPart = state.partitioned.length > 0;
+      if (anyCrashed && anyPart) return "degraded";
+      if (anyCrashed) return "crashed";
+      if (anyPart) return "partitioned";
+      return "running";
+    }
+
+    const hasChildStateKey = sortedIds.some(
+      (nid) => nodeMachines.get(nid)._stateKey !== undefined
+    );
+    const sysStateKey = hasChildStateKey
+      ? (state) => {
+          const keyedNodes = Object.create(null);
+          for (let i = 0; i < sortedIds.length; i++) {
+            const nid = sortedIds[i];
+            const node = state.nodes[nid];
+            const keyFn = nodeMachines.get(nid)._stateKey;
+            Object.defineProperty(keyedNodes, nid, {
+              value: {
+                state: keyFn ? keyFn(node.state) : node.state,
+                alive: node.alive,
+              },
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          }
+          return {
+            nodes: keyedNodes,
+            network: state.network,
+            partitioned: state.partitioned,
+          };
+        }
+      : undefined;
+
+    super({
+      init: {
+        nodes: initNodes,
+        network: [],
+        partitioned: [],
+      },
+      transition: sysTransition,
+      events: sysEvents,
+      phase: sysPhase,
+      terminal: sysIsTerminal,
+      stateKey: sysStateKey,
+    });
+  }
+
+  static create(spec) {
+    return new System(spec);
+  }
+}
+
 module.exports = {
   Machine,
   Actor,
+  Network,
+  System,
   checkLockOrder,
   SymInt,
   SymBool,

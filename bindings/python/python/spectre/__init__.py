@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 import inspect
 from typing import Any, Literal, Protocol, Union
 
@@ -540,6 +540,488 @@ class Actor:
         return self.run().__await__()
 
 
+def _canonical_pair(a: str, b: str) -> tuple[str, str]:
+    return (a, b) if a <= b else (b, a)
+
+
+def _is_partitioned(partitioned: Sequence[tuple[str, str]], a: str, b: str) -> bool:
+    if a == b or not partitioned:
+        return False
+    return _canonical_pair(a, b) in partitioned
+
+
+class Network:
+    """Fault model and capacity bounds for a multi-machine `System`."""
+
+    __slots__ = ("max_in_flight", "drop", "duplicate", "reorder", "crash", "partition")
+
+    def __init__(
+        self,
+        max_in_flight: int = 4,
+        *,
+        drop: bool = False,
+        duplicate: bool = False,
+        reorder: bool = False,
+        crash: bool = False,
+        partition: bool = False,
+    ) -> None:
+        if (
+            isinstance(max_in_flight, bool)
+            or not isinstance(max_in_flight, int)
+            or max_in_flight < 0
+        ):
+            raise ValueError("max_in_flight must be a non-negative integer")
+        self.max_in_flight = max_in_flight
+        self.drop = bool(drop)
+        self.duplicate = bool(duplicate)
+        self.reorder = bool(reorder)
+        self.crash = bool(crash)
+        self.partition = bool(partition)
+
+    @classmethod
+    def fifo(
+        cls,
+        max_in_flight: int = 4,
+        *,
+        drop: bool = False,
+        duplicate: bool = False,
+        reorder: bool = False,
+        crash: bool = False,
+        partition: bool = False,
+    ) -> Network:
+        """Reliable per-link FIFO network (optional fault overrides via keyword arguments)."""
+        return cls(
+            max_in_flight=max_in_flight,
+            drop=drop,
+            duplicate=duplicate,
+            reorder=reorder,
+            crash=crash,
+            partition=partition,
+        )
+
+    @classmethod
+    def unreliable(
+        cls,
+        max_in_flight: int = 4,
+        *,
+        drop: bool = True,
+        duplicate: bool = True,
+        reorder: bool = True,
+        crash: bool = False,
+        partition: bool = False,
+    ) -> Network:
+        """Unreliable asynchronous network with drops, duplicates, and reordering enabled."""
+        return cls(
+            max_in_flight=max_in_flight,
+            drop=drop,
+            duplicate=duplicate,
+            reorder=reorder,
+            crash=crash,
+            partition=partition,
+        )
+
+    def with_drop(self, enabled: bool) -> Network:
+        return Network(
+            self.max_in_flight,
+            drop=enabled,
+            duplicate=self.duplicate,
+            reorder=self.reorder,
+            crash=self.crash,
+            partition=self.partition,
+        )
+
+    def with_duplicate(self, enabled: bool) -> Network:
+        return Network(
+            self.max_in_flight,
+            drop=self.drop,
+            duplicate=enabled,
+            reorder=self.reorder,
+            crash=self.crash,
+            partition=self.partition,
+        )
+
+    def with_reorder(self, enabled: bool) -> Network:
+        return Network(
+            self.max_in_flight,
+            drop=self.drop,
+            duplicate=self.duplicate,
+            reorder=enabled,
+            crash=self.crash,
+            partition=self.partition,
+        )
+
+    def with_crash(self, enabled: bool) -> Network:
+        return Network(
+            self.max_in_flight,
+            drop=self.drop,
+            duplicate=self.duplicate,
+            reorder=self.reorder,
+            crash=enabled,
+            partition=self.partition,
+        )
+
+    def with_partition(self, enabled: bool) -> Network:
+        return Network(
+            self.max_in_flight,
+            drop=self.drop,
+            duplicate=self.duplicate,
+            reorder=self.reorder,
+            crash=self.crash,
+            partition=enabled,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Network):
+            return NotImplemented
+        return (
+            self.max_in_flight == other.max_in_flight
+            and self.drop == other.drop
+            and self.duplicate == other.duplicate
+            and self.reorder == other.reorder
+            and self.crash == other.crash
+            and self.partition == other.partition
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"Network(max_in_flight={self.max_in_flight}, drop={self.drop}, "
+            f"duplicate={self.duplicate}, reorder={self.reorder}, "
+            f"crash={self.crash}, partition={self.partition})"
+        )
+
+
+class System:
+    """Compose heterogeneous `Machine` instances over a deterministic `Network`.
+
+    Calling `System(...)` returns a native `Machine` whose state has the shape:
+    `{"nodes": {id: {"state": s, "alive": True}}, "network": [...], "partitioned": [...]}`
+    so `.invariant()`, `.assume()`, `.can_always_reach()`, `.verify()`, `.assert_ok()`,
+    `.graph()`, `.actor()`, and `.replay()` all work out of the box.
+    """
+
+    def __new__(
+        cls,
+        machines: Mapping[str, Machine],
+        route: Callable[[str, Any], Sequence[tuple[str, Any]]],
+        network: Network | None = None,
+        external_events: Sequence[tuple[str, Any]] = (),
+        on_crash: Mapping[str, Callable[[Any], Any]] | None = None,
+    ) -> Machine:
+        if not isinstance(machines, Mapping) or len(machines) == 0:
+            raise ValueError("System requires a non-empty mapping of node_id -> Machine")
+        if not callable(route):
+            raise TypeError("System `route` must be callable")
+        net = Network.fifo() if network is None else network
+        if not isinstance(net, Network):
+            raise TypeError("System `network` must be a Network instance")
+
+        sorted_ids = sorted(machines.keys())
+        node_transitions: dict[str, Callable[[Any, Any], Any]] = {}
+        node_terminals: dict[str, Callable[[Any], bool] | None] = {}
+        init_nodes: dict[str, dict[str, Any]] = {}
+        for nid in sorted_ids:
+            if not isinstance(nid, str):
+                raise TypeError(f"System node ID must be str, got {type(nid).__name__}")
+            m = machines[nid]
+            if not isinstance(m, Machine):
+                raise TypeError(
+                    f"System machines[{nid!r}] must be a Machine, got {type(m).__name__}"
+                )
+            node_transitions[nid] = m.transition
+            node_terminals[nid] = m.terminal
+            init_nodes[nid] = {"state": m.init, "alive": True}
+
+        crash_handlers: dict[str, Callable[[Any], Any]] = {}
+        if on_crash is not None:
+            if not isinstance(on_crash, Mapping):
+                raise TypeError("System `on_crash` must be a mapping of node_id -> callable")
+            for nid, fn in on_crash.items():
+                if nid not in node_transitions:
+                    raise KeyError(f"on_crash references unknown node {nid!r}")
+                if not callable(fn):
+                    raise TypeError(f"on_crash[{nid!r}] must be callable")
+                crash_handlers[nid] = fn
+
+        ext_list: list[tuple[str, Any]] = []
+        for to, ev in external_events:
+            to_str = str(to)
+            if to_str not in node_transitions:
+                raise KeyError(f"external_events references unknown node {to_str!r}")
+            ext_list.append((to_str, ev))
+        max_in_flight = net.max_in_flight
+        allow_drop = net.drop
+        allow_dup = net.duplicate
+        allow_reorder = net.reorder
+        allow_crash = net.crash
+        allow_partition = net.partition
+
+        def _collect_routed(sender: str, effects: Sequence[Any]) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for eff in effects:
+                routed = route(sender, eff)
+                if not routed:
+                    continue
+                for dest, msg_ev in routed:
+                    if dest not in node_transitions:
+                        raise KeyError(f"route returned unknown destination node {dest!r}")
+                    out.append({"from": sender, "to": dest, "event": msg_ev})
+            return out
+
+        def _transition(state: dict[str, Any], event: Any) -> tuple[dict[str, Any], list[Any]] | None:
+            if not isinstance(event, tuple) or len(event) < 2:
+                return None
+            kind = event[0]
+            nodes = state["nodes"]
+            in_flight = state["network"]
+            partitioned = state["partitioned"]
+
+            if kind == "inject" and len(event) == 3:
+                _, to, ev = event
+                node = nodes.get(to)
+                if node is None or not node["alive"]:
+                    return None
+                res = node_transitions[to](node["state"], ev)
+                if res is None:
+                    return None
+                next_node_state, effects = res
+                effects_list = list(effects)
+                routed = _collect_routed(to, effects_list)
+                if len(in_flight) + len(routed) > max_in_flight:
+                    return None
+                next_nodes = dict(nodes)
+                next_nodes[to] = {"state": next_node_state, "alive": True}
+                next_net = [*in_flight, *routed]
+                return (
+                    {"nodes": next_nodes, "network": next_net, "partitioned": list(partitioned)},
+                    [(to, eff) for eff in effects_list],
+                )
+
+            if kind == "deliver" and len(event) == 2:
+                _, idx = event
+                if not isinstance(idx, int) or idx < 0 or idx >= len(in_flight):
+                    return None
+                env = in_flight[idx]
+                src = env["from"]
+                dst = env["to"]
+                if not allow_reorder:
+                    for prev in in_flight[:idx]:
+                        if prev["from"] == src and prev["to"] == dst:
+                            return None
+                if _is_partitioned(partitioned, src, dst):
+                    return None
+                node = nodes.get(dst)
+                if node is None or not node["alive"]:
+                    return None
+                res = node_transitions[dst](node["state"], env["event"])
+                if res is None:
+                    next_net = list(in_flight)
+                    next_net.pop(idx)
+                    return (
+                        {"nodes": dict(nodes), "network": next_net, "partitioned": list(partitioned)},
+                        [],
+                    )
+                next_node_state, effects = res
+                effects_list = list(effects)
+                routed = _collect_routed(dst, effects_list)
+                if (len(in_flight) - 1) + len(routed) > max_in_flight:
+                    return None
+                next_net = list(in_flight)
+                next_net.pop(idx)
+                next_net.extend(routed)
+                next_nodes = dict(nodes)
+                next_nodes[dst] = {"state": next_node_state, "alive": True}
+                return (
+                    {"nodes": next_nodes, "network": next_net, "partitioned": list(partitioned)},
+                    [(dst, eff) for eff in effects_list],
+                )
+
+            if kind == "drop" and len(event) == 2:
+                _, idx = event
+                if not allow_drop or not isinstance(idx, int) or idx < 0 or idx >= len(in_flight):
+                    return None
+                next_net = list(in_flight)
+                next_net.pop(idx)
+                return (
+                    {"nodes": dict(nodes), "network": next_net, "partitioned": list(partitioned)},
+                    [],
+                )
+
+            if kind == "duplicate" and len(event) == 2:
+                _, idx = event
+                if (
+                    not allow_dup
+                    or not isinstance(idx, int)
+                    or idx < 0
+                    or idx >= len(in_flight)
+                    or len(in_flight) >= max_in_flight
+                ):
+                    return None
+                next_net = list(in_flight)
+                next_net.insert(idx + 1, dict(in_flight[idx]))
+                return (
+                    {"nodes": dict(nodes), "network": next_net, "partitioned": list(partitioned)},
+                    [],
+                )
+
+            if kind == "crash" and len(event) == 2:
+                _, nid = event
+                if not allow_crash:
+                    return None
+                node = nodes.get(nid)
+                if node is None or not node["alive"]:
+                    return None
+                next_nodes = dict(nodes)
+                handler = crash_handlers.get(nid)
+                crashed_state = handler(node["state"]) if handler is not None else node["state"]
+                next_nodes[nid] = {"state": crashed_state, "alive": False}
+                return (
+                    {"nodes": next_nodes, "network": list(in_flight), "partitioned": list(partitioned)},
+                    [],
+                )
+
+            if kind == "restart" and len(event) == 2:
+                _, nid = event
+                if not allow_crash:
+                    return None
+                node = nodes.get(nid)
+                if node is None or node["alive"]:
+                    return None
+                next_nodes = dict(nodes)
+                next_nodes[nid] = {"state": node["state"], "alive": True}
+                return (
+                    {"nodes": next_nodes, "network": list(in_flight), "partitioned": list(partitioned)},
+                    [],
+                )
+
+            if kind == "partition" and len(event) == 3:
+                _, a, b = event
+                if not allow_partition or a == b or a not in nodes or b not in nodes:
+                    return None
+                pair = _canonical_pair(a, b)
+                if pair in partitioned:
+                    return None
+                next_part = sorted([*partitioned, pair])
+                return (
+                    {"nodes": dict(nodes), "network": list(in_flight), "partitioned": next_part},
+                    [],
+                )
+
+            if kind == "heal" and len(event) == 3:
+                _, a, b = event
+                if not allow_partition or a == b:
+                    return None
+                pair = _canonical_pair(a, b)
+                if pair not in partitioned:
+                    return None
+                next_part = [p for p in partitioned if p != pair]
+                return (
+                    {"nodes": dict(nodes), "network": list(in_flight), "partitioned": next_part},
+                    [],
+                )
+
+            return None
+
+        def _events(state: dict[str, Any]) -> list[Any]:
+            evts: list[Any] = []
+            nodes = state["nodes"]
+            in_flight = state["network"]
+            partitioned = state["partitioned"]
+
+            for to, ev in ext_list:
+                node = nodes.get(to)
+                if node is not None and node["alive"]:
+                    evts.append(("inject", to, ev))
+
+            if allow_reorder:
+                for idx, env in enumerate(in_flight):
+                    dst = env["to"]
+                    node = nodes.get(dst)
+                    if (
+                        node is not None
+                        and node["alive"]
+                        and not _is_partitioned(partitioned, env["from"], dst)
+                    ):
+                        evts.append(("deliver", idx))
+            else:
+                seen_links: set[tuple[str, str]] = set()
+                for idx, env in enumerate(in_flight):
+                    link = (env["from"], env["to"])
+                    if link in seen_links:
+                        continue
+                    seen_links.add(link)
+                    dst = env["to"]
+                    node = nodes.get(dst)
+                    if (
+                        node is not None
+                        and node["alive"]
+                        and not _is_partitioned(partitioned, env["from"], dst)
+                    ):
+                        evts.append(("deliver", idx))
+
+            if allow_drop:
+                for idx in range(len(in_flight)):
+                    evts.append(("drop", idx))
+
+            if allow_dup and len(in_flight) < max_in_flight:
+                for idx in range(len(in_flight)):
+                    evts.append(("duplicate", idx))
+
+            if allow_crash:
+                for nid in sorted_ids:
+                    if nodes[nid]["alive"]:
+                        evts.append(("crash", nid))
+                    else:
+                        evts.append(("restart", nid))
+
+            if allow_partition:
+                for i in range(len(sorted_ids)):
+                    for j in range(i + 1, len(sorted_ids)):
+                        pair = (sorted_ids[i], sorted_ids[j])
+                        if pair in partitioned:
+                            evts.append(("heal", pair[0], pair[1]))
+                        else:
+                            evts.append(("partition", pair[0], pair[1]))
+
+            return evts
+
+        def _is_terminal(state: dict[str, Any]) -> bool:
+            if state["network"]:
+                return False
+            for nid, node in state["nodes"].items():
+                if not node["alive"]:
+                    return False
+                term_fn = node_terminals[nid]
+                if term_fn is None or not bool(term_fn(node["state"])):
+                    return False
+            return True
+
+        def _phase(state: dict[str, Any]) -> str:
+            if _is_terminal(state):
+                return "terminal"
+            any_crashed = any(not n["alive"] for n in state["nodes"].values())
+            any_part = bool(state["partitioned"])
+            if any_crashed and any_part:
+                return "degraded"
+            if any_crashed:
+                return "crashed"
+            if any_part:
+                return "partitioned"
+            return "running"
+
+        init_state = {
+            "nodes": init_nodes,
+            "network": [],
+            "partitioned": [],
+        }
+        return Machine(
+            init_state,
+            _transition,
+            _events,
+            phase=_phase,
+            terminal=_is_terminal,
+        )
+
+
 __all__ = [
     "Actor",
     "AsyncioDriver",
@@ -552,6 +1034,7 @@ __all__ = [
     "LintWarning",
     "LockOrderReport",
     "Machine",
+    "Network",
     "PhaseGraph",
     "Preview",
     "RuleResult",
@@ -562,6 +1045,7 @@ __all__ = [
     "StepOutcome",
     "SymBool",
     "SymInt",
+    "System",
     "TraceStep",
     "TransitionFn",
     "VerifyReport",

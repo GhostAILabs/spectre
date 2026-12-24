@@ -220,6 +220,16 @@ Rules see concrete states, but BFS expands only the first state for each key. **
 
 See [the state key contract](spec/guarantees.md#the-state_key-contract) and [how the HTTP server distinguishes partial requests](../examples/rust/http_server/README.md).
 
+## Compose multiple machines (`System` + `Network`)
+
+Real protocols span multiple communicating services or replicas. `System` composes named `Machine` nodes over a pure, deterministic `Network` so you can exhaustively verify message drops, duplicates, reordering, node crashes/restarts, and network partitions with the exact same verifier and counterexample shrinker:
+
+- **`Network.fifo(max_in_flight)`** (`Network::fifo(4)` in Rust, `Network.fifo(4)` in Python/TypeScript): reliable per-`(from, to)` FIFO links.
+- **`Network.unreliable(max_in_flight)`**: enables drops, duplicates, and out-of-order delivery.
+- **Fault toggles:** chain `.with_drop(bool)`, `.with_duplicate(bool)`, `.with_reorder(bool)`, `.with_crash(bool)`, and `.with_partition(bool)` (camelCase in TypeScript).
+- **Durable crash recovery:** attach `on_crash` (`SystemContext::with_on_crash` in Rust, `on_crash={id: fn}` in Python, `onCrash: { id: fn }` in TypeScript) to preserve durable fields (such as a Raft term) while resetting volatile memory on crash.
+- **Heterogeneous composition:** in Python (`System(machines=..., route=..., network=..., external_events=...)`) and TypeScript (`System.create({ machines, route, network, externalEvents })`), `System` returns a real `Machine` so `.invariant()`, `.assume()`, `.can_always_reach()`, `.verify()`, `.assert_ok()`, and `.graph()` work natively. In Rust, `System<M>` implements `Machine` and provides `System::proof(init, ctx, external_events, rules)`.
+
 ## Check lock acquisition order
 
 Checkout holds `account` while requesting `ledger`. A retry holds `ledger` while requesting `account`. Together they create a cycle. Make both paths acquire `account` first, then rerun the check.
