@@ -150,7 +150,7 @@ class TestSpectrePy(unittest.TestCase):
             return True
 
         model = (
-            spectre.Model(
+            spectre.Machine(
                 make_payment_init(),
                 transition=payment_transition,
                 events=payment_events,
@@ -172,7 +172,7 @@ class TestSpectrePy(unittest.TestCase):
 
     def test_verify_fuzz_fallback_and_rng_seed_determinism(self):
         model = (
-            spectre.Model(
+            spectre.Machine(
                 make_payment_init(),
                 transition=payment_transition,
                 events=payment_events,
@@ -220,7 +220,7 @@ class TestSpectrePy(unittest.TestCase):
 
     def test_verify_multiple_seeds_and_validation(self):
         model = (
-            spectre.Model(
+            spectre.Machine(
                 make_payment_init(100),
                 transition=payment_transition,
                 events=payment_events,
@@ -239,7 +239,7 @@ class TestSpectrePy(unittest.TestCase):
 
         # Bug reachable in 1 step from a mid-lifecycle seed
         mid_seed = {"status": "captured", "amount": 100, "captured": 50, "refunded": 0}
-        buggy_model = spectre.Model(
+        buggy_model = spectre.Machine(
             make_payment_init(100),
             transition=buggy_payment_transition,
             events=payment_events,
@@ -261,7 +261,7 @@ class TestSpectrePy(unittest.TestCase):
             model.verify(1_000, seeds=[])
 
     def test_buggy_machine_returns_shrunk_native_python_trace(self):
-        buggy_model = spectre.Model(
+        buggy_model = spectre.Machine(
             make_payment_init(),
             transition=buggy_payment_transition,
             events=payment_events,
@@ -310,7 +310,7 @@ class TestSpectrePy(unittest.TestCase):
     def test_pre_and_post_condition_violations(self):
         # Pre-condition failure returning False
         pre_report = (
-            spectre.Model(
+            spectre.Machine(
                 make_payment_init(),
                 transition=payment_transition,
                 events=payment_events,
@@ -326,7 +326,7 @@ class TestSpectrePy(unittest.TestCase):
 
         # Post-condition failure returning string message
         post_report = (
-            spectre.Model(
+            spectre.Machine(
                 make_payment_init(),
                 transition=payment_transition,
                 events=payment_events,
@@ -403,7 +403,7 @@ class TestSpectrePy(unittest.TestCase):
                 return "bad", []
             return state, []
 
-        m = spectre.Model(
+        m = spectre.Machine(
             [],
             transition=transition,
             events=lambda _s: ["step"],
@@ -456,7 +456,7 @@ class TestSpectrePy(unittest.TestCase):
             nxt = chain[i + 1] if i + 1 < len(chain) else state
             return nxt, []
 
-        m = spectre.Model(
+        m = spectre.Machine(
             chain[0],
             transition=transition,
             events=lambda _s: ["next"],
@@ -474,7 +474,7 @@ class TestSpectrePy(unittest.TestCase):
 
         # Default canonicalization preserves Python dict insertion order.
         report = (
-            spectre.Model(
+            spectre.Machine(
                 {"a": 1, "b": 2},
                 transition=transition,
                 events=lambda _s: ["noop"],
@@ -487,7 +487,7 @@ class TestSpectrePy(unittest.TestCase):
 
         # Callers who want order-insensitive deduplication can opt in via state_key.
         keyed_report = (
-            spectre.Model(
+            spectre.Machine(
                 {"a": 1, "b": 2},
                 transition=transition,
                 events=lambda _s: ["noop"],
@@ -504,7 +504,7 @@ class TestSpectrePy(unittest.TestCase):
             raise ValueError("boom from python")
 
         with self.assertRaisesRegex(ValueError, "boom from python"):
-            spectre.Model(
+            spectre.Machine(
                 {"x": 0},
                 transition=exploding_transition,
                 events=lambda _s: ["go"],
@@ -513,7 +513,7 @@ class TestSpectrePy(unittest.TestCase):
 
         # Subsequent verification call must succeed (thread-local context cleaned up)
         report = (
-            spectre.Model(
+            spectre.Machine(
                 {"x": 0},
                 transition=lambda s, _e: (s, []),
                 events=lambda _s: ["noop"],
@@ -526,7 +526,7 @@ class TestSpectrePy(unittest.TestCase):
 
         # Non-bool/str invariant return raises TypeError
         with self.assertRaises(TypeError):
-            spectre.Model(
+            spectre.Machine(
                 {"x": 0},
                 transition=lambda s, _e: (s, []),
                 events=lambda _s: [],
@@ -535,7 +535,7 @@ class TestSpectrePy(unittest.TestCase):
 
     def test_str_formatting_for_report_and_violation(self):
         ok_report = (
-            spectre.Model(
+            spectre.Machine(
                 make_payment_init(),
                 transition=payment_transition,
                 events=payment_events,
@@ -556,7 +556,7 @@ class TestSpectrePy(unittest.TestCase):
         self.assertIn("phases", ok_text)
 
         fail_report = (
-            spectre.Model(
+            spectre.Machine(
                 {"n": 0},
                 transition=lambda s, ev: ({"n": s["n"] + 1} if ev == "inc" else s, []),
                 events=lambda _s: ["inc"],
@@ -578,7 +578,7 @@ class TestSpectrePy(unittest.TestCase):
     def test_assert_ok_transitions_checked_and_seed_index(self):
         # Passing exhaustive report returns self and exposes transitions_checked alias.
         ok_report = (
-            spectre.Model(
+            spectre.Machine(
                 {"n": 0},
                 transition=lambda s, _ev: ({"n": min(s["n"] + 1, 2)}, []),
                 events=lambda _s: ["inc"],
@@ -591,7 +591,7 @@ class TestSpectrePy(unittest.TestCase):
         self.assertEqual(ok_report.transitions_checked, ok_report.transitions_explored)
 
         # Truncated report fails default assert_ok() (exhaustive=True), passes assert_ok(exhaustive=False).
-        bounded_report = spectre.Model(
+        bounded_report = spectre.Machine(
             {"n": 0},
             transition=lambda s, _ev: ({"n": s["n"] + 1}, []),
             events=lambda _s: ["inc"],
@@ -605,7 +605,7 @@ class TestSpectrePy(unittest.TestCase):
 
         # Failing report raises AssertionError with formatted violation trace and seed_index.
         fail_report = (
-            spectre.Model(
+            spectre.Machine(
                 {"n": 0, "bad": False},
                 transition=lambda s, _ev: (
                     {"n": s["n"] + 1 if s["bad"] else 0, "bad": s["bad"]},
@@ -630,8 +630,8 @@ class TestSpectrePy(unittest.TestCase):
         self.assertIn("<-- violated `max_one`", msg)
 
     def test_model_runner_and_replay_with_callable_and_static_events(self):
-        # 1. Model with callable events
-        model = spectre.Model(
+        # 1. Machine with callable events
+        model = spectre.Machine(
             make_payment_init(100),
             payment_transition,
             payment_events,
@@ -644,7 +644,7 @@ class TestSpectrePy(unittest.TestCase):
         report = model.verify().assert_ok()
         self.assertEqual(report.phases_reached, 5)
 
-        # Model.replay accumulates effects across all replayed steps using self.init
+        # Machine.replay accumulates effects across all replayed steps using self.init
         final_state, effects = model.replay(
             [
                 {"type": "authorize"},
@@ -663,9 +663,9 @@ class TestSpectrePy(unittest.TestCase):
         self.assertEqual(empty_state["status"], "pending")
         self.assertEqual(empty_fx, [])
 
-        # 2. Model with static events list (and snapshot safety against caller mutation)
+        # 2. Machine with static events list (and snapshot safety against caller mutation)
         static_evs = ["inc", "dec"]
-        counter_model = spectre.Model(
+        counter_model = spectre.Machine(
             {"n": 0},
             lambda s, ev: (
                 {"n": min(s["n"] + 1, 3) if ev == "inc" else max(s["n"] - 1, 0)},
@@ -679,7 +679,7 @@ class TestSpectrePy(unittest.TestCase):
         self.assertEqual(counter_report.states_explored, 4)
 
         # Static tuple also works; string is rejected
-        tuple_model = spectre.Model(
+        tuple_model = spectre.Machine(
             0,
             lambda s, ev: (s + ev if s + ev <= 2 else s, []),
             (1,),
@@ -687,11 +687,11 @@ class TestSpectrePy(unittest.TestCase):
         )
         tuple_model.verify().assert_ok()
         with self.assertRaises(TypeError):
-            spectre.Model(0, lambda s, ev: (s, []), "not_a_list", phase=lambda s: s)
+            spectre.Machine(0, lambda s, ev: (s, []), "not_a_list", phase=lambda s: s)
 
         # 3. Runner: checks initial invariants, steps, and leaves state unchanged on violation
         buggy_model = (
-            spectre.Model(
+            spectre.Machine(
                 make_payment_init(100),
                 buggy_payment_transition,
                 payment_events,
@@ -715,43 +715,48 @@ class TestSpectrePy(unittest.TestCase):
 
         # Invalid initial state fails immediately
         with self.assertRaisesRegex(AssertionError, r"FAIL \[invariant\] refunded_le_captured"):
-            buggy_model.runner({"status": "captured", "amount": 100, "captured": 10, "refunded": 20})
+            buggy_model.actor(
+                init={"status": "captured", "amount": 100, "captured": 10, "refunded": 20}
+            )
 
-        runner = buggy_model.runner()
-        self.assertIsInstance(runner, spectre.Runner)
-        self.assertEqual(runner.phase, "pending")
-        self.assertEqual(runner.trace, [])
+        actor = buggy_model.actor()
+        self.assertIsInstance(actor, spectre.Actor)
+        self.assertEqual(actor.phase, "pending")
+        self.assertEqual(actor.trace, [])
 
-        s1, fx1 = runner.step({"type": "authorize"})
-        self.assertEqual(s1["status"], "authorized")
-        self.assertEqual(len(fx1), 1)
-        s2, _fx2 = runner.step({"type": "capture", "amount": 50})
-        self.assertEqual(s2["captured"], 50)
+        o1 = actor.step({"type": "authorize"})
+        self.assertTrue(o1.accepted)
+        self.assertEqual(o1.state["status"], "authorized")
+        self.assertEqual(len(o1.effects), 1)
+        o2 = actor.step({"type": "capture", "amount": 50})
+        self.assertTrue(o2.accepted)
+        self.assertEqual(o2.state["captured"], 50)
 
         # Trace property returns a defensive copy
-        trace_copy = runner.trace
+        trace_copy = actor.trace
         trace_copy.append({"type": "tamper"})
-        self.assertEqual(len(runner.trace), 2)
+        self.assertEqual(len(actor.trace), 2)
 
         # Pre-condition failure leaves state and trace unchanged
         with self.assertRaisesRegex(AssertionError, r"FAIL \[pre\] positive_amount"):
-            runner.step({"type": "refund", "amount": 0})
-        self.assertEqual(runner.state["refunded"], 0)
-        self.assertEqual(len(runner.trace), 2)
+            actor.step({"type": "refund", "amount": 0})
+        self.assertEqual(actor.state["refunded"], 0)
+        self.assertEqual(len(actor.trace), 2)
 
         # Invariant failure leaves state and trace unchanged and reports full trace (3 steps)
         with self.assertRaises(AssertionError) as inv_ctx:
-            runner.step({"type": "refund", "amount": 100})
+            actor.step({"type": "refund", "amount": 100})
         self.assertIn("FAIL [invariant] refunded_le_captured: refunded exceeded captured", str(inv_ctx.exception))
         self.assertIn("trace (3 steps):", str(inv_ctx.exception))
-        self.assertEqual(runner.state["refunded"], 0)
-        self.assertEqual(len(runner.trace), 2)
+        self.assertEqual(actor.state["refunded"], 0)
+        self.assertEqual(len(actor.trace), 2)
 
         # Subsequent valid step succeeds from preserved state
-        s3, fx3 = runner.step({"type": "refund", "amount": 50})
-        self.assertEqual(s3["refunded"], 50)
-        self.assertEqual(len(fx3), 1)
-        self.assertEqual(len(runner.trace), 3)
+        o3 = actor.step({"type": "refund", "amount": 50})
+        self.assertTrue(o3.accepted)
+        self.assertEqual(o3.state["refunded"], 50)
+        self.assertEqual(len(o3.effects), 1)
+        self.assertEqual(len(actor.trace), 3)
 
         # Replay fails on buggy trace with AssertionError
         with self.assertRaisesRegex(AssertionError, r"FAIL \[invariant\] refunded_le_captured"):
@@ -771,7 +776,7 @@ class TestSpectrePy(unittest.TestCase):
                 return {"count": s["count"] - 1}, ["dec_fx"]
             return {"count": -1}, []
 
-        model = spectre.Model(
+        model = spectre.Machine(
             {"count": 0},
             transition,
             ["inc", "dec", "bad"],
@@ -779,14 +784,14 @@ class TestSpectrePy(unittest.TestCase):
         ).invariant("non_negative", lambda s: s["count"] >= 0)
 
         # history_limit=0 disables history recording
-        no_hist = model.runner(history_limit=0)
+        no_hist = model.actor(history_limit=0)
         no_hist.step("inc")
         no_hist.step("inc")
         self.assertEqual(no_hist.state["count"], 2)
         self.assertEqual(no_hist.trace, [])
 
         # Bounded history_limit retains only the last N events
-        bounded = model.runner(history_limit=2)
+        bounded = model.actor(history_limit=2)
         bounded.step("inc")
         bounded.step("inc")
         bounded.step("dec")
@@ -794,9 +799,10 @@ class TestSpectrePy(unittest.TestCase):
         self.assertEqual(bounded.trace, ["inc", "dec"])
 
         # Transactional preview -> commit / rollback + validate
-        tx = model.runner({"count": 5})
+        tx = model.actor(init={"count": 5})
         prev = tx.state
         p1 = tx.preview("inc")
+        self.assertTrue(p1.accepted)
         self.assertEqual(p1.next, {"count": 6})
         self.assertEqual(p1.effects, ["inc_fx"])
         self.assertEqual(p1.event, "inc")
@@ -828,12 +834,12 @@ class TestSpectrePy(unittest.TestCase):
         self.assertEqual(tx.state, {"count": 7})
 
         # Replay from init matches the 2 preview+commit steps
-        replayed_state, _ = model.runner({"count": 5}).step("inc")
-        self.assertEqual(replayed_state, {"count": 6})
-        replay_runner = model.runner({"count": 5})
+        replayed_out = model.actor(init={"count": 5}).step("inc")
+        self.assertEqual(replayed_out.state, {"count": 6})
+        replay_actor = model.actor(init={"count": 5})
         for ev in tx.trace:
-            replay_runner.step(ev)
-        self.assertEqual(replay_runner.state, tx.state)
+            replay_actor.step(ev)
+        self.assertEqual(replay_actor.state, tx.state)
 
         # Stale preview must be rejected by commit, and rollback must clear trace history
         stale = tx.preview("dec")
@@ -843,11 +849,11 @@ class TestSpectrePy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"stale Preview"):
             tx.commit(stale)
 
-        # Preview from a different Runner (even at matching revision 0) must be rejected
-        r1 = model.runner({"count": 5})
-        r2 = model.runner({"count": 5})
+        # Preview from a different Actor (even at matching revision 0) must be rejected
+        r1 = model.actor(init={"count": 5})
+        r2 = model.actor(init={"count": 5})
         foreign_preview = r1.preview("inc")
-        with self.assertRaisesRegex(ValueError, r"different Runner"):
+        with self.assertRaisesRegex(ValueError, r"different Actor"):
             r2.commit(foreign_preview)
         self.assertEqual(r2.state, {"count": 5})
         self.assertEqual(r2.trace, [])
@@ -862,7 +868,7 @@ class TestSpectrePy(unittest.TestCase):
             tx.preview("bad")
 
         # history_limit is respected by commit
-        bounded_tx = model.runner({"count": 5}, history_limit=1)
+        bounded_tx = model.actor(init={"count": 5}, history_limit=1)
         bp1 = bounded_tx.preview("inc")
         bounded_tx.commit(bp1)
         bp2 = bounded_tx.preview("dec")
@@ -874,11 +880,12 @@ class TestSpectrePy(unittest.TestCase):
             tx.validate({"count": -1})
 
         # check_rules=False skips invariant checks
-        unchecked = model.runner(check_rules=False)
+        unchecked = model.actor(check_rules=False)
         nxt_bad, _ = unchecked.preview("bad")
         self.assertEqual(nxt_bad, {"count": -1})
-        s_bad, _ = unchecked.step("bad")
-        self.assertEqual(s_bad, {"count": -1})
+        out_bad = unchecked.step("bad")
+        self.assertTrue(out_bad.accepted)
+        self.assertEqual(out_bad.state, {"count": -1})
 
 
 class TestAsyncioDriver(unittest.IsolatedAsyncioTestCase):
@@ -1022,7 +1029,7 @@ class TestTransitionNoneRejection(unittest.TestCase):
                 return (("closed", n), [])
             return None
 
-        model = spectre.Model(
+        model = spectre.Machine(
             init=("open", 0),
             transition=transition,
             events=lambda _s: ["inc", "close", "ignored"],
@@ -1036,13 +1043,15 @@ class TestTransitionNoneRejection(unittest.TestCase):
         self.assertEqual(rep.states_explored, 6)
         self.assertEqual(rep.transitions_checked, 5)
 
-        runner = model.runner()
-        nxt, fx = runner.step("ignored")
-        self.assertEqual(nxt, ("open", 0))
-        self.assertEqual(fx, [])
-        nxt, fx = runner.step("inc")
-        self.assertEqual(nxt, ("open", 1))
-        self.assertEqual(fx, ["inc_fx"])
+        actor = model.actor()
+        out = actor.step("ignored")
+        self.assertFalse(out.accepted)
+        self.assertEqual(out.state, ("open", 0))
+        self.assertEqual(out.effects, [])
+        out = actor.step("inc")
+        self.assertTrue(out.accepted)
+        self.assertEqual(out.state, ("open", 1))
+        self.assertEqual(out.effects, ["inc_fx"])
 
         # Soundness: post rules still run when transition returns None
         strict = model.post(
@@ -1054,10 +1063,10 @@ class TestTransitionNoneRejection(unittest.TestCase):
         self.assertEqual(rep_fail.violation.kind, "post")
         self.assertEqual(rep_fail.violation.rule, "must_handle_ignored")
         with self.assertRaises(AssertionError):
-            strict.runner().step("ignored")
+            strict.actor().step("ignored")
 
     def test_empty_exploration_lint_without_state_key(self) -> None:
-        empty_model = spectre.Model(
+        empty_model = spectre.Machine(
             init="idle",
             transition=lambda s, _ev: (s, []),
             events=lambda _s: [],
@@ -1072,7 +1081,7 @@ class TestTransitionNoneRejection(unittest.TestCase):
             rep.assert_ok()
 
         # Terminal initial state must NOT emit empty_exploration
-        term_model = spectre.Model(
+        term_model = spectre.Machine(
             init="done",
             transition=lambda s, _ev: (s, []),
             events=lambda _s: [],
@@ -1096,7 +1105,7 @@ class TestTransitionNoneRejection(unittest.TestCase):
                 return (s, [])
             return (s, [])
 
-        model = spectre.Model(
+        model = spectre.Machine(
             init={},
             transition=transition,
             events=lambda _s: ["ab", "ba", "boom"],
@@ -1115,7 +1124,7 @@ class TestTransitionNoneRejection(unittest.TestCase):
             s[e] += 1
             return s, []
 
-        model = spectre.Model(
+        model = spectre.Machine(
             init=[0, 0],
             transition=mutating_transition,
             events=lambda _s: [0, 1],
@@ -1126,7 +1135,7 @@ class TestTransitionNoneRejection(unittest.TestCase):
             model.verify(100)
 
         # 2. Rust BFS / keyed path (`state_key`)
-        keyed_model = spectre.Model(
+        keyed_model = spectre.Machine(
             init=[0, 0],
             transition=mutating_transition,
             events=lambda _s: [0, 1],
@@ -1141,7 +1150,7 @@ class TestTransitionNoneRejection(unittest.TestCase):
             s["x"] += e
             return s, []
 
-        cancel_model = spectre.Model(
+        cancel_model = spectre.Machine(
             init={"x": 0},
             transition=canceling_transition,
             events=lambda _s: [1, -1],
@@ -1171,7 +1180,7 @@ class TestTransitionNoneRejection(unittest.TestCase):
                 return BoomState(s.x), []
             return None
 
-        model = spectre.Model(
+        model = spectre.Machine(
             init=SafeState(0),
             transition=transition,
             events=lambda _s: ["go_safe", "go_armed", "step"],
@@ -1201,7 +1210,7 @@ class TestTransitionNoneRejection(unittest.TestCase):
                 return Door.BROKEN, []
             return None
 
-        model = spectre.Model(
+        model = spectre.Machine(
             init=Door.LOCKED,
             transition=transition,
             events=lambda _s: ["unlock", "lock", "slam"],
@@ -1223,7 +1232,7 @@ class TestTransitionNoneRejection(unittest.TestCase):
         class ColorB(enum.Enum):
             RED = 1
 
-        enum_collision = spectre.Model(
+        enum_collision = spectre.Machine(
             init=ColorA.RED,
             transition=lambda s, ev: (ColorB.RED, []) if ev == "swap" and s is ColorA.RED else None,
             events=lambda _s: ["swap"],
@@ -1250,7 +1259,7 @@ class TestTransitionNoneRejection(unittest.TestCase):
                 return ["fire"]
             return []
 
-        model = spectre.Model(
+        model = spectre.Machine(
             init="safe",
             transition=transition,
             events=events,
@@ -1281,7 +1290,7 @@ class TestTransitionNoneRejection(unittest.TestCase):
                 return ["step"]
             return []
 
-        model = spectre.Model(
+        model = spectre.Machine(
             init="start",
             transition=transition,
             events=events,
@@ -1294,7 +1303,7 @@ class TestTransitionNoneRejection(unittest.TestCase):
 
     def test_allow_phase_transitions_matches_rust_on_same_phase_steps(self):
         # Effect-emitting A -> A must fail when only [("A", "B")] is allowed
-        m_effect = spectre.Model(
+        m_effect = spectre.Machine(
             init="A",
             transition=lambda s, ev: ("A", ["ping"]) if (s == "A" and ev == "emit") else (("B", []) if (s == "A" and ev == "go") else None),
             events=lambda s: ["emit", "go"] if s == "A" else [],
@@ -1308,7 +1317,7 @@ class TestTransitionNoneRejection(unittest.TestCase):
         self.assertEqual(rep_effect.violation.trace, ["emit"])
 
         # Rejected event in A (returns None -> post sees A -> A) must fail when only [("A", "B")] is allowed
-        m_reject = spectre.Model(
+        m_reject = spectre.Machine(
             init="A",
             transition=lambda s, ev: ("B", []) if (s == "A" and ev == "go") else None,
             events=lambda s: ["noop", "go"] if s == "A" else [],
@@ -1326,22 +1335,22 @@ class TestTransitionNoneRejection(unittest.TestCase):
             s["count"] += 1
             return s, []
 
-        model = spectre.Model(
+        model = spectre.Machine(
             init={"count": 0},
             transition=mutating_transition,
             events=["inc"],
             phase=lambda s: "ok",
         )
-        r = model.runner()
+        r = model.actor()
         with self.assertRaisesRegex(ValueError, "mutated input state in place"):
             r.preview("inc")
-        r2 = model.runner({"count": 0})
+        r2 = model.actor(init={"count": 0})
         with self.assertRaisesRegex(ValueError, "mutated input state in place"):
             r2.step("inc")
 
 
 class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
-    def _make_model(self) -> spectre.Model:
+    def _make_model(self) -> spectre.Machine:
         def transition(s: dict, ev: str):
             if s["done"]:
                 return None
@@ -1351,7 +1360,7 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
                 return ({"step": s["step"] + 1, "done": True}, [])
             return None
 
-        return spectre.Model(
+        return spectre.Machine(
             init={"step": 0, "done": False},
             transition=transition,
             events=["emit_two", "finish"],
@@ -1586,7 +1595,7 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
                 "processed": [*state["processed"], ev],
             }, []
 
-        model = spectre.Model(
+        model = spectre.Machine(
             init={"total": 0, "processed": []},
             transition=transition,
             events=lambda _s: [],
@@ -1622,7 +1631,7 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
 
         # Regular `post` runs on rejected `None` transitions and fails when requiring progress.
         regular_post_report = (
-            spectre.Model(
+            spectre.Machine(
                 {"n": 0},
                 transition=transition,
                 events=lambda _s: ["rejected", "accept"],
@@ -1638,7 +1647,7 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
 
         # `post_accepted` skips rejected `None` transitions and passes when accepted steps advance.
         pass_report = (
-            spectre.Model(
+            spectre.Machine(
                 {"n": 0},
                 transition=transition,
                 events=lambda _s: ["rejected", "accept"],
@@ -1655,7 +1664,7 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
 
         # `post_accepted` fails when an accepted transition violates it (both batched BFS and Rust BFS).
         fail_model = (
-            spectre.Model(
+            spectre.Machine(
                 {"n": 0},
                 transition=transition,
                 events=lambda _s: ["rejected", "accept"],
@@ -1673,7 +1682,7 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
 
         # Rust BFS path (triggered by `in_phase`) also enforces `post_accepted` and reports non-zero stats.
         rust_bfs_fail = (
-            spectre.Model(
+            spectre.Machine(
                 {"n": 0},
                 transition=transition,
                 events=lambda _s: ["rejected", "accept"],
@@ -1690,12 +1699,14 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(rust_bfs_fail.states_explored, 0)
         self.assertGreater(rust_bfs_fail.transitions_explored, 0)
 
-        # Runner also skips `post_accepted` on rejected `None` steps and enforces it on accepted steps.
-        runner = fail_model.runner()
-        runner.step("rejected")
-        runner.step("accept")
+        # Actor also skips `post_accepted` on rejected `None` steps and enforces it on accepted steps.
+        actor = fail_model.actor()
+        rej = actor.step("rejected")
+        self.assertFalse(rej.accepted)
+        acc = actor.step("accept")
+        self.assertTrue(acc.accepted)
         with self.assertRaisesRegex(AssertionError, r"FAIL \[post\] no_reach_two"):
-            runner.step("accept")
+            actor.step("accept")
 
 
 if __name__ == "__main__":

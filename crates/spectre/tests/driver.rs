@@ -138,7 +138,7 @@ fn block_on_ready<F: Future>(fut: F) -> F::Output {
 }
 
 #[test]
-fn standalone_actor_dispatch_and_try_drive_drains_followups_until_terminal() {
+fn standalone_actor_step_and_try_drive_drains_followups_until_terminal() {
     let mut actor = Actor::<JobMachine>::standalone(
         JobState {
             count: 0,
@@ -149,8 +149,9 @@ fn standalone_actor_dispatch_and_try_drive_drains_followups_until_terminal() {
     assert_eq!(actor.phase(), JobPhase::Running);
     assert!(!actor.is_terminal());
 
-    let fx = actor.dispatch(&JobEvent::Tick);
-    assert!(fx.is_empty());
+    let outcome = actor.step(&JobEvent::Tick);
+    assert!(outcome.accepted);
+    assert!(outcome.effects.is_empty());
     assert_eq!(actor.state().count, 1);
 
     let mut seen = Vec::new();

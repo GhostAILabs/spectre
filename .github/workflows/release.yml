@@ -285,7 +285,7 @@ jobs:
           "${{ runner.temp }}/spectre-wheel-smoke/bin/pip" install --no-deps bindings/python/dist/*.whl
           "${{ runner.temp }}/spectre-wheel-smoke/bin/python" - <<'PY'
           import spectre
-          report = spectre.Model(
+          report = spectre.Machine(
               0,
               transition=lambda s, ev: (s + ev, []),
               events=lambda s: [1] if s < 2 else [],
@@ -303,7 +303,7 @@ jobs:
             pip install --no-deps /dist/*.whl
             python3 - <<'"'"'PY'"'"'
           import spectre
-          report = spectre.Model(
+          report = spectre.Machine(
               0,
               transition=lambda s, ev: (s + ev, []),
               events=lambda s: [1] if s < 2 else [],
@@ -323,7 +323,7 @@ jobs:
           "${RUNNER_TEMP}/spectre-wheel-smoke/Scripts/pip.exe" install --no-deps bindings/python/dist/*.whl
           "${RUNNER_TEMP}/spectre-wheel-smoke/Scripts/python.exe" - <<'PY'
           import spectre
-          report = spectre.Model(
+          report = spectre.Machine(
               0,
               transition=lambda s, ev: (s + ev, []),
               events=lambda s: [1] if s < 2 else [],
@@ -445,7 +445,7 @@ jobs:
         shell: bash
         working-directory: bindings/typescript
         run: |
-          node -e "const { Model } = require('./index.js'); const r = new Model({ init: 0, transition: (s, ev) => [s + ev, []], events: (s) => s < 2 ? [1] : [], phase: String, terminal: (s) => s === 2 }).invariant('bounded', (s) => s <= 2).verify(100).assertOk(); if (!r.exhaustive || r.statesExplored !== 3) process.exit(1); console.log('Node smoke-test passed:', r.statesExplored, 'states');"
+          node -e "const { Machine } = require('./index.js'); const r = new Machine({ init: 0, transition: (s, ev) => [s + ev, []], events: (s) => s < 2 ? [1] : [], phase: String, terminal: (s) => s === 2 }).invariant('bounded', (s) => s <= 2).verify(100).assertOk(); if (!r.exhaustive || r.statesExplored !== 3) process.exit(1); console.log('Node smoke-test passed:', r.statesExplored, 'states');"
 
       - name: Build & smoke-test musl native addon in Alpine container (${{ matrix.platform_arch }})
         if: ${{ matrix.musl }}
@@ -463,7 +463,7 @@ jobs:
               cp /tmp/spectre-musl-target/release/libspectre_js.so "bindings/typescript/spectre_js.${PLATFORM_ARCH}.node"
               chmod 644 "bindings/typescript/spectre_js.${PLATFORM_ARCH}.node"
               cd bindings/typescript
-              node -e "const { Model } = require(\"./index.js\"); const r = new Model({ init: 0, transition: (s, ev) => [s + ev, []], events: (s) => s < 2 ? [1] : [], phase: String, terminal: (s) => s === 2 }).invariant(\"bounded\", (s) => s <= 2).verify(100).assertOk(); if (!r.exhaustive || r.statesExplored !== 3) process.exit(1); console.log(\"Alpine musl Node smoke-test passed:\", r.statesExplored, \"states\");"
+              node -e "const { Machine } = require(\"./index.js\"); const r = new Machine({ init: 0, transition: (s, ev) => [s + ev, []], events: (s) => s < 2 ? [1] : [], phase: String, terminal: (s) => s === 2 }).invariant(\"bounded\", (s) => s <= 2).verify(100).assertOk(); if (!r.exhaustive || r.statesExplored !== 3) process.exit(1); console.log(\"Alpine musl Node smoke-test passed:\", r.statesExplored, \"states\");"
             '
 
       - name: Upload native addon artifact
@@ -508,7 +508,7 @@ jobs:
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/LICENSE"
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/README.md"
           rm -f "/tmp/${TARBALL}"
-          node -e "const { Model } = require('./index.js'); const r = new Model({ init: 0, transition: (s, ev) => [s + ev, []], events: (s) => s < 2 ? [1] : [], phase: String, terminal: (s) => s === 2 }).invariant('bounded', (s) => s <= 2).verify(100).assertOk(); if (!r.exhaustive || r.statesExplored !== 3) process.exit(1);"
+          node -e "const { Machine } = require('./index.js'); const r = new Machine({ init: 0, transition: (s, ev) => [s + ev, []], events: (s) => s < 2 ? [1] : [], phase: String, terminal: (s) => s === 2 }).invariant('bounded', (s) => s <= 2).verify(100).assertOk(); if (!r.exhaustive || r.statesExplored !== 3) process.exit(1);"
 
       - name: Publish npm package (skip if already published)
         working-directory: bindings/typescript

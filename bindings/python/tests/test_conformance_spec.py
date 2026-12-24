@@ -1,7 +1,7 @@
 """Shared cross-language conformance spec runner (Python).
 
 Loads `conformance/spec.json` and verifies every test vector against the Python
-binding (`spectre.Model`), guaranteeing identical results with Rust and TypeScript.
+binding (`spectre.Machine`), guaranteeing identical results with Rust and TypeScript.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import spectre
 SPEC_PATH = pathlib.Path(__file__).resolve().parents[3] / "conformance" / "spec.json"
 
 
-def _build_model(case: dict[str, Any]) -> spectre.Model:
+def _build_model(case: dict[str, Any]) -> spectre.Machine:
     m = case["machine"]
     limit: int = m["limit"]
     allow_stuck: bool = m["allow_stuck"]
@@ -80,7 +80,7 @@ def _build_model(case: dict[str, Any]) -> spectre.Model:
             out.append("jump_bad")
         return out
 
-    model = spectre.Model(
+    model = spectre.Machine(
         {"phase": "init", "count": 0},
         transition=transition,
         events=events,

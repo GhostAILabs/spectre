@@ -10,13 +10,13 @@ use crate::{HasPhase, Machine};
 /// Maximum number of distinct event labels rendered on a single edge before summarizing.
 const MAX_EDGE_LABELS: usize = 4;
 
-/// Default maximum number of unique states explored by [`crate::verify::Model::graph`].
+/// Default maximum number of unique states explored by [`crate::verify::Verifier::graph`].
 pub const DEFAULT_MAX_STATES: usize = 10_000;
 
 /// Directed graph of coarse machine phases extracted via bounded BFS.
 ///
-/// Most callers construct a `PhaseGraph` via [`crate::verify::Model::graph`] or
-/// [`crate::verify::KeyedModel::graph`], or directly via [`PhaseGraph::from_machine`].
+/// Most callers construct a `PhaseGraph` via [`crate::verify::Verifier::graph`] or
+/// [`crate::verify::KeyedVerifier::graph`], or directly via [`PhaseGraph::from_machine`].
 ///
 /// # Example
 ///

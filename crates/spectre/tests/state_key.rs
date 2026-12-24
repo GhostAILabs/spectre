@@ -1,7 +1,7 @@
 #![cfg(feature = "verify")]
 
 use spectre::verify::engine::verify_with_key;
-use spectre::verify::{Model, RuleSet, VerifyConfig, VerifyResultExt, ViolationKind};
+use spectre::verify::{RuleSet, Verifier, VerifyConfig, VerifyResultExt, ViolationKind};
 use spectre::{HasPhase, Machine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -13,7 +13,7 @@ enum UploadPhase {
 }
 
 /// Intentionally does NOT implement `Hash` to verify that `verify_with_key`
-/// and `Model::state_key` only require the projected key `K` to be `Eq + Hash`.
+/// and `Verifier::state_key` only require the projected key `K` to be `Eq + Hash`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct UploadState {
     phase: UploadPhase,
@@ -127,7 +127,7 @@ fn state_key_terminates_exhaustively_with_unbounded_payload_and_id() {
         .can_always_reach_terminal()
         .terminal_immutable();
 
-    let model = Model::with_ctx(upload_init(), max_body, upload_events, rules)
+    let model = Verifier::with_ctx(upload_init(), max_body, upload_events, rules)
         .state_key(|s: &UploadState| (s.phase, s.body.len()));
 
     let report = model.verify(100).assert_ok();
@@ -160,7 +160,7 @@ fn state_key_terminates_exhaustively_with_unbounded_payload_and_id() {
     );
     assert_eq!(report.phases_covered, 4);
 
-    // KeyedModel::graph deduplicates via state_key without turbofish
+    // KeyedVerifier::graph deduplicates via state_key without turbofish
     let graph = model.graph();
     assert_eq!(graph.initial, UploadPhase::Idle);
     assert_eq!(graph.phases.len(), 4);
@@ -202,7 +202,7 @@ fn state_key_catches_invariant_and_phase_scoped_violations() {
                 .ok_or("body exceeded 1 byte")
         });
 
-    let model = Model::with_ctx(upload_init(), max_body, upload_events, rules)
+    let model = Verifier::with_ctx(upload_init(), max_body, upload_events, rules)
         .state_key(|s: &UploadState| (s.phase, s.body.len()));
 
     let err = model
@@ -265,7 +265,7 @@ fn state_key_catches_liveness_violation() {
     }
 
     let rules = RuleSet::<StuckMachine>::new().can_always_reach_terminal();
-    let err = Model::new(
+    let err = Verifier::new(
         StuckState {
             phase: UploadPhase::Idle,
             seq: 0,
@@ -287,7 +287,7 @@ fn state_key_warns_when_collision_merges_phases_or_terminal_status() {
     let max_body = 3;
     // Deliberately unsound key that separates Idle from everything else, so Receiving
     // (non-terminal) is expanded and collides with Done/Failed (terminal, different phase).
-    let report = Model::with_ctx(
+    let report = Verifier::with_ctx(
         upload_init(),
         max_body,
         upload_events,
@@ -462,7 +462,7 @@ fn bad_state_key_preserving_phase_and_terminal_fails_fast() {
     // `Active { armed: false }` with `Active { armed: true }` where 1 step hits a bug.
     // Behavioral congruence check catches the violation directly!
     let direct_rules = RuleSet::<DirectTrapMachine>::new().never("never_explode", |s| s.exploded);
-    let err = Model::new(init.clone(), events, direct_rules)
+    let err = Verifier::new(init.clone(), events, direct_rules)
         .state_key(|s: &TrapState| s.phase)
         .verify(100)
         .expect_err("1-step congruence check must catch violation hidden behind bad state_key");
@@ -475,7 +475,7 @@ fn bad_state_key_preserving_phase_and_terminal_fails_fast() {
     // 1-step congruence check sees different next_key values and emits `state_key_soundness`!
     let two_step_rules =
         RuleSet::<TwoStepTrapMachine>::new().never("never_explode", |s| s.exploded);
-    let report = Model::new(init, events, two_step_rules)
+    let report = Verifier::new(init, events, two_step_rules)
         .state_key(|s: &TrapState| s.phase)
         .verify(100)
         .expect("no 1-step violation, should emit soundness lint");
@@ -504,7 +504,7 @@ fn bad_state_key_behavioral_mismatch_panics_on_assert_ok() {
         TrapPhase::Done => vec![],
     };
     let rules = RuleSet::<TwoStepTrapMachine>::new().never("never_explode", |s| s.exploded);
-    Model::new(init, events, rules)
+    Verifier::new(init, events, rules)
         .state_key(|s: &TrapState| s.phase)
         .verify(100)
         .assert_ok();
@@ -614,7 +614,7 @@ fn state_key_three_way_collision_catches_third_diverging_state() {
     //   1st (`variant: 0`, canonical rep) and 2nd (`variant: 1`) are behaviorally identical,
     //   3rd (`variant: 2`) diverges into a bug on `Step`.
     // Keyed BFS must check EVERY distinct colliding state, not stop after the 2nd!
-    let err = Model::new(init, events, rules)
+    let err = Verifier::new(init, events, rules)
         .state_key(|s: &ThreeWayState| s.phase)
         .verify(100)
         .expect_err("N-way congruence check must catch 3rd colliding state diverging into a bug");
@@ -710,7 +710,7 @@ fn state_key_catches_colliding_states_with_different_enabled_events() {
     };
 
     let model =
-        Model::new(init, events, RuleSet::<ArmMachine>::new()).state_key(|s: &ArmState| s.phase);
+        Verifier::new(init, events, RuleSet::<ArmMachine>::new()).state_key(|s: &ArmState| s.phase);
 
     let report = model.verify(100).expect("should emit soundness lint");
     assert!(
@@ -789,7 +789,7 @@ fn state_key_catches_colliding_states_with_different_effects_of_same_length() {
         TrapPhase::Primed | TrapPhase::Done => vec![],
     };
 
-    let report = Model::new(init, events, RuleSet::<EffectDiffMachine>::new())
+    let report = Verifier::new(init, events, RuleSet::<EffectDiffMachine>::new())
         .state_key(|s: &TrapState| s.phase)
         .verify(100)
         .expect("should emit soundness lint");

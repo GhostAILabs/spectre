@@ -10,7 +10,7 @@
 //!    spawning.
 //!
 //! For synchronous or single-event driving without a [`Driver<M>`] implementation, use
-//! [`Actor::standalone`] (`Actor<M, ()>`), which provides [`Actor::dispatch`], [`Actor::drive`],
+//! [`Actor::standalone`] (`Actor<M, ()>`), which provides [`Actor::step`], [`Actor::drive`],
 //! [`Actor::try_drive`], and [`Actor::run_async`].
 //!
 //! Additional specialized drivers live in this module:
@@ -31,7 +31,7 @@ use std::collections::VecDeque;
 
 use crate::{HasPhase, Machine};
 
-pub use actor::Actor;
+pub use actor::{Actor, StepOutcome};
 pub use closure::{FnDriver, fn_driver};
 pub use reconcile::{ReconcileDriver, ReconcileOutcome};
 #[cfg(feature = "tokio")]

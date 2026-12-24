@@ -2,7 +2,7 @@
 from statistics import median
 from time import perf_counter
 
-from spectre import Model
+from spectre import Machine
 
 
 def transition(state, axis):
@@ -13,7 +13,7 @@ def transition(state, axis):
 
 def sample():
     start = perf_counter()
-    report = Model(
+    report = Machine(
         [0, 0],
         transition=transition,
         events=lambda _: [0, 1],

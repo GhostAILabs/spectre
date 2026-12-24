@@ -1,4 +1,4 @@
-"""HTTP/1.1 echo server with keep-alive built with `spectre.Model` + `Actor` (Python).
+"""HTTP/1.1 echo server with keep-alive built with `spectre.Machine` + `Actor` (Python).
 
 Proves:
 - `Content-Length` and `Transfer-Encoding` never co-occur (prevents CL+TE request smuggling).
@@ -373,7 +373,7 @@ def make_state_key(max_body: int):
 
 
 # ---------------------------------------------------------------------------
-# Verification Model
+# Verification Machine
 # ---------------------------------------------------------------------------
 
 EVENTS = [
@@ -419,10 +419,10 @@ def make_model(
     events=None,
     *,
     require_all_phases: bool = True,
-) -> spectre.Model:
+) -> spectre.Machine:
     ev_list = EVENTS if events is None else events
     model = (
-        spectre.Model(
+        spectre.Machine(
             make_conn(),
             transitions=make_transitions(max_body),
             events=lambda _s: ev_list,
@@ -516,7 +516,7 @@ def verify_split_line_detection() -> None:
             )
         return real_on_headers(s, ev)
 
-    buggy_model = spectre.Model(
+    buggy_model = spectre.Machine(
         make_conn(),
         transitions={**real_transitions, "ReadingHeaders": buggy_on_headers},
         events=lambda _s: split_events,

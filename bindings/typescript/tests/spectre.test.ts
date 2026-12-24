@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import * as spectre from "../index";
-import { checkLockOrder, Model } from "../index";
+import { checkLockOrder, Machine } from "../index";
 
 // ---------------------------------------------------------------------------
 // Realistic Payment State Machine
@@ -105,7 +105,7 @@ const PAYMENT_EVENTS: PaymentEvent[] = [
 ];
 
 describe("spectre-fsm", () => {
-  test("public exports are strictly minimal (Model, Actor, checkLockOrder, and SMT prover)", () => {
+  test("public exports are strictly minimal (Machine, Actor, checkLockOrder, and SMT prover)", () => {
     const exportedKeys = Object.keys(spectre)
       .filter((k) => k !== "default")
       .sort();
@@ -113,7 +113,7 @@ describe("spectre-fsm", () => {
       "Actor",
       "BuiltIn",
       "Cvc5",
-      "Model",
+      "Machine",
       "SmtBackend",
       "SmtProof",
       "SmtReport",
@@ -124,8 +124,8 @@ describe("spectre-fsm", () => {
     ]);
   });
 
-  test("Model.verify exhaustively verifies a valid Payment state machine", () => {
-    const model = new Model<PaymentState, PaymentEvent, PaymentEffect, undefined, PaymentStatus>({
+  test("Machine.verify exhaustively verifies a valid Payment state machine", () => {
+    const model = new Machine<PaymentState, PaymentEvent, PaymentEffect, undefined, PaymentStatus>({
       init: PAYMENT_INIT,
       transition: (s, e) => paymentTransition(s, e, false),
       events: () => PAYMENT_EVENTS,
@@ -175,8 +175,8 @@ describe("spectre-fsm", () => {
     expect("json" in report).toBe(false);
   });
 
-  test("Model.verify seamlessly fuzzes when BFS cap is reached and is deterministic with rngSeed", () => {
-    const model = new Model<PaymentState, PaymentEvent, PaymentEffect>({
+  test("Machine.verify seamlessly fuzzes when BFS cap is reached and is deterministic with rngSeed", () => {
+    const model = new Machine<PaymentState, PaymentEvent, PaymentEffect>({
       init: PAYMENT_INIT,
       transition: (s, e) => paymentTransition(s, e, false),
       events: () => PAYMENT_EVENTS,
@@ -205,14 +205,14 @@ describe("spectre-fsm", () => {
     expect(r1.violation).toBeUndefined();
   });
 
-  test("Model.verify supports multiple seeds and validates missing init/empty seeds", () => {
+  test("Machine.verify supports multiple seeds and validates missing init/empty seeds", () => {
     const midSeed: PaymentState = {
       status: "Captured",
       authorized: 20,
       captured: 10,
       refunded: 0,
     };
-    const okModel = new Model<PaymentState, PaymentEvent, PaymentEffect>({
+    const okModel = new Machine<PaymentState, PaymentEvent, PaymentEffect>({
       init: PAYMENT_INIT,
       transition: (s, e) => paymentTransition(s, e, false),
       events: () => PAYMENT_EVENTS,
@@ -224,7 +224,7 @@ describe("spectre-fsm", () => {
     expect(ok.exhaustive).toBe(true);
 
     // Bug reachable in 1 step from midSeed
-    const buggyModel = new Model<PaymentState, PaymentEvent, PaymentEffect>({
+    const buggyModel = new Machine<PaymentState, PaymentEvent, PaymentEffect>({
       init: PAYMENT_INIT,
       transition: (s, e) => paymentTransition(s, e, true),
       events: () => PAYMENT_EVENTS,
@@ -243,7 +243,7 @@ describe("spectre-fsm", () => {
     expect(() => okModel.verify({ seeds: [] })).toThrow(TypeError);
     expect(() =>
       // @ts-expect-error testing missing init
-      new Model({
+      new Machine({
         transition: (s: PaymentState) => [s, []],
         events: () => [],
         phase: (s: PaymentState) => s.status,
@@ -252,7 +252,7 @@ describe("spectre-fsm", () => {
   });
 
   test("buggy Payment machine fails with minimal native TS counterexample trace", () => {
-    const report = new Model<PaymentState, PaymentEvent, PaymentEffect>({
+    const report = new Machine<PaymentState, PaymentEvent, PaymentEffect>({
       init: PAYMENT_INIT,
       transition: (s, e) => paymentTransition(s, e, true),
       events: () => PAYMENT_EVENTS,
@@ -286,7 +286,7 @@ describe("spectre-fsm", () => {
     }
     type CounterEvent = { kind: "Inc" } | { kind: "Noise" };
 
-    const report = new Model<CounterState, CounterEvent, never>({
+    const report = new Machine<CounterState, CounterEvent, never>({
       init: { count: 0, noise: 0 },
       transition: (s, e) => {
         if (e.kind === "Inc") {
@@ -319,7 +319,7 @@ describe("spectre-fsm", () => {
   });
 
   test("pre-condition and post-condition failures report exact lowercase kind, rule, and trace", () => {
-    const preReport = new Model<{ x: number }, { step: number }, string>({
+    const preReport = new Machine<{ x: number }, { step: number }, string>({
       init: { x: 0 },
       transition: (s, e) => [{ x: s.x + e.step }, ["stepped"]],
       events: () => [{ step: 1 }, { step: -1 }],
@@ -337,7 +337,7 @@ describe("spectre-fsm", () => {
     expect(preReport.violation!.message).toBe("negative step rejected");
     expect(preReport.violation!.trace).toEqual([{ step: -1 }]);
 
-    const postReport = new Model<{ x: number }, { step: number }, string>({
+    const postReport = new Machine<{ x: number }, { step: number }, string>({
       init: { x: 0 },
       transition: (s, e) => [{ x: s.x + e.step }, []],
       events: () => [{ step: 1 }],
@@ -479,7 +479,7 @@ describe("spectre-fsm", () => {
 
   test("JS exceptions inside callbacks propagate cleanly without poisoning runtime", () => {
     expect(() =>
-      new Model({
+      new Machine({
         init: { n: 0 },
         transition: () => {
           throw new Error("boom in transition");
@@ -489,7 +489,7 @@ describe("spectre-fsm", () => {
       }).verify()
     ).toThrow("boom in transition");
 
-    const ok = new Model({
+    const ok = new Machine({
       init: { n: 0 },
       transition: (s) => [s, []],
       events: () => ["noop"],
@@ -499,7 +499,7 @@ describe("spectre-fsm", () => {
   });
 
   test("report.formatPretty() renders human-scannable PASS and FAIL output", () => {
-    const passReport = new Model({
+    const passReport = new Machine({
       init: { n: 0 },
       transition: (s) => [s, []],
       events: () => ["noop"],
@@ -510,7 +510,7 @@ describe("spectre-fsm", () => {
       /^PASS \(exhaustive\): \d+ states, \d+ transitions, \d+ phases$/
     );
 
-    const failReport = new Model<{ n: number }, string>({
+    const failReport = new Machine<{ n: number }, string>({
       init: { n: 0 },
       transition: (s, ev) => [ev === "inc" ? { n: s.n + 1 } : s, []],
       events: () => ["inc"],
@@ -529,7 +529,7 @@ describe("spectre-fsm", () => {
   });
 
   test("report.assertOk() handles passing, truncated, lints, fuzzing, and failing reports with seedIndex", () => {
-    const okReport = new Model({
+    const okReport = new Machine({
       init: { n: 0 },
       transition: (s) => [{ n: Math.min(s.n + 1, 2) }, []],
       events: () => ["inc"],
@@ -538,7 +538,7 @@ describe("spectre-fsm", () => {
     expect(okReport.assertOk()).toBe(okReport);
     expect(okReport.assertOk({ exhaustive: true })).toBe(okReport);
 
-    const boundedReport = new Model({
+    const boundedReport = new Machine({
       init: { n: 0 },
       transition: (s) => [{ n: s.n + 1 }, []],
       events: () => ["inc"],
@@ -549,7 +549,7 @@ describe("spectre-fsm", () => {
     );
     expect(boundedReport.assertOk({ exhaustive: false })).toBe(boundedReport);
 
-    const fuzzReport = new Model({
+    const fuzzReport = new Machine({
       init: { n: 0 },
       transition: (s) => [{ n: s.n + 1 }, []],
       events: () => ["inc"],
@@ -560,7 +560,7 @@ describe("spectre-fsm", () => {
     );
     expect(fuzzReport.assertOk({ exhaustive: false })).toBe(fuzzReport);
 
-    const lintReport = new Model({
+    const lintReport = new Machine({
       init: { n: 0 },
       transition: (s) => [{ n: Math.min(s.n + 1, 2) }, []],
       events: () => ["inc"],
@@ -571,7 +571,7 @@ describe("spectre-fsm", () => {
     expect(() => lintReport.assertOk()).toThrow("lint warning");
     expect(lintReport.assertOk({ allowLints: true })).toBe(lintReport);
 
-    const failReport = new Model<{ n: number; bad: boolean }, string>({
+    const failReport = new Machine<{ n: number; bad: boolean }, string>({
       init: { n: 0, bad: false },
       transition: (s) => [{ n: s.bad ? s.n + 1 : 0, bad: s.bad }, []],
       events: () => ["step"],
@@ -593,9 +593,9 @@ describe("spectre-fsm", () => {
     );
   });
 
-  test("Model supports static & dynamic events, ctx, verify, replay, and checked runner", () => {
+  test("Machine supports static & dynamic events, ctx, verify, replay, and checked runner", () => {
     const staticEvents: PaymentEvent[] = [...PAYMENT_EVENTS];
-    const paymentModel = new Model<PaymentState, PaymentEvent, PaymentEffect>({
+    const paymentModel = new Machine<PaymentState, PaymentEvent, PaymentEffect>({
       init: PAYMENT_INIT,
       transition: (s, ev) => paymentTransition(s, ev, false),
       events: staticEvents,
@@ -625,7 +625,7 @@ describe("spectre-fsm", () => {
 
     // Dynamic events function + ctx + checked runner
     const makeBuggyModel = (init: PaymentState) =>
-      new Model<PaymentState, PaymentEvent, PaymentEffect, { buggy: boolean }>({
+      new Machine<PaymentState, PaymentEvent, PaymentEffect, { buggy: boolean }>({
         init,
         ctx: { buggy: true },
         transition: (s, ev, ctx) => paymentTransition(s, ev, ctx.buggy),
@@ -652,11 +652,11 @@ describe("spectre-fsm", () => {
         authorized: 10,
         captured: 10,
         refunded: 20,
-      }).runner()
+      }).actor()
     ).toThrow(/FAIL \[invariant\] refunded_le_captured/);
 
     const buggyModel = makeBuggyModel(PAYMENT_INIT);
-    const runner = buggyModel.runner();
+    const runner = buggyModel.actor();
     expect(runner.phase).toBe("Draft");
     expect(runner.trace).toEqual([]);
 
@@ -698,7 +698,7 @@ describe("spectre-fsm", () => {
 
   test("state hashing preserves undefined properties and prevents special-type collisions", () => {
     type S = Record<string, unknown>;
-    const m = new Model<S, string>({
+    const m = new Machine<S, string>({
       init: {},
       transition: (s) => {
         if ("bad" in s) return [s, []];
@@ -717,7 +717,7 @@ describe("spectre-fsm", () => {
     expect(report.violation!.trace).toEqual(["step", "step"]);
 
     // Verify through the BFS engine that NaN and { __spectre_num: "NaN" } do not collide
-    const mSpecial = new Model<unknown, string>({
+    const mSpecial = new Machine<unknown, string>({
       init: NaN,
       transition: (s) => {
         if (typeof s === "number" && Number.isNaN(s)) {
@@ -740,8 +740,8 @@ describe("spectre-fsm", () => {
     expect(specialReport.violation!.trace).toEqual(["step", "step"]);
   });
 
-  test("Model + Runner + Actor work without events and without loading native addon", async () => {
-    const runtimeModel = new Model<{ count: number; done: boolean }, "inc" | "finish", string>({
+  test("Machine + Runner + Actor work without events and without loading native addon", async () => {
+    const runtimeModel = new Machine<{ count: number; done: boolean }, "inc" | "finish", string>({
       init: { count: 0, done: false },
       transition: (s, ev) => {
         if (s.done) return [s, []];
@@ -752,9 +752,10 @@ describe("spectre-fsm", () => {
       terminal: (s) => s.done,
     }).invariant("non_negative", (s) => s.count >= 0);
 
-    // Runner works without `events`
-    const r = runtimeModel.runner();
+    // Sync Actor works without `events`
+    const r = runtimeModel.actor();
     expect(r.step("inc")).toEqual({
+      accepted: true,
       state: { count: 1, done: false },
       effects: ["tick"],
     });
@@ -776,18 +777,18 @@ describe("spectre-fsm", () => {
     expect(() => runtimeModel.verify()).toThrow(/`events` is required/);
     expect(() => runtimeModel.graph()).toThrow(/`events` is required/);
 
-    // Importing spectre and running Model/Runner/Actor must NOT load spectre_js.node
+    // Importing spectre and running Machine/Runner/Actor must NOT load spectre_js.node
     const proc = Bun.spawnSync(
       [
         process.execPath,
         "-e",
         `
-          const { Model } = require("./index.js");
-          const m = new Model({
+          const { Machine } = require("./index.js");
+          const m = new Machine({
             init: 0,
             transition: (s, e) => [s + e, []],
           });
-          const r = m.runner();
+          const r = m.actor();
           r.step(1);
           const loadedNative = Object.keys(require.cache).some((k) =>
             k.endsWith("spectre_js.node") || k.includes("libspectre_js")
@@ -803,7 +804,7 @@ describe("spectre-fsm", () => {
   });
 
   test("Runner supports bounded historyLimit, checkRules, preview, commit, rollback, validate", () => {
-    const model = new Model<{ count: number }, "inc" | "dec" | "bad", string>({
+    const model = new Machine<{ count: number }, "inc" | "dec" | "bad", string>({
       init: { count: 0 },
       transition: (s, ev) => {
         if (ev === "inc") return [{ count: s.count + 1 }, ["inc_fx"]];
@@ -814,14 +815,14 @@ describe("spectre-fsm", () => {
     }).invariant("non_negative", (s) => s.count >= 0);
 
     // historyLimit: 0 disables history recording completely
-    const noHist = model.runner({ historyLimit: 0 });
+    const noHist = model.actor({ historyLimit: 0 });
     noHist.step("inc");
     noHist.step("inc");
     expect(noHist.state.count).toBe(2);
     expect(noHist.trace).toEqual([]);
 
     // Bounded historyLimit retains only the last N events
-    const bounded = model.runner({ historyLimit: 2 });
+    const bounded = model.actor({ historyLimit: 2 });
     bounded.step("inc");
     bounded.step("inc");
     bounded.step("dec");
@@ -829,7 +830,7 @@ describe("spectre-fsm", () => {
     expect(bounded.trace).toEqual(["inc", "dec"]);
 
     // Transactional preview -> commit / rollback + validate
-    const tx = model.runner({ init: { count: 5 } });
+    const tx = model.actor({ init: { count: 5 } });
     expect(tx.state.count).toBe(5);
     const prev = tx.state;
     const p1 = tx.preview("inc");
@@ -858,7 +859,7 @@ describe("spectre-fsm", () => {
     expect(tx.state).toEqual({ count: 7 });
 
     // Replaying trace from init reproduces the committed state
-    const replayRunner = model.runner({ init: { count: 5 } });
+    const replayRunner = model.actor({ init: { count: 5 } });
     for (const ev of tx.trace) {
       replayRunner.step(ev);
     }
@@ -871,11 +872,11 @@ describe("spectre-fsm", () => {
     expect(tx.trace).toEqual([]);
     expect(() => tx.commit(stale)).toThrow(/stale Preview/);
 
-    // Preview from a different Runner (even at matching revision 0) must be rejected
-    const r1 = model.runner({ init: { count: 5 } });
-    const r2 = model.runner({ init: { count: 5 } });
+    // Preview from a different Actor (even at matching revision 0) must be rejected
+    const r1 = model.actor({ init: { count: 5 } });
+    const r2 = model.actor({ init: { count: 5 } });
     const foreignPreview = r1.preview("inc");
-    expect(() => r2.commit(foreignPreview)).toThrow(/different Runner/);
+    expect(() => r2.commit(foreignPreview)).toThrow(/different Actor/);
     expect(r2.state).toEqual({ count: 5 });
     expect(r2.trace).toEqual([]);
 
@@ -887,7 +888,7 @@ describe("spectre-fsm", () => {
     );
 
     // historyLimit is respected by commit
-    const boundedTx = model.runner({ init: { count: 5 }, historyLimit: 1 });
+    const boundedTx = model.actor({ init: { count: 5 }, historyLimit: 1 });
     boundedTx.commit(boundedTx.preview("inc"));
     boundedTx.commit(boundedTx.preview("dec"));
     expect(boundedTx.trace).toEqual(["dec"]);
@@ -896,13 +897,13 @@ describe("spectre-fsm", () => {
     expect(() => tx.validate({ count: -1 })).toThrow(/FAIL \[invariant\] non_negative/);
 
     // checkRules: false skips invariant checks
-    const unchecked = model.runner({ checkRules: false });
+    const unchecked = model.actor({ checkRules: false });
     expect(unchecked.preview("bad").next).toEqual({ count: -1 });
     expect(unchecked.step("bad").state).toEqual({ count: -1 });
   });
 
   test("transition returning null skips state change, checks post rules, and rejects undefined", () => {
-    const model = new Model({
+    const model = new Machine({
       init: { phase: "open", n: 0 },
       transition: (s, ev) => {
         if (s.phase === "open" && ev === "inc" && s.n < 2) {
@@ -924,12 +925,14 @@ describe("spectre-fsm", () => {
     expect(rep.statesExplored).toBe(6);
     expect(rep.transitionsExplored).toBe(5);
 
-    const runner = model.runner();
-    expect(runner.step("ignored")).toEqual({
+    const actor = model.actor();
+    expect(actor.step("ignored")).toEqual({
+      accepted: false,
       state: { phase: "open", n: 0 },
       effects: [],
     });
-    expect(runner.step("inc")).toEqual({
+    expect(actor.step("inc")).toEqual({
+      accepted: true,
       state: { phase: "open", n: 1 },
       effects: ["inc_fx"],
     });
@@ -943,21 +946,21 @@ describe("spectre-fsm", () => {
     expect(failRep.ok).toBe(false);
     expect(failRep.violation?.kind).toBe("post");
     expect(failRep.violation?.rule).toBe("must_handle_ignored");
-    expect(() => strict.runner().step("ignored")).toThrow(/FAIL \[post\] must_handle_ignored/);
+    expect(() => strict.actor().step("ignored")).toThrow(/FAIL \[post\] must_handle_ignored/);
 
     // Soundness: returning undefined MUST throw (never silently treated as rejection)
-    const buggyUndef = new Model({
+    const buggyUndef = new Machine({
       init: 0,
       transition: (_s, _ev) => undefined as unknown as [number, never[]],
       events: () => ["go"],
       phase: (s) => String(s),
     });
     expect(() => buggyUndef.verify(10)).toThrow(TypeError);
-    expect(() => buggyUndef.runner().step("go")).toThrow(TypeError);
+    expect(() => buggyUndef.actor().step("go")).toThrow(TypeError);
   });
 
   test("canonicalize preserves Set and Map insertion order", () => {
-    const model = new Model({
+    const model = new Machine({
       init: new Set<string>(),
       transition: (s, ev: string) => {
         if (s.has(ev)) return null;
@@ -976,7 +979,7 @@ describe("spectre-fsm", () => {
   });
 
   test("empty_exploration lint fires in default batched BFS without stateKey", () => {
-    const emptyModel = new Model({
+    const emptyModel = new Machine({
       init: "idle",
       transition: (s) => [s, []],
       events: () => [],
@@ -990,7 +993,7 @@ describe("spectre-fsm", () => {
     expect(() => rep.assertOk()).toThrow(/empty_exploration/);
 
     // Terminal initial state must NOT emit empty_exploration
-    const termModel = new Model({
+    const termModel = new Machine({
       init: "done",
       transition: (s) => [s, []],
       events: () => [],
@@ -1004,7 +1007,7 @@ describe("spectre-fsm", () => {
   });
 
   test("canonicalize preserves JS object insertion order", () => {
-    const model = new Model({
+    const model = new Machine({
       init: {} as Record<string, number | boolean>,
       transition: (s, ev: string) => {
         if (ev === "ab") return [{ a: 1, b: 1 }, []];
@@ -1035,7 +1038,7 @@ describe("spectre-fsm", () => {
     };
 
     // 1. Batched fast path
-    const fastModel = new Model({
+    const fastModel = new Machine({
       init: [0, 0],
       transition: mutatingTransition,
       events: () => [0, 1],
@@ -1045,7 +1048,7 @@ describe("spectre-fsm", () => {
     expect(() => fastModel.verify(100)).toThrow(/mutated input state in place/);
 
     // 2. Rust BFS / keyed path
-    const keyedModel = new Model({
+    const keyedModel = new Machine({
       init: [0, 0],
       transition: mutatingTransition,
       events: () => [0, 1],
@@ -1081,7 +1084,7 @@ describe("spectre-fsm", () => {
       }
     }
 
-    const sameShapeModel = new Model<ClassA | ClassB, string>({
+    const sameShapeModel = new Machine<ClassA | ClassB, string>({
       init: new ClassA(1),
       transition: (_s, ev) => (ev === "b" ? [new ClassB(1), []] : null),
       events: () => ["b"],
@@ -1090,7 +1093,7 @@ describe("spectre-fsm", () => {
     expect(() => sameShapeModel.verify(100)).toThrow(TypeError);
     expect(() => sameShapeModel.verify(100)).toThrow(/custom class instance/);
 
-    const privateFieldModel = new Model<WithPrivate, string>({
+    const privateFieldModel = new Machine<WithPrivate, string>({
       init: new WithPrivate(1, 0),
       transition: (s, ev) =>
         ev === "bump" ? [new WithPrivate(s.x, s.getSecret() + 1), []] : null,
@@ -1101,7 +1104,7 @@ describe("spectre-fsm", () => {
     expect(() => privateFieldModel.verify(100)).toThrow(/custom class instance/);
 
     // Built-in RegExp and typed arrays continue to canonicalize cleanly
-    const builtinModel = new Model({
+    const builtinModel = new Machine({
       init: { re: /abc/i, bytes: new Uint8Array([1, 2]) },
       transition: (s, ev: string) =>
         ev === "flip"
@@ -1115,7 +1118,7 @@ describe("spectre-fsm", () => {
   });
 
   test("fast-path shrinking respects enabled events (arm -> fire)", () => {
-    const model = new Model<string, string>({
+    const model = new Machine<string, string>({
       init: "safe",
       transition: (s, ev) => {
         if (s === "safe" && ev === "arm") return ["armed", []];
@@ -1137,7 +1140,7 @@ describe("spectre-fsm", () => {
   });
 
   test("maxDepth dead-end counting matches Rust BFS", () => {
-    const model = new Model<string, string>({
+    const model = new Machine<string, string>({
       init: "start",
       transition: (s, ev) => {
         if (s === "start" && ev === "to_leaf") return ["leaf", []];
@@ -1161,7 +1164,7 @@ describe("spectre-fsm", () => {
 
   test("symbol-keyed plain object state throws TypeError instead of false pass", () => {
     const SECRET = Symbol("secret");
-    const model = new Model<Record<symbol, number>, string>({
+    const model = new Machine<Record<symbol, number>, string>({
       init: { [SECRET]: 0 },
       transition: (s, ev) => {
         if (ev === "inc") return [{ [SECRET]: s[SECRET] + 1 }, []];
@@ -1178,7 +1181,7 @@ describe("spectre-fsm", () => {
 
   test("allowPhaseTransitions matches Rust semantics on same-phase effect and rejected steps", () => {
     // Effect-emitting A -> A must fail when only [A -> B] is allowed (tuple form)
-    const mEffectTuple = new Model<string, string, string>({
+    const mEffectTuple = new Machine<string, string, string>({
       init: "A",
       transition: (s, ev) => {
         if (s === "A" && ev === "emit") return ["A", ["ping"]];
@@ -1195,7 +1198,7 @@ describe("spectre-fsm", () => {
     expect(repEffectTuple.violation?.trace).toEqual(["emit"]);
 
     // Effect-emitting A -> A must also fail in predicate form
-    const mEffectPred = new Model<string, string, string>({
+    const mEffectPred = new Machine<string, string, string>({
       init: "A",
       transition: (s, ev) => {
         if (s === "A" && ev === "emit") return ["A", ["ping"]];
@@ -1210,7 +1213,7 @@ describe("spectre-fsm", () => {
     expect(repEffectPred.violation?.rule).toBe("allow_phase_transitions");
 
     // Rejected event in A (returns null -> post sees A -> A) must fail when only [A -> B] is allowed
-    const mRejectTuple = new Model<string, string>({
+    const mRejectTuple = new Machine<string, string>({
       init: "A",
       transition: (s, ev) => (s === "A" && ev === "go" ? ["B", []] : null),
       events: (s) => (s === "A" ? ["noop", "go"] : []),
@@ -1223,7 +1226,7 @@ describe("spectre-fsm", () => {
     expect(repRejectTuple.violation?.trace).toEqual(["noop"]);
 
     // Rejected event in A must also fail in predicate form
-    const mRejectPred = new Model<string, string>({
+    const mRejectPred = new Machine<string, string>({
       init: "A",
       transition: (s, ev) => (s === "A" && ev === "go" ? ["B", []] : null),
       events: (s) => (s === "A" ? ["noop", "go"] : []),
@@ -1235,7 +1238,7 @@ describe("spectre-fsm", () => {
   });
 
   test("numeric phases work cleanly with transitions map", () => {
-    const model = new Model<number, string, never, undefined, number>({
+    const model = new Machine<number, string, never, undefined, number>({
       init: 0,
       phases: [0, 1],
       phase: (s) => s,
@@ -1253,7 +1256,7 @@ describe("spectre-fsm", () => {
     // Unknown numeric phase in transitions map still throws
     expect(
       () =>
-        new Model<number, string, never, undefined, number>({
+        new Machine<number, string, never, undefined, number>({
           init: 0,
           phases: [0, 1],
           phase: (s) => s,
@@ -1267,7 +1270,7 @@ describe("spectre-fsm", () => {
   });
 
   test("verify validates maxStates and maxDepth and throws RangeError on invalid values", () => {
-    const model = new Model<number, string>({
+    const model = new Machine<number, string>({
       init: 0,
       transition: (s) => [s, []],
       events: ["noop"],
@@ -1298,8 +1301,8 @@ describe("spectre-fsm", () => {
           process.execPath,
           "-e",
           `
-            const { Model } = require("./index.js");
-            const m = new Model({ init: 0, transition: (s) => [s, []], events: ["noop"] });
+            const { Machine } = require("./index.js");
+            const m = new Machine({ init: 0, transition: (s) => [s, []], events: ["noop"] });
             try {
               m.verify(10);
               process.exit(2);
@@ -1314,7 +1317,7 @@ describe("spectre-fsm", () => {
       const msg = proc.stdout.toString();
       expect(msg).toMatch(/Linux x64/);
       expect(msg).toMatch(/macOS arm64/);
-      expect(msg).toMatch(/Runner/);
+      expect(msg).toMatch(/Machine/);
       expect(msg).toMatch(/Actor/);
       expect(msg).toMatch(/replay/);
 
@@ -1326,8 +1329,8 @@ describe("spectre-fsm", () => {
           process.execPath,
           "-e",
           `
-            const { Model } = require("./index.js");
-            const m = new Model({ init: 0, transition: (s) => [s, []], events: ["noop"] });
+            const { Machine } = require("./index.js");
+            const m = new Machine({ init: 0, transition: (s) => [s, []], events: ["noop"] });
             try {
               m.verify(10);
               process.exit(2);
@@ -1346,7 +1349,7 @@ describe("spectre-fsm", () => {
   });
 
   test("Runner.step and Runner.preview throw TypeError on in-place state mutation", () => {
-    const model = new Model<{ count: number }, string>({
+    const model = new Machine<{ count: number }, string>({
       init: { count: 0 },
       transition: (s) => {
         s.count += 1;
@@ -1355,11 +1358,11 @@ describe("spectre-fsm", () => {
       events: ["inc"],
     });
 
-    const r1 = model.runner();
+    const r1 = model.actor();
     expect(() => r1.preview("inc")).toThrow(TypeError);
     expect(() => r1.preview("inc")).toThrow(/mutated input state in place/);
 
-    const r2 = model.runner({ count: 0 });
+    const r2 = model.actor({ count: 0 });
     expect(() => r2.step("inc")).toThrow(TypeError);
     expect(() => r2.step("inc")).toThrow(/mutated input state in place/);
   });
@@ -1372,7 +1375,7 @@ describe("spectre-fsm", () => {
     type BatchEvent = "emit_two" | "finish";
     type BatchEffect = "eff1" | "eff2";
 
-    const model = new Model<BatchState, BatchEvent, BatchEffect>({
+    const model = new Machine<BatchState, BatchEvent, BatchEffect>({
       init: { step: 0, done: false },
       transition(s, ev) {
         if (s.done) return null;
@@ -1460,7 +1463,7 @@ describe("spectre-fsm", () => {
     type BatchEvent = "emit_two" | "finish";
     type BatchEffect = "eff1" | "eff2";
 
-    const model = new Model<BatchState, BatchEvent, BatchEffect>({
+    const model = new Machine<BatchState, BatchEvent, BatchEffect>({
       init: { step: 0, done: false },
       transition(s, ev) {
         if (s.done) return null;
@@ -1559,7 +1562,7 @@ describe("spectre-fsm", () => {
       processed: number[];
     }
 
-    const model = new Model<SumState, number, string>({
+    const model = new Machine<SumState, number, string>({
       init: { total: 0, processed: [] },
       transition(s, ev) {
         if (ev === 0) {
@@ -1774,7 +1777,7 @@ describe("spectre-fsm", () => {
     };
 
     // Regular `post` runs on rejected `null` transitions too and fails when asserting progress.
-    const regularPostReport = new Model<S, E, string>({
+    const regularPostReport = new Machine<S, E, string>({
       init: { n: 0 },
       transition,
       events: () => ["rejected", "accept"],
@@ -1787,7 +1790,7 @@ describe("spectre-fsm", () => {
     expect(regularPostReport.violation?.rule).toBe("must_advance");
 
     // `postAccepted` skips rejected `null` transitions -> passes!
-    const passReport = new Model<S, E, string>({
+    const passReport = new Machine<S, E, string>({
       init: { n: 0 },
       transition,
       events: () => ["rejected", "accept"],
@@ -1799,7 +1802,7 @@ describe("spectre-fsm", () => {
     expect(passReport.statesExplored).toBe(3);
 
     // `postAccepted` fails when an accepted transition violates it (batched BFS).
-    const failModel = new Model<S, E, string>({
+    const failModel = new Machine<S, E, string>({
       init: { n: 0 },
       transition,
       events: () => ["rejected", "accept"],
@@ -1814,7 +1817,7 @@ describe("spectre-fsm", () => {
     expect(failReport.transitionsExplored).toBeGreaterThan(0);
 
     // Rust BFS path (triggered by `inPhase`) also enforces `postAccepted` and reports non-zero stats.
-    const rustBfsFail = new Model<S, E, string>({
+    const rustBfsFail = new Machine<S, E, string>({
       init: { n: 0 },
       transition,
       events: () => ["rejected", "accept"],
@@ -1830,14 +1833,14 @@ describe("spectre-fsm", () => {
     expect(rustBfsFail.transitionsExplored).toBeGreaterThan(0);
 
     // Runner also skips `postAccepted` on rejected `null` steps and enforces it on accepted steps.
-    const runner = failModel.runner();
+    const runner = failModel.actor();
     runner.step("rejected");
     runner.step("accept");
     expect(() => runner.step("accept")).toThrow(/FAIL \[post\] no_reach_two/);
   });
 
   test("failing VerifyReport reports accurate non-zero statesExplored and transitionsExplored", () => {
-    const report = new Model<{ n: number }, "inc">({
+    const report = new Machine<{ n: number }, "inc">({
       init: { n: 0 },
       transition: (s, _ev) => [{ n: s.n + 1 }, []],
       events: () => ["inc"],

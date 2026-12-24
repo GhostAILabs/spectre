@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use spectre::verify::engine::verify_parallel;
-use spectre::verify::{LintWarning, Model, RuleSet, VerifyConfig, ViolationKind};
+use spectre::verify::{LintWarning, RuleSet, Verifier, VerifyConfig, ViolationKind};
 use spectre::{HasPhase, Machine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -559,10 +559,10 @@ fn verify_and_compare(case_idx: usize, spec: &MachineSpec) {
 
     let oracle = naive_oracle(spec);
 
-    let model_seq = Model::with_ctx(init, spec.clone(), events.clone(), build_rules(spec));
+    let model_seq = Verifier::with_ctx(init, spec.clone(), events.clone(), build_rules(spec));
     let res_seq = model_seq.verify(cfg);
 
-    let model_key = Model::with_ctx(init, spec.clone(), events.clone(), build_rules(spec));
+    let model_key = Verifier::with_ctx(init, spec.clone(), events.clone(), build_rules(spec));
     let res_key = model_key.state_key(|s| *s).verify(cfg);
 
     let rules_par = build_rules(spec);
@@ -626,7 +626,7 @@ fn verify_and_compare(case_idx: usize, spec: &MachineSpec) {
             ));
 
             let replay_model =
-                Model::with_ctx(init, spec.clone(), events.clone(), build_rules(spec));
+                Verifier::with_ctx(init, spec.clone(), events.clone(), build_rules(spec));
             for (engine_name, v) in [
                 ("sequential", &seq_v),
                 ("identity_keyed", &key_v),
@@ -672,7 +672,7 @@ fn verify_and_compare(case_idx: usize, spec: &MachineSpec) {
                             final_state, *v.state,
                             "case #{case_idx} ({engine_name}): liveness replay final state mismatch"
                         );
-                        let sub_model = Model::with_ctx(
+                        let sub_model = Verifier::with_ctx(
                             final_state,
                             spec.clone(),
                             events.clone(),

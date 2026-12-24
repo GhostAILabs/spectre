@@ -104,7 +104,7 @@ class Violation:
 
 
 class VerifyReport:
-    """Summary returned by `Model.verify`."""
+    """Summary returned by `Machine.verify`."""
 
     @property
     def ok(self) -> bool: ...
@@ -163,7 +163,7 @@ class VerifyReport:
 
 
 class PhaseGraph:
-    """Directed graph of coarse machine phases extracted via `Model.graph`."""
+    """Directed graph of coarse machine phases extracted via `Machine.graph`."""
 
     @property
     def initial(self) -> Any: ...
@@ -186,8 +186,26 @@ class PhaseGraph:
     def __str__(self) -> str: ...
 
 
+class StepOutcome:
+    """Result of applying a single event via `Actor.step(event)`."""
+
+    def __init__(self, accepted: bool, state: Any, effects: list[Any]) -> None: ...
+
+    @property
+    def accepted(self) -> bool: ...
+
+    @property
+    def state(self) -> Any: ...
+
+    @property
+    def effects(self) -> list[Any]: ...
+
+
 class Preview:
-    """Result of a non-mutating `Runner.preview(event)` evaluation."""
+    """Result of a non-mutating `Actor.preview(event)` evaluation."""
+
+    @property
+    def accepted(self) -> bool: ...
 
     @property
     def event(self) -> Any: ...
@@ -208,29 +226,6 @@ class Preview:
     def __iter__(self) -> Iterator[Any]: ...
 
 
-class Runner:
-    """Stateful, rule-checked runner created via `Model.runner()`."""
-
-    @property
-    def state(self) -> Any: ...
-
-    @property
-    def phase(self) -> Any: ...
-
-    @property
-    def trace(self) -> list[Any]: ...
-
-    def step(self, event: Any) -> tuple[Any, list[Any]]: ...
-
-    def preview(self, event: Any) -> Preview: ...
-
-    def commit(self, preview: Preview) -> None: ...
-
-    def rollback(self, prev_state: Any) -> None: ...
-
-    def validate(self, state: Any) -> None: ...
-
-
 class Driver(Protocol):
     """Protocol for unverified I/O drivers passed to `Actor`.
 
@@ -246,24 +241,29 @@ class Driver(Protocol):
 
 
 class Actor:
-    """Pairs a verified state machine (or `Model`) with a `Driver` object."""
+    """Pairs a verified `Machine` with an optional `Driver` object."""
 
     @overload
     def __init__(
         self,
-        model: Model,
+        machine: Machine,
         driver: Driver | None = None,
         *,
+        init: Any = None,
+        history_limit: int = 1024,
+        check_rules: bool = True,
         max_effect_steps: int = 1000,
     ) -> None: ...
 
     @overload
     def __init__(
         self,
-        model: Model,
+        machine: Machine,
         init: Any,
         driver: Driver | None,
         *,
+        history_limit: int = 1024,
+        check_rules: bool = True,
         max_effect_steps: int = 1000,
     ) -> None: ...
 
@@ -278,6 +278,8 @@ class Actor:
         phase: Callable[[Any], Any] | None = None,
         terminal: Callable[[Any], bool] | None = None,
         is_terminal: Callable[[Any], bool] | None = None,
+        history_limit: int = 1024,
+        check_rules: bool = True,
         max_effect_steps: int = 1000,
     ) -> None: ...
 
@@ -291,6 +293,9 @@ class Actor:
     def is_terminal(self) -> bool: ...
 
     @property
+    def trace(self) -> list[Any]: ...
+
+    @property
     def driver(self) -> Any: ...
 
     @property
@@ -299,7 +304,19 @@ class Actor:
     @property
     def pending_events(self) -> list[Any]: ...
 
+    def step(self, event: Any) -> StepOutcome: ...
+
+    def preview(self, event: Any) -> Preview: ...
+
+    def commit(self, preview: Preview) -> None: ...
+
+    def rollback(self, prev_state: Any) -> None: ...
+
+    def validate(self, state: Any) -> None: ...
+
     async def run(self) -> Any: ...
+
+    async def start(self) -> Any: ...
 
     def __await__(self) -> Generator[Any, None, Any]: ...
 
@@ -346,7 +363,7 @@ class AsyncioDriver:
     ) -> Any: ...
 
 
-class Model:
+class Machine:
     """Reusable state machine model bundling initial state, transition, events, phase, and rules."""
 
     def __init__(
@@ -365,39 +382,39 @@ class Model:
 
     # Layer 0 primitives
 
-    def invariant(self, name: str, fn: InvariantFn) -> Model: ...
+    def invariant(self, name: str, fn: InvariantFn) -> Machine: ...
 
-    def pre(self, name: str, fn: PreConditionFn) -> Model: ...
+    def pre(self, name: str, fn: PreConditionFn) -> Machine: ...
 
-    def post(self, name: str, fn: PostConditionFn) -> Model:
+    def post(self, name: str, fn: PostConditionFn) -> Machine:
         """Add a transition post-condition checked on both accepted and rejected (`None`) steps."""
         ...
 
-    def post_accepted(self, name: str, fn: PostConditionFn) -> Model:
+    def post_accepted(self, name: str, fn: PostConditionFn) -> Machine:
         """Add a transition post-condition checked only on accepted transitions (skips rejected `None` steps)."""
         ...
 
-    def can_always_reach(self, name: str, pred: Callable[[Any], bool]) -> Model: ...
+    def can_always_reach(self, name: str, pred: Callable[[Any], bool]) -> Machine: ...
 
     def count_transitions(
         self,
         name: str,
         pred: Callable[[Any, Any, Any, list[Any]], bool],
-    ) -> Model: ...
+    ) -> Machine: ...
 
-    def track_max(self, name: str, value: Callable[[Any], int]) -> Model: ...
+    def track_max(self, name: str, value: Callable[[Any], int]) -> Machine: ...
 
-    def lint(self, name: str, fn: LintFn) -> Model: ...
+    def lint(self, name: str, fn: LintFn) -> Machine: ...
 
     # Layer 1 helpers
 
-    def never(self, name: str, pred: Callable[[Any], bool]) -> Model: ...
+    def never(self, name: str, pred: Callable[[Any], bool]) -> Machine: ...
 
-    def in_phase(self, phase: Any, name: str, pred: InvariantFn) -> Model: ...
+    def in_phase(self, phase: Any, name: str, pred: InvariantFn) -> Machine: ...
 
-    def on_enter(self, phase: Any, name: str, pred: PostConditionFn) -> Model: ...
+    def on_enter(self, phase: Any, name: str, pred: PostConditionFn) -> Machine: ...
 
-    def on_exit(self, phase: Any, name: str, pred: PostConditionFn) -> Model: ...
+    def on_exit(self, phase: Any, name: str, pred: PostConditionFn) -> Machine: ...
 
     def on_transition(
         self,
@@ -405,50 +422,50 @@ class Model:
         to_phase: Any,
         name: str,
         pred: PostConditionFn,
-    ) -> Model: ...
+    ) -> Machine: ...
 
-    def forbid_phase(self, phase: Any) -> Model: ...
+    def forbid_phase(self, phase: Any) -> Machine: ...
 
-    def forbid_transition(self, from_phase: Any, to_phase: Any) -> Model: ...
+    def forbid_transition(self, from_phase: Any, to_phase: Any) -> Machine: ...
 
-    def no_effects_in(self, phase: Any) -> Model: ...
+    def no_effects_in(self, phase: Any) -> Machine: ...
 
     def forbid_effect_in(
         self,
         phase: Any,
         name: str,
         is_effect: Callable[[Any], bool],
-    ) -> Model: ...
+    ) -> Machine: ...
 
     def effect_requires(
         self,
         name: str,
         is_effect: Callable[[Any], bool],
         allowed_when: Callable[[Any, Any, Any], RuleResult],
-    ) -> Model: ...
+    ) -> Machine: ...
 
     def allow_phase_transitions(
         self,
         allowed: Callable[[Any, Any], bool]
         | Mapping[Any, Iterable[Any]]
         | Iterable[tuple[Any, Any]],
-    ) -> Model: ...
+    ) -> Machine: ...
 
-    def can_always_reach_terminal(self) -> Model: ...
+    def can_always_reach_terminal(self) -> Machine: ...
 
-    def terminal_immutable(self) -> Model: ...
+    def terminal_immutable(self) -> Machine: ...
 
-    def require_phases(self, phases: Iterable[Any]) -> Model: ...
+    def require_phases(self, phases: Iterable[Any]) -> Machine: ...
 
-    def warn_vacuous_rules(self) -> Model: ...
+    def warn_vacuous_rules(self) -> Machine: ...
 
-    def warn_high_branching(self, max_branching: int) -> Model: ...
+    def warn_high_branching(self, max_branching: int) -> Machine: ...
 
-    def warn_dead_events(self, events: Iterable[Any] | None = None) -> Model: ...
+    def warn_dead_events(self, events: Iterable[Any] | None = None) -> Machine: ...
 
-    def warn_dead_ends(self) -> Model: ...
+    def warn_dead_ends(self) -> Machine: ...
 
-    def state_key(self, fn: Callable[[Any], Any]) -> Model: ...
+    def state_key(self, fn: Callable[[Any], Any]) -> Machine: ...
 
     # Verification & runtime methods
 
@@ -470,18 +487,13 @@ class Model:
         init: Any = None,
     ) -> tuple[Any, list[Any]]: ...
 
-    def runner(
-        self,
-        init: Any = None,
-        *,
-        history_limit: int = 1024,
-        check_rules: bool = True,
-    ) -> Runner: ...
-
     def actor(
         self,
         driver: Driver | None = None,
         *,
+        init: Any = None,
+        history_limit: int = 1024,
+        check_rules: bool = True,
         max_effect_steps: int = 1000,
     ) -> Actor: ...
 

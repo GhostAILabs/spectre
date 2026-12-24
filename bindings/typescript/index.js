@@ -6,7 +6,7 @@ const path = require("node:path");
 let _nativeCache = null;
 
 const PREBUILT_PLATFORMS_NOTE =
-  "Prebuilt native verification binaries target Linux x64 & arm64 (glibc & Alpine/musl), macOS arm64, and Windows x64, while pure-JS runtime APIs (Model, Runner, Actor, replay) work on all platforms.";
+  "Prebuilt native verification binaries target Linux x64 & arm64 (glibc & Alpine/musl), macOS arm64, and Windows x64, while pure-JS runtime APIs (Machine, Actor, replay) work on all platforms.";
 
 function isMusl(env = {}) {
   const platform = env.platform ?? process.platform;
@@ -1017,42 +1017,54 @@ function formatRunnerViolation(kind, rule, message, trace) {
 }
 
 const DEFAULT_MAX_EFFECT_STEPS = 1000;
+const NOOP_DRIVER = Object.freeze({
+  nextEvent() {
+    return null;
+  },
+  handle() {},
+});
 
 class Actor {
   constructor(initialState, driver, options) {
-    if (!driver || typeof driver !== "object") {
-      throw new TypeError(
-        "Actor(initialState, driver, options) requires a driver object with nextEvent and handle"
-      );
+    let resolvedDriver;
+    if (driver === null || driver === undefined) {
+      resolvedDriver = NOOP_DRIVER;
+    } else {
+      if (typeof driver !== "object") {
+        throw new TypeError(
+          "Actor(initialState, driver, options) requires a driver object with nextEvent and handle"
+        );
+      }
+      if (typeof driver.nextEvent !== "function") {
+        throw new TypeError("Actor: driver.nextEvent must be a function");
+      }
+      if (typeof driver.handle !== "function") {
+        throw new TypeError("Actor: driver.handle must be a function");
+      }
+      if (
+        driver.onCommit !== undefined &&
+        typeof driver.onCommit !== "function"
+      ) {
+        throw new TypeError("Actor: driver.onCommit must be a function");
+      }
+      resolvedDriver = driver;
     }
-    if (typeof driver.nextEvent !== "function") {
-      throw new TypeError("Actor: driver.nextEvent must be a function");
-    }
-    if (typeof driver.handle !== "function") {
-      throw new TypeError("Actor: driver.handle must be a function");
-    }
-    if (
-      driver.onCommit !== undefined &&
-      typeof driver.onCommit !== "function"
-    ) {
-      throw new TypeError("Actor: driver.onCommit must be a function");
-    }
-    if (!options || typeof options !== "object") {
+    if (!options || typeof options !== "object" || Array.isArray(options)) {
       throw new TypeError(
         "Actor(initialState, driver, options) requires an options object"
       );
     }
-    this._state = initialState;
-    this._driver = driver;
-    this._transition = resolveTransition(options, "Actor");
-    const resolvedPhase = resolvePhaseFn(options.phase);
-    this._phase = typeof resolvedPhase === "function" ? resolvedPhase : undefined;
-    this._terminal =
-      typeof options.terminal === "function" ? options.terminal : undefined;
-    this._ctx = options.ctx;
-    this._pendingEffects = [];
-    this._pendingEvents = [];
-    this._running = false;
+    const historyLimit =
+      options.historyLimit === undefined ? 1024 : options.historyLimit;
+    if (
+      typeof historyLimit !== "number" ||
+      !Number.isInteger(historyLimit) ||
+      historyLimit < 0
+    ) {
+      throw new TypeError(
+        "Actor: historyLimit must be a non-negative integer"
+      );
+    }
     const maxSteps =
       options.maxEffectSteps !== undefined
         ? options.maxEffectSteps
@@ -1066,7 +1078,36 @@ class Actor {
         "Actor: maxEffectSteps must be a non-negative integer"
       );
     }
+
+    this._state = initialState;
+    this._driver = resolvedDriver;
+    this._machine = options._machine || null;
+    this._transition = this._machine
+      ? this._machine._transition
+      : resolveTransition(options, "Actor");
+    const resolvedPhase = this._machine
+      ? this._machine._phase
+      : resolvePhaseFn(options.phase);
+    this._phase = typeof resolvedPhase === "function" ? resolvedPhase : undefined;
+    this._terminal = this._machine
+      ? this._machine._terminal
+      : typeof options.terminal === "function"
+        ? options.terminal
+        : undefined;
+    this._ctx = this._machine ? this._machine._ctx : options.ctx;
+    this._historyLimit = historyLimit;
+    this._checkRules = options.checkRules !== false;
+    this._history = [];
+    this._actorId = nextRunnerId++;
+    this._revision = 0;
+    this._pendingEffects = [];
+    this._pendingEvents = [];
+    this._running = false;
     this._maxEffectSteps = maxSteps;
+
+    if (this._machine && this._checkRules) {
+      this._machine._checkInvariants(this._state, this._history);
+    }
   }
 
   get state() {
@@ -1079,6 +1120,10 @@ class Actor {
 
   get isTerminal() {
     return this._terminal ? Boolean(this._terminal(this._state)) : false;
+  }
+
+  get trace() {
+    return this._history.slice();
   }
 
   get ctx() {
@@ -1095,6 +1140,303 @@ class Actor {
 
   get pendingEvents() {
     return this._pendingEvents.slice();
+  }
+
+  _recordEvent(event) {
+    if (this._historyLimit > 0) {
+      if (this._history.length >= this._historyLimit) {
+        this._history.splice(
+          0,
+          this._history.length - this._historyLimit + 1
+        );
+      }
+      this._history.push(event);
+    }
+  }
+
+  _evaluate(event) {
+    const currentState = this._state;
+    const m = this._machine;
+    const checkRules = Boolean(m && this._checkRules);
+    const failTrace = () => this._history.concat([event]);
+
+    if (checkRules) {
+      for (let i = 0; i < m._pre.length; i++) {
+        const rule = m._pre[i];
+        const msg = evalRuleJs(rule.check(currentState, event), rule.name);
+        if (msg !== null) {
+          throw new Error(
+            formatRunnerViolation("pre", rule.name, msg, failTrace())
+          );
+        }
+      }
+    }
+
+    let beforeKey = null;
+    if (m && typeof currentState === "object" && currentState !== null) {
+      if (typeof m._stateKey === "function") {
+        beforeKey = canonicalize(m._stateKey(currentState));
+      } else {
+        try {
+          beforeKey = canonicalize(currentState);
+        } catch (_) {
+          beforeKey = null;
+        }
+      }
+    }
+
+    const res = this._transition(currentState, event, this._ctx);
+    if (beforeKey !== null) {
+      const afterKey =
+        typeof m._stateKey === "function"
+          ? canonicalize(m._stateKey(currentState))
+          : canonicalize(currentState);
+      if (afterKey !== beforeKey) {
+        throw new TypeError(
+          "transition mutated input state in place; return a new state instead"
+        );
+      }
+    }
+
+    let nextState;
+    let fxList;
+    let rejected = false;
+    if (res === null) {
+      nextState = currentState;
+      fxList = [];
+      rejected = true;
+    } else {
+      if (!Array.isArray(res) || res.length < 1) {
+        throw new TypeError(
+          "transition(state, event) must return a tuple [nextState, effects] or null"
+        );
+      }
+      nextState = res[0];
+      fxList = res[1] === undefined ? [] : res[1];
+      if (!Array.isArray(fxList)) {
+        throw new TypeError(
+          "transition(state, event) second tuple element (effects) must be an array"
+        );
+      }
+    }
+
+    if (checkRules) {
+      for (let i = 0; i < m._post.length; i++) {
+        const rule = m._post[i];
+        if (rule.acceptedOnly && rejected) continue;
+        const msg = evalRuleJs(
+          rule.check(currentState, event, nextState, fxList),
+          rule.name
+        );
+        if (msg !== null) {
+          throw new Error(
+            formatRunnerViolation("post", rule.name, msg, failTrace())
+          );
+        }
+      }
+
+      if (
+        m._onEnter.length > 0 ||
+        m._onExit.length > 0 ||
+        m._onTransition.length > 0 ||
+        m._forbidTransition.length > 0 ||
+        m._noEffectsIn.length > 0 ||
+        m._forbidEffectIn.length > 0
+      ) {
+        const prevPhaseKey = canonicalize(m._phase(currentState));
+        const nextPhaseKey = canonicalize(m._phase(nextState));
+        for (let i = 0; i < m._onEnter.length; i++) {
+          const rule = m._onEnter[i];
+          const targetKey = canonicalize(rule.phase);
+          if (prevPhaseKey !== targetKey && nextPhaseKey === targetKey) {
+            const msg = evalRuleJs(
+              rule.check(currentState, event, nextState, fxList),
+              rule.name
+            );
+            if (msg !== null) {
+              throw new Error(
+                formatRunnerViolation("post", rule.name, msg, failTrace())
+              );
+            }
+          }
+        }
+        for (let i = 0; i < m._onExit.length; i++) {
+          const rule = m._onExit[i];
+          const targetKey = canonicalize(rule.phase);
+          if (prevPhaseKey === targetKey && nextPhaseKey !== targetKey) {
+            const msg = evalRuleJs(
+              rule.check(currentState, event, nextState, fxList),
+              rule.name
+            );
+            if (msg !== null) {
+              throw new Error(
+                formatRunnerViolation("post", rule.name, msg, failTrace())
+              );
+            }
+          }
+        }
+        for (let i = 0; i < m._onTransition.length; i++) {
+          const rule = m._onTransition[i];
+          if (
+            prevPhaseKey === canonicalize(rule.from) &&
+            nextPhaseKey === canonicalize(rule.to)
+          ) {
+            const msg = evalRuleJs(
+              rule.check(currentState, event, nextState, fxList),
+              rule.name
+            );
+            if (msg !== null) {
+              throw new Error(
+                formatRunnerViolation("post", rule.name, msg, failTrace())
+              );
+            }
+          }
+        }
+        for (let i = 0; i < m._forbidTransition.length; i++) {
+          const rule = m._forbidTransition[i];
+          if (
+            prevPhaseKey === canonicalize(rule.from) &&
+            nextPhaseKey === canonicalize(rule.to)
+          ) {
+            const fromLabel = canonicalize(rule.from);
+            const toLabel = canonicalize(rule.to);
+            throw new Error(
+              formatRunnerViolation(
+                "post",
+                `forbid_transition(${fromLabel} -> ${toLabel})`,
+                `forbidden transition ${fromLabel} -> ${toLabel}`,
+                failTrace()
+              )
+            );
+          }
+        }
+        for (let i = 0; i < m._noEffectsIn.length; i++) {
+          const p = m._noEffectsIn[i];
+          if (prevPhaseKey === canonicalize(p) && fxList.length > 0) {
+            const label = canonicalize(p);
+            throw new Error(
+              formatRunnerViolation(
+                "post",
+                `no_effects_in(${label})`,
+                `emitted effect(s) while in phase ${label}`,
+                failTrace()
+              )
+            );
+          }
+        }
+        for (let i = 0; i < m._forbidEffectIn.length; i++) {
+          const rule = m._forbidEffectIn[i];
+          if (
+            prevPhaseKey === canonicalize(rule.phase) &&
+            fxList.some(rule.pred)
+          ) {
+            throw new Error(
+              formatRunnerViolation(
+                "post",
+                rule.name,
+                `${rule.name} violated`,
+                failTrace()
+              )
+            );
+          }
+        }
+      }
+
+      for (let i = 0; i < m._effectRequires.length; i++) {
+        const rule = m._effectRequires[i];
+        if (fxList.some(rule.isEffect)) {
+          const msg = evalRuleJs(
+            rule.allowedWhen(currentState, event, nextState),
+            rule.name
+          );
+          if (msg !== null) {
+            throw new Error(
+              formatRunnerViolation("post", rule.name, msg, failTrace())
+            );
+          }
+        }
+      }
+
+      if (
+        m._terminalImmutable &&
+        typeof m._terminal === "function" &&
+        m._terminal(currentState) &&
+        (canonicalize(nextState) !== canonicalize(currentState) ||
+          fxList.length > 0)
+      ) {
+        throw new Error(
+          formatRunnerViolation(
+            "post",
+            "terminal_immutable",
+            "terminal state mutated or emitted effects",
+            failTrace()
+          )
+        );
+      }
+
+      if (!rejected) {
+        m._checkInvariants(nextState, failTrace());
+      }
+    }
+
+    return { accepted: !rejected, next: nextState, effects: fxList };
+  }
+
+  step(event) {
+    const { accepted, next, effects } = this._evaluate(event);
+    this._state = next;
+    this._revision += 1;
+    this._recordEvent(event);
+    return { accepted, state: next, effects };
+  }
+
+  preview(event) {
+    const { accepted, next, effects } = this._evaluate(event);
+    return {
+      accepted,
+      event,
+      next,
+      effects,
+      revision: this._revision,
+      [PREVIEW_RUNNER_ID]: this._actorId,
+    };
+  }
+
+  commit(preview) {
+    if (
+      !preview ||
+      typeof preview !== "object" ||
+      typeof preview.revision !== "number" ||
+      !("next" in preview) ||
+      !("event" in preview)
+    ) {
+      throw new TypeError(
+        "commit(preview) expects the Preview object returned by actor.preview(event)"
+      );
+    }
+    if (preview[PREVIEW_RUNNER_ID] !== this._actorId) {
+      throw new Error("cannot commit Preview from a different Actor");
+    }
+    if (preview.revision !== this._revision) {
+      throw new Error(
+        `cannot commit stale Preview (preview revision ${preview.revision}, actor revision ${this._revision})`
+      );
+    }
+    this._state = preview.next;
+    this._revision += 1;
+    this._recordEvent(preview.event);
+  }
+
+  rollback(prevState) {
+    this._state = prevState;
+    this._history.length = 0;
+    this._revision += 1;
+  }
+
+  validate(state) {
+    if (this._machine) {
+      this._machine._checkInvariants(state, this._history);
+    }
   }
 
   async _drain(hasEvent, initialEvent) {
@@ -1130,23 +1472,20 @@ class Actor {
       }
 
       const ev = this._pendingEvents[0];
-      const result = this._transition(this._state, ev, this._ctx);
-      if (result === null) {
+      const evaluated = this._evaluate(ev);
+      if (!evaluated.accepted) {
         this._pendingEvents.shift();
         continue;
       }
-      if (!Array.isArray(result) || result.length !== 2) {
-        throw new TypeError(
-          "Actor: transition must return a [nextState, effects] tuple or null"
-        );
-      }
-      const [nextState, effects] = result;
-      const effectsList = Array.isArray(effects) ? effects.slice() : [];
+      const nextState = evaluated.next;
+      const effectsList = evaluated.effects.slice();
       if (onCommit !== null) {
         await onCommit(nextState, effectsList);
       }
       this._pendingEvents.shift();
       this._state = nextState;
+      this._revision += 1;
+      this._recordEvent(ev);
       if (effectsList.length > 0) {
         this._pendingEffects.push(...effectsList);
       }
@@ -1178,18 +1517,22 @@ class Actor {
     }
   }
 
+  async start() {
+    return this.run();
+  }
+
   then(onfulfilled, onrejected) {
     return this.run().then(onfulfilled, onrejected);
   }
 }
 
-class Model {
+class Machine {
   constructor(spec) {
     if (!spec || typeof spec !== "object") {
-      throw new TypeError("new Model(spec) requires a specification object");
+      throw new TypeError("new Machine(spec) requires a specification object");
     }
     if (!("init" in spec) || spec.init === undefined) {
-      throw new TypeError("Model: `init` is required");
+      throw new TypeError("Machine: `init` is required");
     }
     const resolvedPhase = resolvePhaseFn(spec.phase);
     if (spec.phase !== undefined && typeof resolvedPhase !== "function") {
@@ -1727,341 +2070,49 @@ class Model {
     }
   }
 
-  runner(opts) {
-    if (opts !== undefined && opts !== null && (typeof opts !== "object" || Array.isArray(opts))) {
-      throw new TypeError("Model.runner: options must be an object");
-    }
-    const options = opts || {};
-    let currentState =
-      "init" in options && options.init !== undefined ? options.init : this._init;
-    const historyLimit =
-      options.historyLimit === undefined ? 1024 : options.historyLimit;
-    if (
-      typeof historyLimit !== "number" ||
-      !Number.isInteger(historyLimit) ||
-      historyLimit < 0
-    ) {
-      throw new TypeError(
-        "Model.runner: historyLimit must be a non-negative integer"
-      );
-    }
-    const checkRules = options.checkRules !== false;
-
-    const history = [];
-    if (checkRules) {
-      this._checkInvariants(currentState, history);
-    }
-
-    const self = this;
-
-    const evaluate = (event) => {
-      const failTrace = () => history.concat([event]);
-      if (checkRules) {
-        for (let i = 0; i < self._pre.length; i++) {
-          const rule = self._pre[i];
-          const msg = evalRuleJs(rule.check(currentState, event), rule.name);
-          if (msg !== null) {
-            throw new Error(
-              formatRunnerViolation("pre", rule.name, msg, failTrace())
-            );
-          }
-        }
-      }
-
-      let beforeKey = null;
-      if (typeof currentState === "object" && currentState !== null) {
-        if (typeof self._stateKey === "function") {
-          beforeKey = canonicalize(self._stateKey(currentState));
-        } else {
-          try {
-            beforeKey = canonicalize(currentState);
-          } catch (_) {
-            beforeKey = null;
-          }
-        }
-      }
-
-      const res = self._transition(currentState, event, self._ctx);
-      if (beforeKey !== null) {
-        const afterKey =
-          typeof self._stateKey === "function"
-            ? canonicalize(self._stateKey(currentState))
-            : canonicalize(currentState);
-        if (afterKey !== beforeKey) {
-          throw new TypeError(
-            "transition mutated input state in place; return a new state instead"
-          );
-        }
-      }
-      let nextState;
-      let fxList;
-      let rejected = false;
-      if (res === null) {
-        nextState = currentState;
-        fxList = [];
-        rejected = true;
-      } else {
-        if (!Array.isArray(res) || res.length < 1) {
-          throw new TypeError(
-            "transition(state, event) must return a tuple [nextState, effects] or null"
-          );
-        }
-        nextState = res[0];
-        fxList = res[1] === undefined ? [] : res[1];
-        if (!Array.isArray(fxList)) {
-          throw new TypeError(
-            "transition(state, event) second tuple element (effects) must be an array"
-          );
-        }
-      }
-
-      if (checkRules) {
-        for (let i = 0; i < self._post.length; i++) {
-          const rule = self._post[i];
-          if (rule.acceptedOnly && rejected) continue;
-          const msg = evalRuleJs(
-            rule.check(currentState, event, nextState, fxList),
-            rule.name
-          );
-          if (msg !== null) {
-            throw new Error(
-              formatRunnerViolation("post", rule.name, msg, failTrace())
-            );
-          }
-        }
-
-        if (
-          self._onEnter.length > 0 ||
-          self._onExit.length > 0 ||
-          self._onTransition.length > 0 ||
-          self._forbidTransition.length > 0 ||
-          self._noEffectsIn.length > 0 ||
-          self._forbidEffectIn.length > 0
-        ) {
-          const prevPhaseKey = canonicalize(self._phase(currentState));
-          const nextPhaseKey = canonicalize(self._phase(nextState));
-          for (let i = 0; i < self._onEnter.length; i++) {
-            const rule = self._onEnter[i];
-            const targetKey = canonicalize(rule.phase);
-            if (prevPhaseKey !== targetKey && nextPhaseKey === targetKey) {
-              const msg = evalRuleJs(
-                rule.check(currentState, event, nextState, fxList),
-                rule.name
-              );
-              if (msg !== null) {
-                throw new Error(
-                  formatRunnerViolation("post", rule.name, msg, failTrace())
-                );
-              }
-            }
-          }
-          for (let i = 0; i < self._onExit.length; i++) {
-            const rule = self._onExit[i];
-            const targetKey = canonicalize(rule.phase);
-            if (prevPhaseKey === targetKey && nextPhaseKey !== targetKey) {
-              const msg = evalRuleJs(
-                rule.check(currentState, event, nextState, fxList),
-                rule.name
-              );
-              if (msg !== null) {
-                throw new Error(
-                  formatRunnerViolation("post", rule.name, msg, failTrace())
-                );
-              }
-            }
-          }
-          for (let i = 0; i < self._onTransition.length; i++) {
-            const rule = self._onTransition[i];
-            if (
-              prevPhaseKey === canonicalize(rule.from) &&
-              nextPhaseKey === canonicalize(rule.to)
-            ) {
-              const msg = evalRuleJs(
-                rule.check(currentState, event, nextState, fxList),
-                rule.name
-              );
-              if (msg !== null) {
-                throw new Error(
-                  formatRunnerViolation("post", rule.name, msg, failTrace())
-                );
-              }
-            }
-          }
-          for (let i = 0; i < self._forbidTransition.length; i++) {
-            const rule = self._forbidTransition[i];
-            if (
-              prevPhaseKey === canonicalize(rule.from) &&
-              nextPhaseKey === canonicalize(rule.to)
-            ) {
-              const fromLabel = canonicalize(rule.from);
-              const toLabel = canonicalize(rule.to);
-              throw new Error(
-                formatRunnerViolation(
-                  "post",
-                  `forbid_transition(${fromLabel} -> ${toLabel})`,
-                  `forbidden transition ${fromLabel} -> ${toLabel}`,
-                  failTrace()
-                )
-              );
-            }
-          }
-          for (let i = 0; i < self._noEffectsIn.length; i++) {
-            const p = self._noEffectsIn[i];
-            if (prevPhaseKey === canonicalize(p) && fxList.length > 0) {
-              const label = canonicalize(p);
-              throw new Error(
-                formatRunnerViolation(
-                  "post",
-                  `no_effects_in(${label})`,
-                  `emitted effect(s) while in phase ${label}`,
-                  failTrace()
-                )
-              );
-            }
-          }
-          for (let i = 0; i < self._forbidEffectIn.length; i++) {
-            const rule = self._forbidEffectIn[i];
-            if (prevPhaseKey === canonicalize(rule.phase) && fxList.some(rule.pred)) {
-              throw new Error(
-                formatRunnerViolation(
-                  "post",
-                  rule.name,
-                  `${rule.name} violated`,
-                  failTrace()
-                )
-              );
-            }
-          }
-        }
-
-        for (let i = 0; i < self._effectRequires.length; i++) {
-          const rule = self._effectRequires[i];
-          if (fxList.some(rule.isEffect)) {
-            const msg = evalRuleJs(
-              rule.allowedWhen(currentState, event, nextState),
-              rule.name
-            );
-            if (msg !== null) {
-              throw new Error(
-                formatRunnerViolation("post", rule.name, msg, failTrace())
-              );
-            }
-          }
-        }
-
-        if (
-          self._terminalImmutable &&
-          typeof self._terminal === "function" &&
-          self._terminal(currentState) &&
-          (canonicalize(nextState) !== canonicalize(currentState) || fxList.length > 0)
-        ) {
-          throw new Error(
-            formatRunnerViolation(
-              "post",
-              "terminal_immutable",
-              "terminal state mutated or emitted effects",
-              failTrace()
-            )
-          );
-        }
-
-        if (!rejected) {
-          self._checkInvariants(nextState, failTrace());
-        }
-      }
-
-      return { next: nextState, effects: fxList };
-    };
-
-    const runnerId = nextRunnerId++;
-    let revision = 0;
-
-    const recordEvent = (event) => {
-      if (historyLimit > 0) {
-        if (history.length >= historyLimit) {
-          history.splice(0, history.length - historyLimit + 1);
-        }
-        history.push(event);
-      }
-    };
-
-    return {
-      get state() {
-        return currentState;
-      },
-      get phase() {
-        return self._phase(currentState);
-      },
-      get trace() {
-        return history.slice();
-      },
-      preview(event) {
-        const { next, effects } = evaluate(event);
-        return { event, next, effects, revision, [PREVIEW_RUNNER_ID]: runnerId };
-      },
-      commit(preview) {
-        if (
-          !preview ||
-          typeof preview !== "object" ||
-          typeof preview.revision !== "number" ||
-          !("next" in preview) ||
-          !("event" in preview)
-        ) {
-          throw new TypeError(
-            "commit(preview) expects the Preview object returned by runner.preview(event)"
-          );
-        }
-        if (preview[PREVIEW_RUNNER_ID] !== runnerId) {
-          throw new Error(
-            "cannot commit Preview from a different Runner"
-          );
-        }
-        if (preview.revision !== revision) {
-          throw new Error(
-            `cannot commit stale Preview (preview revision ${preview.revision}, runner revision ${revision})`
-          );
-        }
-        currentState = preview.next;
-        revision += 1;
-        recordEvent(preview.event);
-      },
-      rollback(prevState) {
-        currentState = prevState;
-        history.length = 0;
-        revision += 1;
-      },
-      validate(state) {
-        self._checkInvariants(state, history);
-      },
-      step(event) {
-        const { next, effects } = evaluate(event);
-        currentState = next;
-        revision += 1;
-        recordEvent(event);
-        return { state: next, effects };
-      },
-    };
-  }
-
   replay(trace) {
-    const r = this.runner();
+    const a = this.actor();
     const effects = [];
     for (const event of trace) {
-      const outcome = r.step(event);
+      const outcome = a.step(event);
       for (let i = 0; i < outcome.effects.length; i++) {
         effects.push(outcome.effects[i]);
       }
     }
-    return { state: r.state, effects };
+    return { state: a.state, effects };
   }
 
-  actor(driver, options) {
-    return new Actor(this._init, driver, {
-      transition: this._transition,
-      phase: this._phase,
-      terminal: this._terminal,
-      ctx: this._ctx,
-      ...(options || {}),
+  actor(driverOrOptions, options) {
+    let driver = null;
+    let opts = options;
+    if (driverOrOptions !== undefined && driverOrOptions !== null) {
+      if (
+        typeof driverOrOptions === "object" &&
+        !Array.isArray(driverOrOptions) &&
+        !("nextEvent" in driverOrOptions) &&
+        !("handle" in driverOrOptions) &&
+        options === undefined
+      ) {
+        opts = driverOrOptions;
+      } else {
+        driver = driverOrOptions;
+      }
+    }
+    if (
+      opts !== undefined &&
+      opts !== null &&
+      (typeof opts !== "object" || Array.isArray(opts))
+    ) {
+      throw new TypeError("Machine.actor: options must be an object");
+    }
+    const resolvedOpts = opts || {};
+    const initialState =
+      "init" in resolvedOpts && resolvedOpts.init !== undefined
+        ? resolvedOpts.init
+        : this._init;
+    return new Actor(initialState, driver, {
+      _machine: this,
+      ...resolvedOpts,
     });
   }
 }
@@ -2685,7 +2736,7 @@ class SmtProof {
 }
 
 module.exports = {
-  Model,
+  Machine,
   Actor,
   checkLockOrder,
   SymInt,

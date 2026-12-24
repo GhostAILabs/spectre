@@ -53,9 +53,10 @@
 //! }
 //!
 //! let mut actor = Actor::<DoorMachine>::standalone(Door::Locked, ());
-//! let effects = actor.dispatch(&Event::Unlock);
+//! let outcome = actor.step(&Event::Unlock);
+//! assert!(outcome.accepted);
 //! assert_eq!(actor.state(), &Door::Open);
-//! assert_eq!(effects, vec!["beep"]);
+//! assert_eq!(outcome.effects, vec!["beep"]);
 //! ```
 
 #![forbid(unsafe_code)]
@@ -64,7 +65,7 @@
 pub mod driver;
 mod machine;
 
-pub use driver::{Actor, Driver, DriverError};
+pub use driver::{Actor, Driver, DriverError, StepOutcome};
 pub use machine::{HasPhase, Machine, MachinePhase};
 
 #[cfg(feature = "derive")]
@@ -148,9 +149,15 @@ pub use verify::VerifyResultExt;
 /// }
 ///
 /// let mut actor = Actor::<JobMachine>::standalone(JobPhase::Pending, ());
-/// assert_eq!(actor.dispatch(&JobEvent::Start), vec!["started"]);
-/// assert_eq!(actor.dispatch(&JobEvent::Finish), vec!["done"]);
-/// assert_eq!(actor.dispatch(&JobEvent::Start), Vec::<&str>::new());
+/// let s1 = actor.step(&JobEvent::Start);
+/// assert!(s1.accepted);
+/// assert_eq!(s1.effects, vec!["started"]);
+/// let s2 = actor.step(&JobEvent::Finish);
+/// assert!(s2.accepted);
+/// assert_eq!(s2.effects, vec!["done"]);
+/// let s3 = actor.step(&JobEvent::Start);
+/// assert!(!s3.accepted);
+/// assert!(s3.effects.is_empty());
 /// assert_eq!(actor.state(), &JobPhase::Done);
 /// ```
 #[macro_export]
@@ -319,27 +326,41 @@ mod phase_transitions_tests {
     #[test]
     fn phase_transitions_with_terminal_arms() {
         let mut actor = Actor::<OrderMachine>::standalone(OrderPhase::Draft, ());
-        assert_eq!(actor.dispatch(&OrderEvent::Activate), vec!["activated"]);
+        let r1 = actor.step(&OrderEvent::Activate);
+        assert!(r1.accepted);
+        assert_eq!(r1.effects, vec!["activated"]);
         assert_eq!(actor.state(), &OrderPhase::Active);
-        assert_eq!(actor.dispatch(&OrderEvent::Complete), vec!["completed"]);
+        let r2 = actor.step(&OrderEvent::Complete);
+        assert!(r2.accepted);
+        assert_eq!(r2.effects, vec!["completed"]);
         assert_eq!(actor.state(), &OrderPhase::Completed);
-        // Terminal phase stays immutable and emits no effects.
-        assert!(actor.dispatch(&OrderEvent::Cancel).is_empty());
+        // Terminal phase stays immutable and emits no effects (rejected).
+        let r3 = actor.step(&OrderEvent::Cancel);
+        assert!(!r3.accepted);
+        assert!(r3.effects.is_empty());
         assert_eq!(actor.state(), &OrderPhase::Completed);
 
         // Second terminal variant in the `|` pattern also stays immutable.
         let mut cancelled = Actor::<OrderMachine>::standalone(OrderPhase::Draft, ());
-        assert_eq!(cancelled.dispatch(&OrderEvent::Cancel), vec!["cancelled"]);
-        assert!(cancelled.dispatch(&OrderEvent::Activate).is_empty());
+        let c1 = cancelled.step(&OrderEvent::Cancel);
+        assert!(c1.accepted);
+        assert_eq!(c1.effects, vec!["cancelled"]);
+        let c2 = cancelled.step(&OrderEvent::Activate);
+        assert!(!c2.accepted);
+        assert!(c2.effects.is_empty());
         assert_eq!(cancelled.state(), &OrderPhase::Cancelled);
     }
 
     #[test]
     fn phase_transitions_without_terminal_arms() {
         let mut actor = Actor::<ToggleMachine>::standalone(TogglePhase::Off, 7);
-        assert_eq!(actor.dispatch(&()), vec![1]);
+        let t1 = actor.step(&());
+        assert!(t1.accepted);
+        assert_eq!(t1.effects, vec![1]);
         assert_eq!(actor.state(), &TogglePhase::On);
-        assert_eq!(actor.dispatch(&()), vec![7]);
+        let t2 = actor.step(&());
+        assert!(t2.accepted);
+        assert_eq!(t2.effects, vec![7]);
         assert_eq!(actor.state(), &TogglePhase::Off);
     }
 }

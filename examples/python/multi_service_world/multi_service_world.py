@@ -284,9 +284,9 @@ def transition(
     return None
 
 
-def make_model(*, enforce_fencing: bool) -> spectre.Model:
+def make_model(*, enforce_fencing: bool) -> spectre.Machine:
     return (
-        spectre.Model(
+        spectre.Machine(
             make_world(),
             transition=lambda s, ev: transition(s, ev, enforce_fencing=enforce_fencing),
             events=lambda _s: EVENTS,

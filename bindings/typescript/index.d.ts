@@ -98,7 +98,7 @@ export interface LintWarning {
 }
 
 /**
- * Snapshot passed to custom `Model.lint()` callbacks after exploration finishes.
+ * Snapshot passed to custom `Machine.lint()` callbacks after exploration finishes.
  */
 export interface LintReport<Phase = unknown> {
   ok: boolean;
@@ -196,21 +196,22 @@ export interface VerifyOptions<S = unknown> {
 }
 
 export interface StepOutcome<S, Fx = unknown> {
+  accepted: boolean;
+  state: S;
+  effects: Fx[];
+}
+
+export interface ReplayOutcome<S, Fx = unknown> {
   state: S;
   effects: Fx[];
 }
 
 export interface PreviewOutcome<S, Fx = unknown, E = unknown> {
+  accepted: boolean;
   event: E;
   next: S;
   effects: Fx[];
   revision: number;
-}
-
-export interface RunnerOptions<S = unknown> {
-  init?: S;
-  historyLimit?: number;
-  checkRules?: boolean;
 }
 
 export interface PhaseGraphEdge<Phase = unknown> {
@@ -229,20 +230,9 @@ export interface PhaseGraph<Phase = unknown> {
   toLatex(): string;
 }
 
-export interface MachineRunner<S, E, Fx = unknown, Phase = unknown> {
-  readonly state: S;
-  readonly phase: Phase;
-  readonly trace: E[];
-  step(event: E): StepOutcome<S, Fx>;
-  preview(event: E): PreviewOutcome<S, Fx, E>;
-  commit(preview: PreviewOutcome<S, Fx, E>): void;
-  rollback(prevState: S): void;
-  validate(state: S): void;
-}
-
 type ContextOptions<C> = undefined extends C ? { ctx?: C } : { ctx: C };
 
-interface ModelOptionsBase<S, E, Phase> {
+interface MachineOptionsBase<S, E, Phase> {
   init: S;
   events?: ((state: NoInfer<S>) => readonly E[]) | readonly E[];
   phases?: readonly Phase[];
@@ -256,7 +246,7 @@ type PhaseSelector<S, Phase, PhaseKey> = [PhaseKey] extends [never]
     ? PhaseKey & keyof S & string
     : (PhaseKey & keyof S & string) | ((state: NoInfer<S>) => Phase);
 
-export type ModelOptions<
+export type MachineOptions<
   S,
   E,
   Fx = unknown,
@@ -264,13 +254,13 @@ export type ModelOptions<
   Phase = unknown,
   PhaseKey = never,
 > =
-  | (ModelOptionsBase<S, E, ResolvedPhase<S, Phase, PhaseKey>> &
+  | (MachineOptionsBase<S, E, ResolvedPhase<S, Phase, PhaseKey>> &
       ContextOptions<Ctx> & {
         transition: TransitionFn<S, E, Fx, Ctx>;
         transitions?: never;
         phase?: PhaseSelector<S, Phase, PhaseKey>;
       })
-  | (ModelOptionsBase<S, E, ResolvedPhase<S, Phase, PhaseKey>> &
+  | (MachineOptionsBase<S, E, ResolvedPhase<S, Phase, PhaseKey>> &
       ContextOptions<Ctx> & {
         transitions: PhaseTransitions<
           S,
@@ -284,7 +274,10 @@ export type ModelOptions<
         phase: PhaseSelector<S, Phase, PhaseKey>;
       });
 
-export interface ActorOptions {
+export interface ActorOptions<S = unknown> {
+  init?: S;
+  historyLimit?: number;
+  checkRules?: boolean;
   maxEffectSteps?: number;
 }
 
@@ -296,14 +289,14 @@ export type ActorConstructorOptions<
   Phase = unknown,
   PhaseKey = never,
 > =
-  | (ActorOptions &
+  | (ActorOptions<S> &
       ContextOptions<Ctx> & {
         transition: TransitionFn<S, E, Fx, Ctx>;
         transitions?: never;
         phase?: PhaseSelector<S, Phase, PhaseKey>;
         terminal?: (state: NoInfer<S>) => boolean;
       })
-  | (ActorOptions &
+  | (ActorOptions<S> &
       ContextOptions<Ctx> & {
         transitions: PhaseTransitions<
           S,
@@ -345,24 +338,31 @@ export class Actor<
 {
   constructor(
     initialState: S,
-    driver: Driver<S, E, Fx>,
+    driver: Driver<S, E, Fx> | null | undefined,
     options: ActorConstructorOptions<S, E, Fx, Ctx, Phase, PhaseKey>
   );
   readonly state: S;
-  readonly phase: ResolvedPhase<S, Phase, PhaseKey> | undefined;
+  readonly phase: ResolvedPhase<S, Phase, PhaseKey>;
   readonly isTerminal: boolean;
+  readonly trace: E[];
   readonly ctx: Ctx | undefined;
   readonly driver: Driver<S, E, Fx>;
   readonly pendingEffects: Fx[];
   readonly pendingEvents: E[];
+  step(event: E): StepOutcome<S, Fx>;
+  preview(event: E): PreviewOutcome<S, Fx, E>;
+  commit(preview: PreviewOutcome<S, Fx, E>): void;
+  rollback(prevState: S): void;
+  validate(state: S): void;
   run(): Promise<S>;
+  start(): Promise<S>;
   then<TResult1 = S, TResult2 = never>(
     onfulfilled?: ((value: S) => TResult1 | PromiseLike<TResult1>) | null,
     onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null
   ): Promise<TResult1 | TResult2>;
 }
 
-export class Model<
+export class Machine<
   S,
   E,
   Fx = unknown,
@@ -370,7 +370,7 @@ export class Model<
   Phase = unknown,
   PhaseKey = never,
 > {
-  constructor(options: ModelOptions<S, E, Fx, Ctx, Phase, PhaseKey>);
+  constructor(options: MachineOptions<S, E, Fx, Ctx, Phase, PhaseKey>);
 
   // Layer 0 primitives
   invariant(name: string, fn: InvariantFn<S>): this;
@@ -473,13 +473,13 @@ export class Model<
     maxStatesOrOptions?: number | VerifyOptions<S>
   ): VerifyReport<E, S, Fx, ResolvedPhase<S, Phase, PhaseKey>>;
   graph(maxStates?: number): PhaseGraph<ResolvedPhase<S, Phase, PhaseKey>>;
-  replay(trace: Iterable<E>): StepOutcome<S, Fx>;
-  runner(
-    options?: RunnerOptions<S>
-  ): MachineRunner<S, E, Fx, ResolvedPhase<S, Phase, PhaseKey>>;
+  replay(trace: Iterable<E>): ReplayOutcome<S, Fx>;
   actor(
-    driver: Driver<S, E, Fx>,
-    options?: ActorOptions
+    options?: ActorOptions<S>
+  ): Actor<S, E, Fx, Ctx, ResolvedPhase<S, Phase, PhaseKey>>;
+  actor(
+    driver: Driver<S, E, Fx> | null | undefined,
+    options?: ActorOptions<S>
   ): Actor<S, E, Fx, Ctx, ResolvedPhase<S, Phase, PhaseKey>>;
 }
 

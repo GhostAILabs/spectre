@@ -18,13 +18,13 @@ from spectre import (
     Cvc5,
     Driver,
     FuzzOptions,
-    Model,
+    Machine,
     RuleResult,
-    Runner,
     SmtConfig,
     SmtProof,
     SmtReport,
     SmtStatus,
+    StepOutcome,
     SymBool,
     SymInt,
     TransitionFn,
@@ -79,9 +79,9 @@ def _terminal(state: dict[str, Any]) -> bool:
     return bool(state["done"])
 
 
-def build_model() -> Model:
+def build_model() -> Machine:
     return (
-        Model(
+        Machine(
             {"count": 0, "done": False},
             transition=_transition,
             events=_events,
@@ -96,7 +96,7 @@ def build_model() -> Model:
     )
 
 
-def check_verify_and_report(model: Model) -> VerifyReport:
+def check_verify_and_report(model: Machine) -> VerifyReport:
     fuzz_opts = FuzzOptions(iterations=10, max_steps=8, rng_seed=42)
     report: VerifyReport = model.verify(100, max_depth=10, fuzz=fuzz_opts)
     violation: Violation | None = report.violation
@@ -109,18 +109,20 @@ def check_verify_and_report(model: Model) -> VerifyReport:
     return report.assert_ok(exhaustive=False, allow_lints=True)
 
 
-def check_runner(model: Model) -> Runner:
-    runner: Runner = model.runner()
-    preview = runner.preview("finish")
-    runner.commit(preview)
-    _state: Any = runner.state
-    _phase_val: Any = runner.phase
-    _trace: list[Any] = runner.trace
-    _, _, _ = _state, _phase_val, _trace
-    return runner
+def check_sync_actor(model: Machine) -> Actor:
+    actor: Actor = model.actor()
+    out: StepOutcome = actor.step("inc")
+    _accepted: bool = out.accepted
+    preview = actor.preview("finish")
+    actor.commit(preview)
+    _state: Any = actor.state
+    _phase_val: Any = actor.phase
+    _trace: list[Any] = actor.trace
+    _, _, _, _ = _accepted, _state, _phase_val, _trace
+    return actor
 
 
-async def check_actor(model: Model) -> Any:
+async def check_actor(model: Machine) -> Any:
     driver: Driver = SampleDriver()
     actor: Actor = model.actor(driver, max_effect_steps=64)
     _pending_fx: list[Any] = actor.pending_effects
@@ -159,6 +161,11 @@ def _verify_runtime_exports() -> None:
     _rr: RuleResult = True
     _vk: ViolationKind = "invariant"
     assert hasattr(spectre, "Driver")
+    assert hasattr(spectre, "Machine")
+    assert hasattr(spectre, "Actor")
+    assert hasattr(spectre, "StepOutcome")
+    assert not hasattr(spectre, "Model")
+    assert not hasattr(spectre, "Runner")
     assert hasattr(spectre, "ViolationKind")
     assert hasattr(spectre, "RuleResult")
     assert hasattr(spectre, "TransitionFn")
@@ -173,8 +180,8 @@ if __name__ == "__main__":
     _model = build_model()
     _report = check_verify_and_report(_model)
     assert _report.ok
-    _runner = check_runner(_model)
-    assert _runner.phase == "done"
+    _actor = check_sync_actor(_model)
+    assert _actor.phase == "done"
     _final = asyncio.run(check_actor(_model))
     assert _final["done"] is True
     _smt_report = check_smt()

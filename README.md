@@ -36,7 +36,7 @@ Save as `tests/retry.rs` and run `cargo test --test retry`:
 
 ```rust
 use spectre::{Machine, Phase};
-use spectre::verify::{Model, RuleSet, VerifyResultExt};
+use spectre::verify::{RuleSet, Verifier, VerifyResultExt};
 
 #[derive(Clone, Debug)]
 enum Event { Retry, Finish }
@@ -67,8 +67,8 @@ fn retries_are_bounded() {
             if matches!(s, Job::Running(3..)) { Err("too many retries") } else { Ok(()) }
         })
         .terminal_immutable();
-    let model = Model::new(Job::Running(0), |_| vec![Event::Retry, Event::Finish], rules);
-    let report = model.verify(100).assert_ok();
+    let verifier = Verifier::new(Job::Running(0), |_| vec![Event::Retry, Event::Finish], rules);
+    let report = verifier.verify(100).assert_ok();
     assert!(report.exhaustive);
 }
 ```

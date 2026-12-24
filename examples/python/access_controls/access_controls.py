@@ -43,9 +43,9 @@ def on_editor(s: str, ev: str) -> tuple[str, list[str]] | None:
     return ("Revoked", []) if ev == "Revoke" else None
 
 
-def make_model(init: str = "SignedOut") -> spectre.Model:
+def make_model(init: str = "SignedOut") -> spectre.Machine:
     return (
-        spectre.Model(
+        spectre.Machine(
             init,
             transitions={"SignedOut": on_signed_out, "Viewer": on_viewer, "Editor": on_editor},
             events=lambda _s: EVENTS,

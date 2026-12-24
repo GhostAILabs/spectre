@@ -10,7 +10,7 @@ use core::task::{Context, Poll, Waker};
 
 use spectre::concurrency::check_lock_order;
 use spectre::verify::engine::verify_parallel;
-use spectre::verify::{Model, RuleSet, VerifyConfig, VerifyResultExt};
+use spectre::verify::{RuleSet, Verifier, VerifyConfig, VerifyResultExt};
 use spectre::{Actor, Machine, Phase};
 
 // Exact README `Job` machine
@@ -60,12 +60,12 @@ fn job_events(_: &Job) -> Vec<Event> {
 
 #[test]
 fn readme_job_machine_and_phase_graph_mermaid() {
-    let model = Model::new(Job::Running(0), job_events, job_rules());
+    let verifier = Verifier::new(Job::Running(0), job_events, job_rules());
 
-    let report = model.verify(100).assert_ok();
+    let report = verifier.verify(100).assert_ok();
     assert!(report.exhaustive);
 
-    let mermaid = model.graph().to_mermaid();
+    let mermaid = verifier.graph().to_mermaid();
     assert!(mermaid.contains("stateDiagram-v2"));
     assert!(mermaid.contains("Running"));
     assert!(mermaid.contains("Done"));
@@ -73,9 +73,9 @@ fn readme_job_machine_and_phase_graph_mermaid() {
 
 #[test]
 fn ruleset_works_with_verify_and_verify_parallel() {
-    let model = Model::new(Job::Running(0), job_events, job_rules());
+    let verifier = Verifier::new(Job::Running(0), job_events, job_rules());
 
-    let seq = model.verify(100).expect("sequential verify must pass");
+    let seq = verifier.verify(100).expect("sequential verify must pass");
     let par = verify_parallel(
         &[Job::Running(0)],
         &(),
@@ -132,12 +132,19 @@ fn block_on_ready<F: Future>(fut: F) -> F::Output {
 }
 
 #[test]
-fn actor_standalone_dispatch_try_drive_and_run_async() {
-    // dispatch
+fn actor_standalone_step_try_drive_and_run_async() {
+    // step (accepted + rejected)
     let mut a1 = Actor::<DriverJob>::standalone(Job::Running(0), ());
-    let fx = a1.dispatch(&Event::Retry);
+    let out = a1.step(&Event::Retry);
+    assert!(out.accepted);
     assert_eq!(*a1.state(), Job::Running(1));
-    assert_eq!(fx, vec![DriverEffect::NextRetry]);
+    assert_eq!(out.effects, vec![DriverEffect::NextRetry]);
+    let done = a1.step(&Event::Finish);
+    assert!(done.accepted);
+    assert!(done.effects.is_empty());
+    let rejected = a1.step(&Event::Retry);
+    assert!(!rejected.accepted);
+    assert!(rejected.effects.is_empty());
 
     // try_drive
     let mut a2 = Actor::<DriverJob>::standalone(Job::Running(0), ());
@@ -200,6 +207,6 @@ fn check_lock_order_reports_exhaustiveness() {
 #[test]
 #[should_panic(expected = "verification explored 0 states (no initial seeds provided)")]
 fn empty_seeds_assert_ok_has_clear_panic_message() {
-    let model = Model::new(Job::Running(0), job_events, RuleSet::<Job>::new());
-    let _ = model.verify_from_seeds(&[], 100).assert_ok();
+    let verifier = Verifier::new(Job::Running(0), job_events, RuleSet::<Job>::new());
+    let _ = verifier.verify_from_seeds(&[], 100).assert_ok();
 }

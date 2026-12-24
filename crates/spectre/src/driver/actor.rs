@@ -11,6 +11,51 @@ use super::{
     drive_bounded_async, drive_bounded_sync,
 };
 
+/// Result of applying a single event to an [`Actor`] via [`Actor::step`].
+///
+/// Explicitly distinguishes an accepted transition (`accepted == true`, even when
+/// `effects` is empty) from a rejected transition (`accepted == false`, where
+/// [`Machine::transition`] returned `None` and the actor's state was left untouched).
+pub struct StepOutcome<M: Machine> {
+    /// `true` if [`Machine::transition`] returned `Some((next, effects))`,
+    /// `false` if it returned `None` (event rejected / ignored).
+    pub accepted: bool,
+    /// Effects emitted by the transition (always empty when `accepted` is `false`).
+    pub effects: Vec<M::Effect>,
+}
+
+impl<M: Machine> Clone for StepOutcome<M> {
+    fn clone(&self) -> Self {
+        Self {
+            accepted: self.accepted,
+            effects: self.effects.clone(),
+        }
+    }
+}
+
+impl<M: Machine> PartialEq for StepOutcome<M>
+where
+    M::Effect: PartialEq,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.accepted == other.accepted && self.effects == other.effects
+    }
+}
+
+impl<M: Machine> Eq for StepOutcome<M> where M::Effect: Eq {}
+
+impl<M: Machine> fmt::Debug for StepOutcome<M>
+where
+    M::Effect: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StepOutcome")
+            .field("accepted", &self.accepted)
+            .field("effects", &self.effects)
+            .finish()
+    }
+}
+
 /// A live state-machine actor pairing a verified [`Machine`] with a [`Driver`] (or standalone `()`).
 ///
 /// - Use [`Actor::new(init, ctx, driver)`](Actor::new) to pair a [`Machine`] with an
@@ -18,7 +63,7 @@ use super::{
 ///   `.await` it directly or spawn it onto any async runtime (`tokio::spawn(actor.into_future())`)
 ///   with zero hidden spawning.
 /// - Use [`Actor::standalone(init, ctx)`](Actor::standalone) for synchronous or single-event
-///   driving (`dispatch`, `drive`, `try_drive`, `run_async`).
+///   driving (`step`, `drive`, `try_drive`, `run_async`).
 pub struct Actor<M: Machine, D = ()> {
     pub(super) state: M::State,
     pub(super) ctx: M::Ctx,
@@ -128,7 +173,7 @@ impl<M: Machine, D> Actor<M, D> {
 
 impl<M: Machine> Actor<M, ()> {
     /// Creates a standalone actor (without an attached [`Driver`]) for synchronous or
-    /// single-event driving (`dispatch`, `drive`, `try_drive`, `run_async`).
+    /// single-event driving (`step`, `drive`, `try_drive`, `run_async`).
     pub fn standalone(state: M::State, ctx: M::Ctx) -> Self {
         Self {
             state,
@@ -140,17 +185,24 @@ impl<M: Machine> Actor<M, ()> {
         }
     }
 
-    /// Applies a single event, advances the internal state, and returns emitted effects.
+    /// Applies a single event, advances the internal state if accepted, and returns a
+    /// [`StepOutcome`] explicitly reporting whether the transition was accepted.
     ///
     /// When [`Machine::transition`] returns `None`, `self.state` is left untouched in place
-    /// and an empty `Vec` is returned.
-    pub fn dispatch(&mut self, event: &M::Event) -> Vec<M::Effect> {
+    /// and `StepOutcome { accepted: false, effects: Vec::new() }` is returned.
+    pub fn step(&mut self, event: &M::Event) -> StepOutcome<M> {
         match M::transition(&self.state, event, &self.ctx) {
             Some((next, effects)) => {
                 self.state = next;
-                effects
+                StepOutcome {
+                    accepted: true,
+                    effects,
+                }
             }
-            None => Vec::new(),
+            None => StepOutcome {
+                accepted: false,
+                effects: Vec::new(),
+            },
         }
     }
 
