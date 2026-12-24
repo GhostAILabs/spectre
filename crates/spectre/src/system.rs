@@ -6,7 +6,7 @@
 //! durable-state recovery via [`SystemContext::on_crash`]), and link partitions.
 //!
 //! Because `System<M>` implements [`Machine`], it plugs directly into [`crate::Actor`],
-//! [`crate::verify::Proof`], [`crate::verify::RuleSet`], and [`crate::graph::PhaseGraph`].
+//! `verify::Proof`, `verify::RuleSet`, and `graph::PhaseGraph` (when the `verify` feature is enabled).
 
 use core::fmt;
 use core::marker::PhantomData;
