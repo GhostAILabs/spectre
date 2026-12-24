@@ -169,6 +169,7 @@ impl<M: Machine> RawViolation<M> {
             transitions_checked: self.transitions_checked,
             phases_covered: self.phases_covered,
             reached_phases: Vec::new(),
+            assumptions: Vec::new(),
         })
     }
 }

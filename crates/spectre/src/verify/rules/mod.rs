@@ -549,6 +549,7 @@ impl<M: Machine> RuleSet<M> {
                     transitions_checked: 0,
                     phases_covered: 0,
                     reached_phases: Vec::new(),
+                    assumptions: Vec::new(),
                 }));
             }
         }
@@ -589,6 +590,7 @@ impl<M: Machine> RuleSet<M> {
                     transitions_checked: 0,
                     phases_covered: 0,
                     reached_phases: Vec::new(),
+                    assumptions: Vec::new(),
                 }));
             }
         }
@@ -618,6 +620,7 @@ impl<M: Machine> RuleSet<M> {
                     transitions_checked: 0,
                     phases_covered: 0,
                     reached_phases: Vec::new(),
+                    assumptions: Vec::new(),
                 }));
             }
         }

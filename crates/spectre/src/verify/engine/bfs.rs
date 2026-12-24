@@ -123,6 +123,7 @@ pub(crate) fn make_liveness_violation<M: Machine>(
         transitions_checked: 0,
         phases_covered: 0,
         reached_phases: Vec::new(),
+        assumptions: Vec::new(),
     })
 }
 

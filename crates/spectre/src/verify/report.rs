@@ -226,6 +226,8 @@ pub struct Violation<M: Machine> {
     pub phases_covered: usize,
     /// Deduplicated list of phases reached before this violation was found (empty for direct rule/replay checks).
     pub reached_phases: Vec<MachinePhase<M>>,
+    /// Names of assumptions registered on the [`super::RuleSet`] during verification.
+    pub assumptions: Vec<String>,
 }
 
 impl<M: Machine> Violation<M> {
@@ -253,6 +255,7 @@ impl<M: Machine> Violation<M> {
             transitions_checked: 0,
             phases_covered: 0,
             reached_phases: Vec::new(),
+            assumptions: Vec::new(),
         }
     }
 
@@ -317,6 +320,7 @@ impl<M: Machine> Clone for Violation<M> {
             transitions_checked: self.transitions_checked,
             phases_covered: self.phases_covered,
             reached_phases: self.reached_phases.clone(),
+            assumptions: self.assumptions.clone(),
         }
     }
 }
@@ -344,6 +348,7 @@ where
             && self.states_explored == other.states_explored
             && self.transitions_checked == other.transitions_checked
             && self.phases_covered == other.phases_covered
+            && self.assumptions == other.assumptions
             && phases_eq
     }
 }
@@ -377,6 +382,7 @@ where
             .field("transitions_checked", &self.transitions_checked)
             .field("phases_covered", &self.phases_covered)
             .field("reached_phases", &self.reached_phases)
+            .field("assumptions", &self.assumptions)
             .finish()
     }
 }
@@ -595,6 +601,7 @@ impl<M: Machine> VerifyReport<M> {
                 transitions_checked: violation.transitions_checked,
                 phases_covered: violation.phases_covered,
                 reached_phases: violation.reached_phases.clone(),
+                assumptions: violation.assumptions.clone(),
                 violation: Some(*violation),
                 ..Self::default()
             },

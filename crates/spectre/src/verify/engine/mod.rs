@@ -236,6 +236,7 @@ where
     shrunk.transitions_checked = transitions_checked;
     shrunk.phases_covered = phases_covered;
     shrunk.reached_phases = reached_phases;
+    shrunk.assumptions = rules.assumption_names();
     if shrunk.trace.len() < orig_len {
         shrunk.shrunk_from = Some(orig_len);
     }

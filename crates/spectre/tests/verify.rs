@@ -1284,6 +1284,32 @@ fn assume_filters_events_records_report_and_respects_liveness_dead_ends_and_fuzz
         .verify(100)
         .expect_err("assuming away Finish should cause can_always_reach(can_finish) to fail");
     assert_eq!(liveness_err.kind, ViolationKind::Liveness);
+    assert_eq!(liveness_err.assumptions, vec!["no_finish", "below_cap"]);
+    let failed_report = VerifyReport::from_result(Err(liveness_err));
+    assert_eq!(failed_report.assumptions, vec!["no_finish", "below_cap"]);
+    assert!(
+        failed_report
+            .format_pretty()
+            .contains("Assumptions: no_finish, below_cap")
+    );
+
+    // `shrink_trace` must reject traces containing excluded events rather than replaying them as stutters.
+    let shrink_rules = RuleSet::<MeterMachine>::new()
+        .assume(
+            "small_step",
+            |_s, ev| !matches!(ev, MeterEvent::Add(d) if *d > 1),
+        )
+        .invariant("bounded_level", |s| s.level <= 0);
+    assert!(
+        shrink_trace(
+            &shrink_rules,
+            &init,
+            &[MeterEvent::Add(100), MeterEvent::Add(1)],
+            &()
+        )
+        .is_none(),
+        "shrink_trace must reject traces containing an excluded event"
+    );
 
     let dead_end_rules = RuleSet::<MeterMachine>::new()
         .assume("no_finish", |_s, ev| !matches!(ev, MeterEvent::Finish))
