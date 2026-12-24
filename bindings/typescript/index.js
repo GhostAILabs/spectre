@@ -3454,7 +3454,7 @@ class System extends Machine {
         const seenLinks = new Set();
         for (let idx = 0; idx < inFlight.length; idx++) {
           const env = inFlight[idx];
-          const linkKey = `${env.from}\0${env.to}`;
+          const linkKey = JSON.stringify([env.from, env.to]);
           if (seenLinks.has(linkKey)) continue;
           seenLinks.add(linkKey);
           const node = nodeMachines.has(env.to) ? nodes[env.to] : undefined;

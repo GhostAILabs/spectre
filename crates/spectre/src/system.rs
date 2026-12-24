@@ -459,7 +459,7 @@ where
                     return None;
                 }
                 let (next_node_state, effects) = M::transition(&node.state, ev, &ctx.node_ctx)?;
-                let routed = collect_routed::<M>(&state.nodes, to, &effects, ctx)?;
+                let routed = collect_routed::<M>(&state.nodes, to, &effects, ctx);
                 if state.network.len() + routed.len() > ctx.network.max_in_flight {
                     return None;
                 }
@@ -489,7 +489,7 @@ where
                 if let Some((next_node_state, effects)) =
                     M::transition(&node.state, &env.event, &ctx.node_ctx)
                 {
-                    let routed = collect_routed::<M>(&state.nodes, &env.to, &effects, ctx)?;
+                    let routed = collect_routed::<M>(&state.nodes, &env.to, &effects, ctx);
                     if (state.network.len() - 1) + routed.len() > ctx.network.max_in_flight {
                         return None;
                     }
@@ -597,13 +597,14 @@ fn collect_routed<M: Machine>(
     from: &str,
     effects: &[M::Effect],
     ctx: &SystemContext<M>,
-) -> Option<Vec<Envelope<M::Event>>> {
+) -> Vec<Envelope<M::Event>> {
     let mut routed = Vec::new();
     for eff in effects {
         for (to, event) in (ctx.route)(from, eff) {
-            if !nodes.contains_key(&to) {
-                return None;
-            }
+            assert!(
+                nodes.contains_key(&to),
+                "System route returned unknown destination node {to:?}"
+            );
             routed.push(Envelope {
                 from: from.to_string(),
                 to,
@@ -611,7 +612,7 @@ fn collect_routed<M: Machine>(
             });
         }
     }
-    Some(routed)
+    routed
 }
 
 fn canonical_pair(a: &str, b: &str) -> (String, String) {
