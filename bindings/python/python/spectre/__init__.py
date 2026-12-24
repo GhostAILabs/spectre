@@ -7,6 +7,8 @@ import inspect
 from typing import Any, Literal, Protocol, Union
 
 from ._native import (
+    BuiltIn,
+    Cvc5,
     FuzzOptions,
     LintWarning,
     LockOrderReport,
@@ -14,15 +16,35 @@ from ._native import (
     PhaseGraph,
     Preview,
     Runner,
+    SmtConfig,
+    SmtProof,
+    SmtReport,
+    SymBool,
+    SymInt,
     TraceStep,
     VerifyReport,
     Violation,
+    Z3,
     check_lock_order,
 )
 
 RuleResult = Union[bool, str]
 TransitionFn = Callable[..., Union[tuple[Any, Iterable[Any]], None]]
 ViolationKind = Literal["invariant", "pre", "post", "liveness", "lint"]
+SmtStatus = Literal["proved", "counterexample", "vacuous", "unknown"]
+
+
+class smt:
+    """Namespace grouping Spectre's SMT symbolic inductive prover types and backends."""
+
+    SymInt = SymInt
+    SymBool = SymBool
+    SmtProof = SmtProof
+    SmtReport = SmtReport
+    SmtConfig = SmtConfig
+    BuiltIn = BuiltIn
+    Z3 = Z3
+    Cvc5 = Cvc5
 
 
 class Driver(Protocol):
@@ -409,6 +431,8 @@ class Actor:
 __all__ = [
     "Actor",
     "AsyncioDriver",
+    "BuiltIn",
+    "Cvc5",
     "Driver",
     "FuzzOptions",
     "LintWarning",
@@ -418,10 +442,18 @@ __all__ = [
     "Preview",
     "RuleResult",
     "Runner",
+    "SmtConfig",
+    "SmtProof",
+    "SmtReport",
+    "SmtStatus",
+    "SymBool",
+    "SymInt",
     "TraceStep",
     "TransitionFn",
     "VerifyReport",
     "Violation",
     "ViolationKind",
+    "Z3",
     "check_lock_order",
+    "smt",
 ]

@@ -13,6 +13,11 @@ PostConditionFn = Callable[[Any, Any, Any, list[Any]], RuleResult]
 LintFn = Callable[[VerifyReport], RuleResult]
 
 ViolationKind = Literal["invariant", "pre", "post", "liveness", "lint"]
+SmtStatus = Literal["proved", "counterexample", "vacuous", "unknown"]
+SmtBackendName = Literal["builtin", "built-in", "z3", "cvc5"]
+SmtBackend = SmtBackendName | BuiltIn | Z3 | Cvc5
+SmtUpdateValue = SymInt | SymBool | int | bool
+SmtUpdates = Mapping[str, SmtUpdateValue] | Iterable[tuple[str, SmtUpdateValue]]
 
 
 class FuzzOptions:
@@ -522,3 +527,293 @@ def check_lock_order(
 ) -> LockOrderReport:
     """Verify resource acquisition order is acyclic and report exploration completeness."""
     ...
+
+
+class SymInt:
+    """Symbolic integer expression over unbounded mathematical integers."""
+
+    @staticmethod
+    def var(name: str) -> SymInt: ...
+
+    @staticmethod
+    def const(val: int) -> SymInt: ...
+
+    @staticmethod
+    def constant(val: int) -> SymInt: ...
+
+    @staticmethod
+    def ite(
+        cond: SymBool | bool,
+        then_expr: SymInt | int,
+        else_expr: SymInt | int,
+    ) -> SymInt: ...
+
+    @staticmethod
+    def min(a: SymInt | int, b: SymInt | int) -> SymInt: ...
+
+    @staticmethod
+    def max(a: SymInt | int, b: SymInt | int) -> SymInt: ...
+
+    def add(self, other: SymInt | int) -> SymInt: ...
+
+    def sub(self, other: SymInt | int) -> SymInt: ...
+
+    def mul(self, other: SymInt | int) -> SymInt: ...
+
+    def neg(self) -> SymInt: ...
+
+    def eq(self, other: SymInt | int) -> SymBool: ...
+
+    def ne(self, other: SymInt | int) -> SymBool: ...
+
+    def lt(self, other: SymInt | int) -> SymBool: ...
+
+    def le(self, other: SymInt | int) -> SymBool: ...
+
+    def gt(self, other: SymInt | int) -> SymBool: ...
+
+    def ge(self, other: SymInt | int) -> SymBool: ...
+
+    def __add__(self, other: SymInt | int) -> SymInt: ...
+
+    def __radd__(self, other: SymInt | int) -> SymInt: ...
+
+    def __sub__(self, other: SymInt | int) -> SymInt: ...
+
+    def __rsub__(self, other: SymInt | int) -> SymInt: ...
+
+    def __mul__(self, other: SymInt | int) -> SymInt: ...
+
+    def __rmul__(self, other: SymInt | int) -> SymInt: ...
+
+    def __neg__(self) -> SymInt: ...
+
+    def __eq__(self, other: SymInt | int) -> SymBool: ...  # type: ignore[override]
+
+    def __ne__(self, other: SymInt | int) -> SymBool: ...  # type: ignore[override]
+
+    def __lt__(self, other: SymInt | int) -> SymBool: ...
+
+    def __le__(self, other: SymInt | int) -> SymBool: ...
+
+    def __gt__(self, other: SymInt | int) -> SymBool: ...
+
+    def __ge__(self, other: SymInt | int) -> SymBool: ...
+
+    def __repr__(self) -> str: ...
+
+
+class SymBool:
+    """Symbolic boolean formula over `SymInt` expressions."""
+
+    @staticmethod
+    def const(val: bool) -> SymBool: ...
+
+    @staticmethod
+    def constant(val: bool) -> SymBool: ...
+
+    @staticmethod
+    def var(name: str) -> SymBool: ...
+
+    def and_(self, other: SymBool | bool) -> SymBool: ...
+
+    def or_(self, other: SymBool | bool) -> SymBool: ...
+
+    def not_(self) -> SymBool: ...
+
+    def implies(self, other: SymBool | bool) -> SymBool: ...
+
+    def __and__(self, other: SymBool | bool) -> SymBool: ...
+
+    def __rand__(self, other: SymBool | bool) -> SymBool: ...
+
+    def __or__(self, other: SymBool | bool) -> SymBool: ...
+
+    def __ror__(self, other: SymBool | bool) -> SymBool: ...
+
+    def __invert__(self) -> SymBool: ...
+
+    def __repr__(self) -> str: ...
+
+
+class BuiltIn:
+    """Pure-Rust, zero-dependency SMT solver backend."""
+
+    def __init__(self) -> None: ...
+
+    @property
+    def name(self) -> str: ...
+
+    def __repr__(self) -> str: ...
+
+
+class Z3:
+    """External Z3 SMT solver backend (`z3 -in -smt2`)."""
+
+    def __init__(self, binary: str | None = None) -> None: ...
+
+    @staticmethod
+    def with_binary(binary: str) -> Z3: ...
+
+    @staticmethod
+    def cached_binary_path() -> str | None: ...
+
+    @staticmethod
+    def ensure_installed() -> Z3: ...
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def binary(self) -> str: ...
+
+    def __repr__(self) -> str: ...
+
+
+class Cvc5:
+    """External cvc5 SMT solver backend (`cvc5 --lang smt2 --produce-models`)."""
+
+    def __init__(self, binary: str | None = None) -> None: ...
+
+    @staticmethod
+    def with_binary(binary: str) -> Cvc5: ...
+
+    @staticmethod
+    def cached_binary_path() -> str | None: ...
+
+    @staticmethod
+    def ensure_installed() -> Cvc5: ...
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def binary(self) -> str: ...
+
+    def __repr__(self) -> str: ...
+
+
+class SmtConfig:
+    """Configuration for `SmtProof.verify`."""
+
+    timeout_ms: int
+    heuristic_probes: int
+    rng_seed: int
+
+    def __init__(
+        self,
+        *,
+        timeout_ms: int = 5_000,
+        heuristic_probes: int = 256,
+        rng_seed: int = 0x5EED_5A17,
+    ) -> None: ...
+
+    def __repr__(self) -> str: ...
+
+
+class SmtReport:
+    """Summary report returned by `SmtProof.verify`."""
+
+    @property
+    def status(self) -> SmtStatus: ...
+
+    @property
+    def is_proved(self) -> bool: ...
+
+    @property
+    def is_counterexample(self) -> bool: ...
+
+    @property
+    def is_vacuous(self) -> bool: ...
+
+    @property
+    def is_unknown(self) -> bool: ...
+
+    @property
+    def method(self) -> str | None: ...
+
+    @property
+    def phase(self) -> str | None: ...
+
+    @property
+    def invariant(self) -> str | None: ...
+
+    @property
+    def reason(self) -> str | None: ...
+
+    @property
+    def counterexample(self) -> dict[str, int] | None: ...
+
+    @property
+    def obligations_checked(self) -> int: ...
+
+    @property
+    def elapsed_ms(self) -> int: ...
+
+    def assert_proved(self) -> SmtReport: ...
+
+    def format_pretty(self) -> str: ...
+
+    def format_compact(self) -> str: ...
+
+    def format_json(self) -> str: ...
+
+    def __str__(self) -> str: ...
+
+    def __repr__(self) -> str: ...
+
+
+class SmtProof:
+    """Inductive safety proof builder over symbolic integer and boolean variables."""
+
+    def __init__(self) -> None: ...
+
+    def var(self, name: str, min: int, max: int) -> SmtProof: ...
+
+    def unbounded_var(self, name: str) -> SmtProof: ...
+
+    def bool_var(self, name: str) -> SmtProof: ...
+
+    def init(self, expr: SymBool | bool) -> SmtProof: ...
+
+    def invariant(self, name: str, expr: SymBool | bool) -> SmtProof: ...
+
+    def transition(
+        self,
+        name: str,
+        guard: SymBool | bool,
+        updates: SmtUpdates,
+    ) -> SmtProof: ...
+
+    def transition_always(
+        self,
+        name: str,
+        updates: SmtUpdates,
+    ) -> SmtProof: ...
+
+    def to_smtlib2_base(self) -> str: ...
+
+    def to_smtlib2_step(self, transition_idx: int) -> str: ...
+
+    def verify(
+        self,
+        backend: SmtBackend | None = None,
+        *,
+        config: SmtConfig | None = None,
+        timeout_ms: int | None = None,
+        heuristic_probes: int | None = None,
+        rng_seed: int | None = None,
+    ) -> SmtReport: ...
+
+
+class smt:
+    """Namespace grouping Spectre's SMT symbolic inductive prover types and backends."""
+
+    SymInt: type[SymInt]
+    SymBool: type[SymBool]
+    SmtProof: type[SmtProof]
+    SmtReport: type[SmtReport]
+    SmtConfig: type[SmtConfig]
+    BuiltIn: type[BuiltIn]
+    Z3: type[Z3]
+    Cvc5: type[Cvc5]

@@ -2001,8 +2001,534 @@ function checkLockOrder(opts) {
   };
 }
 
+const I128_MIN = -(1n << 127n);
+const I128_MAX = (1n << 127n) - 1n;
+const SAFE_INT_MIN_BIG = BigInt(Number.MIN_SAFE_INTEGER);
+const SAFE_INT_MAX_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+
+function formatI128(value, context) {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) {
+      throw new TypeError(`${context} must be a safe integer or bigint`);
+    }
+    return String(value);
+  }
+  if (typeof value === "bigint") {
+    if (value < I128_MIN || value > I128_MAX) {
+      throw new RangeError(`${context} must fit within signed 128-bit integer range`);
+    }
+    return value.toString();
+  }
+  throw new TypeError(`${context} must be an integer or bigint`);
+}
+
+function parseCounterexampleValue(str) {
+  const big = BigInt(str);
+  if (big >= SAFE_INT_MIN_BIG && big <= SAFE_INT_MAX_BIG) {
+    return Number(big);
+  }
+  return big;
+}
+
+function toSymIntNode(value, context) {
+  if (value instanceof SymInt) {
+    return value._node;
+  }
+  if (typeof value === "number" || typeof value === "bigint") {
+    return { op: "const", value: formatI128(value, context) };
+  }
+  throw new TypeError(`${context}: expected SymInt, number, or bigint`);
+}
+
+function toSymBoolNode(value, context) {
+  if (value instanceof SymBool) {
+    return value._node;
+  }
+  if (typeof value === "boolean") {
+    return { op: "const", value };
+  }
+  throw new TypeError(`${context}: expected SymBool or boolean`);
+}
+
+function toUpdateNode(value, context) {
+  if (value instanceof SymInt) {
+    return value._node;
+  }
+  if (value instanceof SymBool) {
+    return {
+      op: "ite",
+      cond: value._node,
+      thenExpr: { op: "const", value: "1" },
+      elseExpr: { op: "const", value: "0" },
+    };
+  }
+  if (typeof value === "boolean") {
+    return { op: "const", value: value ? "1" : "0" };
+  }
+  if (typeof value === "number" || typeof value === "bigint") {
+    return { op: "const", value: formatI128(value, context) };
+  }
+  throw new TypeError(`${context}: expected SymInt, SymBool, number, bigint, or boolean`);
+}
+
+class SymInt {
+  constructor(node) {
+    this._node = node;
+  }
+
+  static var(name) {
+    if (typeof name !== "string") {
+      throw new TypeError("SymInt.var(name) requires a string");
+    }
+    return new SymInt({ op: "var", name });
+  }
+
+  static const(value) {
+    return new SymInt({ op: "const", value: formatI128(value, "SymInt.const") });
+  }
+
+  static constant(value) {
+    return SymInt.const(value);
+  }
+
+  static ite(cond, thenExpr, elseExpr) {
+    return new SymInt({
+      op: "ite",
+      cond: toSymBoolNode(cond, "SymInt.ite(cond)"),
+      thenExpr: toSymIntNode(thenExpr, "SymInt.ite(thenExpr)"),
+      elseExpr: toSymIntNode(elseExpr, "SymInt.ite(elseExpr)"),
+    });
+  }
+
+  static min(a, b) {
+    return new SymInt({
+      op: "min",
+      a: toSymIntNode(a, "SymInt.min(a)"),
+      b: toSymIntNode(b, "SymInt.min(b)"),
+    });
+  }
+
+  static max(a, b) {
+    return new SymInt({
+      op: "max",
+      a: toSymIntNode(a, "SymInt.max(a)"),
+      b: toSymIntNode(b, "SymInt.max(b)"),
+    });
+  }
+
+  add(other) {
+    return new SymInt({ op: "add", a: this._node, b: toSymIntNode(other, "SymInt.add") });
+  }
+
+  sub(other) {
+    return new SymInt({ op: "sub", a: this._node, b: toSymIntNode(other, "SymInt.sub") });
+  }
+
+  mul(other) {
+    return new SymInt({ op: "mul", a: this._node, b: toSymIntNode(other, "SymInt.mul") });
+  }
+
+  neg() {
+    return new SymInt({ op: "neg", a: this._node });
+  }
+
+  eq(other) {
+    return new SymBool({ op: "eq", a: this._node, b: toSymIntNode(other, "SymInt.eq") });
+  }
+
+  ne(other) {
+    return new SymBool({ op: "ne", a: this._node, b: toSymIntNode(other, "SymInt.ne") });
+  }
+
+  lt(other) {
+    return new SymBool({ op: "lt", a: this._node, b: toSymIntNode(other, "SymInt.lt") });
+  }
+
+  le(other) {
+    return new SymBool({ op: "le", a: this._node, b: toSymIntNode(other, "SymInt.le") });
+  }
+
+  gt(other) {
+    return new SymBool({ op: "gt", a: this._node, b: toSymIntNode(other, "SymInt.gt") });
+  }
+
+  ge(other) {
+    return new SymBool({ op: "ge", a: this._node, b: toSymIntNode(other, "SymInt.ge") });
+  }
+}
+
+class SymBool {
+  constructor(node) {
+    this._node = node;
+  }
+
+  static const(value) {
+    if (typeof value !== "boolean") {
+      throw new TypeError("SymBool.const(value) requires a boolean");
+    }
+    return new SymBool({ op: "const", value });
+  }
+
+  static constant(value) {
+    return SymBool.const(value);
+  }
+
+  static var(name) {
+    if (typeof name !== "string") {
+      throw new TypeError("SymBool.var(name) requires a string");
+    }
+    return SymInt.var(name).eq(1);
+  }
+
+  and(other) {
+    return new SymBool({ op: "and", a: this._node, b: toSymBoolNode(other, "SymBool.and") });
+  }
+
+  or(other) {
+    return new SymBool({ op: "or", a: this._node, b: toSymBoolNode(other, "SymBool.or") });
+  }
+
+  not() {
+    return new SymBool({ op: "not", a: this._node });
+  }
+
+  implies(other) {
+    return new SymBool({
+      op: "implies",
+      a: this._node,
+      b: toSymBoolNode(other, "SymBool.implies"),
+    });
+  }
+}
+
+class BuiltIn {
+  get name() {
+    return "built-in";
+  }
+}
+
+class Z3 {
+  constructor(binary) {
+    if (binary !== undefined && binary !== null && typeof binary !== "string") {
+      throw new TypeError("Z3(binary) requires a string path or undefined");
+    }
+    this._binary = binary === undefined || binary === null ? null : binary;
+  }
+
+  static withBinary(binary) {
+    if (typeof binary !== "string") {
+      throw new TypeError("Z3.withBinary(binary) requires a string");
+    }
+    return new Z3(binary);
+  }
+
+  static cachedBinaryPath() {
+    return getNative().smtCachedBinaryPathRaw("z3");
+  }
+
+  static ensureInstalled() {
+    const bin = getNative().smtEnsureInstalledRaw("z3");
+    return new Z3(bin);
+  }
+
+  get name() {
+    return "z3";
+  }
+
+  get binary() {
+    if (this._binary !== null) {
+      return this._binary;
+    }
+    return getNative().smtDefaultBinaryRaw("z3");
+  }
+}
+
+class Cvc5 {
+  constructor(binary) {
+    if (binary !== undefined && binary !== null && typeof binary !== "string") {
+      throw new TypeError("Cvc5(binary) requires a string path or undefined");
+    }
+    this._binary = binary === undefined || binary === null ? null : binary;
+  }
+
+  static withBinary(binary) {
+    if (typeof binary !== "string") {
+      throw new TypeError("Cvc5.withBinary(binary) requires a string");
+    }
+    return new Cvc5(binary);
+  }
+
+  static cachedBinaryPath() {
+    return getNative().smtCachedBinaryPathRaw("cvc5");
+  }
+
+  static ensureInstalled() {
+    const bin = getNative().smtEnsureInstalledRaw("cvc5");
+    return new Cvc5(bin);
+  }
+
+  get name() {
+    return "cvc5";
+  }
+
+  get binary() {
+    if (this._binary !== null) {
+      return this._binary;
+    }
+    return getNative().smtDefaultBinaryRaw("cvc5");
+  }
+}
+
+const SmtBackend = Object.freeze({
+  BuiltIn,
+  Z3,
+  Cvc5,
+});
+
+class SmtReport {
+  constructor(raw) {
+    this.status = raw.status;
+    this.isProved = raw.isProved;
+    this.isCounterexample = raw.isCounterexample;
+    this.isVacuous = raw.isVacuous;
+    this.isUnknown = raw.isUnknown;
+    this.method = raw.method ?? null;
+    this.phase = raw.phase ?? null;
+    this.invariant = raw.invariant ?? null;
+    this.reason = raw.reason ?? null;
+    if (Array.isArray(raw.counterexample)) {
+      const cex = {};
+      for (const entry of raw.counterexample) {
+        cex[entry.name] = parseCounterexampleValue(entry.value);
+      }
+      this.counterexample = cex;
+    } else {
+      this.counterexample = null;
+    }
+    this.obligationsChecked = raw.obligationsChecked;
+    this.elapsedMs = raw.elapsedMs;
+    this._pretty = raw.pretty;
+    this._compact = raw.compact;
+    this._json = raw.json;
+  }
+
+  assertProved() {
+    if (!this.isProved) {
+      throw new Error(`SMT proof failed:\n${this._pretty}`);
+    }
+    return this;
+  }
+
+  formatPretty() {
+    return this._pretty;
+  }
+
+  formatCompact() {
+    return this._compact;
+  }
+
+  formatJson() {
+    return this._json;
+  }
+
+  toString() {
+    return this._pretty;
+  }
+}
+
+function resolveSmtBackend(backend) {
+  if (backend === undefined || backend === null || backend instanceof BuiltIn) {
+    return { kind: "builtin", binary: undefined };
+  }
+  if (backend instanceof Z3) {
+    return { kind: "z3", binary: backend._binary ?? undefined };
+  }
+  if (backend instanceof Cvc5) {
+    return { kind: "cvc5", binary: backend._binary ?? undefined };
+  }
+  if (typeof backend === "string") {
+    if (backend === "builtin" || backend === "built-in") {
+      return { kind: "builtin", binary: undefined };
+    }
+    if (backend === "z3" || backend === "cvc5") {
+      return { kind: backend, binary: undefined };
+    }
+    throw new RangeError(
+      `unknown SMT backend ${JSON.stringify(backend)}; expected "builtin", "z3", "cvc5", BuiltIn, Z3, or Cvc5`
+    );
+  }
+  throw new TypeError(
+    `backend must be "builtin", "z3", "cvc5", BuiltIn, Z3, or Cvc5`
+  );
+}
+
+class SmtProof {
+  constructor() {
+    this._vars = [];
+    this._inits = [];
+    this._invariants = [];
+    this._transitions = [];
+  }
+
+  var(name, min, max) {
+    if (typeof name !== "string") {
+      throw new TypeError("SmtProof.var(name, min, max): name must be a string");
+    }
+    this._vars.push({
+      name,
+      min: formatI128(min, "SmtProof.var(min)"),
+      max: formatI128(max, "SmtProof.var(max)"),
+      isBool: false,
+    });
+    return this;
+  }
+
+  unboundedVar(name) {
+    if (typeof name !== "string") {
+      throw new TypeError("SmtProof.unboundedVar(name): name must be a string");
+    }
+    this._vars.push({ name, isBool: false });
+    return this;
+  }
+
+  boolVar(name) {
+    if (typeof name !== "string") {
+      throw new TypeError("SmtProof.boolVar(name): name must be a string");
+    }
+    this._vars.push({ name, isBool: true });
+    return this;
+  }
+
+  init(expr) {
+    this._inits.push(toSymBoolNode(expr, "SmtProof.init"));
+    return this;
+  }
+
+  invariant(name, expr) {
+    if (typeof name !== "string") {
+      throw new TypeError("SmtProof.invariant(name, expr): name must be a string");
+    }
+    this._invariants.push({
+      name,
+      cond: toSymBoolNode(expr, "SmtProof.invariant"),
+    });
+    return this;
+  }
+
+  transition(name, guard, updates) {
+    if (typeof name !== "string") {
+      throw new TypeError("SmtProof.transition(name, guard, updates): name must be a string");
+    }
+    const guardNode = toSymBoolNode(guard, "SmtProof.transition(guard)");
+    if (updates === null || typeof updates !== "object" || Array.isArray(updates)) {
+      throw new TypeError("SmtProof.transition(updates) must be a plain object mapping variable names to expressions");
+    }
+    const updateList = [];
+    for (const [k, v] of Object.entries(updates)) {
+      updateList.push({
+        name: k,
+        expr: toUpdateNode(v, `SmtProof.transition update '${k}'`),
+      });
+    }
+    this._transitions.push({
+      name,
+      guard: guardNode,
+      updates: updateList,
+    });
+    return this;
+  }
+
+  transitionAlways(name, updates) {
+    return this.transition(name, SymBool.const(true), updates);
+  }
+
+  _buildSpec() {
+    return {
+      vars: this._vars,
+      inits: this._inits,
+      invariants: this._invariants,
+      transitions: this._transitions,
+    };
+  }
+
+  toSmtlib2Base() {
+    return getNative().smtToSmtlib2BaseRaw(this._buildSpec());
+  }
+
+  toSmtlib2Step(transitionIdx) {
+    if (
+      typeof transitionIdx !== "number" ||
+      !Number.isInteger(transitionIdx) ||
+      transitionIdx < 0 ||
+      transitionIdx >= this._transitions.length
+    ) {
+      throw new RangeError(
+        `transitionIdx ${transitionIdx} out of range (have ${this._transitions.length} transitions)`
+      );
+    }
+    return getNative().smtToSmtlib2StepRaw(this._buildSpec(), transitionIdx);
+  }
+
+  verify(backend, config) {
+    const resolved = resolveSmtBackend(backend);
+    let timeoutMs;
+    let heuristicProbes;
+    let rngSeed;
+    if (config !== undefined && config !== null) {
+      if (typeof config !== "object") {
+        throw new TypeError("SmtProof.verify(backend, config): config must be an object");
+      }
+      if (config.timeoutMs !== undefined) {
+        if (typeof config.timeoutMs !== "number" || !Number.isFinite(config.timeoutMs) || config.timeoutMs < 0) {
+          throw new TypeError("SmtConfig.timeoutMs must be a non-negative number");
+        }
+        timeoutMs = config.timeoutMs;
+      }
+      if (config.heuristicProbes !== undefined) {
+        if (typeof config.heuristicProbes !== "number" || !Number.isInteger(config.heuristicProbes) || config.heuristicProbes < 0) {
+          throw new TypeError("SmtConfig.heuristicProbes must be a non-negative integer");
+        }
+        heuristicProbes = config.heuristicProbes;
+      }
+      if (config.rngSeed !== undefined) {
+        if (typeof config.rngSeed === "number") {
+          if (!Number.isSafeInteger(config.rngSeed) || config.rngSeed < 0) {
+            throw new TypeError("SmtConfig.rngSeed must be a non-negative integer or bigint");
+          }
+          rngSeed = String(config.rngSeed);
+        } else if (typeof config.rngSeed === "bigint") {
+          if (config.rngSeed < 0n) {
+            throw new TypeError("SmtConfig.rngSeed must be non-negative");
+          }
+          rngSeed = config.rngSeed.toString();
+        } else {
+          throw new TypeError("SmtConfig.rngSeed must be a non-negative integer or bigint");
+        }
+      }
+    }
+
+    const raw = getNative().smtVerifyRaw(
+      this._buildSpec(),
+      resolved.kind,
+      resolved.binary,
+      timeoutMs,
+      heuristicProbes,
+      rngSeed
+    );
+    return new SmtReport(raw);
+  }
+}
+
 module.exports = {
   Model,
   Actor,
   checkLockOrder,
+  SymInt,
+  SymBool,
+  SmtProof,
+  SmtReport,
+  SmtBackend,
+  BuiltIn,
+  Z3,
+  Cvc5,
 };

@@ -537,3 +537,166 @@ export function checkLockOrder<
 >(
   options: CheckLockOrderOptions<S, E, Fx, Resource, Ctx, Phase, PhaseKey>
 ): LockOrderResult<Resource>;
+
+// ---------------------------------------------------------------------------
+// SMT Symbolic Inductive Safety Prover (`spectre::smt`)
+// ---------------------------------------------------------------------------
+
+export type SmtStatus = "proved" | "counterexample" | "vacuous" | "unknown";
+
+export type SmtBackendName = "builtin" | "built-in" | "z3" | "cvc5";
+
+export type SymIntInput = SymInt | number | bigint;
+
+export type SymBoolInput = SymBool | boolean;
+
+export type SmtUpdateValue = SymInt | SymBool | number | bigint | boolean;
+
+export interface SmtConfig {
+  /** Overall wall-clock timeout in milliseconds (default: 5000). */
+  timeoutMs?: number;
+  /** Number of deterministic random probes in Stage 1 (default: 256). */
+  heuristicProbes?: number;
+  /** Seed for the deterministic SplitMix64 PRNG in Stage 1. */
+  rngSeed?: number | bigint;
+}
+
+/** Symbolic integer expression over unbounded mathematical integers (`Int`). */
+export declare class SymInt {
+  private constructor();
+
+  /** Reference a symbolic integer state variable by name. */
+  static var(name: string): SymInt;
+
+  /** Construct a symbolic integer constant. */
+  static const(value: number | bigint): SymInt;
+
+  /** Alias for `SymInt.const(value)` matching Rust's `SymInt::constant`. */
+  static constant(value: number | bigint): SymInt;
+
+  /** Conditional expression: `cond ? thenExpr : elseExpr`. */
+  static ite(
+    cond: SymBoolInput,
+    thenExpr: SymIntInput,
+    elseExpr: SymIntInput
+  ): SymInt;
+
+  /** Minimum of two symbolic integers. */
+  static min(a: SymIntInput, b: SymIntInput): SymInt;
+
+  /** Maximum of two symbolic integers. */
+  static max(a: SymIntInput, b: SymIntInput): SymInt;
+
+  add(other: SymIntInput): SymInt;
+  sub(other: SymIntInput): SymInt;
+  mul(other: SymIntInput): SymInt;
+  neg(): SymInt;
+
+  eq(other: SymIntInput): SymBool;
+  ne(other: SymIntInput): SymBool;
+  lt(other: SymIntInput): SymBool;
+  le(other: SymIntInput): SymBool;
+  gt(other: SymIntInput): SymBool;
+  ge(other: SymIntInput): SymBool;
+}
+
+/** Symbolic boolean formula over `SymInt` expressions. */
+export declare class SymBool {
+  private constructor();
+
+  /** Construct a boolean constant (`true` or `false`). */
+  static const(value: boolean): SymBool;
+
+  /** Alias for `SymBool.const(value)` matching Rust's `SymBool::constant`. */
+  static constant(value: boolean): SymBool;
+
+  /** Reference a symbolic boolean variable declared with `SmtProof.boolVar(name)`. */
+  static var(name: string): SymBool;
+
+  and(other: SymBoolInput): SymBool;
+  or(other: SymBoolInput): SymBool;
+  not(): SymBool;
+  implies(other: SymBoolInput): SymBool;
+}
+
+/** Pure-Rust, zero-dependency SMT solver backend. */
+export declare class BuiltIn {
+  constructor();
+  readonly name: "built-in";
+}
+
+/** External Z3 SMT solver backend (`z3 -in -smt2`). */
+export declare class Z3 {
+  constructor(binary?: string);
+  static withBinary(binary: string): Z3;
+  static cachedBinaryPath(): string | null;
+  static ensureInstalled(): Z3;
+  readonly name: "z3";
+  readonly binary: string;
+}
+
+/** External cvc5 SMT solver backend (`cvc5 --lang smt2 --produce-models`). */
+export declare class Cvc5 {
+  constructor(binary?: string);
+  static withBinary(binary: string): Cvc5;
+  static cachedBinaryPath(): string | null;
+  static ensureInstalled(): Cvc5;
+  readonly name: "cvc5";
+  readonly binary: string;
+}
+
+export type SmtBackend = BuiltIn | Z3 | Cvc5 | SmtBackendName;
+
+export declare const SmtBackend: {
+  readonly BuiltIn: typeof BuiltIn;
+  readonly Z3: typeof Z3;
+  readonly Cvc5: typeof Cvc5;
+};
+
+/** Summary report returned by `SmtProof.verify`. */
+export declare class SmtReport {
+  private constructor();
+
+  readonly status: SmtStatus;
+  readonly isProved: boolean;
+  readonly isCounterexample: boolean;
+  readonly isVacuous: boolean;
+  readonly isUnknown: boolean;
+  readonly method: string | null;
+  readonly phase: string | null;
+  readonly invariant: string | null;
+  readonly reason: string | null;
+  readonly counterexample: Record<string, number | bigint> | null;
+  readonly obligationsChecked: number;
+  readonly elapsedMs: number;
+
+  assertProved(): this;
+  formatPretty(): string;
+  formatCompact(): string;
+  formatJson(): string;
+  toString(): string;
+}
+
+/** Inductive safety proof builder over symbolic integer and boolean variables. */
+export declare class SmtProof {
+  constructor();
+
+  var(name: string, min: number | bigint, max: number | bigint): this;
+  unboundedVar(name: string): this;
+  boolVar(name: string): this;
+  init(expr: SymBoolInput): this;
+  invariant(name: string, expr: SymBoolInput): this;
+  transition(
+    name: string,
+    guard: SymBoolInput,
+    updates: Record<string, SmtUpdateValue>
+  ): this;
+  transitionAlways(
+    name: string,
+    updates: Record<string, SmtUpdateValue>
+  ): this;
+
+  toSmtlib2Base(): string;
+  toSmtlib2Step(transitionIdx: number): string;
+  verify(backend?: SmtBackend, config?: SmtConfig): SmtReport;
+}

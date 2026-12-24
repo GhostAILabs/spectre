@@ -5,12 +5,22 @@
 
 import {
   Actor,
+  BuiltIn,
+  Cvc5,
   Model,
+  SmtBackend,
+  SmtProof,
+  SmtReport,
+  SymBool,
+  SymInt,
+  Z3,
   checkLockOrder,
   type Driver,
   type LintReport,
   type NarrowState,
   type PhaseTransitions,
+  type SmtConfig,
+  type SmtStatus,
   type TransitionFn,
   type VerifyReport,
 } from "../index";
@@ -460,3 +470,36 @@ type Expect<T extends true> = T;
 // Keep backwards-compatible 4-arg VerifyReport signature valid
 type _CompatReport = VerifyReport<string, number, never, "a" | "b">;
 void (null as unknown as _CompatReport);
+
+// ---------------------------------------------------------------------------
+// SMT Symbolic Inductive Safety Prover types
+// ---------------------------------------------------------------------------
+{
+  const count: SymInt = SymInt.var("count");
+  const active: SymBool = SymBool.var("active");
+  const cfg: SmtConfig = { timeoutMs: 2_000, heuristicProbes: 64, rngSeed: 42n };
+  const backend: SmtBackend = new SmtBackend.BuiltIn();
+  const z3: Z3 = SmtBackend.Z3.withBinary("z3");
+  const cvc5: Cvc5 = SmtBackend.Cvc5.withBinary("cvc5");
+  void z3;
+  void cvc5;
+  void BuiltIn;
+  void Cvc5;
+
+  const report: SmtReport = new SmtProof()
+    .var("count", 0, 1_000)
+    .boolVar("active")
+    .init(count.eq(0).and(active.not()))
+    .invariant("non_negative", count.ge(0))
+    .transition("activate", active.not(), { active: true })
+    .transition("inc", active.and(count.lt(1_000)), { count: count.add(1) })
+    .verify(backend, cfg)
+    .assertProved();
+
+  const status: SmtStatus = report.status;
+  const cex: Record<string, number | bigint> | null = report.counterexample;
+  const pretty: string = report.formatPretty();
+  void status;
+  void cex;
+  void pretty;
+}

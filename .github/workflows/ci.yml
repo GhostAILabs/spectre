@@ -204,6 +204,14 @@ jobs:
           PYTHONPATH=bindings/python/python python3 examples/python/http_server/http_server.py
           PYTHONPATH=bindings/python/python python3 examples/python/inventory_management/inventory_management.py
 
+      - name: Test spectre-py SMT external backends (Z3 + cvc5)
+        if: matrix.python-version == '3.12'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+          z3 --version
+          SPECTRE_REQUIRE_Z3=1 SPECTRE_REQUIRE_CVC5=1 PYTHONPATH=bindings/python/python python3 -m unittest bindings/python/tests/test_smt.py -v
+
   typescript:
     name: TypeScript / Node / Bun Bindings (spectre-js)
     runs-on: ubuntu-latest
@@ -245,6 +253,13 @@ jobs:
           bun run examples/typescript/inventory_management/inventory_management.ts
           node -e "const { Model } = require('./bindings/typescript'); const r = new Model({ init: 0, transition: (st, ev) => [st + ev, []], events: (st) => st < 2 ? [1] : [], phase: (st) => String(st) }).verify(100); if (!r.ok) process.exit(1);"
           node --input-type=module -e "import { Model } from './bindings/typescript/index.js'; const r = new Model({ init: 0, transition: (st, ev) => [st + ev, []], events: (st) => st < 2 ? [1] : [], phase: (st) => String(st) }).verify(100); if (!r.ok) process.exit(1);"
+
+      - name: Test spectre-js SMT external backends (Z3 + cvc5)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+          z3 --version
+          (cd bindings/typescript && SPECTRE_REQUIRE_Z3=1 SPECTRE_REQUIRE_CVC5=1 bun test tests/smt.test.ts)
 
   benchmark:
     name: Performance Benchmark (Rust / Python / TS)
