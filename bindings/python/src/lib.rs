@@ -18,9 +18,7 @@ use report::{
     PyFuzzOptions, PyLintWarning, PyPhaseGraph, PyTraceStep, PyVerifyReport, PyViolation,
 };
 use runner::{PyActorCore, PyPreview, PyStepOutcome};
-use smt::{
-    PyBuiltIn, PyCvc5, PySmtConfig, PySmtProof, PySmtReport, PySymBool, PySymInt, PyZ3,
-};
+use smt::{PyBuiltIn, PyCvc5, PySmtConfig, PySmtProof, PySmtReport, PySymBool, PySymInt, PyZ3};
 
 /// Native Python extension module exposing `spectre::verify` and `spectre::smt` in-process.
 #[pymodule]

@@ -19,7 +19,7 @@ done
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/spectre"
-cp bindings/python/python/spectre/__init__.py "$stage/spectre/"
+cp bindings/python/python/spectre/*.py "$stage/spectre/"
 cp "$target/release/lib_native.$ext" "$stage/spectre/_native.so"
 cp "$target/release/libspectre_js.$ext" "$stage/spectre_js.node"
 cp bindings/typescript/{index.js,bench.ts} "$stage/"

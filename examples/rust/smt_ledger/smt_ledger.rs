@@ -176,7 +176,7 @@ mod tests {
         main();
 
         // Prove the relational invariants with Z3 when installed locally.
-        if Z3::cached_binary_path().is_some()
+        if Z3::cached_binary_path().is_some_and(|p| p.is_file())
             || std::process::Command::new("z3")
                 .arg("--version")
                 .output()
