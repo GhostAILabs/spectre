@@ -16,6 +16,8 @@ from spectre import (
     Actor,
     AsyncioDriver,
     BuiltIn,
+    ConformanceMismatch,
+    ConformanceReport,
     Cvc5,
     Driver,
     FuzzOptions,
@@ -182,7 +184,36 @@ def check_smt() -> SmtReport:
     _z3_bin: str = Z3().binary
     _cvc5_bin: str = Cvc5().binary
     _ns_proof: type[SmtProof] = smt.SmtProof
-    _, _, _, _, _, _, _ = _status, _assumptions, _cex, _pretty, _z3_bin, _cvc5_bin, _ns_proof
+    _ns_conf: type[ConformanceReport] = smt.ConformanceReport
+    _conf_machine = build_model()
+    _conf_rep: ConformanceReport = proof.check_conformance(
+        _conf_machine,
+        extract=lambda s: {"count": s["count"], "active": 0 if s["done"] else 1},
+        map_event=lambda ev: ("inc", {}) if ev == "inc" else None,
+        max_states=100,
+    )
+    _conf_ok: bool = _conf_rep.ok
+    _conf_states: int = _conf_rep.states_checked
+    _conf_txs: int = _conf_rep.transitions_checked
+    _conf_exh: bool = _conf_rep.exhaustive
+    _conf_mm: ConformanceMismatch | None = _conf_rep.mismatch
+    _conf_pretty: str = _conf_rep.format_pretty()
+    _, _, _, _, _, _, _, _, _, _, _, _, _, _ = (
+        _status,
+        _assumptions,
+        _cex,
+        _pretty,
+        _z3_bin,
+        _cvc5_bin,
+        _ns_proof,
+        _ns_conf,
+        _conf_ok,
+        _conf_states,
+        _conf_txs,
+        _conf_exh,
+        _conf_mm,
+        _conf_pretty,
+    )
     return report
 
 

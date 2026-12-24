@@ -131,6 +131,14 @@ fn _check_unmutated(py: Python<'_>, state: &Bound<'_, PyAny>, expected_key: &str
     Ok(())
 }
 
+/// Compute the canonical deduplication key for any Python object (matching `Machine.verify`).
+pub(crate) fn canonical_key_py(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    let helpers = get_batch_helpers(py)?;
+    let mut buf = String::new();
+    canonicalize_py(py, obj, &mut buf, &helpers.json_dumps, &helpers.enum_type)?;
+    Ok(buf)
+}
+
 /// Capture a canonical snapshot key of `state` before calling `transition(state, event)`
 /// so `Actor.step` / `Actor.preview` can detect in-place mutation.
 /// Returns `Ok(None)` for immutable Python scalars or non-canonicalizable custom objects.

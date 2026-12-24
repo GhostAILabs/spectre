@@ -398,6 +398,138 @@ class TestSmtExternalBackends(unittest.TestCase):
         self.assertEqual(vacuous_rep.assumptions, ["contradicts_init"])
         self.assertIn("Assumptions: contradicts_init", vacuous_rep.format_pretty())
 
+    def test_check_conformance_passes_and_catches_bugs(self) -> None:
+        from spectre import ConformanceReport, Machine
+
+        balance = SymInt.var("balance")
+        fees = SymInt.var("fees")
+        active = SymBool.var("active")
+        amt = SymInt.var("amt")
+
+        proof = (
+            SmtProof()
+            .var("balance", 0, 10)
+            .var("fees", 0, 10)
+            .bool_var("active")
+            .init((balance == 0) & (fees == 0) & (~active))
+            .assume("fees_non_neg", fees >= 0)
+            .invariant("balance_non_neg", balance >= 0)
+            .transition("activate", ~active, {"active": True})
+            .transition(
+                "deposit",
+                active & (balance <= 5),
+                {"balance": balance + amt},
+                params={"amt": (1, 5)},
+            )
+            .transition(
+                "withdraw",
+                active & (balance >= 6) & (fees <= 9),
+                {"balance": balance - amt - 1, "fees": fees + 1},
+                params={"amt": (1, 5)},
+            )
+        )
+        proof.verify(BuiltIn()).assert_ok()
+
+        def good_tx(s: dict[str, int | bool], ev: tuple[str, int], fee: int):
+            kind, a = ev
+            if kind == "activate" and not s["active"]:
+                return ({**s, "active": True}, [])
+            if kind == "deposit" and s["active"] and 1 <= a <= 5 and int(s["balance"]) <= 5:
+                return ({**s, "balance": int(s["balance"]) + a}, [])
+            if (
+                kind == "withdraw"
+                and s["active"]
+                and 1 <= a <= 5
+                and int(s["balance"]) >= 6
+                and int(s["fees"]) <= 9
+            ):
+                return (
+                    {**s, "balance": int(s["balance"]) - a - fee, "fees": int(s["fees"]) + fee},
+                    [],
+                )
+            return None
+
+        events = [("activate", 0), ("deposit", 3), ("deposit", 5), ("withdraw", 2), ("noop", 0)]
+        init_state = {"balance": 0, "fees": 0, "active": False}
+
+        def extract(s: dict[str, int | bool]) -> dict[str, int]:
+            return {
+                "balance": int(s["balance"]),
+                "fees": int(s["fees"]),
+                "active": 1 if s["active"] else 0,
+            }
+
+        def map_event(ev: tuple[str, int]):
+            kind, a = ev
+            if kind == "activate":
+                return ("activate", {})
+            if kind in ("deposit", "withdraw"):
+                return (kind, {"amt": a})
+            return None
+
+        # 1. Passing conformance proof
+        good_machine = Machine(init=init_state, transition=good_tx, events=events, ctx=1)
+        rep = proof.check_conformance(
+            good_machine, extract=extract, map_event=map_event, max_states=1_000
+        )
+        self.assertIsInstance(rep, ConformanceReport)
+        rep.assert_ok()
+        self.assertTrue(rep.ok)
+        self.assertTrue(rep.exhaustive)
+        self.assertGreater(rep.states_checked, 1)
+        self.assertGreater(rep.transitions_checked, 0)
+        self.assertIsNone(rep.mismatch)
+        self.assertIn("ok[smt-conformance]", rep.format_pretty())
+
+        # 2. Concrete off-by-1 fee bug caught
+        fee_bug_machine = Machine(init=init_state, transition=good_tx, events=events, ctx=2)
+        fee_rep = proof.check_conformance(fee_bug_machine, extract=extract, map_event=map_event)
+        self.assertFalse(fee_rep.ok)
+        self.assertIsNotNone(fee_rep.mismatch)
+        assert fee_rep.mismatch is not None
+        self.assertEqual(fee_rep.mismatch.transition, "withdraw")
+        self.assertIn("expected SMT value", fee_rep.mismatch.reason)
+
+        # 3. Frame condition bug caught
+        def frame_bug_tx(s: dict[str, int | bool], ev: tuple[str, int]):
+            kind, a = ev
+            if kind == "activate" and not s["active"]:
+                return ({**s, "active": True}, [])
+            if kind == "deposit" and s["active"] and int(s["balance"]) + a <= 10:
+                return ({**s, "balance": int(s["balance"]) + a, "fees": int(s["fees"]) + 1}, [])
+            return None
+
+        frame_machine = Machine(init=init_state, transition=frame_bug_tx, events=events)
+        frame_rep = proof.check_conformance(frame_machine, extract=extract, map_event=map_event)
+        self.assertFalse(frame_rep.ok)
+        assert frame_rep.mismatch is not None
+        self.assertEqual(frame_rep.mismatch.transition, "deposit")
+        self.assertIn("frame condition violated", frame_rep.mismatch.reason)
+
+        # 4. Concrete-accepts-when-SMT-guard-false bug caught
+        def guard_bug_tx(s: dict[str, int | bool], ev: tuple[str, int]):
+            kind, a = ev
+            if kind == "deposit" and int(s["balance"]) + a <= 10:
+                return ({**s, "balance": int(s["balance"]) + a}, [])
+            return None
+
+        guard_machine = Machine(init=init_state, transition=guard_bug_tx, events=events)
+        guard_rep = proof.check_conformance(guard_machine, extract=extract, map_event=map_event)
+        self.assertFalse(guard_rep.ok)
+        assert guard_rep.mismatch is not None
+        self.assertEqual(guard_rep.mismatch.transition, "deposit")
+        self.assertIn("SMT guard is false", guard_rep.mismatch.reason)
+
+        # 5. Vacuous 0-transition conformance fails assert_ok()
+        vacuous_machine = Machine(init=init_state, transition=good_tx, events=[("noop", 0)], ctx=1)
+        vacuous_rep = proof.check_conformance(
+            vacuous_machine, extract=extract, map_event=map_event
+        )
+        self.assertTrue(vacuous_rep.ok)
+        self.assertEqual(vacuous_rep.transitions_checked, 0)
+        with self.assertRaises(AssertionError):
+            vacuous_rep.assert_ok()
+
 
 if __name__ == "__main__":
     unittest.main()

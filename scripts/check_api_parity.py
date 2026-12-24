@@ -117,6 +117,7 @@ def check_parity(surface: dict, errors: list[str]) -> None:
     rust_src = load_rust_sources()
     rust_report = (RUST_SRC / "verify" / "report.rs").read_text(encoding="utf-8")
     rust_smt_proof = (RUST_SRC / "smt" / "proof.rs").read_text(encoding="utf-8")
+    rust_smt_conformance = (RUST_SRC / "smt" / "conformance.rs").read_text(encoding="utf-8")
     py_stub = PY_STUB.read_text(encoding="utf-8")
     ts_dts = TS_DTS.read_text(encoding="utf-8")
 
@@ -139,7 +140,15 @@ def check_parity(surface: dict, errors: list[str]) -> None:
         extract_brace_blocks(rust_smt_proof, r"^impl\s+SmtReport\b[^{]*\{")
     )
     rust_smt_proof_impls = "\n".join(
-        extract_brace_blocks(rust_smt_proof, r"^impl\s+SmtProof\b[^{]*\{")
+        extract_brace_blocks(
+            rust_smt_proof + "\n" + rust_smt_conformance, r"^impl\s+SmtProof\b[^{]*\{"
+        )
+    )
+    rust_conformance_report_struct = "\n".join(
+        extract_brace_blocks(rust_smt_conformance, r"^pub\s+struct\s+ConformanceReport\b[^{]*\{")
+    )
+    rust_conformance_report_impls = "\n".join(
+        extract_brace_blocks(rust_smt_conformance, r"^impl\s+ConformanceReport\b[^{]*\{")
     )
     rust_ruleset_impls = "\n".join(
         extract_brace_blocks(rust_src, r"^impl(?:<[^>]*>)?\s+RuleSet\b[^{]*\{")
@@ -187,6 +196,11 @@ def check_parity(surface: dict, errors: list[str]) -> None:
     ts_smt_proof_body = "\n".join(
         extract_brace_blocks(
             ts_dts, r"^export\s+(?:declare\s+)?(?:interface|class)\s+SmtProof\b[^{]*\{"
+        )
+    )
+    ts_conformance_report_body = "\n".join(
+        extract_brace_blocks(
+            ts_dts, r"^export\s+(?:declare\s+)?(?:interface|class)\s+ConformanceReport\b[^{]*\{"
         )
     )
     ts_machine_body = "\n".join(
@@ -285,6 +299,26 @@ def check_parity(surface: dict, errors: list[str]) -> None:
         if not re.search(rf"^\s*{ts_method}\s*[<(]", ts_smt_proof_body, re.M):
             errors.append(f"TypeScript SmtProof: missing method `{ts_method}`")
 
+    # 6b. ConformanceReport fields & methods (scoped to ConformanceReport)
+    py_conformance_report = py_classes.get("ConformanceReport", set())
+    for field in surface.get("conformance_report_fields", []):
+        ts_field = to_camel(field)
+        if not re.search(rf"\bpub\s+{field}\s*:", rust_conformance_report_struct):
+            errors.append(f"Rust ConformanceReport: missing pub field `{field}`")
+        if field not in py_conformance_report:
+            errors.append(f"Python ConformanceReport: missing property `{field}`")
+        if not re.search(rf"\b{ts_field}\??\s*:", ts_conformance_report_body):
+            errors.append(f"TypeScript ConformanceReport: missing field `{ts_field}`")
+
+    for method in surface.get("conformance_report_methods", []):
+        ts_method = to_camel(method)
+        if not re.search(rf"\bpub\s+fn\s+{method}\b", rust_conformance_report_impls):
+            errors.append(f"Rust ConformanceReport: missing pub fn `{method}`")
+        if method not in py_conformance_report:
+            errors.append(f"Python ConformanceReport: missing method `{method}`")
+        if not re.search(rf"\b{ts_method}\s*(?:<[^\n]*>)?\s*\(", ts_conformance_report_body):
+            errors.append(f"TypeScript ConformanceReport: missing method `{ts_method}`")
+
     # 7. Rule methods (scoped to RuleSet in Rust, Machine in Python/TypeScript)
     py_machine = py_classes.get("Machine", set())
     for method in surface["rule_methods"]:
@@ -326,6 +360,7 @@ def check_banned_terms(banned: list[str], errors: list[str]) -> None:
                 )
 
     # Also block class-scoped reintroduction of retired `Class.member` declarations.
+    rust_src = load_rust_sources()
     py_init = ROOT / "bindings" / "python" / "python" / "spectre" / "__init__.py"
     ts_js = ROOT / "bindings" / "typescript" / "index.js"
     py_files = [
@@ -342,6 +377,15 @@ def check_banned_terms(banned: list[str], errors: list[str]) -> None:
         cls_name, member = term.split(".", 1)
         if not cls_name or not cls_name[0].isupper():
             continue
+        # Rust struct fields and impl methods on `cls_name`
+        rust_cls_bodies = "\n".join(
+            extract_brace_blocks(
+                rust_src,
+                rf"^(?:pub\s+struct|impl(?:<[^>]*>)?)\s+{re.escape(cls_name)}\b[^{{]*\{{",
+            )
+        )
+        if re.search(rf"\bpub\s+(?:fn\s+)?{re.escape(member)}\b", rust_cls_bodies):
+            errors.append(f"Banned member `{term}` declared in Rust `{cls_name}`")
         for path, classes in py_files:
             if member in classes.get(cls_name, set()):
                 errors.append(
@@ -351,10 +395,15 @@ def check_banned_terms(banned: list[str], errors: list[str]) -> None:
         for path, text in ts_files:
             cls_bodies = "\n".join(
                 extract_brace_blocks(
-                    text, rf"^(?:export\s+)?(?:declare\s+)?class\s+{re.escape(cls_name)}\b[^{{]*\{{"
+                    text,
+                    rf"^(?:export\s+)?(?:declare\s+)?(?:class|interface)\s+{re.escape(cls_name)}\w*\b[^{{]*\{{",
                 )
             )
-            if re.search(rf"^\s*(?:async\s+)?{re.escape(ts_member)}\s*[<(]", cls_bodies, re.M):
+            if re.search(
+                rf"^\s*(?:readonly\s+|async\s+)?{re.escape(ts_member)}\??\s*(?:[:<(])",
+                cls_bodies,
+                re.M,
+            ):
                 errors.append(
                     f"Banned member `{term}` declared in {path.relative_to(ROOT)}"
                 )

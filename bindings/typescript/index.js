@@ -2566,6 +2566,87 @@ class SmtReport {
   }
 }
 
+function buildVarRecord(entries) {
+  const out = {};
+  for (const entry of entries) {
+    Object.defineProperty(out, entry.name, {
+      value: parseCounterexampleValue(entry.value),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return out;
+}
+
+function serializeVarMap(obj, context) {
+  const proto = obj !== null && typeof obj === "object" ? Object.getPrototypeOf(obj) : undefined;
+  if (
+    obj === null ||
+    typeof obj !== "object" ||
+    Array.isArray(obj) ||
+    (proto !== Object.prototype && proto !== null)
+  ) {
+    throw new TypeError(`${context} must return a plain object mapping variable names to integers`);
+  }
+  const entries = [];
+  for (const [k, v] of Object.entries(obj)) {
+    let valStr;
+    if (typeof v === "boolean") {
+      valStr = v ? "1" : "0";
+    } else if (typeof v === "bigint") {
+      valStr = v.toString();
+    } else if (typeof v === "number" && Number.isSafeInteger(v)) {
+      valStr = String(v);
+    } else {
+      throw new TypeError(
+        `${context}[${JSON.stringify(k)}] must be a safe integer, bigint, or boolean`
+      );
+    }
+    entries.push({ name: k, value: valStr });
+  }
+  return entries;
+}
+
+class ConformanceReport {
+  constructor(raw) {
+    this.ok = raw.ok;
+    this.statesChecked = raw.statesChecked;
+    this.transitionsChecked = raw.transitionsChecked;
+    this.exhaustive = raw.exhaustive;
+    if (raw.mismatch) {
+      this.mismatch = {
+        reason: raw.mismatch.reason,
+        transition: raw.mismatch.transition ?? null,
+        concreteState: raw.mismatch.concreteState,
+        concreteEvent: raw.mismatch.concreteEvent ?? null,
+        preVars: buildVarRecord(raw.mismatch.preVars),
+        postVars: Array.isArray(raw.mismatch.postVars)
+          ? buildVarRecord(raw.mismatch.postVars)
+          : null,
+      };
+    } else {
+      this.mismatch = null;
+    }
+    this._pretty = raw.pretty;
+  }
+
+  assertOk() {
+    if (!this.ok || this.transitionsChecked === 0) {
+      throw new Error(`SMT conformance check failed:\n${this._pretty}`);
+    }
+    return this;
+  }
+
+  formatPretty() {
+    return this._pretty;
+  }
+
+  toString() {
+    return this._pretty;
+  }
+}
+
 function resolveSmtBackend(backend) {
   if (backend === undefined || backend === null || backend instanceof BuiltIn) {
     return { kind: "builtin", binary: undefined };
@@ -2796,6 +2877,190 @@ class SmtProof {
     );
     return new SmtReport(raw);
   }
+
+  checkConformance(machine, opts) {
+    if (!(machine instanceof Machine)) {
+      throw new TypeError("SmtProof.checkConformance(machine, opts): machine must be a Machine");
+    }
+    if (!opts || typeof opts !== "object") {
+      throw new TypeError(
+        "SmtProof.checkConformance(machine, opts): opts must be an object with { extract, mapEvent, maxStates? }"
+      );
+    }
+    const { extract, mapEvent, maxStates = 10_000 } = opts;
+    if (typeof extract !== "function") {
+      throw new TypeError("SmtProof.checkConformance: opts.extract must be a function");
+    }
+    if (typeof mapEvent !== "function") {
+      throw new TypeError("SmtProof.checkConformance: opts.mapEvent must be a function");
+    }
+    if (
+      typeof maxStates !== "number" ||
+      !Number.isInteger(maxStates) ||
+      maxStates < 0 ||
+      maxStates > 0xffffffff
+    ) {
+      throw new TypeError(
+        "SmtProof.checkConformance: opts.maxStates must be a non-negative 32-bit integer"
+      );
+    }
+    if (typeof machine._events !== "function") {
+      throw new TypeError("SmtProof.checkConformance: machine must define `events`");
+    }
+
+    const keyOf = (state) => {
+      const k = machine._stateKey ? machine._stateKey(state) : state;
+      return canonicalize(k);
+    };
+    const describeVal = (val) => {
+      try {
+        return canonicalize(val);
+      } catch {
+        return String(val);
+      }
+    };
+
+    const initDesc = describeVal(machine._init);
+    const native = getNative();
+    const spec = this._buildSpec();
+
+    const v0 = serializeVarMap(extract(machine._init), "extract(init)");
+    const initErr = native.smtConformanceCheckInitRaw(spec, initDesc, v0);
+    if (initErr) {
+      return new ConformanceReport(initErr);
+    }
+
+    if (maxStates === 0) {
+      return new ConformanceReport(native.smtConformanceFinishOkRaw(0, 0, false));
+    }
+
+    const assumptions =
+      Array.isArray(machine._assumptions) && machine._assumptions.length > 0
+        ? machine._assumptions
+        : null;
+
+    const visited = new Set([keyOf(machine._init)]);
+    const queue = [{ state: machine._init, vars: v0 }];
+    let qHead = 0;
+    let statesChecked = 1;
+    let transitionsChecked = 0;
+    let hitLimit = false;
+
+    while (qHead < queue.length) {
+      const entry = queue[qHead++];
+      const state = entry.state;
+      let cachedVars = entry.vars;
+      const events = machine._events(state);
+      if (!Array.isArray(events)) {
+        throw new TypeError("events(state) must return an array");
+      }
+
+      for (const ev of events) {
+        if (assumptions) {
+          let assumed = true;
+          for (const rule of assumptions) {
+            const out = rule.check(state, ev);
+            if (out === false || typeof out === "string") {
+              assumed = false;
+              break;
+            }
+            if (out !== true) {
+              throw new TypeError(
+                `assume rule '${rule.name}' must return a boolean or failure string`
+              );
+            }
+          }
+          if (!assumed) {
+            continue;
+          }
+        }
+
+        const beforeKey = canonicalize(state);
+        const res = machine._transition(state, ev, machine._ctx);
+        if (canonicalize(state) !== beforeKey) {
+          throw new TypeError(
+            "transition mutated input state in place; return a new state instead"
+          );
+        }
+        if (res === null || res === undefined) {
+          continue;
+        }
+        if (!Array.isArray(res) || res.length < 1 || res.length > 2) {
+          throw new TypeError(
+            "transition(state, event, ctx) must return null/undefined or [nextState, effects?]"
+          );
+        }
+        const nextState = res[0];
+        if (!cachedVars) {
+          cachedVars = serializeVarMap(extract(state), "extract(state)");
+        }
+        const nextVars = serializeVarMap(extract(nextState), "extract(nextState)");
+        const preDesc = describeVal(state);
+        const eventDesc = describeVal(ev);
+
+        const mapped = mapEvent(ev);
+        if (mapped === null || mapped === undefined) {
+          const stutterErr = native.smtConformanceCheckStutterRaw(
+            spec,
+            preDesc,
+            eventDesc,
+            cachedVars,
+            nextVars,
+            statesChecked,
+            transitionsChecked
+          );
+          if (stutterErr) {
+            return new ConformanceReport(stutterErr);
+          }
+        } else {
+          if (!Array.isArray(mapped) || mapped.length !== 2 || typeof mapped[0] !== "string") {
+            throw new TypeError(
+              "mapEvent(event) must return null/undefined or [transitionName, params]"
+            );
+          }
+          const [txName, paramsObj] = mapped;
+          const params =
+            paramsObj === null || paramsObj === undefined
+              ? []
+              : serializeVarMap(paramsObj, "mapEvent params");
+          const stepErr = native.smtConformanceCheckStepRaw(
+            spec,
+            preDesc,
+            eventDesc,
+            txName,
+            params,
+            cachedVars,
+            nextVars,
+            statesChecked,
+            transitionsChecked
+          );
+          if (stepErr) {
+            return new ConformanceReport(stepErr);
+          }
+          transitionsChecked += 1;
+        }
+
+        const nextKey = keyOf(nextState);
+        if (!visited.has(nextKey)) {
+          if (visited.size < maxStates) {
+            visited.add(nextKey);
+            statesChecked += 1;
+            queue.push({ state: nextState, vars: nextVars });
+          } else {
+            hitLimit = true;
+          }
+        }
+      }
+    }
+
+    return new ConformanceReport(
+      native.smtConformanceFinishOkRaw(
+        statesChecked,
+        transitionsChecked,
+        !hitLimit && qHead === queue.length
+      )
+    );
+  }
 }
 
 module.exports = {
@@ -2806,6 +3071,7 @@ module.exports = {
   SymBool,
   SmtProof,
   SmtReport,
+  ConformanceReport,
   SmtBackend,
   BuiltIn,
   Z3,

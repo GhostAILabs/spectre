@@ -388,4 +388,156 @@ describe("SMT external backends (Z3 & cvc5)", () => {
     expect(vacuousRep.assumptions).toEqual(["contradicts_init"]);
     expect(vacuousRep.formatPretty()).toContain("Assumptions: contradicts_init");
   });
+
+  test("checkConformance passes on sound Machine and catches update/frame/guard/vacuous bugs", () => {
+    const { ConformanceReport, Machine } = require("../index");
+
+    type LedgerState = { balance: number; fees: number; active: boolean };
+    type LedgerEvent =
+      | { kind: "activate" }
+      | { kind: "deposit"; amt: number }
+      | { kind: "withdraw"; amt: number }
+      | { kind: "noop" };
+
+    const balance = SymInt.var("balance");
+    const fees = SymInt.var("fees");
+    const active = SymBool.var("active");
+    const amt = SymInt.var("amt");
+
+    const proof = new SmtProof()
+      .var("balance", 0, 10)
+      .var("fees", 0, 10)
+      .boolVar("active")
+      .init(balance.eq(0).and(fees.eq(0)).and(active.not()))
+      .assume("fees_non_neg", fees.ge(0))
+      .invariant("balance_non_neg", balance.ge(0))
+      .transition("activate", active.not(), { active: true })
+      .transition(
+        "deposit",
+        active.and(balance.le(5)),
+        { balance: balance.add(amt) },
+        { amt: [1, 5] }
+      )
+      .transition(
+        "withdraw",
+        active.and(balance.ge(6)).and(fees.le(9)),
+        { balance: balance.sub(amt).sub(1), fees: fees.add(1) },
+        { amt: [1, 5] }
+      );
+    proof.verify(new BuiltIn()).assertOk();
+
+    const events: LedgerEvent[] = [
+      { kind: "activate" },
+      { kind: "deposit", amt: 3 },
+      { kind: "deposit", amt: 5 },
+      { kind: "withdraw", amt: 2 },
+      { kind: "noop" },
+    ];
+    const init: LedgerState = { balance: 0, fees: 0, active: false };
+    const extract = (s: LedgerState) => ({
+      balance: s.balance,
+      fees: s.fees,
+      active: s.active,
+    });
+    const mapEvent = (ev: LedgerEvent): [string, Record<string, number>] | null => {
+      if (ev.kind === "activate") return ["activate", {}];
+      if (ev.kind === "deposit") return ["deposit", { amt: ev.amt }];
+      if (ev.kind === "withdraw") return ["withdraw", { amt: ev.amt }];
+      return null;
+    };
+
+    const goodTransition = (s: LedgerState, ev: LedgerEvent, fee: number) => {
+      if (ev.kind === "activate" && !s.active) {
+        return [{ ...s, active: true }, []] as const;
+      }
+      if (ev.kind === "deposit" && s.active && ev.amt >= 1 && ev.amt <= 5 && s.balance <= 5) {
+        return [{ ...s, balance: s.balance + ev.amt }, []] as const;
+      }
+      if (
+        ev.kind === "withdraw" &&
+        s.active &&
+        ev.amt >= 1 &&
+        ev.amt <= 5 &&
+        s.balance >= 6 &&
+        s.fees <= 9
+      ) {
+        return [{ ...s, balance: s.balance - ev.amt - fee, fees: s.fees + fee }, []] as const;
+      }
+      return null;
+    };
+
+    // 1. Sound Machine passes exhaustively
+    const goodMachine = new Machine({
+      init,
+      ctx: 1,
+      events,
+      transition: goodTransition,
+    });
+    const okRep = proof.checkConformance(goodMachine, { extract, mapEvent, maxStates: 1_000 });
+    expect(okRep).toBeInstanceOf(ConformanceReport);
+    okRep.assertOk();
+    expect(okRep.ok).toBe(true);
+    expect(okRep.exhaustive).toBe(true);
+    expect(okRep.statesChecked).toBeGreaterThan(1);
+    expect(okRep.transitionsChecked).toBeGreaterThan(0);
+    expect(okRep.mismatch).toBeNull();
+    expect(okRep.formatPretty()).toContain("ok[smt-conformance]");
+
+    // 2. Off-by-1 fee update bug caught
+    const feeBugMachine = new Machine({
+      init,
+      ctx: 2,
+      events,
+      transition: goodTransition,
+    });
+    const feeRep = proof.checkConformance(feeBugMachine, { extract, mapEvent });
+    expect(feeRep.ok).toBe(false);
+    expect(feeRep.mismatch?.transition).toBe("withdraw");
+    expect(feeRep.mismatch?.reason).toContain("expected SMT value");
+
+    // 3. Frame condition bug caught
+    const frameBugMachine = new Machine({
+      init,
+      events,
+      transition: (s: LedgerState, ev: LedgerEvent) => {
+        if (ev.kind === "activate" && !s.active) return [{ ...s, active: true }, []];
+        if (ev.kind === "deposit" && s.active && s.balance + ev.amt <= 10) {
+          return [{ ...s, balance: s.balance + ev.amt, fees: s.fees + 1 }, []];
+        }
+        return null;
+      },
+    });
+    const frameRep = proof.checkConformance(frameBugMachine, { extract, mapEvent });
+    expect(frameRep.ok).toBe(false);
+    expect(frameRep.mismatch?.transition).toBe("deposit");
+    expect(frameRep.mismatch?.reason).toContain("frame condition violated");
+
+    // 4. Concrete-accepts-when-SMT-guard-false bug caught
+    const guardBugMachine = new Machine({
+      init,
+      events,
+      transition: (s: LedgerState, ev: LedgerEvent) => {
+        if (ev.kind === "deposit" && s.balance + ev.amt <= 10) {
+          return [{ ...s, balance: s.balance + ev.amt }, []];
+        }
+        return null;
+      },
+    });
+    const guardRep = proof.checkConformance(guardBugMachine, { extract, mapEvent });
+    expect(guardRep.ok).toBe(false);
+    expect(guardRep.mismatch?.transition).toBe("deposit");
+    expect(guardRep.mismatch?.reason).toContain("SMT guard is false");
+
+    // 5. Vacuous 0-transition conformance fails closed on assertOk()
+    const vacuousMachine = new Machine({
+      init,
+      ctx: 1,
+      events: [{ kind: "noop" } as LedgerEvent],
+      transition: goodTransition,
+    });
+    const vacuousRep = proof.checkConformance(vacuousMachine, { extract, mapEvent });
+    expect(vacuousRep.ok).toBe(true);
+    expect(vacuousRep.transitionsChecked).toBe(0);
+    expect(() => vacuousRep.assertOk()).toThrow(/vacuous conformance/);
+  });
 });
