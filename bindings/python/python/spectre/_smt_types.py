@@ -171,13 +171,21 @@ class Bool(_SmtValue):
         return ~self.eq(other)
 
     def __eq__(self, other: object) -> bool:
+        if self._value is None or (isinstance(other, Bool) and other._value is None):
+            raise TypeError(
+                "cannot use Python ==/!= on symbolic smt.Bool; use .eq() / .ne() instead"
+            )
         if isinstance(other, Bool):
-            if self._value is not None and other._value is not None:
-                return self._value == other._value
-            return self._sym == other._sym and self._sym_var == other._sym_var
-        if isinstance(other, bool) and self._value is not None:
+            return self._value == other._value
+        if isinstance(other, bool):
             return self._value == other
         return NotImplemented
+
+    def __ne__(self, other: object) -> bool:
+        eq = self.__eq__(other)
+        if eq is NotImplemented:
+            return NotImplemented
+        return not eq
 
     def __hash__(self) -> int:
         if self._value is not None:
@@ -188,6 +196,19 @@ class Bool(_SmtValue):
         if self._value is not None:
             return f"smt.Bool({self._value!r})"
         return f"smt.Bool(<sym:{self._sym!r}>)"
+
+
+def _euclid_divmod(a: int, b: int) -> tuple[int, int]:
+    """Euclidean division and remainder matching SMT-LIB2 `div` / `mod` (`0 <= r < |b|`)."""
+    q, r = divmod(a, b)
+    if r < 0:
+        if b > 0:
+            q -= 1
+            r += b
+        else:
+            q += 1
+            r -= b
+    return q, r
 
 
 class _IntField(_SmtValue):
@@ -207,6 +228,7 @@ class _IntField(_SmtValue):
                 )
         self._value: int | None = value
         self._sym: SymInt | None = None
+        self._deferred_err: Exception | None = None
 
     @classmethod
     def _from_raw_int(cls, value: int) -> Any:
@@ -214,6 +236,16 @@ class _IntField(_SmtValue):
         obj = cls.__new__(cls)
         obj._value = value
         obj._sym = None
+        obj._deferred_err = None
+        return obj
+
+    @classmethod
+    def _from_deferred_err(cls, err: Exception) -> Any:
+        # Allows deferred div/mod-by-zero on rejected smt.when(false, ...) branches.
+        obj = cls.__new__(cls)
+        obj._value = 0
+        obj._sym = None
+        obj._deferred_err = err
         return obj
 
     @classmethod
@@ -221,6 +253,7 @@ class _IntField(_SmtValue):
         obj = cls.__new__(cls)
         obj._value = None
         obj._sym = expr
+        obj._deferred_err = None
         return obj
 
     @classmethod
@@ -237,6 +270,8 @@ class _IntField(_SmtValue):
     def get(self) -> int:
         if self._value is None:
             raise TypeError(f"cannot call .get() on a symbolic smt.{self._TYPE_NAME}")
+        if self._deferred_err is not None:
+            raise self._deferred_err
         if self._SMT_BOUNDS is not None:
             lo, hi = self._SMT_BOUNDS
             if not (lo <= self._value <= hi):
@@ -306,28 +341,48 @@ class _IntField(_SmtValue):
     def __floordiv__(self, other: Any) -> Any:
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
-            return type(self)._from_raw_int(self._value // oval)
+            if self._deferred_err is not None:
+                return type(self)._from_deferred_err(self._deferred_err)
+            if oval == 0:
+                return type(self)._from_deferred_err(ZeroDivisionError("integer division by zero"))
+            q, _ = _euclid_divmod(self._value, oval)
+            return type(self)._from_raw_int(q)
         rhs = osym if osym is not None else SymInt.const(oval)  # type: ignore[arg-type]
         return type(self)._from_sym(self.as_sym() // rhs)
 
     def __rfloordiv__(self, other: Any) -> Any:
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
-            return type(self)._from_raw_int(oval // self._value)
+            if self._deferred_err is not None:
+                return type(self)._from_deferred_err(self._deferred_err)
+            if self._value == 0:
+                return type(self)._from_deferred_err(ZeroDivisionError("integer division by zero"))
+            q, _ = _euclid_divmod(oval, self._value)
+            return type(self)._from_raw_int(q)
         lhs = osym if osym is not None else SymInt.const(oval)  # type: ignore[arg-type]
         return type(self)._from_sym(lhs // self.as_sym())
 
     def __mod__(self, other: Any) -> Any:
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
-            return type(self)._from_raw_int(self._value % oval)
+            if self._deferred_err is not None:
+                return type(self)._from_deferred_err(self._deferred_err)
+            if oval == 0:
+                return type(self)._from_deferred_err(ZeroDivisionError("integer modulo by zero"))
+            _, r = _euclid_divmod(self._value, oval)
+            return type(self)._from_raw_int(r)
         rhs = osym if osym is not None else SymInt.const(oval)  # type: ignore[arg-type]
         return type(self)._from_sym(self.as_sym() % rhs)
 
     def __rmod__(self, other: Any) -> Any:
         oval, osym = self._coerce(other)
         if self._value is not None and oval is not None:
-            return type(self)._from_raw_int(oval % self._value)
+            if self._deferred_err is not None:
+                return type(self)._from_deferred_err(self._deferred_err)
+            if self._value == 0:
+                return type(self)._from_deferred_err(ZeroDivisionError("integer modulo by zero"))
+            _, r = _euclid_divmod(oval, self._value)
+            return type(self)._from_raw_int(r)
         lhs = osym if osym is not None else SymInt.const(oval)  # type: ignore[arg-type]
         return type(self)._from_sym(lhs % self.as_sym())
 
@@ -406,13 +461,21 @@ class _IntField(_SmtValue):
         return self.ge(other)
 
     def __eq__(self, other: object) -> bool:
+        if self._value is None or (isinstance(other, _IntField) and other._value is None):
+            raise TypeError(
+                f"cannot use Python ==/!= on symbolic smt.{self._TYPE_NAME}; use .eq() / .ne() instead"
+            )
         if isinstance(other, _IntField):
-            if self._value is not None and other._value is not None:
-                return type(self) is type(other) and self._value == other._value
-            return type(self) is type(other) and self._sym == other._sym
-        if isinstance(other, int) and not isinstance(other, bool) and self._value is not None:
+            return type(self) is type(other) and self._value == other._value
+        if isinstance(other, int) and not isinstance(other, bool):
             return self._value == other
         return NotImplemented
+
+    def __ne__(self, other: object) -> bool:
+        eq = self.__eq__(other)
+        if eq is NotImplemented:
+            return NotImplemented
+        return not eq
 
     def __hash__(self) -> int:
         if self._value is not None:
@@ -546,13 +609,21 @@ class Enum(_SmtValue, Generic[_T]):
         return self.eq(variant)
 
     def __eq__(self, other: object) -> bool:
+        if self._sym is not None or (isinstance(other, Enum) and other._sym is not None):
+            raise TypeError(
+                "cannot use Python ==/!= on symbolic smt.Enum; use .eq() / .ne() / .is_variant() instead"
+            )
         if isinstance(other, Enum):
-            if self._sym is None and other._sym is None:
-                return self._variants == other._variants and self._value == other._value
-            return self._variants == other._variants and self._sym == other._sym
-        if self._sym is None and other in self._variants:
+            return self._variants == other._variants and self._value == other._value
+        if other in self._variants:
             return self._value == other
         return NotImplemented
+
+    def __ne__(self, other: object) -> bool:
+        eq = self.__eq__(other)
+        if eq is NotImplemented:
+            return NotImplemented
+        return not eq
 
     def __hash__(self) -> int:
         if self._sym is None:
@@ -702,6 +773,11 @@ class _SymStateDict(dict):  # type: ignore[type-arg]
             "use an smt.* type (smt.I64, smt.U64, smt.I32, smt.U32, smt.Int, smt.Bool, smt.Enum)"
         )
 
+    def __contains__(self, key: Any) -> bool:
+        if key in self._opaque_keys:
+            return self._reject(key)
+        return super().__contains__(key)
+
     def __getitem__(self, key: Any) -> Any:
         if key in self._opaque_keys:
             return self._reject(key)
@@ -735,6 +811,8 @@ class _SymStateProxy:
 
 
 def _extract_state_fields(state: Any) -> dict[str, Any]:
+    if isinstance(state, _SymStateProxy):
+        return dict(object.__getattribute__(state, "_smt_fields"))
     if isinstance(state, Mapping):
         return dict(state)
     if dataclasses.is_dataclass(state) and not isinstance(state, type):
@@ -750,16 +828,27 @@ def _build_symbolic_event(
     tr_name: str, template: Any
 ) -> tuple[Any, list[tuple[str, tuple[int, int] | None]]]:
     params: list[tuple[str, tuple[int, int] | None]] = []
+    used_names: set[str] = set()
+
+    def _fresh_name(path: str) -> str:
+        base = f"{tr_name}__{path}" if path else f"{tr_name}__arg"
+        name = base
+        suffix = 1
+        while name in used_names:
+            name = f"{base}_{suffix}"
+            suffix += 1
+        used_names.add(name)
+        return name
 
     def _convert(val: Any, path: str) -> Any:
         if isinstance(val, type) and issubclass(val, _SmtValue):
-            param_name = f"{tr_name}__{path}" if path else f"{tr_name}__arg"
+            param_name = _fresh_name(path)
             if val is Enum:
                 raise TypeError("pass an smt.Enum(sample_variant) instance as an event parameter template")
             params.append((param_name, val._SMT_BOUNDS))
             return val._sym_placeholder(param_name)
         if isinstance(val, _SmtValue):
-            param_name = f"{tr_name}__{path}" if path else f"{tr_name}__arg"
+            param_name = _fresh_name(path)
             params.append((param_name, val._smt_bounds()))
             return val._smt_make_sym(param_name)
         if isinstance(val, tuple):
@@ -774,6 +863,7 @@ def _build_symbolic_event(
             kwargs = {
                 f.name: _convert(getattr(val, f.name), f"{path}_{f.name}" if path else f.name)
                 for f in dataclasses.fields(val)
+                if f.init
             }
             return type(val)(**kwargs)
         return val
@@ -909,6 +999,12 @@ class SmtProof(_NativeSmtProof):
                                 f"SmtProof.for_machine: next_state[{fname!r}] must be an smt.* value, "
                                 f"got {type(nval).__name__}"
                             )
+                        init_val = raw_fields[fname]
+                        if isinstance(init_val, Enum):
+                            if not isinstance(nval, Enum) or nval._variants != init_val._variants:
+                                raise TypeError(
+                                    f"SmtProof.for_machine: next_state[{fname!r}] enum variants must match init"
+                                )
                         updates[fname] = nval._smt_expr()
 
                     if params:

@@ -244,7 +244,16 @@ function canonicalize(value) {
   }
   if (t === "object") {
     if (value instanceof SmtValue) {
-      return `#smt(${value._typeName},${canonicalize(value.get())})`;
+      const proto = Object.getPrototypeOf(value);
+      if (proto === SmtEnumClass.prototype) {
+        return `#smt(Enum,${canonicalize(value.variants)},${canonicalize(value.get())})`;
+      }
+      if (
+        proto === SmtBoolClass.prototype ||
+        (proto && Object.getPrototypeOf(proto) === SmtIntField.prototype)
+      ) {
+        return `#smt(${value._typeName},${canonicalize(value.get())})`;
+      }
     }
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) {
@@ -2895,6 +2904,15 @@ class SmtProof {
         }
         return Reflect.get(target, prop, receiver);
       },
+      has(target, prop) {
+        if (typeof prop === "string" && opaqueKeys.has(prop)) {
+          throw new TypeError(
+            `Non-SMT field ${JSON.stringify(prop)} cannot be accessed during symbolic SMT extraction; ` +
+              "use an smt.* type (smt.I64, smt.U64, smt.I32, smt.U32, smt.Int, smt.Bool, smt.Enum)"
+          );
+        }
+        return Reflect.has(target, prop);
+      },
       ownKeys(target) {
         return Reflect.ownKeys(target);
       },
@@ -2962,6 +2980,18 @@ class SmtProof {
               throw new TypeError(
                 `SmtProof.forMachine: nextState[${JSON.stringify(fname)}] must be an smt.* value`
               );
+            }
+            const initVal = init[fname];
+            if (initVal instanceof SmtEnumClass) {
+              if (
+                !(nval instanceof SmtEnumClass) ||
+                nval._variants.length !== initVal._variants.length ||
+                nval._variants.some((v, i) => v !== initVal._variants[i])
+              ) {
+                throw new TypeError(
+                  `SmtProof.forMachine: nextState[${JSON.stringify(fname)}] enum variants must match init`
+                );
+              }
             }
             updates[fname] = nval._smtExpr();
           }
@@ -3162,6 +3192,7 @@ class SmtIntField extends SmtValue {
     this._bounds = bounds;
     this._value = v;
     this._sym = null;
+    this._deferredError = null;
   }
 
   static _fromRaw(cls, value) {
@@ -3170,6 +3201,17 @@ class SmtIntField extends SmtValue {
     obj._bounds = cls._BOUNDS;
     obj._value = value;
     obj._sym = null;
+    obj._deferredError = null;
+    return obj;
+  }
+
+  static _fromDeferredError(cls, err) {
+    const obj = Object.create(cls.prototype);
+    obj._typeName = cls._TYPE_NAME;
+    obj._bounds = cls._BOUNDS;
+    obj._value = 0n;
+    obj._sym = null;
+    obj._deferredError = err;
     return obj;
   }
 
@@ -3179,6 +3221,7 @@ class SmtIntField extends SmtValue {
     obj._bounds = cls._BOUNDS;
     obj._value = null;
     obj._sym = expr;
+    obj._deferredError = null;
     return obj;
   }
 
@@ -3189,6 +3232,9 @@ class SmtIntField extends SmtValue {
   get() {
     if (this._value === null) {
       throw new TypeError(`cannot call .get() on a symbolic smt.${this._typeName}`);
+    }
+    if (this._deferredError !== null) {
+      throw this._deferredError;
     }
     if (this._bounds !== null) {
       const [lo, hi] = this._bounds;
@@ -3268,7 +3314,15 @@ class SmtIntField extends SmtValue {
   div(other) {
     const { val, sym } = this._coerce(other);
     if (this._value !== null && val !== null) {
-      if (val === 0n) throw new RangeError("division by zero");
+      if (this._deferredError !== null) {
+        return SmtIntField._fromDeferredError(this.constructor, this._deferredError);
+      }
+      if (val === 0n) {
+        return SmtIntField._fromDeferredError(
+          this.constructor,
+          new RangeError("division by zero")
+        );
+      }
       // Euclidean division matching SMT-LIB2 `div`
       let q = this._value / val;
       let r = this._value % val;
@@ -3284,7 +3338,15 @@ class SmtIntField extends SmtValue {
   mod(other) {
     const { val, sym } = this._coerce(other);
     if (this._value !== null && val !== null) {
-      if (val === 0n) throw new RangeError("modulo by zero");
+      if (this._deferredError !== null) {
+        return SmtIntField._fromDeferredError(this.constructor, this._deferredError);
+      }
+      if (val === 0n) {
+        return SmtIntField._fromDeferredError(
+          this.constructor,
+          new RangeError("modulo by zero")
+        );
+      }
       let r = this._value % val;
       if (r < 0n) {
         r += val > 0n ? val : -val;
@@ -3557,15 +3619,26 @@ function smtRun(step) {
 function buildSymbolicEvent(trName, template) {
   const params = Object.create(null);
 
+  function freshName(path) {
+    const base = path ? `${trName}__${path}` : `${trName}__arg`;
+    let name = base;
+    let suffix = 1;
+    while (Object.prototype.hasOwnProperty.call(params, name)) {
+      name = `${base}_${suffix}`;
+      suffix += 1;
+    }
+    return name;
+  }
+
   function convert(val, path) {
     if (val !== null && val !== undefined && val[SMT_CTOR_META]) {
       const meta = val[SMT_CTOR_META];
-      const paramName = path ? `${trName}__${path}` : `${trName}__arg`;
+      const paramName = freshName(path);
       params[paramName] = meta.bounds;
       return meta.makeSym(paramName);
     }
     if (val instanceof SmtValue) {
-      const paramName = path ? `${trName}__${path}` : `${trName}__arg`;
+      const paramName = freshName(path);
       params[paramName] = val._smtBounds();
       return val._smtMakeSym(paramName);
     }
