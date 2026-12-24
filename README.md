@@ -84,20 +84,20 @@ In production, a `Driver` supplies events and performs effects. An `Actor` runs 
 | Exhaustive BFS & minimal counterexample shrinking | ✅ | ✅ | ✅ |
 | Invariants, pre/postconditions, effect rules & liveness | ✅ | ✅ | ✅ |
 | Runtime `Actor` + `Driver` & lock-order verification | ✅ | ✅ | ✅ |
-| SMT inductive proofs (`BuiltIn`, `Z3`, `Cvc5`) | ✅ (`features = ["smt"]`) | Roadmap | Roadmap |
+| SMT inductive proofs (`BuiltIn`, `Z3`, `Cvc5`) | ✅ (`features = ["smt"]`) | ✅ | ✅ |
 | Prebuilt distribution | crates.io source | Linux (x64/arm64, glibc & musl), macOS arm64 & Windows x64 wheels | Linux (x64/arm64, glibc & musl), macOS arm64 & Windows x64 `.node` addons |
 
 ## Examples
 
 | Example | Rust | Python | TypeScript |
 | --- | --- | --- | --- |
-| Concurrent Payments | [Rust](examples/rust/concurrent_payments/concurrent_payments.rs) | [Python](examples/python/concurrent_payments/concurrent_payments.py) | [TypeScript](examples/typescript/concurrent_payments/concurrent_payments.ts) |
+| Multi-Service World | [Rust](examples/rust/multi_service_world/multi_service_world.rs) | [Python](examples/python/multi_service_world/multi_service_world.py) | [TypeScript](examples/typescript/multi_service_world/multi_service_world.ts) |
+| Concurrent Payments (BFS + SMT) | [Rust (`smt`)](examples/rust/concurrent_payments/concurrent_payments.rs) | [Python](examples/python/concurrent_payments/concurrent_payments.py) | [TypeScript](examples/typescript/concurrent_payments/concurrent_payments.ts) |
 | Access Controls | [Rust](examples/rust/access_controls/access_controls.rs) | [Python](examples/python/access_controls/access_controls.py) | [TypeScript](examples/typescript/access_controls/access_controls.ts) |
-| HTTP Server | [Rust](examples/rust/http_server/http_server.rs) | [Python](examples/python/http_server/README.md) | [TypeScript](examples/typescript/http_server/README.md) |
+| HTTP Server | [Rust](examples/rust/http_server/http_server.rs) | [Python](examples/python/http_server/http_server.py) | [TypeScript](examples/typescript/http_server/http_server.ts) |
 | Inventory Management | [Rust (`smt`)](examples/rust/inventory_management/inventory_management.rs) | [Python](examples/python/inventory_management/inventory_management.py) | [TypeScript](examples/typescript/inventory_management/inventory_management.ts) |
-| SMT Ledger & Risk Ceiling (`smt`, Z3/cvc5) | [Rust](examples/rust/smt_ledger/smt_ledger.rs) | — *(Rust-only SMT)* | — *(Rust-only SMT)* |
 
-**Exhaustive BFS + Symbolic SMT:** Explicit-state BFS (`verify`) checks protocol control flow, effect contracts, terminal immutability, lock order, and liveness across concrete reachable states. When a domain involves large numeric state spaces (such as ledger balances up to $10B), pair it with the `smt` feature to prove invariants inductively for unbounded execution lengths: `smt::backend::BuiltIn` proves per-variable bounds with zero dependencies, while `smt::backend::Z3` and `smt::backend::Cvc5` prove relational invariants such as `available + reserved + settled == total_deposited` (with `Z3::ensure_installed()` / `Cvc5::ensure_installed()` for SHA-256-verified auto-install, or implement `SmtBackend` for another SMT-LIB2 solver).
+**Exhaustive BFS + Symbolic SMT (Rust, Python & TypeScript):** Explicit-state BFS (`verify`) checks protocol control flow, effect contracts, terminal immutability, lock order, and liveness across concrete reachable states. When a domain involves large numeric state spaces (such as ledger balances up to $10B), pair it with `SmtProof` (Rust `features = ["smt"]`, Python, and TypeScript) to prove invariants inductively for unbounded execution lengths: `BuiltIn` proves per-variable bounds with zero dependencies, while `Z3` and `Cvc5` prove relational invariants such as `available + reserved + settled == total_deposited` (with SHA-256-verified `ensure_installed()` / `ensureInstalled()` auto-install, or implement `SmtBackend` in Rust for another SMT-LIB2 solver).
 
 `PhaseGraph::to_mermaid()` turns the Rust payments example into this diagram:
 

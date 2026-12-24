@@ -1,15 +1,34 @@
 /**
  * Concurrent payments and refund state machine (TypeScript).
  *
- * Proves:
+ * Part 1 — Exhaustive BFS (`Model`):
  * - At most one `Charge` effect is emitted per payment (only on initial `Submit` from `Draft`).
  * - Cancelling an in-flight authorization emits a compensating `Void` effect.
  * - Refunded + pending amounts never exceed the captured amount, and `Refunded` equals the full capture.
  * - Every reachable state can reach `Refunded` or `Cancelled`, and terminal states are immutable.
+ *
+ * Part 2 — Unbounded-Length SMT Inductive Proof (`SmtProof`):
+ * - Zero-install `BuiltIn` proves $10B per-variable balance bounds by interval refinement.
+ * - `Z3` and `Cvc5` prove the relational conservation invariant
+ *   `available + reserved + settled == total_deposited` over $10B balances for unbounded execution
+ *   lengths, and refute a buggy unguarded `settle_unguarded` transition with a concrete
+ *   counterexample.
  */
 
 import assert from "node:assert/strict";
-import { Model, type Driver, type PhaseTransitions } from "../../../bindings/typescript";
+import { spawnSync } from "node:child_process";
+import {
+  BuiltIn,
+  Cvc5,
+  Model,
+  SmtProof,
+  SymInt,
+  Z3,
+  type Driver,
+  type PhaseTransitions,
+} from "../../../bindings/typescript";
+
+const MAX_CENTS = 1_000_000_000_000; // $10,000,000,000.00 in integer cents
 
 type PaymentPhase = "Draft" | "Authorizing" | "Cancelling" | "Captured" | "Refunding" | "Refunded" | "Cancelled";
 
@@ -148,9 +167,10 @@ const model = new Model<PaymentState, PaymentEvent, PaymentEffect, undefined, Pa
   .canAlwaysReachTerminal()
   .requirePhases(ALL_PHASES);
 
+// Part 1: Exhaustive BFS + Actor execution
 const report = model.verify(10_000).assertOk();
 assert.equal(report.phasesReached, 7);
-console.log(`PASS [Concurrent Payments]: ${report.formatCompact()}`);
+console.log(`PASS [Concurrent Payments BFS]: ${report.formatCompact()}`);
 
 const script: PaymentEvent[] = [
   { type: "Submit" },
@@ -174,3 +194,152 @@ assert.equal(finalState.status, "Refunded");
 assert.equal(finalState.refundedCents, 100);
 assert.equal(effects.length, 3);
 console.log(`Actor finished: ${finalState.status} (${effects.length} effects)`);
+
+// ============================================================================
+// Part 2: Unbounded-Length SMT Inductive Proofs ($10B Ledger Conservation)
+// ============================================================================
+
+function paymentBalanceBoundsProof(): SmtProof {
+  const balance = SymInt.var("balance");
+  return new SmtProof()
+    .var("balance", 0, MAX_CENTS)
+    .init(balance.eq(0))
+    .invariant("balance stays within 0..=$10B", balance.ge(0).and(balance.le(MAX_CENTS)))
+    .transition("credit_dollar", balance.le(MAX_CENTS - 100), { balance: balance.add(100) })
+    .transition("debit_dollar", balance.ge(100), { balance: balance.sub(100) });
+}
+
+function paymentLedgerConservationProof(): SmtProof {
+  const available = SymInt.var("available");
+  const reserved = SymInt.var("reserved");
+  const settled = SymInt.var("settled");
+  const totalDeposited = SymInt.var("total_deposited");
+  const amount = SymInt.var("amount");
+  return new SmtProof()
+    .var("available", 0, MAX_CENTS)
+    .var("reserved", 0, MAX_CENTS)
+    .var("settled", 0, MAX_CENTS)
+    .var("total_deposited", 0, MAX_CENTS)
+    .var("amount", 1, MAX_CENTS)
+    .init(
+      available
+        .eq(0)
+        .and(reserved.eq(0))
+        .and(settled.eq(0))
+        .and(totalDeposited.eq(0))
+        .and(amount.ge(1))
+        .and(amount.le(MAX_CENTS)),
+    )
+    .invariant(
+      "ledger conservation: available + reserved + settled == total_deposited",
+      available.add(reserved).add(settled).eq(totalDeposited),
+    )
+    .transition("deposit", totalDeposited.add(amount).le(MAX_CENTS), {
+      available: available.add(amount),
+      total_deposited: totalDeposited.add(amount),
+    })
+    .transition("place_hold", available.ge(amount), {
+      available: available.sub(amount),
+      reserved: reserved.add(amount),
+    })
+    .transition("settle_hold", reserved.ge(amount), {
+      reserved: reserved.sub(amount),
+      settled: settled.add(amount),
+    })
+    .transition("release_hold", reserved.ge(amount), {
+      reserved: reserved.sub(amount),
+      available: available.add(amount),
+    });
+}
+
+function buggyPaymentSettleProof(): SmtProof {
+  const available = SymInt.var("available");
+  const reserved = SymInt.var("reserved");
+  const settled = SymInt.var("settled");
+  const totalDeposited = SymInt.var("total_deposited");
+  const amount = SymInt.var("amount");
+  return new SmtProof()
+    .var("available", 0, MAX_CENTS)
+    .var("reserved", 0, MAX_CENTS)
+    .var("settled", 0, MAX_CENTS)
+    .var("total_deposited", 0, MAX_CENTS)
+    .var("amount", 1, MAX_CENTS)
+    .init(
+      available
+        .eq(0)
+        .and(reserved.eq(0))
+        .and(settled.eq(0))
+        .and(totalDeposited.eq(0))
+        .and(amount.ge(1))
+        .and(amount.le(MAX_CENTS)),
+    )
+    .invariant(
+      "ledger conservation: available + reserved + settled == total_deposited",
+      available.add(reserved).add(settled).eq(totalDeposited),
+    )
+    // BUG: omits `reserved >= amount` guard before debiting `reserved`!
+    .transition(
+      "settle_unguarded",
+      available
+        .ge(100)
+        .and(available.le(MAX_CENTS - 100))
+        .and(settled.add(amount).le(MAX_CENTS)),
+      {
+        reserved: reserved.sub(amount),
+        settled: settled.add(amount),
+      },
+    );
+}
+
+function isRunnable(binary: string): boolean {
+  const probe = spawnSync(binary, ["--version"], { stdio: "ignore", timeout: 5_000 });
+  return !probe.error && probe.status === 0;
+}
+
+function verifyRelationalBackend(backend: Z3 | Cvc5, expectedMethod: "z3" | "cvc5"): void {
+  const proved = paymentLedgerConservationProof()
+    .verify(backend, { timeoutMs: 5_000 })
+    .assertProved();
+  assert.equal(proved.isProved, true);
+  assert.equal(proved.method, expectedMethod);
+  console.log(`PASS [SMT ${expectedMethod} conservation]: ${proved.formatCompact()}`);
+
+  const refuted = buggyPaymentSettleProof().verify(backend, { timeoutMs: 5_000 });
+  assert.equal(refuted.isCounterexample, true);
+  assert.equal(refuted.phase, "step:settle_unguarded");
+  assert.notEqual(refuted.counterexample, null);
+  assert.ok(
+    Number(refuted.counterexample!.reserved) < Number(refuted.counterexample!.amount),
+    `${expectedMethod} counterexample must violate reserved >= amount`,
+  );
+  console.log(`PASS [SMT ${expectedMethod} bug refutation]: ${refuted.formatCompact()}`);
+}
+
+const boundsReport = paymentBalanceBoundsProof().verify(new BuiltIn()).assertProved();
+assert.equal(boundsReport.isProved, true);
+assert.equal(boundsReport.method, "interval-refinement");
+console.log(`PASS [SMT BuiltIn bounds]: ${boundsReport.formatCompact()}`);
+
+const relationalBuiltin = paymentLedgerConservationProof().verify(new BuiltIn());
+assert.equal(relationalBuiltin.isUnknown, true);
+const buggyBuiltin = buggyPaymentSettleProof().verify(new BuiltIn());
+assert.equal(buggyBuiltin.isUnknown, true);
+console.log(`INFO [SMT BuiltIn relational boundary]: ${relationalBuiltin.formatCompact()}`);
+
+const defaultZ3 = new Z3();
+if (isRunnable(defaultZ3.binary)) {
+  verifyRelationalBackend(defaultZ3, "z3");
+} else if (process.env.SPECTRE_REQUIRE_Z3 === "1") {
+  verifyRelationalBackend(Z3.ensureInstalled(), "z3");
+} else {
+  console.log("SKIP [SMT z3]: `z3` not found (set SPECTRE_REQUIRE_Z3=1 to auto-install)");
+}
+
+const defaultCvc5 = new Cvc5();
+if (isRunnable(defaultCvc5.binary)) {
+  verifyRelationalBackend(defaultCvc5, "cvc5");
+} else if (process.env.SPECTRE_REQUIRE_CVC5 === "1") {
+  verifyRelationalBackend(Cvc5.ensureInstalled(), "cvc5");
+} else {
+  console.log("SKIP [SMT cvc5]: `cvc5` not found (set SPECTRE_REQUIRE_CVC5=1 to auto-install)");
+}

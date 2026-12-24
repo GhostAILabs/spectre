@@ -228,12 +228,12 @@ For each event, supply the **acting worker's** `held(state, event)` and `request
 
 This only covers [modeled acquisition pairs](spec/guarantees.md#lock-order).
 
-## Symbolic proofs with SMT (Rust)
+## Symbolic proofs with SMT (Rust, Python & TypeScript)
 
-To check a billion-order cap without visiting a billion states, enable `smt`. Give `SmtProof` an initial count of zero and a transition that increments only below the cap.
+To check a billion-order cap without visiting a billion states, use `SmtProof` (enable `features = ["smt"]` in Rust; built in for Python and TypeScript). Give `SmtProof` an initial count of zero and a transition that increments only below the cap.
 
-`SmtProof::verify::<smt::backend::BuiltIn>()` checks that the initial count is in bounds and that every allowed step preserves the bound without an external solver; use `smt::backend::Z3` or `smt::backend::Cvc5` (with `Z3::ensure_installed()` / `Cvc5::ensure_installed()` to auto-download and SHA-256-verify a cached solver binary) for relational invariants. This proves a property of the symbolic transition, not its equivalence to your production code.
+The zero-install `BuiltIn` backend checks that the initial count is in bounds and that every allowed step preserves the bound without an external solver; use `Z3` or `Cvc5` (with `Z3::ensure_installed()` / `Cvc5::ensure_installed()` in Rust, `Z3.ensure_installed()` / `Cvc5.ensure_installed()` in Python, or `Z3.ensureInstalled()` / `Cvc5.ensureInstalled()` in TypeScript to auto-download and SHA-256-verify a cached solver binary) for relational invariants. This proves a property of the symbolic transition, not its equivalence to your production code.
 
 A failed induction step can start in an unreachable state. Check reachability before treating it as a production bug. `SmtOutcome::Vacuous` (`report.is_vacuous()`) means no state satisfies the initial constraints or no state satisfies the invariant. `report.is_unknown()` means the prover couldn't decide.
 
-**Next:** [Try the inventory proof](../examples/rust/inventory_management/inventory_management.rs), [explore the Escrow & Fraud-Guard Ledger example (BFS + Z3 + cvc5)](../examples/rust/smt_ledger/smt_ledger.rs), [review proof limits](spec/guarantees.md) or [browse all documentation](README.md).
+**Next:** [Try the inventory proof](../examples/rust/inventory_management/inventory_management.rs), [explore Concurrent Payments (BFS + BuiltIn + Z3 + cvc5)](../examples/rust/concurrent_payments/concurrent_payments.rs), [review proof limits](spec/guarantees.md) or [browse all documentation](README.md).

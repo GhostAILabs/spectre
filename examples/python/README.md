@@ -1,11 +1,11 @@
 # Python Examples
 
-Runnable examples using the `spectre` Python bindings (`spectre.Model`, `verify`, and `model.actor`).
+Runnable examples using the `spectre` Python bindings (`spectre.Model`, `verify`, `model.actor`, and `spectre.SmtProof`).
 
 | Example | Source | Guide |
 | --- | --- | --- |
 | Multi-Service World | [multi_service_world.py](multi_service_world/multi_service_world.py) | [README](multi_service_world/README.md) |
-| Concurrent Payments | [concurrent_payments.py](concurrent_payments/concurrent_payments.py) | [README](concurrent_payments/README.md) |
+| Concurrent Payments (BFS + SMT) | [concurrent_payments.py](concurrent_payments/concurrent_payments.py) | [README](concurrent_payments/README.md) |
 | Access Controls | [access_controls.py](access_controls/access_controls.py) | [README](access_controls/README.md) |
 | HTTP Server | [http_server.py](http_server/http_server.py) | [README](http_server/README.md) |
 | Inventory Management | [inventory_management.py](inventory_management/inventory_management.py) | [README](inventory_management/README.md) |

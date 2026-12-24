@@ -21,6 +21,7 @@ path = "http_server/http_server.rs"
 [[bin]]
 name = "concurrent-payments"
 path = "concurrent_payments/concurrent_payments.rs"
+required-features = ["smt"]
 
 [[bin]]
 name = "access-controls"
@@ -29,11 +30,6 @@ path = "access_controls/access_controls.rs"
 [[bin]]
 name = "inventory-management"
 path = "inventory_management/inventory_management.rs"
-required-features = ["smt"]
-
-[[bin]]
-name = "smt-ledger"
-path = "smt_ledger/smt_ledger.rs"
 required-features = ["smt"]
 
 [[bin]]

@@ -64,6 +64,7 @@ jobs:
           sudo apt-get install -y z3
           z3 --version
           SPECTRE_REQUIRE_Z3=1 SPECTRE_REQUIRE_CVC5=1 cargo test -p spectre-fsm --test smt_differential --features smt
+          SPECTRE_REQUIRE_Z3=1 SPECTRE_REQUIRE_CVC5=1 cargo test -p spectre-examples --features smt --bin concurrent-payments
 
   msrv:
     name: Rust MSRV (1.85)
@@ -212,6 +213,7 @@ jobs:
           sudo apt-get install -y z3
           z3 --version
           SPECTRE_REQUIRE_Z3=1 SPECTRE_REQUIRE_CVC5=1 PYTHONPATH=bindings/python/python python3 -m unittest bindings/python/tests/test_smt.py -v
+          SPECTRE_REQUIRE_Z3=1 SPECTRE_REQUIRE_CVC5=1 PYTHONPATH=bindings/python/python python3 examples/python/concurrent_payments/concurrent_payments.py
 
   typescript:
     name: TypeScript / Node / Bun Bindings (spectre-js)
@@ -262,6 +264,7 @@ jobs:
           sudo apt-get install -y z3
           z3 --version
           (cd bindings/typescript && SPECTRE_REQUIRE_Z3=1 SPECTRE_REQUIRE_CVC5=1 bun test tests/smt.test.ts)
+          SPECTRE_REQUIRE_Z3=1 SPECTRE_REQUIRE_CVC5=1 bun run examples/typescript/concurrent_payments/concurrent_payments.ts
 
   benchmark:
     name: Performance Benchmark (Rust / Python / TS)
