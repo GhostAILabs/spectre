@@ -542,6 +542,13 @@ class _SymStateDict(dict):  # type: ignore[type-arg]
             raise _opaque_error(key)
         return super().get(key, default)
 
+    def _readonly(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise TypeError(
+            "SmtProof.for_machine: symbolic state is read-only; return a new state instead of mutating it in place"
+        )
+
+    __setitem__ = __delitem__ = pop = popitem = clear = update = setdefault = _readonly  # type: ignore[assignment]
+
 
 class _SymStateProxy:
     def __init__(self, template: Any, smt_fields: dict[str, _SmtValue], opaque_keys: set[str]) -> None:
@@ -778,13 +785,28 @@ class SmtProof(_NativeSmtProof):
                         "compare smt.* fields with .eq() / .ne() instead"
                     )
 
+                def _readonly(self, *_args: Any, **_kwargs: Any) -> Any:
+                    if getattr(self, "_spectre_frozen", False):
+                        raise TypeError(
+                            "SmtProof.for_machine: symbolic state is read-only; return a new state instead of mutating it in place"
+                        )
+                    object.__setattr__(self, _args[0], _args[1])
+
+                def _del_readonly(self, _name: str) -> Any:
+                    raise TypeError(
+                        "SmtProof.for_machine: symbolic state is read-only; return a new state instead of mutating it in place"
+                    )
+
                 __eq__ = __ne__ = _eq_fail  # type: ignore[assignment]
+                __setattr__ = _readonly  # type: ignore[assignment]
+                __delattr__ = _del_readonly  # type: ignore[assignment]
 
             obj_sym = object.__new__(_SymObject)
             for k, v in smt_fields.items():
                 object.__setattr__(obj_sym, k, v)
             for k in opaque_keys:
                 object.__setattr__(obj_sym, k, _OpaqueField(k))
+            object.__setattr__(obj_sym, "_spectre_frozen", True)
             sym_state = obj_sym
 
         step_fn = step if step is not None else machine.transition

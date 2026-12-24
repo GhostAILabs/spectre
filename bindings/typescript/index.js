@@ -2894,19 +2894,27 @@ class SmtProof {
       );
     }
 
-    const checkOpaque = (prop) => {
-      if (typeof prop === "string" && opaqueKeys.has(prop)) {
+    const checkProp = (prop) => {
+      if (typeof prop === "string" && !Object.prototype.hasOwnProperty.call(smtFields, prop)) {
+        const label = opaqueKeys.has(prop) ? "Non-SMT field" : "Undeclared field";
         throw new TypeError(
-          `Non-SMT field ${JSON.stringify(prop)} cannot be accessed during symbolic SMT extraction; ` +
-            "use an smt.* type (smt.I64, smt.U64, smt.I32, smt.U32, smt.Int, smt.Bool, smt.Enum)"
+          `${label} ${JSON.stringify(prop)} cannot be accessed during symbolic SMT extraction; ` +
+            "use an smt.* type (smt.I64, smt.U64, smt.I32, smt.U32, smt.Int, smt.Bool, smt.Enum) declared on machine.init"
         );
       }
     };
+    const readonlyTrap = () => {
+      throw new TypeError(
+        "SmtProof.forMachine: symbolic state is read-only; return a new state object instead of mutating it in place"
+      );
+    };
     const symState = new Proxy(smtFields, {
-      get(target, prop, receiver) { checkOpaque(prop); return Reflect.get(target, prop, receiver); },
-      has(target, prop) { checkOpaque(prop); return Reflect.has(target, prop); },
+      get(target, prop, receiver) { checkProp(prop); return Reflect.get(target, prop, receiver); },
+      has(target, prop) { checkProp(prop); return Reflect.has(target, prop); },
+      set: readonlyTrap,
+      deleteProperty: readonlyTrap,
       ownKeys(target) { return Reflect.ownKeys(target); },
-      getOwnPropertyDescriptor(target, prop) { checkOpaque(prop); return Reflect.getOwnPropertyDescriptor(target, prop); },
+      getOwnPropertyDescriptor(target, prop) { checkProp(prop); return Reflect.getOwnPropertyDescriptor(target, prop); },
     });
 
     const stepFn = opts.step !== undefined ? opts.step : machine._transition;

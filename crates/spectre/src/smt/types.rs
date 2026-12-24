@@ -510,10 +510,16 @@ impl<T: Copy + TryFrom<i128> + Into<i128> + fmt::Display> IntVal<T> {
     fn as_sym(&self) -> SymInt {
         match self {
             Self::Concrete(v) => SymInt::constant((*v).into()),
-            Self::OutOfRange(Some(v)) => SymInt::constant(
-                v.to_i128()
-                    .expect("cannot convert out-of-range concrete value to SymInt"),
-            ),
+            Self::OutOfRange(Some(v)) => {
+                if let Some(i) = v.to_i128() {
+                    SymInt::constant(i)
+                } else {
+                    let half = (v.mag / 2) as i128;
+                    let rem = (v.mag % 2) as i128;
+                    let pos = SymInt::constant(half) * 2 + rem;
+                    if v.neg { -pos } else { pos }
+                }
+            }
             Self::OutOfRange(None) => {
                 panic!(
                     "cannot convert invalid concrete SMT integer (overflow or div-by-zero) to SymInt"
@@ -577,10 +583,13 @@ impl<T: Copy + TryFrom<i128> + Into<i128> + fmt::Display> IntVal<T> {
     }
 
     fn ite(cond: Bool, then_v: Self, else_v: Self) -> Self {
-        match cond.as_concrete() {
-            Some(true) => then_v,
-            Some(false) => else_v,
-            None => Self::Sym(SymInt::ite(cond.as_sym(), then_v.as_sym(), else_v.as_sym())),
+        match &cond.0 {
+            BoolRepr::Concrete(true) => then_v,
+            BoolRepr::Concrete(false) => else_v,
+            BoolRepr::Err(_) => Self::OutOfRange(None),
+            BoolRepr::SymVar(_) | BoolRepr::Sym(_) => {
+                Self::Sym(SymInt::ite(cond.as_sym(), then_v.as_sym(), else_v.as_sym()))
+            }
         }
     }
 }
@@ -737,6 +746,7 @@ impl From<i64> for Int {
 #[derive(Clone, Debug, Eq)]
 enum EnumRepr<T> {
     Concrete(T),
+    Err(&'static str),
     Sym(SymInt),
 }
 
@@ -747,6 +757,7 @@ impl<T: std::hash::Hash> std::hash::Hash for EnumRepr<T> {
                 0u8.hash(state);
                 v.hash(state);
             }
+            Self::Err(msg) => panic!("{msg}"),
             Self::Sym(_) => panic!("cannot hash symbolic smt::Enum"),
         }
     }
@@ -756,6 +767,7 @@ impl<T: PartialEq> PartialEq for EnumRepr<T> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Concrete(a), Self::Concrete(b)) => a == b,
+            (Self::Err(msg), _) | (_, Self::Err(msg)) => panic!("{msg}"),
             _ => panic!(
                 "cannot use Rust ==/!= on symbolic smt::Enum; use .eq() / .ne() / .is() instead"
             ),
@@ -782,20 +794,25 @@ impl<T: SmtEnum> Enum<T> {
     pub fn as_concrete(&self) -> Option<T> {
         match &self.0 {
             EnumRepr::Concrete(v) => Some(*v),
+            EnumRepr::Err(msg) => panic!("{msg}"),
             EnumRepr::Sym(_) => None,
         }
     }
 
-    /// Unwrap the concrete enum variant (panics if symbolic).
+    /// Unwrap the concrete enum variant (panics if symbolic or deferred error).
     pub fn get(&self) -> T {
-        self.as_concrete()
-            .expect("called `smt::Enum::get()` on a symbolic value")
+        match &self.0 {
+            EnumRepr::Concrete(v) => *v,
+            EnumRepr::Err(msg) => panic!("{msg}"),
+            EnumRepr::Sym(_) => panic!("called `smt::Enum::get()` on a symbolic value"),
+        }
     }
 
     /// Convert to a [`SymInt`] discriminant expression.
     pub fn as_sym(&self) -> SymInt {
         match &self.0 {
             EnumRepr::Concrete(v) => SymInt::constant(v.to_discriminant() as i128),
+            EnumRepr::Err(msg) => panic!("{msg}"),
             EnumRepr::Sym(expr) => expr.clone(),
         }
     }
@@ -805,6 +822,7 @@ impl<T: SmtEnum> Enum<T> {
         let rhs = other.into();
         match (&self.0, &rhs.0) {
             (EnumRepr::Concrete(a), EnumRepr::Concrete(b)) => Bool::new(*a == *b),
+            (EnumRepr::Err(msg), _) | (_, EnumRepr::Err(msg)) => Bool(BoolRepr::Err(msg)),
             _ => Bool::from_sym(self.as_sym().eq(rhs.as_sym())),
         }
     }
@@ -814,6 +832,7 @@ impl<T: SmtEnum> Enum<T> {
         let rhs = other.into();
         match (&self.0, &rhs.0) {
             (EnumRepr::Concrete(a), EnumRepr::Concrete(b)) => Bool::new(*a != *b),
+            (EnumRepr::Err(msg), _) | (_, EnumRepr::Err(msg)) => Bool(BoolRepr::Err(msg)),
             _ => Bool::from_sym(self.as_sym().ne(rhs.as_sym())),
         }
     }
@@ -826,10 +845,13 @@ impl<T: SmtEnum> Enum<T> {
     /// Conditional selection (`if cond { then_v } else { else_v }`).
     pub fn ite(cond: impl Into<Bool>, then_v: impl Into<Self>, else_v: impl Into<Self>) -> Self {
         let (c, t, e) = (cond.into(), then_v.into(), else_v.into());
-        match c.as_concrete() {
-            Some(true) => t,
-            Some(false) => e,
-            None => Self::from_sym(SymInt::ite(c.as_sym(), t.as_sym(), e.as_sym())),
+        match &c.0 {
+            BoolRepr::Concrete(true) => t,
+            BoolRepr::Concrete(false) => e,
+            BoolRepr::Err(msg) => Self(EnumRepr::Err(msg)),
+            BoolRepr::SymVar(_) | BoolRepr::Sym(_) => {
+                Self::from_sym(SymInt::ite(c.as_sym(), t.as_sym(), e.as_sym()))
+            }
         }
     }
 }
