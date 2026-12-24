@@ -920,13 +920,25 @@ def _build_symbolic_event(
             return type(val)(**kwargs)
         if not isinstance(val, type):
             if _contains_smt(val):
-                if hasattr(val, "__dict__"):
-                    attrs = vars(val)
+                has_dict = hasattr(val, "__dict__")
+                slots = _iter_slots(type(val))
+                if has_dict or slots:
                     cloned = object.__new__(type(val))
-                    for k, v in attrs.items():
-                        object.__setattr__(
-                            cloned, k, _convert(v, f"{path}_{k}" if path else str(k))
-                        )
+                    if has_dict:
+                        for k, v in vars(val).items():
+                            object.__setattr__(
+                                cloned, k, _convert(v, f"{path}_{k}" if path else str(k))
+                            )
+                    for slot in slots:
+                        if hasattr(val, slot):
+                            object.__setattr__(
+                                cloned,
+                                slot,
+                                _convert(
+                                    getattr(val, slot),
+                                    f"{path}_{slot}" if path else str(slot),
+                                ),
+                            )
                     return cloned
                 raise TypeError(
                     f"SmtProof.for_machine: event object of type {type(val).__name__} contains "
@@ -936,6 +948,21 @@ def _build_symbolic_event(
 
     sym_event = _convert(template, "")
     return sym_event, params
+
+
+def _iter_slots(cls: type) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for base in cls.__mro__:
+        raw = base.__dict__.get("__slots__", ())
+        if isinstance(raw, str):
+            raw = (raw,)
+        for s in raw:
+            if s in ("__dict__", "__weakref__") or s in seen:
+                continue
+            seen.add(s)
+            result.append(s)
+    return result
 
 
 def _contains_smt(val: Any, _seen: set[int] | None = None) -> bool:
@@ -953,14 +980,14 @@ def _contains_smt(val: Any, _seen: set[int] | None = None) -> bool:
     if isinstance(val, (tuple, list, set, frozenset)):
         return any(_contains_smt(v, seen) for v in val)
     if dataclasses.is_dataclass(val) and not isinstance(val, type):
-        return any(_contains_smt(getattr(val, f.name), seen) for f in dataclasses.fields(val))
+        return any(
+            _contains_smt(object.__getattribute__(val, f.name), seen)
+            for f in dataclasses.fields(val)
+        )
     if hasattr(val, "__dict__"):
         if any(_contains_smt(v, seen) for v in vars(val).values()):
             return True
-    slots = getattr(type(val), "__slots__", ())
-    if isinstance(slots, str):
-        slots = (slots,)
-    for slot in slots:
+    for slot in _iter_slots(type(val)):
         if hasattr(val, slot) and _contains_smt(getattr(val, slot), seen):
             return True
     return False
@@ -1073,6 +1100,18 @@ class SmtProof(_NativeSmtProof):
                             "use an smt.* type (smt.I64, smt.U64, smt.I32, smt.U32, smt.Int, smt.Bool, smt.Enum)"
                         )
                     return object.__getattribute__(self, name)
+
+                def __eq__(self, _other: object) -> bool:
+                    raise TypeError(
+                        "cannot use Python ==/!= on symbolic dataclass state; "
+                        "compare smt.* fields with .eq() / .ne() instead"
+                    )
+
+                def __ne__(self, _other: object) -> bool:
+                    raise TypeError(
+                        "cannot use Python ==/!= on symbolic dataclass state; "
+                        "compare smt.* fields with .eq() / .ne() instead"
+                    )
 
             dc_sym = object.__new__(_SymDataclass)
             for k, v in smt_fields.items():
