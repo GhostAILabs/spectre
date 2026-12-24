@@ -6,8 +6,8 @@ A state-machine library for writing production services and testing them with te
 
 | Spectre is | Spectre isn't |
 | --- | --- |
-| A runtime for using the same state machine in production and tests. | A separate modeling language or a distributed actor framework. |
-| A verifier that finds event sequences that break your rules. | A replacement for unit, integration, or end-to-end tests. |
+| A library for testing the same state machine you run in production. | A separate modeling language or a distributed actor framework. |
+| A tool that tries different scenarios and shows you what went wrong, step by step. | A replacement for unit, integration, or end-to-end tests. |
 | A tool for proving properties of your state machine. | A general-purpose theorem prover. |
 
 [Install](#install) · [Guide](docs/guide.md) · [Examples](#more-examples) · [Docs](docs/README.md)
@@ -139,7 +139,7 @@ FAIL [post] terminal_immutable: terminal state mutated or emitted effects
 <details>
 <summary>Rust features and network settings</summary>
 
-- Omit `--features verify` for the runtime alone. Use `--features smt` for both verification and symbolic proofs.
+- Omit `--features verify` if you only need to run the state machine. Use `--features smt` for both verification and symbolic proofs.
 - Use `#[derive(Machine)]` on an enum to combine different machine types in one `System`.
 - Start with `util::network::{clean, flaky, chaos}` or set drop, duplicate, crash, and partition rates in `0.0..=1.0`. Reordering is a toggle. Positive rates enable faults in BFS and weight them in fuzzing.
 
