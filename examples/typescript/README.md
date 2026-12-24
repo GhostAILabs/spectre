@@ -4,6 +4,7 @@ Runnable examples using the `spectre-fsm` TypeScript bindings (`Model`, `model.v
 
 | Example | Source | Guide |
 | --- | --- | --- |
+| Multi-Service World | [multi_service_world.ts](multi_service_world/multi_service_world.ts) | [README](multi_service_world/README.md) |
 | Concurrent Payments | [concurrent_payments.ts](concurrent_payments/concurrent_payments.ts) | [README](concurrent_payments/README.md) |
 | Access Controls | [access_controls.ts](access_controls/access_controls.ts) | [README](access_controls/README.md) |
 | HTTP Server | [http_server.ts](http_server/http_server.ts) | [README](http_server/README.md) |
@@ -21,4 +22,5 @@ bun run examples/typescript/concurrent_payments/concurrent_payments.ts
 bun run examples/typescript/access_controls/access_controls.ts
 bun run examples/typescript/http_server/http_server.ts
 bun run examples/typescript/inventory_management/inventory_management.ts
+bun run examples/typescript/multi_service_world/multi_service_world.ts
 ```

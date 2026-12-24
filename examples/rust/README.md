@@ -4,6 +4,7 @@ All Rust examples live in the `spectre-examples` workspace package.
 
 | Example | Source | Binary |
 | --- | --- | --- |
+| Multi-Service World | [multi_service_world.rs](multi_service_world/multi_service_world.rs) | `multi-service-world` |
 | Concurrent Payments | [concurrent_payments.rs](concurrent_payments/concurrent_payments.rs) | `concurrent-payments` |
 | Access Controls | [access_controls.rs](access_controls/access_controls.rs) | `access-controls` |
 | Inventory Management (`smt`) | [inventory_management.rs](inventory_management/inventory_management.rs) | `inventory-management` |
