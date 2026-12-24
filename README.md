@@ -5,7 +5,7 @@ Spectre is a state-machine library for writing production services and testing t
 **Spectre is:**
 
 - A way to write one state machine and run it in both production and tests.
-- A tool for exploring event sequences and showing exactly which steps break a rule, even when messages get lost or machines crash.
+- A verifier that shows which sequence of events breaks a rule.
 - A way to prove that a rule holds for that same machine, such as “the balance never goes negative.”
 
 **Spectre is not:**
@@ -63,19 +63,23 @@ See the [primitive reference](docs/spec/primitives.md#core-primitives) and [veri
 
 ### 1. The bug
 
-A worker allows two retries. A test that sends exactly two `Retry` events passes, but the guard also accepts a third. Spectre prints the sequence that breaks `retry_limit`:
+A worker allows two retries. Does it reject a third? To reproduce the bug, change `attempts < 2` to `attempts <= 2` in the [runnable test](#3-full-runnable-test) and run `cargo test --test retry`. Here’s what `.assert_ok()` reports:
 
 ```text
+verification failed with violation:
 FAIL [invariant] retry_limit: too many retries
   init: Running(0) [phase: Running]
   1. Retry -> Running(1) [phase: Running]
   2. Retry -> Running(2) [phase: Running]
   3. Retry -> Running(3) [phase: Running]  <-- violated `retry_limit`
+  note: 4 states explored, bounded
 ```
+
+The arrow marks the first violation. Look one line up: the worker was in `Running(2)` when it accepted another `Retry`. That narrows the bug to the guard at `attempts == 2`.
 
 ### 2. The fix
 
-The counter records retries **already taken**. Reject `Retry` when the counter reaches two:
+Reject `Retry` at the limit, before incrementing the counter:
 
 ```diff
 - (Job::Running(attempts), Event::Retry) if attempts <= 2 =>
@@ -126,6 +130,31 @@ fn retries_are_bounded() {
 ```
 
 **Pass: 4 reachable states, 6 accepted transitions.** Spectre checks both events in every state, including `Done`. The machine rejects a third retry and never reopens a finished job. `.assert_ok()` fails on a broken rule, an incomplete search, or a lint warning.
+
+<details>
+<summary>Another counterexample: a late retry reopens a finished job</summary>
+
+Start with the fixed test. Add this arm before `_ => None` to simulate a worker that restarts a completed job:
+
+```rust
+(Job::Done, Event::Retry) => Some((Job::Running(0), vec![])),
+```
+
+Run `cargo test --test retry` again:
+
+```text
+verification failed with violation:
+FAIL [post] terminal_immutable: terminal state mutated or emitted effects
+  init: Running(0) [phase: Running]
+  1. Finish -> Done [phase: Done]
+  2. Retry -> Running(0) [phase: Running]  <-- violated `terminal_immutable`
+    diff: prev = Done -> next = Running(0)
+  note: 3 states explored, bounded
+```
+
+`Running(0)` is a valid starting state, so the retry limit still holds. The problem is **how the job got there**. The `diff` shows that `Retry` took it out of `Done`. Remove the new arm so a late `Retry` falls through to `_ => None`.
+
+</details>
 
 ## More Examples
 
