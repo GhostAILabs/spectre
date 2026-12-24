@@ -328,9 +328,9 @@ class System:
         self._ensure_mutable()
         if not isinstance(node_id, str) or not node_id:
             raise TypeError(f"System node_id must be a non-empty str, got {node_id!r}")
-        if isinstance(machine, System):
-            machine = machine.to_machine()
-        if not isinstance(machine, Machine):
+        if machine is self:
+            raise ValueError("System cannot register itself as a nested node")
+        if not isinstance(machine, (Machine, System)):
             raise TypeError(
                 f"System node {node_id!r} must be a Machine, got {type(machine).__name__}"
             )
@@ -348,7 +348,8 @@ class System:
                         "external_events must be a sequence of events or callable, not str/bytes"
                     )
                 normalized_ext = list(external_events)
-        self._nodes[node_id] = machine
+        resolved_machine = machine.to_machine() if isinstance(machine, System) else machine
+        self._nodes[node_id] = resolved_machine
         if on_crash is not None:
             self._crash_handlers[node_id] = on_crash
         if normalized_ext is not None:
