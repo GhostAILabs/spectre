@@ -111,7 +111,7 @@ pub struct SmtProof {
     pub(super) transitions: Vec<Transition>,
 }
 
-/// Configuration for [`SmtProof::verify_with`].
+/// Configuration for [`super::SmtProofBuilder::verify_with`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmtConfig {
@@ -193,7 +193,7 @@ pub enum SmtOutcome {
     },
 }
 
-/// Summary report returned by [`SmtProof::verify`].
+/// Summary report returned by [`super::SmtProofBuilder::verify`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmtReport {
@@ -203,7 +203,7 @@ pub struct SmtReport {
     pub obligations_checked: usize,
     /// Total wall-clock time elapsed in milliseconds.
     pub elapsed_ms: u64,
-    /// Names of assumptions registered via [`SmtProof::assume`].
+    /// Names of assumptions registered via [`super::SmtProofBuilder::assume`].
     pub assumptions: Vec<String>,
 }
 
