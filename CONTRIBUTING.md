@@ -61,7 +61,7 @@ three languages, look for a [shared test case](conformance/spec.json) to extend.
 | --- | --- |
 | Public façade and formatting | `lib.rs`, `fmt_util.rs` |
 | Core machine traits | `core/machine.rs` |
-| Core drivers and actors | `core/driver/` (`mod.rs`, `actor.rs`, `tokio.rs`) |
+| Core drivers and actors | `core/driver/` (`mod.rs`, `actor.rs`) |
 | Core multi-machine systems and networks | `core/system.rs` |
 | Core verification API, rules (Layer 0), and engine | `core/verify/` (`proof.rs`, `report.rs`, `rules/`, `engine/`) |
 | Core symbolic proofs and dual-mode types | `core/smt/` (`proof.rs`, `backend.rs`, `types.rs`) |
@@ -74,8 +74,8 @@ three languages, look for a [shared test case](conformance/spec.json) to extend.
 
 | Package | Public API and types | SMT and systems | Native code |
 | --- | --- | --- | --- |
-| [Python](bindings/python/python/spectre/) | `__init__.py`, `__init__.pyi` | `_smt_types.py`, `_system.py` | [Rust](bindings/python/src/) |
-| [TypeScript](bindings/typescript/) | `index.js`, `index.d.ts` | `smt_types.js`, `system.js` | [Rust](bindings/typescript/src/) |
+| [Python](bindings/python/python/spectre/) | `__init__.py`, `__init__.pyi` | `core/` (`machine.py`, `system.py`, `smt.py`), `util/` (`network.py`, `concurrency.py`) | [Rust](bindings/python/src/) |
+| [TypeScript](bindings/typescript/) | `index.js`, `index.d.ts` | `core/` (`machine.js`, `system.js`, `smt.js`), `util/` (`network.js`, `concurrency.js`) | [Rust](bindings/typescript/src/) |
 
 [Rust tests](crates/spectre/tests/) · [Macros](crates/spectre-macros/) ·
 [Examples](examples/) · [Benchmarks](benches/) · [Docs](docs/README.md)

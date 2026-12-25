@@ -47,7 +47,6 @@ jobs:
         run: |
           cargo check -p spectre-fsm --no-default-features --features verify
           cargo check -p spectre-fsm --no-default-features --features smt
-          cargo check -p spectre-fsm --no-default-features --features tokio
 
       - name: Test minimal prod core (--no-default-features)
         run: cargo test -p spectre-fsm --no-default-features

@@ -2,7 +2,7 @@
 //!
 //! Every module under `core/` is part of Spectre's minimal, orthogonal core:
 //! - [`machine`]: [`Machine`], [`HasPhase`], [`MachinePhase`].
-//! - [`driver`]: [`Driver`], [`Actor`], [`StepOutcome`], [`DriverError`] (plus `tokio` driver).
+//! - [`driver`]: [`Driver`], [`Actor`], [`StepOutcome`], [`DriverError`].
 //! - [`system`]: [`System`], [`Network`], [`Envelope`], [`NodeState`].
 //! - `verify` (`verify` feature): [`Proof`], Layer 0 [`RuleSet`] primitives, engine, and reports.
 //! - `smt` (`smt` feature): symbolic inductive prover (`SmtProof::for_machine`, backends, types).

@@ -19,9 +19,9 @@ Never edit `README.md` or `CONTRIBUTING.md` unless the user explicitly requests 
 
 ## Architecture
 
-- Keep `core/machine.rs` and `core/driver/` small. Gate Tokio integration behind `tokio`,
-  `core/verify/`, `util/verify/`, and `util/concurrency.rs` behind `verify`,
-  and `core/smt/` behind `smt`.
+- Keep `core/machine.rs` and `core/driver/` small. Gate `core/verify/`,
+  `util/verify/`, and `util/concurrency.rs` behind `verify`, and `core/smt/`
+  behind `smt`.
 - No `unsafe`, hidden `tokio::spawn` or overhead for disabled checks. Keep
   `--no-default-features` dependency-free with and without `--features smt`.
 - Rust defines `Machine`, `Driver` and `Actor`. Check `RuleSet` with `Proof::new(...).verify(...).assert_ok()`.

@@ -14,7 +14,6 @@
 //! | `derive` | Yes     | Re-exports `#[derive(Phase)]` from `spectre-macros`. |
 //! | `verify` | No      | Enables `verify`, `graph`, and `concurrency` model-checking modules. |
 //! | `smt`    | No      | Includes `verify` and enables the symbolic inductive prover (`backend::BuiltIn`, `backend::Z3`, `backend::Cvc5`, or custom `SmtBackend`). |
-//! | `tokio`  | No      | Enables `TokioDriver` for async Tokio event loops. |
 //!
 //! # Quick Example
 //!

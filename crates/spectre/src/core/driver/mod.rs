@@ -15,11 +15,8 @@
 //! Additional specialized drivers live in this module:
 //! - [`ReconcileDriver`]: zero-dependency Kubernetes-style `Observe -> Verified Transition -> Act`
 //!   reconciliation loop with bounded effect steps and bounded rounds.
-//! - `TokioDriver` (enabled with the `tokio` feature): async Tokio channel + periodic tick loop.
 
 mod actor;
-#[cfg(feature = "tokio")]
-mod tokio;
 
 use core::convert::Infallible;
 use core::fmt;
@@ -30,8 +27,6 @@ use crate::{HasPhase, Machine};
 
 pub use crate::util::driver::{FnDriver, ReconcileDriver, ReconcileOutcome, fn_driver};
 pub use actor::{Actor, StepOutcome};
-#[cfg(feature = "tokio")]
-pub use tokio::TokioDriver;
 
 /// Default upper bound on effect-triggered follow-up events per event/reconciliation cycle.
 pub const DEFAULT_MAX_EFFECT_STEPS: usize = 1_000;

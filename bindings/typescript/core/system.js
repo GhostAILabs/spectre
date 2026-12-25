@@ -180,25 +180,6 @@ function createSystemModule({ Machine, canonicalize }) {
     }
   }
 
-  const util = Object.freeze({
-    network: Object.freeze({
-      clean() {
-        return new Network();
-      },
-      flaky() {
-        return new Network().drop(0.05).duplicate(0.02).reorder(true);
-      },
-      chaos() {
-        return new Network()
-          .drop(0.05)
-          .duplicate(0.02)
-          .reorder(true)
-          .crash(0.01)
-          .partition(0.02);
-      },
-    }),
-  });
-
   class System extends Machine {
     constructor(network) {
       const net = network === undefined ? new Network() : network;
@@ -834,7 +815,7 @@ function createSystemModule({ Machine, canonicalize }) {
     }
   }
 
-  return { Network, System, util };
+  return { Network, System };
 }
 
 module.exports = { createSystemModule };
