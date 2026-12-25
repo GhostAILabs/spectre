@@ -14,7 +14,8 @@
 //! - [`Mode::Fuzz`] runs deterministic random-walk fuzzing directly.
 //!
 //! Counterexamples are automatically minimized with [`engine::shrink_trace`] and
-//! can be asserted ergonomically with [`assert_verified!`].
+//! can be asserted ergonomically with [`VerifyResultExt::assert_ok`] /
+//! [`VerifyResultExt::assert_ok_bounded`].
 
 pub mod engine;
 mod proof;
@@ -35,7 +36,7 @@ pub(crate) type SeededRunResult<M> = Result<
     (usize, Box<Violation<M>>),
 >;
 
-pub use crate::{StepOutcome, assert_verified};
+pub use crate::StepOutcome;
 pub use proof::{KeyedProof, Proof, ReplayOutcome};
 pub use report::{
     FuzzRepro, LintWarning, TraceStep, VerifyReport, VerifyResultExt, Violation, ViolationKind,

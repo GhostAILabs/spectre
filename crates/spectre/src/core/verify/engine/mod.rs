@@ -86,7 +86,24 @@ fn dispatch_verify_mode<M: Machine>(
     run_fuzz: impl FnOnce(FuzzOptions, FxHashSet<MachinePhase<M>>) -> SeededRunResult<M>,
     shrink: impl Fn(usize, Box<Violation<M>>) -> Box<Violation<M>>,
 ) -> VerifyResult<M> {
-    let seeds_empty = seeds.is_empty();
+    if let Mode::Fuzz {
+        iterations,
+        max_steps,
+        ..
+    } = config.mode
+    {
+        // `Mode::Fuzz { .. }` literals bypass the `VerifyConfig::fuzz` constructor checks.
+        assert!(iterations > 0, "Mode::Fuzz requires iterations > 0");
+        assert!(max_steps > 0, "Mode::Fuzz requires max_steps > 0");
+    }
+    if seeds.is_empty() {
+        // Nothing was explored: never claim an exhaustive proof (`assert_ok` rejects 0 states).
+        return Ok(VerifyReport {
+            assumptions: rules.assumption_names(),
+            fuzz_only: matches!(config.mode, Mode::Fuzz { .. }),
+            ..VerifyReport::default()
+        });
+    }
     let (mut report, diag) = match VerifyPlan::from(config) {
         VerifyPlan::Exhaustive {
             max_states,
@@ -132,7 +149,7 @@ fn dispatch_verify_mode<M: Machine>(
                 Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
             };
 
-            if bfs_report.exhaustive || seeds_empty {
+            if bfs_report.exhaustive {
                 (bfs_report, bfs_diag)
             } else {
                 let fuzz_opts = FuzzOptions {
@@ -143,7 +160,7 @@ fn dispatch_verify_mode<M: Machine>(
                 let (fuzz_report, fuzz_phases, fuzz_diag) = match run_fuzz(fuzz_opts, bfs_phases) {
                     Ok(res) => res,
                     Err((seed_idx, mut violation)) => {
-                        violation.states_explored += bfs_report.states_explored;
+                        violation.states_explored = bfs_report.states_explored;
                         violation.transitions_explored += bfs_report.transitions_explored;
                         return Err(shrink(seed_idx, violation));
                     }
@@ -158,8 +175,15 @@ fn dispatch_verify_mode<M: Machine>(
                         .and_modify(|v| *v = (*v).max(val))
                         .or_insert(val);
                 }
+                let mut counters = bfs_report.counters;
+                for (name, val) in fuzz_report.counters {
+                    let total = counters.entry(name).or_insert(0);
+                    *total = total.saturating_add(val);
+                }
                 let combined = VerifyReport {
-                    states_explored: bfs_report.states_explored + fuzz_report.states_explored,
+                    // Unique BFS states only: fuzz walks revisit states, so their step
+                    // count is reported via `transitions_explored` instead.
+                    states_explored: bfs_report.states_explored,
                     transitions_explored: bfs_report.transitions_explored
                         + fuzz_report.transitions_explored,
                     phases_reached: reached_phases.len(),
@@ -168,7 +192,7 @@ fn dispatch_verify_mode<M: Machine>(
                     reached_phases,
                     dead_end_states: bfs_report.dead_end_states,
                     max_branching: bfs_report.max_branching.max(fuzz_report.max_branching),
-                    counters: bfs_report.counters,
+                    counters,
                     maxima,
                     assumptions: rules.assumption_names(),
                     lints: bfs_report.lints,
@@ -182,10 +206,7 @@ fn dispatch_verify_mode<M: Machine>(
 
     report.assumptions = rules.assumption_names();
     if report.violation.is_none() {
-        if !seeds_empty
-            && report.transitions_explored == 0
-            && !seeds.iter().all(HasPhase::is_terminal)
-        {
+        if report.transitions_explored == 0 && !seeds.iter().all(HasPhase::is_terminal) {
             report.lints.push(LintWarning {
                 rule: "empty_exploration".to_owned(),
                 message: "0 transitions explored — check that your events generator returns events for the initial state"

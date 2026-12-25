@@ -820,19 +820,6 @@ fn validate_bfs_preamble<M: Machine>(
     config: BfsConfig,
     used_state_key: bool,
 ) -> Option<SeededRunResult<M>> {
-    if seeds.is_empty() {
-        return Some(Ok((
-            VerifyReport {
-                exhaustive: true,
-                used_state_key,
-                assumptions: rules.assumption_names(),
-                ..VerifyReport::default()
-            },
-            FxHashSet::default(),
-            RunDiagnostics::default(),
-        )));
-    }
-
     for (seed_idx, seed) in seeds.iter().enumerate() {
         if let Err(mut violation) = rules.check_invariants(seed) {
             violation.seed_index = seed_idx;

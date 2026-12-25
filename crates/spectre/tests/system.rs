@@ -913,6 +913,29 @@ fn network_presets_have_expected_values() {
 
 #[test]
 #[should_panic(expected = "rate must be finite and in 0.0..=1.0")]
+fn system_verify_rejects_network_literal_with_nan_rate() {
+    let network = Network {
+        drop_rate: f64::NAN,
+        ..Network::new()
+    };
+    let no_events: [(&str, ServiceEvent); 0] = [];
+    let rules = RuleSet::<System<Service>>::new();
+    let _ = System::proof(service_init(), service_ctx(network), no_events, rules).verify(10);
+}
+
+#[test]
+#[should_panic(expected = "rate must be finite and in 0.0..=1.0")]
+fn system_step_rejects_network_literal_with_out_of_range_rate() {
+    let network = Network {
+        crash_rate: 1.5,
+        ..Network::new()
+    };
+    let event = SystemEvent::Crash("order".to_string());
+    let _ = System::<Service>::transition(&service_init(), &event, &service_ctx(network));
+}
+
+#[test]
+#[should_panic(expected = "rate must be finite and in 0.0..=1.0")]
 fn network_rejects_negative_drop_rate() {
     let _ = Network::new().drop(-0.01);
 }

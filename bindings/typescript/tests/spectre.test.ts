@@ -962,6 +962,20 @@ describe("spectre-fsm", () => {
     expect(() => buggyUndef.actor().step("go")).toThrow(TypeError);
   });
 
+  test("sparse array holes and explicit undefined are distinct states", () => {
+    for (const len of [1, 2, 3]) {
+      const holes = new Array<undefined>(len);
+      const explicit = new Array<undefined>(len).fill(undefined);
+      const m = new Machine<undefined[], string>({
+        init: holes,
+        transition: (s) => [0 in s ? s : explicit, []],
+        events: () => ["fill"],
+      });
+      // Colliding encodings would dedupe `explicit` into `holes` and report 1 state.
+      expect(m.verify({ fuzz: false }).statesExplored).toBe(2);
+    }
+  });
+
   test("canonicalize preserves Set and Map insertion order", () => {
     const model = new Machine({
       init: new Set<string>(),

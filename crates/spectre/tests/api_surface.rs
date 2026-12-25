@@ -206,6 +206,11 @@ fn check_lock_order_reports_exhaustiveness() {
 #[should_panic(expected = "verification explored 0 states (no initial seeds provided)")]
 fn empty_seeds_assert_ok_has_clear_panic_message() {
     let proof = Proof::new(Job::Running(0), job_events, RuleSet::<Job>::new());
+    let report = proof.verify_from_seeds(&[], 100).unwrap();
+    assert!(!report.exhaustive, "0 explored states is not a proof");
+    let parallel =
+        verify_parallel(&[], &(), &RuleSet::<Job>::new(), job_events, 100.into()).unwrap();
+    assert_eq!(parallel, report);
     let _ = proof.verify_from_seeds(&[], 100).assert_ok();
 }
 

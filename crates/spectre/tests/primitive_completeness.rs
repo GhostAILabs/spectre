@@ -1204,7 +1204,7 @@ fn warn_dead_ends_emits_skipped_warning_in_fuzz_mode() {
 }
 
 #[test]
-fn mode_auto_does_not_mix_fuzz_counters_into_bfs_counters() {
+fn mode_auto_merges_fuzz_counters_and_reports_unique_bfs_states() {
     let rules = RuleSet::<ChainMachine>::new()
         .count_transitions("steps", |_, _, _, _| true)
         .track_max("max_state", |&s| u64::from(s.0));
@@ -1236,8 +1236,13 @@ fn mode_auto_does_not_mix_fuzz_counters_into_bfs_counters() {
         auto.transitions_explored > bfs_only.transitions_explored,
         "Mode::Auto must have executed fuzz fallback"
     );
-    // BFS transition counters must NOT be inflated by fuzz steps!
-    assert_eq!(auto.counters, bfs_only.counters);
+    // Every transition increments `steps`: the fuzz phase's increments must not be dropped.
+    assert_eq!(
+        auto.counters.get("steps"),
+        Some(&(auto.transitions_explored as u64))
+    );
+    // Fuzz walks revisit states, so only the deduplicated BFS states are reported.
+    assert_eq!(auto.states_explored, bfs_only.states_explored);
     // Maxima still merges fuzz maxima with `max` (fuzz reaches up to DEFAULT_FUZZ_MAX_STEPS = 64).
     assert!(
         auto.maxima.get("max_state").copied().unwrap_or(0)

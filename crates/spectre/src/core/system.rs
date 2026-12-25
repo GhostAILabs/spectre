@@ -169,6 +169,21 @@ impl Network {
         self
     }
 
+    /// Re-check the public rate fields, which struct literals can set without the
+    /// validating builders ([`Self::drop`], [`Self::duplicate`], [`Self::crash`],
+    /// [`Self::partition`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any rate is NaN, infinite, `< 0.0`, or `> 1.0`.
+    #[inline]
+    pub fn validate(&self) {
+        validate_rate("drop", self.drop_rate);
+        validate_rate("duplicate", self.duplicate_rate);
+        validate_rate("crash", self.crash_rate);
+        validate_rate("partition", self.partition_rate);
+    }
+
     /// Returns `true` if message drops are enabled (`drop_rate > 0.0`).
     #[must_use]
     #[inline]
@@ -647,6 +662,7 @@ impl<M: Machine> System<M> {
         M::Event: PartialEq,
     {
         let mut events = Vec::new();
+        network.validate();
         let can_fault = network.can_inject_fault(state.faults_used);
 
         // 1. External injections into alive nodes
@@ -753,6 +769,7 @@ impl<M: Machine> System<M> {
         M::Event: Eq + Hash + fmt::Debug,
     {
         let network = ctx.network;
+        network.validate();
         let external: Vec<(String, M::Event)> = external_events
             .into_iter()
             .map(|(to, ev)| {
@@ -787,6 +804,7 @@ where
         event: &Self::Event,
         ctx: &Self::Ctx,
     ) -> Option<(Self::State, Vec<Self::Effect>)> {
+        ctx.network.validate();
         match event {
             SystemEvent::Inject { to, event: ev } => {
                 let node = state.nodes.get(to)?;

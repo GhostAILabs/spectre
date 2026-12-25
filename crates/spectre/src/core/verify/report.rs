@@ -432,7 +432,10 @@ where
 /// Summary returned when verification completes.
 #[non_exhaustive]
 pub struct VerifyReport<M: Machine> {
-    /// Number of unique states explored.
+    /// Number of unique states explored by BFS ([`Mode::Exhaustive`](super::Mode::Exhaustive)
+    /// and [`Mode::Auto`](super::Mode::Auto), whose fuzz fallback adds only to
+    /// `transitions_explored`). In fuzz-only runs (`fuzz_only == true`) nothing is
+    /// deduplicated, so this is the number of state visits: seeds plus random-walk steps.
     pub states_explored: usize,
     /// Number of transitions evaluated against rules.
     pub transitions_explored: usize,
@@ -866,13 +869,13 @@ impl<M: Machine> VerifyResultExt<M> for super::VerifyResult<M> {
             report.format_pretty()
         );
         assert!(
+            report.states_explored > 0,
+            "verification explored 0 states (no initial seeds provided)"
+        );
+        assert!(
             report.exhaustive,
             "verification did not exhaust state space:\n{}",
             report.format_pretty()
-        );
-        assert!(
-            report.states_explored > 0,
-            "verification explored 0 states (no initial seeds provided)"
         );
         assert!(
             report.lints.is_empty(),
@@ -1101,33 +1104,6 @@ where
         out.push_str("]}");
     }
     out.push_str("]}");
-}
-
-/// Assert that a Spectre verification [`crate::verify::VerifyResult`] succeeded,
-/// returning the [`VerifyReport`] on success or panicking with a formatted counterexample.
-///
-/// # Forms
-/// - `assert_verified!(result)` — panics with [`Violation`]'s `Display` output on `Err`.
-/// - `assert_verified!(result, exhaustive)` — also panics if `!report.exhaustive`.
-#[macro_export]
-macro_rules! assert_verified {
-    ($result:expr $(,)?) => {
-        match $result {
-            ::core::result::Result::Ok(report) => report,
-            ::core::result::Result::Err(violation) => {
-                ::std::panic!("{violation}");
-            }
-        }
-    };
-    ($result:expr, exhaustive $(,)?) => {{
-        let report = $crate::assert_verified!($result);
-        if !report.exhaustive {
-            ::std::panic!(
-                "Spectre: exhaustive verification required — no violation found, but exploration stopped at limit ({report})"
-            );
-        }
-        report
-    }};
 }
 
 #[cfg(test)]

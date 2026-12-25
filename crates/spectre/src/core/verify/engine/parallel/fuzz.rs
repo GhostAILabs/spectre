@@ -29,17 +29,6 @@ where
     MachinePhase<M>: Send + Sync,
     F: Fn(&M::State) -> Vec<M::Event> + Sync,
 {
-    if seeds.is_empty() {
-        return Ok((
-            VerifyReport {
-                fuzz_only: true,
-                ..VerifyReport::default()
-            },
-            phases,
-            RunDiagnostics::default(),
-        ));
-    }
-
     for (seed_idx, seed) in seeds.iter().enumerate() {
         if let Err(mut violation) = rules.check_invariants(seed) {
             violation.seed_index = seed_idx;

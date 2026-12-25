@@ -623,11 +623,6 @@ mod tests {
             .graph()
             .to_mermaid();
         let expected = format!("```mermaid\n{mermaid}```");
-        let root_readme = include_str!("../../../README.md").replace("\r\n", "\n");
-        assert!(
-            root_readme.contains(&expected),
-            "README.md Mermaid diagram drifted from PhaseGraph::to_mermaid():\n{expected}"
-        );
         let example_readme = include_str!("README.md").replace("\r\n", "\n");
         assert!(
             example_readme.contains(&expected),

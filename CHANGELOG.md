@@ -4,6 +4,16 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ## [Unreleased]
 
+### Removed
+
+- **`assert_verified!`**: use `.assert_ok()` / `.assert_ok_bounded()`. The macro's `exhaustive` form passed vacuously on empty seeds.
+
+### Fixed
+
+- **Verifier soundness**: `Mode::Auto` keeps fuzz-phase `counters` and reports `states_explored` as unique BFS states only; empty seeds never report `exhaustive`; `Mode::Fuzz` literals with zero `iterations` / `max_steps` and `Network` literals with out-of-range rates are rejected.
+- **SMT installer**: downloads time out after 300s, the install lock is only released by its owner, and `Z3::default()` / `Cvc5::default()` no longer spawn `--version` subprocesses.
+- **TypeScript**: sparse array holes and explicit `undefined` elements no longer share a canonical state encoding.
+
 ### Changed
 
 - **Unified verification naming** (#14, #15): standardize around `Proof` / `SmtProof` / `assert_ok()` (and `assert_ok_bounded()`), removing `verify::Runner` and standalone `Actor::drive` / `try_drive` / `run_async`.
@@ -29,9 +39,9 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 - **Examples**: add the distributed-contention `multi_service_world`, `inventory_management`, and unified BFS+SMT `concurrent_payments` examples across Rust, Python, and TypeScript.
 - **Release automation**: add idempotent multi-registry release workflow and fix Linux sdist packaging.
 
-## [0.0.1-alpha.2] - Unreleased
+## [0.0.1-alpha.2] - 2026-12-23
 
-## [0.0.1-alpha.1] - 2026-04-12
+## [0.0.1-alpha.1] - 2026-12-23
 
 ### Added
 

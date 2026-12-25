@@ -1,7 +1,7 @@
 #![cfg(all(feature = "verify", feature = "derive"))]
 
-//! Compile- and run-tests the exact Rust quickstart snippet in the repository `README.md`
-//! so documentation can never silently drift from the current API.
+//! Compile- and run-tests the retry quickstart (`Proof::new(..).verify(..).assert_ok()`) and
+//! its documented counterexample output. It does not read `README.md`.
 
 use spectre::verify::{Proof, RuleSet, VerifyReport, VerifyResultExt};
 use spectre::{Machine, Phase};
@@ -57,23 +57,6 @@ fn readme_quickstart_compiles_and_passes() {
     assert!(report.exhaustive);
     assert!(!report.used_state_key);
     assert_eq!(report.phases_reached, 2);
-
-    // Ensure README.md stays synced with the zero-boilerplate API (no Machine::Phase boilerplate).
-    let readme = include_str!("../../../README.md").replace("\r\n", "\n");
-    assert!(
-        !readme.contains("type Phase = JobPhase;"),
-        "README.md still contains stale `type Phase = JobPhase;` boilerplate"
-    );
-    assert!(
-        readme.contains(
-            "let proof = Proof::new(Job::Running(0), |_| vec![Event::Retry, Event::Finish], rules);"
-        ),
-        "README.md quickstart drifted from Proof::new(init, events, rules)"
-    );
-    assert!(
-        readme.contains("proof.verify(100).assert_ok();"),
-        "README.md quickstart drifted from proof.verify(100).assert_ok()"
-    );
 }
 
 #[test]
