@@ -41,22 +41,22 @@ pub fn select_weighted_event<T>(
     }
 
     let w_drop = if counts[1] > 0 {
-        network.drop_rate
+        network.drop_rate()
     } else {
         0.0
     };
     let w_dup = if counts[2] > 0 {
-        network.duplicate_rate
+        network.duplicate_rate()
     } else {
         0.0
     };
     let w_crash = if counts[3] > 0 {
-        network.crash_rate
+        network.crash_rate()
     } else {
         0.0
     };
     let w_part = if counts[4] > 0 {
-        network.partition_rate
+        network.partition_rate()
     } else {
         0.0
     };

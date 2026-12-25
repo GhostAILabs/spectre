@@ -14,6 +14,7 @@
 //! | `derive` | Yes     | Re-exports `#[derive(Phase)]` and `#[derive(Machine)]` from `spectre-macros` (plus `#[derive(SmtState)]`, `#[derive(SmtEvent)]`, and `#[derive(SmtEnum)]` in `spectre::smt` with `smt`). |
 //! | `verify` | No      | Enables `verify`, `graph`, and `concurrency` model-checking modules. |
 //! | `smt`    | No      | Includes `verify` and enables the symbolic inductive prover (`backend::BuiltIn`, `backend::Z3`, `backend::Cvc5`, or custom `SmtBackend`). |
+//! | `smt-install` | No | Adds `Z3::ensure_installed` / `Cvc5::ensure_installed` (pinned-release downloader) on top of `smt`. |
 //!
 //! # Quick Example
 //!
@@ -104,8 +105,11 @@ pub use core::smt;
 pub use core::verify;
 #[cfg(feature = "verify")]
 pub use core::verify::VerifyResultExt;
+/// Lock-order cycle checking for concurrent machines.
 #[cfg(feature = "verify")]
-pub use util::concurrency;
+pub mod concurrency {
+    pub use crate::util::concurrency::*;
+}
 #[cfg(feature = "verify")]
 pub use util::verify::graph;
 

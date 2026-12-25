@@ -247,6 +247,7 @@ where
 
 pub(super) async fn drive_bounded_async<M, H>(
     state: &mut M::State,
+    // Read-only, but `&mut` keeps the future `Send` without requiring `M::Ctx: Sync`.
     ctx: &mut M::Ctx,
     pending_effects: &mut VecDeque<M::Effect>,
     pending_events: &mut VecDeque<M::Event>,

@@ -4,8 +4,8 @@
 //! use spectre::util::network;
 //!
 //! assert_eq!(network::clean(), spectre::Network::new());
-//! assert!(network::flaky().allows_drop() && !network::flaky().allows_crash());
-//! assert!(network::chaos().allows_crash() && network::chaos().allows_partition());
+//! assert!(network::flaky().drop_rate() > 0.0 && network::flaky().crash_rate() == 0.0);
+//! assert!(network::chaos().crash_rate() > 0.0 && network::chaos().partition_rate() > 0.0);
 //! ```
 
 use crate::Network;

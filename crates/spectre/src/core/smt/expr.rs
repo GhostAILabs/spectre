@@ -615,76 +615,81 @@ fn run_clone_tasks(
                 }
             },
             CloneTask::BuildNeg => {
-                let a = int_vals.pop().expect("clone stack underflow");
+                let a = pop(int_vals);
                 int_vals.push(IntExpr::Neg(Box::new(a)));
             }
             CloneTask::BuildAdd => {
-                let b = int_vals.pop().expect("clone stack underflow");
-                let a = int_vals.pop().expect("clone stack underflow");
+                let b = pop(int_vals);
+                let a = pop(int_vals);
                 int_vals.push(IntExpr::Add(Box::new(a), Box::new(b)));
             }
             CloneTask::BuildSub => {
-                let b = int_vals.pop().expect("clone stack underflow");
-                let a = int_vals.pop().expect("clone stack underflow");
+                let b = pop(int_vals);
+                let a = pop(int_vals);
                 int_vals.push(IntExpr::Sub(Box::new(a), Box::new(b)));
             }
             CloneTask::BuildMul => {
-                let b = int_vals.pop().expect("clone stack underflow");
-                let a = int_vals.pop().expect("clone stack underflow");
+                let b = pop(int_vals);
+                let a = pop(int_vals);
                 int_vals.push(IntExpr::Mul(Box::new(a), Box::new(b)));
             }
             CloneTask::BuildDiv => {
-                let b = int_vals.pop().expect("clone stack underflow");
-                let a = int_vals.pop().expect("clone stack underflow");
+                let b = pop(int_vals);
+                let a = pop(int_vals);
                 int_vals.push(IntExpr::Div(Box::new(a), Box::new(b)));
             }
             CloneTask::BuildMod => {
-                let b = int_vals.pop().expect("clone stack underflow");
-                let a = int_vals.pop().expect("clone stack underflow");
+                let b = pop(int_vals);
+                let a = pop(int_vals);
                 int_vals.push(IntExpr::Mod(Box::new(a), Box::new(b)));
             }
             CloneTask::BuildMin => {
-                let b = int_vals.pop().expect("clone stack underflow");
-                let a = int_vals.pop().expect("clone stack underflow");
+                let b = pop(int_vals);
+                let a = pop(int_vals);
                 int_vals.push(IntExpr::Min(Box::new(a), Box::new(b)));
             }
             CloneTask::BuildMax => {
-                let b = int_vals.pop().expect("clone stack underflow");
-                let a = int_vals.pop().expect("clone stack underflow");
+                let b = pop(int_vals);
+                let a = pop(int_vals);
                 int_vals.push(IntExpr::Max(Box::new(a), Box::new(b)));
             }
             CloneTask::BuildIte => {
-                let c = bool_vals.pop().expect("clone stack underflow");
-                let e = int_vals.pop().expect("clone stack underflow");
-                let t = int_vals.pop().expect("clone stack underflow");
+                let c = pop(bool_vals);
+                let e = pop(int_vals);
+                let t = pop(int_vals);
                 int_vals.push(IntExpr::Ite(Box::new(c), Box::new(t), Box::new(e)));
             }
             CloneTask::BuildNot => {
-                let a = bool_vals.pop().expect("clone stack underflow");
+                let a = pop(bool_vals);
                 bool_vals.push(BoolExpr::Not(Box::new(a)));
             }
             CloneTask::BuildAnd => {
-                let b = bool_vals.pop().expect("clone stack underflow");
-                let a = bool_vals.pop().expect("clone stack underflow");
+                let b = pop(bool_vals);
+                let a = pop(bool_vals);
                 bool_vals.push(BoolExpr::And(Box::new(a), Box::new(b)));
             }
             CloneTask::BuildOr => {
-                let b = bool_vals.pop().expect("clone stack underflow");
-                let a = bool_vals.pop().expect("clone stack underflow");
+                let b = pop(bool_vals);
+                let a = pop(bool_vals);
                 bool_vals.push(BoolExpr::Or(Box::new(a), Box::new(b)));
             }
             CloneTask::BuildImplies => {
-                let b = bool_vals.pop().expect("clone stack underflow");
-                let a = bool_vals.pop().expect("clone stack underflow");
+                let b = pop(bool_vals);
+                let a = pop(bool_vals);
                 bool_vals.push(BoolExpr::Implies(Box::new(a), Box::new(b)));
             }
             CloneTask::BuildCmp(op) => {
-                let b = int_vals.pop().expect("clone stack underflow");
-                let a = int_vals.pop().expect("clone stack underflow");
+                let b = pop(int_vals);
+                let a = pop(int_vals);
                 bool_vals.push(BoolExpr::Cmp(op, Box::new(a), Box::new(b)));
             }
         }
     }
+}
+
+/// Pop an operand pushed by an earlier `Eval*` task.
+fn pop<T>(vals: &mut Vec<T>) -> T {
+    vals.pop().expect("clone stack underflow")
 }
 
 impl Clone for IntExpr {

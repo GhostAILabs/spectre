@@ -184,7 +184,7 @@ impl RunDiagnostics {
 /// stat trackers, and lint hooks for a [`Machine`].
 ///
 /// Rule closures are `Send + Sync`, so the same `RuleSet` works with both
-/// single-threaded [`super::engine::verify`] and multi-threaded [`super::engine::verify_parallel`].
+/// single-threaded [`super::Proof::verify`] and multi-threaded [`super::Proof::verify_parallel`].
 ///
 /// # Example
 ///

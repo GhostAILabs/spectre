@@ -410,13 +410,7 @@ where
     M::Event: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "FAIL [{}] {}: {}",
-            self.kind.as_str(),
-            self.rule,
-            self.message
-        )?;
+        writeln!(f, "{}", failure_header(self))?;
         if self.seed_index > 0 {
             writeln!(f, "  seed #{}", self.seed_index)?;
         }
@@ -965,14 +959,7 @@ where
     M::Effect: fmt::Debug,
     MachinePhase<M>: fmt::Debug,
 {
-    let mut out = String::new();
-    let _ = write!(
-        out,
-        "FAIL [{}] {}: {}",
-        violation.kind.as_str(),
-        violation.rule,
-        violation.message
-    );
+    let mut out = failure_header(violation);
     if violation.seed_index > 0 {
         let _ = write!(out, "\n  seed #{}", violation.seed_index);
     }
@@ -1064,15 +1051,22 @@ where
     out
 }
 
+/// `FAIL [kind] rule: message`, printing the rule once when a bool-returning
+/// rule's message is just its own name.
+fn failure_header<M: Machine>(violation: &Violation<M>) -> String {
+    let (kind, rule, message) = (violation.kind.as_str(), &violation.rule, &violation.message);
+    if **message == **rule {
+        format!("FAIL [{kind}] {rule}")
+    } else {
+        format!("FAIL [{kind}] {rule}: {message}")
+    }
+}
+
 fn format_violation_compact<M: Machine>(violation: &Violation<M>) -> String {
     let steps = violation.trace.len();
     let step_word = if steps == 1 { "step" } else { "steps" };
-    let mut out = format!(
-        "FAIL [{}] {}: {} ({steps} {step_word}",
-        violation.kind.as_str(),
-        violation.rule,
-        violation.message
-    );
+    let mut out = failure_header(violation);
+    let _ = write!(out, " ({steps} {step_word}");
     if let Some(orig) = violation.shrunk_from {
         let _ = write!(out, ", shrunk from {orig}");
     }

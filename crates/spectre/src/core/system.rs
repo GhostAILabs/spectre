@@ -63,29 +63,19 @@ fn validate_rate(name: &str, rate: f64) -> f64 {
 /// use spectre::Network;
 ///
 /// let net = Network::new().drop(0.05).reorder(true).max_faults(2).max_in_flight(4);
-/// assert!(net.allows_drop() && !net.allows_crash());
-/// assert!(net.can_inject_fault(1) && !net.can_inject_fault(2));
+/// assert!(net.drop_rate() > 0.0 && net.crash_rate() == 0.0);
+/// assert!(net.reorder_enabled());
+/// assert_eq!((net.fault_limit(), net.in_flight_limit()), (Some(2), 4));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Network {
-    /// Probability weight in `0.0..=1.0` for dropping an in-flight envelope.
-    pub drop_rate: f64,
-    /// Probability weight in `0.0..=1.0` for duplicating an in-flight envelope.
-    pub duplicate_rate: f64,
-    /// Whether envelopes may be delivered out of per-`(from, to)` FIFO order.
-    ///
-    /// When `true`, in-flight envelopes are canonicalized into a sorted bag so
-    /// `[msgA, msgB]` and `[msgB, msgA]` deduplicate to the same BFS state.
-    pub reorder: bool,
-    /// Probability weight in `0.0..=1.0` for crashing an alive node.
-    pub crash_rate: f64,
-    /// Probability weight in `0.0..=1.0` for symmetrically partitioning a link.
-    pub partition_rate: f64,
-    /// Maximum number of envelopes allowed in flight simultaneously (default: `8`).
-    pub max_in_flight: usize,
-    /// Optional fault budget limiting total `Drop`, `Duplicate`, `Crash`, and `Partition`
-    /// steps along any execution trace.
-    pub max_faults: Option<usize>,
+    drop_rate: f64,
+    duplicate_rate: f64,
+    reorder: bool,
+    crash_rate: f64,
+    partition_rate: f64,
+    max_in_flight: usize,
+    max_faults: Option<usize>,
 }
 
 impl Default for Network {
@@ -179,53 +169,76 @@ impl Network {
         self
     }
 
-    /// Re-check the public rate fields, which struct literals can set without the
-    /// validating builders ([`Self::drop`], [`Self::duplicate`], [`Self::crash`],
-    /// [`Self::partition`]).
-    ///
-    /// # Panics
-    ///
-    /// Panics if any rate is NaN, infinite, `< 0.0`, or `> 1.0`.
-    #[inline]
-    pub fn validate(&self) {
-        validate_rate("drop", self.drop_rate);
-        validate_rate("duplicate", self.duplicate_rate);
-        validate_rate("crash", self.crash_rate);
-        validate_rate("partition", self.partition_rate);
+    /// Message drop rate in `0.0..=1.0`.
+    #[must_use]
+    pub const fn drop_rate(&self) -> f64 {
+        self.drop_rate
+    }
+
+    /// Message duplication rate in `0.0..=1.0`.
+    #[must_use]
+    pub const fn duplicate_rate(&self) -> f64 {
+        self.duplicate_rate
+    }
+
+    /// Whether envelopes may be delivered out of per-`(from, to)` FIFO order.
+    #[must_use]
+    pub const fn reorder_enabled(&self) -> bool {
+        self.reorder
+    }
+
+    /// Node crash rate in `0.0..=1.0`.
+    #[must_use]
+    pub const fn crash_rate(&self) -> f64 {
+        self.crash_rate
+    }
+
+    /// Symmetric link partition rate in `0.0..=1.0`.
+    #[must_use]
+    pub const fn partition_rate(&self) -> f64 {
+        self.partition_rate
+    }
+
+    /// Maximum number of envelopes allowed in flight simultaneously (default: `8`).
+    #[must_use]
+    pub const fn in_flight_limit(&self) -> usize {
+        self.max_in_flight
+    }
+
+    /// Fault budget limiting total `Drop`, `Duplicate`, `Crash`, and `Partition`
+    /// steps along any trace, if one was set with [`Self::max_faults`].
+    #[must_use]
+    pub const fn fault_limit(&self) -> Option<usize> {
+        self.max_faults
     }
 
     /// Returns `true` if message drops are enabled (`drop_rate > 0.0`).
-    #[must_use]
     #[inline]
-    pub fn allows_drop(&self) -> bool {
+    pub(crate) fn allows_drop(&self) -> bool {
         self.drop_rate > 0.0
     }
 
     /// Returns `true` if message duplication is enabled (`duplicate_rate > 0.0`).
-    #[must_use]
     #[inline]
-    pub fn allows_duplicate(&self) -> bool {
+    pub(crate) fn allows_duplicate(&self) -> bool {
         self.duplicate_rate > 0.0
     }
 
     /// Returns `true` if node crashes and restarts are enabled (`crash_rate > 0.0`).
-    #[must_use]
     #[inline]
-    pub fn allows_crash(&self) -> bool {
+    pub(crate) fn allows_crash(&self) -> bool {
         self.crash_rate > 0.0
     }
 
     /// Returns `true` if link partitions and heals are enabled (`partition_rate > 0.0`).
-    #[must_use]
     #[inline]
-    pub fn allows_partition(&self) -> bool {
+    pub(crate) fn allows_partition(&self) -> bool {
         self.partition_rate > 0.0
     }
 
     /// Returns `true` if another fault step may be injected given `faults_used` so far.
-    #[must_use]
     #[inline]
-    pub fn can_inject_fault(&self, faults_used: usize) -> bool {
+    pub(crate) fn can_inject_fault(&self, faults_used: usize) -> bool {
         self.max_faults.is_none_or(|limit| faults_used < limit)
     }
 
@@ -234,9 +247,8 @@ impl Network {
     /// When `max_faults` is `None` (no fault budget), this remains `0` so unbounded
     /// fault cycles (`crash`/`restart`, `partition`/`heal`, `duplicate`/`drop`) do
     /// not turn finite models into infinite state spaces during exhaustive BFS.
-    #[must_use]
     #[inline]
-    pub const fn next_faults_used(&self, faults_used: usize) -> usize {
+    pub(crate) const fn next_faults_used(&self, faults_used: usize) -> usize {
         if self.max_faults.is_some() {
             faults_used + 1
         } else {
@@ -603,7 +615,6 @@ impl<M: Machine> System<M> {
         M::Event: PartialEq,
     {
         let mut events = Vec::new();
-        network.validate();
         let can_fault = network.can_inject_fault(state.faults_used);
 
         // 1. External injections into alive nodes
@@ -731,7 +742,6 @@ impl<M: Machine> System<M> {
         M::Event: Eq + Hash + fmt::Debug,
     {
         let network = ctx.network;
-        network.validate();
         let external: Vec<(String, M::Event)> = external_events
             .into_iter()
             .map(|(to, ev)| {
@@ -766,7 +776,6 @@ where
         event: &Self::Event,
         ctx: &Self::Ctx,
     ) -> Option<(Self::State, Vec<Self::Effect>)> {
-        ctx.network.validate();
         match event {
             SystemEvent::Inject { to, event: ev } => {
                 let node = state.nodes.get(to)?;

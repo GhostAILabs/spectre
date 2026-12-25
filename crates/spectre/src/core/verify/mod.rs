@@ -52,7 +52,7 @@ pub const DEFAULT_FUZZ_MAX_STEPS: usize = 64;
 /// Default deterministic PRNG seed used by [`Mode::Auto`] fallback.
 pub const DEFAULT_FUZZ_SEED: u64 = 0x5EED_C0DE;
 
-/// Search strategy for [`Proof::verify`] and [`engine::verify`].
+/// Search strategy for [`Proof::verify`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -77,7 +77,7 @@ pub enum Mode {
     },
 }
 
-/// Configuration for [`Proof::verify`] and [`engine::verify`].
+/// Configuration for [`Proof::verify`].
 ///
 /// # Example
 ///

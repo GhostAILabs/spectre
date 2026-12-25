@@ -4,13 +4,19 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ## [Unreleased]
 
+### Changed
+
+- **Sealed API**: `Network` fields are private (read via `drop_rate()`, `duplicate_rate()`, `reorder_enabled()`, `crash_rate()`, `partition_rate()`, `in_flight_limit()`, `fault_limit()`); `StepOutcome` is `#[non_exhaustive]`; `verify::engine::{verify, verify_with_key, verify_parallel}` are `#[doc(hidden)]` binding plumbing, with `Proof` / `KeyedProof` the canonical API; `spectre::util::concurrency` is gone (use `spectre::concurrency`).
+- **`smt-install` feature**: `Z3::ensure_installed` / `Cvc5::ensure_installed` and `SmtBackendError` now require `smt-install`; plain `smt` compiles no downloader code. `SmtBackendError` variants carry structured fields and `Io` exposes its `io::Error` via `source()`.
+- **Failure lines**: a bool-returning rule whose message equals its name prints the name once (`FAIL [post] viewers never emit WriteOk`).
+
 ### Removed
 
 - **`assert_verified!`**: use `.assert_ok()` / `.assert_ok_bounded()`. The macro's `exhaustive` form passed vacuously on empty seeds.
 
 ### Fixed
 
-- **Verifier soundness**: `Mode::Auto` keeps fuzz-phase `counters` and reports `states_explored` as unique BFS states only; empty seeds never report `exhaustive`; `Mode::Fuzz` literals with zero `iterations` / `max_steps` and `Network` literals with out-of-range rates are rejected.
+- **Verifier soundness**: `Mode::Auto` keeps fuzz-phase `counters` and reports `states_explored` as unique BFS states only; empty seeds never report `exhaustive`; `Mode::Fuzz` literals with zero `iterations` / `max_steps` and `Network` fields are private, so out-of-range rates cannot be constructed.
 - **SMT installer**: downloads time out after 300s, the install lock is only released by its owner, and `Z3::default()` / `Cvc5::default()` no longer spawn `--version` subprocesses.
 - **TypeScript**: sparse array holes and explicit `undefined` elements no longer share a canonical state encoding.
 

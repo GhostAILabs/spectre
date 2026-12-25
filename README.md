@@ -48,7 +48,7 @@ Spectre finds a counterexample in two steps:
 
 ```text
 verification failed with violation:
-FAIL [post] viewers never emit WriteOk: viewers never emit WriteOk
+FAIL [post] viewers never emit WriteOk
   init: SignedOut [phase: SignedOut]
   1. LoginViewer -> Viewer [phase: Viewer]
   2. Write -> Viewer [phase: Viewer]  <-- violated `viewers never emit WriteOk`

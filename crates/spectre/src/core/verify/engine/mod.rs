@@ -1,10 +1,9 @@
 //! Low-level verification engine primitives and counterexample trace shrinking.
 //!
-//! Most callers should prefer [`super::Proof::verify`] and
-//! [`super::Proof::verify_from_seeds`].
-//! This module exposes the lower-level multi-seed engine entry points (`verify`,
-//! `verify_with_key`, `verify_parallel`) and trace shrinkers (`shrink_trace`,
-//! `shrink_trace_with_events`) directly for custom harnesses and bindings.
+//! [`super::Proof`] / [`super::KeyedProof`] are the one canonical verification API.
+//! This module publicly exposes only the trace shrinkers (`shrink_trace`,
+//! `shrink_trace_with_events`); the multi-seed engine entry points are
+//! `#[doc(hidden)]` plumbing for the language bindings, exempt from semver.
 
 pub(crate) mod bfs;
 pub(crate) mod fuzz;
@@ -266,6 +265,7 @@ where
 /// - [`Mode::Fuzz`]: runs deterministic random-walk fuzzing only (skips BFS).
 ///
 /// Any violation is shrunk against its originating seed before being returned.
+#[doc(hidden)]
 pub fn verify<M, F>(
     seeds: &[M::State],
     ctx: &M::Ctx,
@@ -298,6 +298,7 @@ where
 /// Transitions, [`RuleSet`] checks (invariants, phase-scoped rules, liveness), and
 /// counterexample shrinking still operate on the full `M::State`. Only abstract
 /// fields that do not affect verified transitions or rules.
+#[doc(hidden)]
 pub fn verify_with_key<M, F, K, KF>(
     seeds: &[M::State],
     ctx: &M::Ctx,
@@ -334,6 +335,7 @@ where
 /// `Mode::Auto`) and partitioned multi-worker exploration for fuzzing (`Mode::Fuzz` /
 /// `Mode::Auto` fallback). Any violation is shrunk against its originating seed before
 /// being returned.
+#[doc(hidden)]
 pub fn verify_parallel<M, F>(
     seeds: &[M::State],
     ctx: &M::Ctx,

@@ -14,6 +14,7 @@ use super::{
 /// Explicitly distinguishes an accepted transition (`accepted == true`, even when
 /// `effects` is empty) from a rejected transition (`accepted == false`, where
 /// [`Machine::transition`] returned `None` and the actor's state was left untouched).
+#[non_exhaustive]
 pub struct StepOutcome<M: Machine> {
     /// `true` if [`Machine::transition`] returned `Some((next, effects))`,
     /// `false` if it returned `None` (event rejected / ignored).

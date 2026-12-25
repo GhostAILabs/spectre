@@ -16,7 +16,9 @@
 
 use super::proof::{SmtConfig, SmtProof, SmtReport};
 
-pub use crate::util::smt::{Cvc5, SmtBackendError, Z3};
+#[cfg(feature = "smt-install")]
+pub use crate::util::smt::SmtBackendError;
+pub use crate::util::smt::{Cvc5, Z3};
 
 /// Internal descriptor passed from [`solve_via_smtlib_command`] or
 /// [`solve_via_incremental_smtlib_command`] into the verification pipeline.

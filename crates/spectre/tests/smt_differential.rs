@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "smt-install"), allow(dead_code, unused_imports))]
 #![cfg(feature = "smt")]
 
 use std::collections::BTreeMap;
@@ -443,6 +444,7 @@ fn heuristic_prover_differential_soundness() {
     assert!(vacuous > 0, "expected at least some vacuous cases");
 }
 
+#[cfg(feature = "smt-install")]
 #[test]
 fn z3_differential_soundness() {
     let z3 = {
@@ -523,6 +525,7 @@ fn z3_differential_soundness() {
     }
 }
 
+#[cfg(feature = "smt-install")]
 #[test]
 fn differential_builtin_vs_cvc5_random_formulas() {
     let cvc5 = {

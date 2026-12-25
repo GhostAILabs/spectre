@@ -888,50 +888,27 @@ fn weighted_fuzz_sampling_obeys_fault_rates_instead_of_uniform_flat_vec() {
 fn network_presets_have_expected_values() {
     let clean = net_presets::clean();
     assert_eq!(clean, Network::new());
-    assert_eq!(clean.drop_rate, 0.0);
-    assert_eq!(clean.duplicate_rate, 0.0);
-    assert!(!clean.reorder);
-    assert_eq!(clean.crash_rate, 0.0);
-    assert_eq!(clean.partition_rate, 0.0);
-    assert_eq!(clean.max_in_flight, 8);
-    assert_eq!(clean.max_faults, None);
+    assert_eq!(clean.drop_rate(), 0.0);
+    assert_eq!(clean.duplicate_rate(), 0.0);
+    assert!(!clean.reorder_enabled());
+    assert_eq!(clean.crash_rate(), 0.0);
+    assert_eq!(clean.partition_rate(), 0.0);
+    assert_eq!(clean.in_flight_limit(), 8);
+    assert_eq!(clean.fault_limit(), None);
 
     let flaky = net_presets::flaky();
-    assert_eq!(flaky.drop_rate, 0.05);
-    assert_eq!(flaky.duplicate_rate, 0.02);
-    assert!(flaky.reorder);
-    assert_eq!(flaky.crash_rate, 0.0);
-    assert_eq!(flaky.partition_rate, 0.0);
+    assert_eq!(flaky.drop_rate(), 0.05);
+    assert_eq!(flaky.duplicate_rate(), 0.02);
+    assert!(flaky.reorder_enabled());
+    assert_eq!(flaky.crash_rate(), 0.0);
+    assert_eq!(flaky.partition_rate(), 0.0);
 
     let chaos = net_presets::chaos();
-    assert_eq!(chaos.drop_rate, 0.05);
-    assert_eq!(chaos.duplicate_rate, 0.02);
-    assert!(chaos.reorder);
-    assert_eq!(chaos.crash_rate, 0.01);
-    assert_eq!(chaos.partition_rate, 0.02);
-}
-
-#[test]
-#[should_panic(expected = "rate must be finite and in 0.0..=1.0")]
-fn system_verify_rejects_network_literal_with_nan_rate() {
-    let network = Network {
-        drop_rate: f64::NAN,
-        ..Network::new()
-    };
-    let no_events: [(&str, ServiceEvent); 0] = [];
-    let rules = RuleSet::<System<Service>>::new();
-    let _ = System::proof(service_init(), service_ctx(network), no_events, rules).verify(10);
-}
-
-#[test]
-#[should_panic(expected = "rate must be finite and in 0.0..=1.0")]
-fn system_step_rejects_network_literal_with_out_of_range_rate() {
-    let network = Network {
-        crash_rate: 1.5,
-        ..Network::new()
-    };
-    let event = SystemEvent::Crash("order".to_string());
-    let _ = System::<Service>::transition(&service_init(), &event, &service_ctx(network));
+    assert_eq!(chaos.drop_rate(), 0.05);
+    assert_eq!(chaos.duplicate_rate(), 0.02);
+    assert!(chaos.reorder_enabled());
+    assert_eq!(chaos.crash_rate(), 0.01);
+    assert_eq!(chaos.partition_rate(), 0.02);
 }
 
 #[test]
