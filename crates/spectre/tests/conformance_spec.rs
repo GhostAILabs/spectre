@@ -953,10 +953,12 @@ fn shared_cross_language_system_conformance_spec() {
         }
     }
 
-    assert!(
-        reorder_states.unwrap() < fifo_states.unwrap(),
-        "reorder(true) must strictly reduce explored states vs reorder(false)"
-    );
+    if !unsupported.contains_key("system.reorder_dedup") {
+        assert!(
+            reorder_states.unwrap() < fifo_states.unwrap(),
+            "reorder(true) must strictly reduce explored states vs reorder(false)"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

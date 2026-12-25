@@ -405,10 +405,14 @@ describe("shared cross-language System + Network spec (conformance/spec.json)", 
       expect(declaredCapabilities.has(specCase.capability)).toBe(true);
       if (specCase.capability in unsupportedTs) return;
       const net = buildNetwork(specCase.network);
-      const sys =
-        specCase.topology === "order_payment"
-          ? buildOrderPaymentSystem(net)
-          : buildFanInSystem(net);
+      let sys;
+      if (specCase.topology === "order_payment") {
+        sys = buildOrderPaymentSystem(net);
+      } else if (specCase.topology === "fan_in_sink") {
+        sys = buildFanInSystem(net);
+      } else {
+        throw new Error(`unknown system topology: ${String(specCase.topology)}`);
+      }
       const report = sys.verify({
         maxStates: specCase.config.max_states,
         fuzz: false,
@@ -436,6 +440,7 @@ describe("shared cross-language System + Network spec (conformance/spec.json)", 
   }
 
   test("reorder(true) strictly reduces explored states vs reorder(false)", () => {
+    if ("system.reorder_dedup" in unsupportedTs) return;
     expect(fifoStates).toBeDefined();
     expect(reorderStates).toBeDefined();
     expect(reorderStates!).toBeLessThan(fifoStates!);

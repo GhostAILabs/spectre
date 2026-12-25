@@ -369,8 +369,9 @@ class TestSharedConformanceSpec(unittest.TestCase):
                     self.assertEqual(report.violation.kind, exp["violation_kind"])
                     self.assertEqual(report.violation.rule, exp["rule"])
 
-        assert fifo_states is not None and reorder_states is not None
-        self.assertLess(reorder_states, fifo_states)
+        if "system.reorder_dedup" not in unsupported:
+            assert fifo_states is not None and reorder_states is not None
+            self.assertLess(reorder_states, fifo_states)
 
     def test_smt_conformance_spec_vectors(self) -> None:
         spec, unsupported = _load_spec_and_unsupported()

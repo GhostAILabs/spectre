@@ -12,25 +12,39 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: conformance-docs
+  cancel-in-progress: false
+
 jobs:
   update-conformance-docs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          ref: main
+          fetch-depth: 0
 
-      - name: Regenerate docs/conformance.md
-        run: python3 scripts/conformance_matrix.py
-
-      - name: Commit updated conformance matrix
+      - name: Regenerate and push docs/conformance.md
         run: |
-          if git diff --quiet -- docs/conformance.md; then
-            echo "docs/conformance.md is already up to date."
-            exit 0
-          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/conformance.md
-          git commit -m "docs(conformance): auto-update capability support matrix [skip ci]"
-          git push
+
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git reset --hard origin/main
+            python3 scripts/conformance_matrix.py
+            if git diff --quiet -- docs/conformance.md; then
+              echo "docs/conformance.md is already up to date."
+              exit 0
+            fi
+            git add docs/conformance.md
+            git commit -m "docs(conformance): auto-update capability support matrix [skip ci]"
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "Push attempt $attempt failed due to concurrent update; retrying..."
+            sleep 2
+          done
+          echo "Failed to push docs/conformance.md after 3 attempts." >&2
+          exit 1
