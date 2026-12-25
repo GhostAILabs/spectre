@@ -292,8 +292,12 @@ function canonicalizeAt(value, path) {
   }
   if (value instanceof RegExp) {
     // `lastIndex` is observable state: it decides where the next `exec`/`test` of a
-    // global or sticky pattern resumes.
-    return `#regexp(${JSON.stringify(value.source)},${JSON.stringify(value.flags)},${canonicalize(value.lastIndex)})`;
+    // global or sticky pattern resumes. It is writable and may hold any value, the
+    // RegExp itself included, so the RegExp is on the path while it is serialized.
+    path = enterCanonical(value, path);
+    const lastIndex = canonicalizeAt(value.lastIndex, path);
+    path.pop();
+    return `#regexp(${JSON.stringify(value.source)},${JSON.stringify(value.flags)},${lastIndex})`;
   }
   if (ArrayBuffer.isView(value)) {
     const bytes = new Uint8Array(
@@ -379,12 +383,34 @@ function refId(value) {
 // Set from any realm and ignore an overridden `entries` / `Symbol.iterator`.
 const MAP_ENTRIES = Map.prototype.entries;
 const SET_VALUES = Set.prototype.values;
-// Likewise for a typed array's element count: `length` is an accessor that a subclass
-// or an own property can override, the intrinsic getter reads the slot.
-const TYPED_ARRAY_LENGTH = Object.getOwnPropertyDescriptor(
-  Object.getPrototypeOf(Uint8Array.prototype),
-  "length"
-).get;
+// Likewise for a typed array's element count, element kind and storage: these are
+// accessors that a subclass or an own property can override, and the prototype itself
+// can be swapped. The intrinsic getters read the slots.
+const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype);
+const typedArrayGetter = (key) =>
+  Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, key).get;
+const TYPED_ARRAY_LENGTH = typedArrayGetter("length");
+const TYPED_ARRAY_KIND = typedArrayGetter(Symbol.toStringTag);
+const TYPED_ARRAY_BUFFER = typedArrayGetter("buffer");
+const TYPED_ARRAY_BYTE_OFFSET = typedArrayGetter("byteOffset");
+const TYPED_ARRAY_BYTE_LENGTH = typedArrayGetter("byteLength");
+
+/**
+ * Position of the selected variant of a concrete `smt.Enum`, or -1 for anything else
+ * (a symbolic enum included). Variants are distinct by identity but may describe the
+ * same, so the position is part of the value wherever the enum is described.
+ */
+function enumVariantIndex(v) {
+  if (
+    !SmtValue ||
+    !(v instanceof SmtValue) ||
+    Object.getPrototypeOf(v) !== SmtEnumClass.prototype ||
+    v.isSymbolic
+  ) {
+    return -1;
+  }
+  return v.variants.indexOf(v.get());
+}
 
 /** Per-walk bookkeeping shared by `opaqueShape` and `memberShape`. */
 function newShapeWalk(shapeIds = new Map()) {
@@ -416,8 +442,9 @@ function newShapeWalk(shapeIds = new Map()) {
  * cycles terminate and equal cyclic structures get equal shapes. Every object is
  * described at most once per walk, whatever mix of sharing and cycles it sits in.
  *
- * A typed array's elements are written here too, read through its internal slots, so
- * the shape is complete whether the array is the state itself or a member. `Date`,
+ * A typed array's element kind and raw bytes are written here too, read through its
+ * internal slots, so the shape is complete whether the array is the state itself or a
+ * member. Likewise the selected variant's position of an `smt.Enum` state. `Date`,
  * `RegExp` and `DataView` members add their built-in payload in `describeMember`;
  * their own properties are walked like anyone else's.
  */
@@ -426,6 +453,8 @@ function opaqueShape(value, walk = newShapeWalk()) {
   try {
     const isArray = Array.isArray(value);
     let out = isArray ? `[${value.length}]{` : "{";
+    const variantIndex = enumVariantIndex(value);
+    if (variantIndex !== -1) out += `#variant(${variantIndex})|`;
     let keys = Reflect.ownKeys(value);
     if (utilTypes.isMap(value)) {
       for (const [k, v] of MAP_ENTRIES.call(value)) {
@@ -436,13 +465,22 @@ function opaqueShape(value, walk = newShapeWalk()) {
       for (const v of SET_VALUES.call(value)) out += `${memberShape(v, walk)},`;
       out += "|";
     } else if (utilTypes.isTypedArray(value)) {
-      // Elements are numbers or bigints, and an integer-indexed read cannot be
-      // intercepted. The element type is covered by the prototype's identity.
-      const length = TYPED_ARRAY_LENGTH.call(value);
-      for (let i = 0; i < length; i++) out += `${canonicalize(value[i])},`;
-      out += "|";
-      // Own keys list exactly those `length` indices first; the rest are expandos.
-      keys = keys.slice(length);
+      // The kind comes from the internal slot, not the (replaceable) prototype, and
+      // the contents are the raw bytes rather than the element values: NaNs with
+      // different payloads read back as the same number but are different storage.
+      const byteLength = TYPED_ARRAY_BYTE_LENGTH.call(value);
+      out += `#typed(${TYPED_ARRAY_KIND.call(value)},[`;
+      // A detached or out-of-bounds view has no bytes (and cannot be re-viewed).
+      if (byteLength > 0) {
+        out += new Uint8Array(
+          TYPED_ARRAY_BUFFER.call(value),
+          TYPED_ARRAY_BYTE_OFFSET.call(value),
+          byteLength
+        ).join(",");
+      }
+      out += "])|";
+      // Own keys list exactly the `length` indices first; the rest are expandos.
+      keys = keys.slice(TYPED_ARRAY_LENGTH.call(value));
     }
     for (const k of keys) {
       const isElement = isArray && typeof k === "string" && isArrayIndexKey(k);
@@ -563,7 +601,7 @@ function describeMember(v, walk) {
     if (described) {
       // Variants may be objects, and those may be cyclic or shared. They are distinct
       // by identity but may describe the same, so the selected one's position counts.
-      const index = v.variants.indexOf(value);
+      const index = enumVariantIndex(v);
       walk.active.set(v, walk.active.size);
       try {
         const variants = memberShape(v.variants, walk);

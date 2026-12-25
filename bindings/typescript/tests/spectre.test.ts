@@ -2869,6 +2869,78 @@ describe("state identity soundness", () => {
     expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
   });
 
+  test("a RegExp whose lastIndex refers to itself is a cycle, not a stack overflow", () => {
+    // Seeded bug: `lastIndex` was serialized on a fresh path, so `re.lastIndex = re`
+    // recursed until a RangeError that the opaque-interning fallback does not catch.
+    const make = (n: number) => {
+      const re: any = /a/g;
+      re.lastIndex = re;
+      return { n, re };
+    };
+    const opts = {
+      init: make(0),
+      transition: (s: any) => (s.n < 3 ? [make(s.n + 1), []] : null) as any,
+      events: ["inc"],
+    };
+    expect(() => new Machine<any, string>(opts).verify(100)).toThrow(TypeError);
+    expect(() => new Machine<any, string>(opts).verify(100)).toThrow(/cyclic values/);
+    const rep = new Machine<any, string>({ ...opts, stateKey: (s) => s.n }).verify(100);
+    expect(rep.exhaustive).toBe(true);
+    expect(rep.statesExplored).toBe(4);
+  });
+
+  test("stateKey opaque typed arrays: raw bytes and the intrinsic element kind count", () => {
+    class Holder {
+      constructor(readonly n: number, readonly member: any) {}
+    }
+    const lints = (member: (ev: string) => any, phase: (m: any) => unknown) =>
+      new Machine<Holder, string>({
+        init: new Holder(0, member("a")),
+        transition: (s, ev) => (s.n < 3 ? [new Holder(s.n + 1, member(ev)), []] : null),
+        events: ["a", "b"],
+        phase: (s) => phase(s.member),
+        stateKey: (s) => s.n,
+      })
+        .verify(100)
+        .lints.map((w) => w.rule);
+    // Seeded bug: elements were described by value, so NaNs with different payloads
+    // (still observable through the buffer) were one state.
+    const nan = (ev: string) => {
+      const f = new Float64Array(1);
+      new Uint8Array(f.buffer).set([ev === "a" ? 1 : 2, 0, 0, 0, 0, 0, 0xf8, 0x7f]);
+      return f;
+    };
+    expect(Number.isNaN(nan("a")[0]) && Number.isNaN(nan("b")[0])).toBe(true);
+    expect(lints(nan, (m) => new Uint8Array(m.buffer)[0])).toContain("state_key_soundness");
+    // Seeded bug: the element kind was read off the prototype, so two kinds sharing
+    // one (here: none) with equal elements were one state.
+    const bare = (ev: string) =>
+      Object.setPrototypeOf(ev === "a" ? new Uint8Array([1]) : new Uint16Array([1]), null);
+    const byteLength = Object.getOwnPropertyDescriptor(
+      Object.getPrototypeOf(Uint8Array.prototype),
+      "byteLength"
+    )!.get!;
+    expect(lints(bare, (m) => byteLength.call(m))).toContain("state_key_soundness");
+  });
+
+  test("stateKey opaque smt.Enum state: the selected variant's position counts", () => {
+    // Seeded bug: only a nested enum recorded which variant is selected, so an enum
+    // that is the state itself merged variants with equal contents.
+    class Variant {
+      kind = "x";
+    }
+    const variants = [new Variant(), new Variant()];
+    const pick = (i: number) => spectre.smt.Enum(variants[i], variants);
+    const rep = new Machine<any, string>({
+      init: pick(0),
+      transition: (s, ev) => (s.get() === variants[0] ? [pick(ev === "a" ? 0 : 1), []] : null),
+      events: ["a", "b"],
+      phase: (s) => variants.indexOf(s.get()),
+      stateKey: () => 0,
+    }).verify(100);
+    expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
+  });
+
   test("custom class states without stateKey are still rejected", () => {
     class Plain {
       constructor(public n: number) {}
