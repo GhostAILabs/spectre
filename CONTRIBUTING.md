@@ -17,22 +17,23 @@ We prefer four kinds of changes:
   assumptions behind its guarantees.
 - **Ergonomics** — make counterexamples clearer or common checks easier to write.
 
-The codebase reflects this distinction between a stable core and utilities
-built on top of it. For example, in `crates/spectre/src/`:
+### Core and utilities
+
+Keep capabilities on the core types and put reusable presets under `util`.
+For example, `Network` defines how messages can be dropped or reordered.
+`util::network::flaky()` combines those settings into a preset.
 
 ```text
-Core components
-  machine.rs                  Machine trait
-  system.rs                   System and Network
-  verify/rules/primitives.rs  Rule primitives
-
-Utility components
-  verify/rules/derived.rs     Composable rule helpers
-  util.rs                     Network presets
+                Core                 Utility
+Rust            Network::new()       util::network::flaky()
+Python          Network()            util.network.flaky()
+TypeScript      new Network()        util.network.flaky()
 ```
 
-If a helper can express a check, add it alongside the other helpers rather than
-introducing a new primitive.
+For a new mix of existing faults, add a preset. If `Network` can't model the
+fault at all, discuss the missing capability before changing the core.
+
+### Keeping changes small
 
 - **Keep one canonical way to do each thing.** When replacing a bad design,
   delete the old one and migrate its callers. Don't keep aliases or layer a
