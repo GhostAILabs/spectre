@@ -9,7 +9,7 @@ mod smtlib;
 mod types;
 
 pub use backend::SmtBackend;
-pub use proof::{SmtConfig, SmtOutcome, SmtProof, SmtReport};
+pub use proof::{SmtConfig, SmtOutcome, SmtPhase, SmtProof, SmtReport};
 pub use types::{
     Bool, Enum, I32, I64, Int, SmtEnum, SmtEvent, SmtField, SmtFieldSpec, SmtProofBuilder,
     SmtState, Step, Symbolic, SymbolicEvent, U32, U64, run, when, when_with,

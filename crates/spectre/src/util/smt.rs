@@ -25,7 +25,7 @@ const PINNED_CVC5_VERSION: &str = "1.5.0";
 /// Runs the fast pure-Rust Stage 1 (boundary refutation) and Stage 2
 /// (interval refinement) passes first, then discharges any remaining
 /// relational or non-linear obligations via a Z3 subprocess under
-/// [`SmtConfig::timeout_ms`].
+/// [`SmtConfig::timeout`].
 ///
 /// [`Z3::default`] checks `SPECTRE_Z3_BIN`, `z3` on `PATH`, and Spectre's
 /// local cache ([`Z3::cached_binary_path`]) without spawning a subprocess or
@@ -91,7 +91,7 @@ impl SmtBackend for Z3 {
 /// Runs the fast pure-Rust Stage 1 (boundary refutation) and Stage 2
 /// (interval refinement) passes first, then discharges any remaining
 /// relational or non-linear obligations via a cvc5 subprocess under
-/// [`SmtConfig::timeout_ms`].
+/// [`SmtConfig::timeout`].
 ///
 /// [`Cvc5::default`] checks `SPECTRE_CVC5_BIN`, `cvc5` on `PATH`, and Spectre's
 /// local cache ([`Cvc5::cached_binary_path`]) without spawning a subprocess or

@@ -46,14 +46,14 @@ Together these cover any finite number of modeled steps. Unlike an explicit sear
 | `Z3` | External solver for relations such as `available + reserved + settled == total_deposited`. |
 | `Cvc5` | Another external SMT solver for the same symbolic obligations. Use it to cross-check a result or try an unresolved query. |
 
-For external runs, provide the executables or install pinned releases with the workspace helper crate `spectre-smt-install`: `spectre_smt_install::ensure_z3(Z3::cached_binary_path()).map(Z3::with_binary)` and `ensure_cvc5(Cvc5::cached_binary_path()).map(Cvc5::with_binary)` (`ensure_installed()` in Python, `ensureInstalled()` in TypeScript). Pass a backend instance and `SmtConfig::default().with_timeout_ms(5_000)` to Rust's `verify_with` to bound solver time.
+For external runs, provide the executables or install pinned releases with the workspace helper crate `spectre-smt-install`: `spectre_smt_install::ensure_z3(Z3::cached_binary_path()).map(Z3::with_binary)` and `ensure_cvc5(Cvc5::cached_binary_path()).map(Cvc5::with_binary)` (`ensure_installed()` in Python, `ensureInstalled()` in TypeScript). Pass a backend instance and `SmtConfig::default().with_timeout(Duration::from_secs(5))` to Rust's `verify_with` to bound solver time.
 
 ## Read the result
 
 | Outcome | Next action |
 | --- | --- |
 | `Proved` | Review assumptions, event coverage and whether production uses the same step. |
-| `Counterexample` | Inspect `format_pretty()`. A base failure concerns initialization. For `is_inductive_step()`, check whether the pre-state is reachable. Fix the transition if so; otherwise strengthen the invariant with a fact you can also prove. |
+| `Counterexample` | Inspect `format_pretty()`. In Rust, `phase` is an `SmtPhase` (`Base` or `Step(transition)`); the bindings report the same value as `"base"` / `"step:<transition>"`. A base failure concerns initialization. For `is_inductive_step()`, check whether the pre-state is reachable. Fix the transition if so; otherwise strengthen the invariant with a fact you can also prove. |
 | `Unknown` | The backend couldn't decide. Try a relational solver, simplify the obligation or adjust the timeout. Fuzzing can find a bug but cannot finish the proof. |
 | `Vacuous` | No initial assignment satisfies the initial constraints and assumptions. Remove the contradiction and rerun. |
 

@@ -7,7 +7,7 @@
 //! - `report`: [`SmtOutcome`] / [`SmtReport`] and formatters.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::backend::SmtBackend;
 use super::expr::{
@@ -20,7 +20,7 @@ mod pipeline;
 mod report;
 mod stages;
 
-pub use report::{SmtOutcome, SmtReport};
+pub use report::{SmtOutcome, SmtPhase, SmtReport};
 
 // ============================================================================
 // Proof Builder & Configuration Types
@@ -115,16 +115,21 @@ pub struct SmtProof {
 /// # Example
 ///
 /// ```
+/// use std::time::Duration;
+///
 /// use spectre::smt::SmtConfig;
 ///
-/// let config = SmtConfig::default().with_timeout_ms(1_000).with_rng_seed(7);
-/// assert_eq!((config.timeout_ms, config.heuristic_probes, config.rng_seed), (1_000, 256, 7));
+/// let config = SmtConfig::default().with_timeout(Duration::from_secs(1)).with_rng_seed(7);
+/// assert_eq!(
+///     (config.timeout, config.heuristic_probes, config.rng_seed),
+///     (Duration::from_secs(1), 256, 7)
+/// );
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmtConfig {
-    /// Overall wall-clock timeout in milliseconds for verification (default: `5_000`).
-    pub timeout_ms: u64,
+    /// Overall wall-clock timeout for verification (default: 5 seconds).
+    pub timeout: Duration,
     /// Number of deterministic random probes used in Stage 1 (default: `256`).
     pub heuristic_probes: usize,
     /// Seed for the deterministic SplitMix64 PRNG in Stage 1 (default: `0x5EED_5A17`).
@@ -132,10 +137,10 @@ pub struct SmtConfig {
 }
 
 impl SmtConfig {
-    /// Set the overall wall-clock timeout in milliseconds.
+    /// Set the overall wall-clock timeout.
     #[must_use]
-    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = timeout_ms;
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -157,7 +162,7 @@ impl SmtConfig {
 impl Default for SmtConfig {
     fn default() -> Self {
         Self {
-            timeout_ms: 5_000,
+            timeout: Duration::from_secs(5),
             heuristic_probes: 256,
             rng_seed: 0x5EED_5A17,
         }
@@ -369,12 +374,12 @@ enum InitSatResult {
 enum Stage1Result {
     NoCounterexample,
     Counterexample(SmtOutcome),
-    TimedOut { phase: String, invariant: String },
+    TimedOut { phase: SmtPhase, invariant: String },
 }
 
 enum Stage2Result {
     Done(Vec<UnresolvedObligation>),
-    TimedOut { phase: String, invariant: String },
+    TimedOut { phase: SmtPhase, invariant: String },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -387,7 +392,7 @@ enum ObligationKind {
 struct UnresolvedObligation {
     kind: ObligationKind,
     inv_idx: usize,
-    phase: String,
+    phase: SmtPhase,
     invariant_name: String,
 }
 

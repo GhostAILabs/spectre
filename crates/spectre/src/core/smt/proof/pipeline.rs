@@ -10,7 +10,7 @@ use super::super::expr::{
     validate_var_name,
 };
 use super::super::smtlib::{ExternalResult, PersistentSolverSession, run_external_solver};
-use super::report::{SmtOutcome, SmtReport};
+use super::report::{SmtOutcome, SmtPhase, SmtReport};
 use super::{InitSatResult, ObligationKind, SmtConfig, SmtProof, Stage1Result, Stage2Result};
 
 impl SmtProof {
@@ -21,7 +21,7 @@ impl SmtProof {
     ) -> SmtReport {
         let start = Instant::now();
         let deadline = start
-            .checked_add(Duration::from_millis(config.timeout_ms))
+            .checked_add(config.timeout)
             .unwrap_or_else(|| start + Duration::from_secs(365 * 24 * 3600));
         let mut obligations_checked = 0usize;
 
@@ -30,7 +30,7 @@ impl SmtProof {
         if let Err(reason) = self.validate() {
             return self.make_report(
                 SmtOutcome::Unknown {
-                    phase: "validation".to_string(),
+                    phase: SmtPhase::Validation,
                     invariant: String::new(),
                     reason,
                 },
@@ -61,7 +61,7 @@ impl SmtProof {
             InitSatResult::Unknown(reason) => {
                 return self.make_report(
                     SmtOutcome::Unknown {
-                        phase: "init".to_string(),
+                        phase: SmtPhase::Init,
                         invariant: String::new(),
                         reason,
                     },

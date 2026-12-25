@@ -22,12 +22,12 @@
 //! 3. **External SMT-LIB2 subprocess** ([`backend::Z3`], [`backend::Cvc5`], or a
 //!    custom [`SmtBackend`] using [`backend::solve_via_smtlib_command`]): invoked
 //!    only when Stage 1 did not refute and Stage 2 was inconclusive, under a strict
-//!    wall-clock deadline ([`SmtConfig::timeout_ms`]).
+//!    wall-clock deadline ([`SmtConfig::timeout`]).
 //!
 //! # Performance Disclaimer
 //!
 //! SMT solving is NP-hard and can blow up in runtime on non-linear (`QF_NIA`)
-//! or deeply branching formulas. Always set a bounded [`SmtConfig::timeout_ms`]
+//! or deeply branching formulas. Always set a bounded [`SmtConfig::timeout`]
 //! and fall back to `VerifyConfig::fuzz(...)` when a query returns
 //! [`SmtOutcome::Unknown`].
 

@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::process::Command;
+use std::time::Duration;
 
 use spectre::__private::{RawSmtProof as SmtProof, SymBool, SymInt};
 use spectre::smt::backend::{BuiltIn, Cvc5, Z3};
-use spectre::smt::{SmtConfig, SmtOutcome};
+use spectre::smt::{SmtConfig, SmtOutcome, SmtPhase};
 
 // ============================================================================
 // Deterministic SplitMix64 PRNG & Mirror Expression AST for Ground-Truth Eval
@@ -345,7 +346,7 @@ impl Case {
             )
     }
 
-    fn verify_counterexample(&self, phase: &str, values: &BTreeMap<String, i128>) -> bool {
+    fn verify_counterexample(&self, phase: &SmtPhase, values: &BTreeMap<String, i128>) -> bool {
         let Some(&x) = values.get("x") else {
             return false;
         };
@@ -355,9 +356,9 @@ impl Case {
         if !self.in_bounds(x, y) {
             return false;
         }
-        if phase == "base" {
+        if *phase == SmtPhase::Base {
             self.init.eval(x, y) && !self.inv.eval(x, y)
-        } else if phase == "step:step" {
+        } else if *phase == SmtPhase::Step("step".to_string()) {
             if !(self.inv.eval(x, y) && self.guard.eval(x, y)) {
                 return false;
             }
@@ -464,7 +465,7 @@ fn z3_differential_soundness() {
         }
     };
 
-    let cfg = SmtConfig::default().with_timeout_ms(2_000);
+    let cfg = SmtConfig::default().with_timeout(Duration::from_secs(2));
 
     // Edge case 1: (2 + 1) * x constant-folded so QF_LIA succeeds in Z3 without syntax errors.
     let x = SymInt::var("x");
@@ -547,7 +548,7 @@ fn differential_builtin_vs_cvc5_random_formulas() {
         }
     };
 
-    let cfg = SmtConfig::default().with_timeout_ms(2_000);
+    let cfg = SmtConfig::default().with_timeout(Duration::from_secs(2));
 
     // Edge case 1: (2 + 1) * x constant-folded so QF_LIA succeeds in cvc5 without syntax errors.
     let x = SymInt::var("x");
@@ -608,7 +609,7 @@ fn differential_builtin_vs_cvc5_random_formulas() {
     let neg_report = neg_proof.verify_with(&cvc5, cfg.clone());
     match &neg_report.outcome {
         SmtOutcome::Counterexample { phase, values, .. } => {
-            assert_eq!(phase, "base");
+            assert_eq!(*phase, SmtPhase::Base);
             assert_eq!(values.get("x"), Some(&-5));
         }
         other => panic!("expected Counterexample with x=-5, got {other:?}"),

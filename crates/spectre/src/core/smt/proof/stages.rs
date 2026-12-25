@@ -11,7 +11,7 @@ use super::super::interval::{
 use super::super::probe::{
     build_candidates, eval_bool_concrete, eval_next_concrete, generate_probes,
 };
-use super::report::SmtOutcome;
+use super::report::{SmtOutcome, SmtPhase};
 use super::{
     Invariant, ObligationKind, SmtConfig, SmtProof, Stage1Result, Stage2Result,
     UnresolvedObligation, VarDecl,
@@ -32,7 +32,7 @@ impl SmtProof {
     ) -> Stage1Result {
         if Instant::now() >= deadline {
             return Stage1Result::TimedOut {
-                phase: "base".to_string(),
+                phase: SmtPhase::Base,
                 invariant: eff_invs[0].name.clone(),
             };
         }
@@ -81,7 +81,7 @@ impl SmtProof {
             deadline,
         ) else {
             return Stage1Result::TimedOut {
-                phase: "base".to_string(),
+                phase: SmtPhase::Base,
                 invariant: eff_invs[0].name.clone(),
             };
         };
@@ -91,7 +91,7 @@ impl SmtProof {
         for env in &base_probes {
             if Instant::now() >= deadline {
                 return Stage1Result::TimedOut {
-                    phase: "base".to_string(),
+                    phase: SmtPhase::Base,
                     invariant: eff_invs[0].name.clone(),
                 };
             }
@@ -109,7 +109,7 @@ impl SmtProof {
             for inv in eff_invs {
                 if eval_bool_concrete(&inv.cond, env) == Some(false) {
                     return Stage1Result::Counterexample(SmtOutcome::Counterexample {
-                        phase: "base".to_string(),
+                        phase: SmtPhase::Base,
                         invariant: inv.name.clone(),
                         values: env.clone(),
                         method: "heuristic-boundary",
@@ -155,7 +155,7 @@ impl SmtProof {
                         deadline,
                     ) else {
                         return Stage1Result::TimedOut {
-                            phase: format!("step:{}", tr.name),
+                            phase: SmtPhase::Step(tr.name.clone()),
                             invariant: eff_invs[0].name.clone(),
                         };
                     };
@@ -178,7 +178,7 @@ impl SmtProof {
                     deadline,
                 ) else {
                     return Stage1Result::TimedOut {
-                        phase: format!("step:{}", tr.name),
+                        phase: SmtPhase::Step(tr.name.clone()),
                         invariant: eff_invs[0].name.clone(),
                     };
                 };
@@ -189,7 +189,7 @@ impl SmtProof {
             for env in probes {
                 if Instant::now() >= deadline {
                     return Stage1Result::TimedOut {
-                        phase: format!("step:{}", tr.name),
+                        phase: SmtPhase::Step(tr.name.clone()),
                         invariant: eff_invs[0].name.clone(),
                     };
                 }
@@ -222,7 +222,7 @@ impl SmtProof {
                 for inv in eff_invs {
                     if eval_bool_concrete(&inv.cond, &next_env) == Some(false) {
                         return Stage1Result::Counterexample(SmtOutcome::Counterexample {
-                            phase: format!("step:{}", tr.name),
+                            phase: SmtPhase::Step(tr.name.clone()),
                             invariant: inv.name.clone(),
                             values: env.clone(),
                             method: "heuristic-boundary",
@@ -248,7 +248,7 @@ impl SmtProof {
     ) -> Stage2Result {
         if Instant::now() >= deadline {
             return Stage2Result::TimedOut {
-                phase: "base".to_string(),
+                phase: SmtPhase::Base,
                 invariant: eff_invs[0].name.clone(),
             };
         }
@@ -268,7 +268,7 @@ impl SmtProof {
             && base_refine_budget.is_timed_out()
         {
             return Stage2Result::TimedOut {
-                phase: "base".to_string(),
+                phase: SmtPhase::Base,
                 invariant: eff_invs[0].name.clone(),
             };
         }
@@ -276,7 +276,7 @@ impl SmtProof {
         for (inv_idx, inv) in eff_invs.iter().enumerate() {
             if Instant::now() >= deadline {
                 return Stage2Result::TimedOut {
-                    phase: "base".to_string(),
+                    phase: SmtPhase::Base,
                     invariant: inv.name.clone(),
                 };
             }
@@ -286,7 +286,7 @@ impl SmtProof {
                 || eval_bool_interval(&inv.cond, &base_env, &mut ob_budget) == TriBool::True;
             if ob_budget.is_timed_out() {
                 return Stage2Result::TimedOut {
-                    phase: "base".to_string(),
+                    phase: SmtPhase::Base,
                     invariant: inv.name.clone(),
                 };
             }
@@ -294,7 +294,7 @@ impl SmtProof {
                 unresolved.push(UnresolvedObligation {
                     kind: ObligationKind::Base,
                     inv_idx,
-                    phase: "base".to_string(),
+                    phase: SmtPhase::Base,
                     invariant_name: inv.name.clone(),
                 });
             }
@@ -307,7 +307,7 @@ impl SmtProof {
         for (t_idx, tr) in self.transitions.iter().enumerate() {
             if Instant::now() >= deadline {
                 return Stage2Result::TimedOut {
-                    phase: format!("step:{}", tr.name),
+                    phase: SmtPhase::Step(tr.name.clone()),
                     invariant: eff_invs[0].name.clone(),
                 };
             }
@@ -326,7 +326,7 @@ impl SmtProof {
                 && step_budget.is_timed_out()
             {
                 return Stage2Result::TimedOut {
-                    phase: format!("step:{}", tr.name),
+                    phase: SmtPhase::Step(tr.name.clone()),
                     invariant: eff_invs[0].name.clone(),
                 };
             }
@@ -339,7 +339,7 @@ impl SmtProof {
                     let iv = eval_int_interval(expr, &step_env, &mut upd_budget);
                     if upd_budget.is_timed_out() {
                         return Stage2Result::TimedOut {
-                            phase: format!("step:{}", tr.name),
+                            phase: SmtPhase::Step(tr.name.clone()),
                             invariant: eff_invs[0].name.clone(),
                         };
                     }
@@ -353,7 +353,7 @@ impl SmtProof {
             for (inv_idx, inv) in eff_invs.iter().enumerate() {
                 if Instant::now() >= deadline {
                     return Stage2Result::TimedOut {
-                        phase: format!("step:{}", tr.name),
+                        phase: SmtPhase::Step(tr.name.clone()),
                         invariant: inv.name.clone(),
                     };
                 }
@@ -363,7 +363,7 @@ impl SmtProof {
                     || eval_bool_interval(&inv.cond, &next_env, &mut ob_budget) == TriBool::True;
                 if ob_budget.is_timed_out() {
                     return Stage2Result::TimedOut {
-                        phase: format!("step:{}", tr.name),
+                        phase: SmtPhase::Step(tr.name.clone()),
                         invariant: inv.name.clone(),
                     };
                 }
@@ -371,7 +371,7 @@ impl SmtProof {
                     unresolved.push(UnresolvedObligation {
                         kind: ObligationKind::Step(t_idx),
                         inv_idx,
-                        phase: format!("step:{}", tr.name),
+                        phase: SmtPhase::Step(tr.name.clone()),
                         invariant_name: inv.name.clone(),
                     });
                 }

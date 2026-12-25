@@ -16,9 +16,11 @@
 //!   execution lengths, and refute a buggy unguarded `settle_unguarded` transition with a
 //!   concrete relational counterexample.
 
+use std::time::Duration;
+
 use spectre::smt::backend::{BuiltIn, Cvc5, SmtBackend, Z3};
 use spectre::smt::{
-    self, SmtConfig, SmtEvent, SmtOutcome, SmtProof, SmtProofBuilder, SmtState, Symbolic,
+    self, SmtConfig, SmtEvent, SmtOutcome, SmtPhase, SmtProof, SmtProofBuilder, SmtState, Symbolic,
 };
 use spectre::{Actor, HasPhase, Machine, Phase};
 const MAX_ATTEMPTS: u8 = 2;
@@ -362,7 +364,7 @@ fn assert_relational_backend<B: SmtBackend>(
     backend: &B,
     expected_method: &'static str,
 ) -> (spectre::smt::SmtReport, spectre::smt::SmtReport) {
-    let cfg = SmtConfig::default().with_timeout_ms(5_000);
+    let cfg = SmtConfig::default().with_timeout(Duration::from_secs(5));
 
     let ledger = payment_ledger_conservation_proof().verify_with(backend, cfg.clone());
     assert_eq!(
@@ -375,7 +377,7 @@ fn assert_relational_backend<B: SmtBackend>(
     let buggy = buggy_payment_settle_proof().verify_with(backend, cfg);
     match &buggy.outcome {
         SmtOutcome::Counterexample { phase, values, .. } => {
-            assert_eq!(phase, "step:SettleUnguarded");
+            assert_eq!(*phase, SmtPhase::Step("SettleUnguarded".to_string()));
             let reserved = values["reserved"];
             let amount = *values
                 .iter()

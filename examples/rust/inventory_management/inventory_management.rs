@@ -120,7 +120,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spectre::smt::SmtOutcome;
+    use spectre::smt::{SmtOutcome, SmtPhase};
 
     #[test]
     fn proves_one_billion_stock_bounds_via_interval_refinement() {
@@ -143,7 +143,7 @@ mod tests {
                 method,
                 ..
             } => {
-                assert_eq!(phase, "step:Restock");
+                assert_eq!(phase, SmtPhase::Step("Restock".to_string()));
                 assert_eq!(method, "heuristic-boundary");
                 assert_eq!(values.get("stock"), Some(&(MAX_STOCK as i128)));
             }

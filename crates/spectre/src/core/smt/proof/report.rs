@@ -5,6 +5,53 @@ use std::fmt::{self, Write as _};
 
 use crate::fmt_util::write_json_str;
 
+/// Stage of the inductive argument an [`SmtOutcome`] refers to.
+///
+/// [`Display`](fmt::Display) renders the stable textual form used in pretty,
+/// compact, and JSON reports: `"validation"`, `"init"`, `"base"`, or
+/// `"step:<transition>"`.
+///
+/// # Example
+///
+/// ```
+/// use spectre::smt::SmtPhase;
+///
+/// assert_eq!(SmtPhase::Base.to_string(), "base");
+/// assert_eq!(SmtPhase::Step("Submit".to_string()).to_string(), "step:Submit");
+/// ```
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmtPhase {
+    /// Structural validation of the proof, before any obligation is checked.
+    /// Only reported by [`SmtOutcome::Unknown`].
+    Validation,
+    /// Satisfiability check of the initial-state constraints.
+    /// Only reported by [`SmtOutcome::Unknown`].
+    Init,
+    /// Base case: the invariant must hold in every initial state.
+    Base,
+    /// Inductive step for the named transition.
+    Step(String),
+}
+
+impl SmtPhase {
+    /// Returns `true` for an inductive step ([`SmtPhase::Step`]).
+    pub fn is_step(&self) -> bool {
+        matches!(self, Self::Step(_))
+    }
+}
+
+impl fmt::Display for SmtPhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Validation => f.write_str("validation"),
+            Self::Init => f.write_str("init"),
+            Self::Base => f.write_str("base"),
+            Self::Step(transition) => write!(f, "step:{transition}"),
+        }
+    }
+}
+
 /// Outcome of an inductive safety verification run.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,8 +63,8 @@ pub enum SmtOutcome {
     },
     /// A concrete state violating an invariant was found.
     Counterexample {
-        /// `"base"` for an initial-state violation, or `"step:<transition>"` for a step violation.
-        phase: String,
+        /// [`SmtPhase::Base`] for an initial-state violation, or [`SmtPhase::Step`] for a step violation.
+        phase: SmtPhase,
         /// Name of the violated invariant.
         invariant: String,
         /// Concrete pre-state variable assignment witnessing the violation.
@@ -33,8 +80,8 @@ pub enum SmtOutcome {
     },
     /// Verification could neither prove nor refute an obligation within the configured budget.
     Unknown {
-        /// `"base"` or `"step:<transition>"`.
-        phase: String,
+        /// Stage that could not be decided.
+        phase: SmtPhase,
         /// Name of the unresolved invariant.
         invariant: String,
         /// Human-readable reason (e.g. timeout, solver returned `unknown`, or no solver on `PATH`).
@@ -114,11 +161,11 @@ impl SmtReport {
     }
 
     /// Returns `true` if a counterexample was found during an inductive step
-    /// (`phase` starts with `"step:"`).
+    /// (`phase` is [`SmtPhase::Step`]).
     pub fn is_inductive_step(&self) -> bool {
         matches!(
             &self.outcome,
-            SmtOutcome::Counterexample { phase, .. } if phase.starts_with("step:")
+            SmtOutcome::Counterexample { phase, .. } if phase.is_step()
         )
     }
 
@@ -168,7 +215,7 @@ impl SmtReport {
                         let _ = write!(out, "\n      {var} = {val}");
                     }
                 }
-                if phase.starts_with("step:") {
+                if phase.is_step() {
                     let _ = write!(
                         out,
                         "\n  = note: {queries} queries run (inductive step failed: pre-state may be unreachable unless constrained by an auxiliary invariant)"
@@ -192,7 +239,7 @@ impl SmtReport {
                 reason,
             } => {
                 format!(
-                    "warning[smt]: {invariant}\n  = phase: {phase}\n  = reason: {reason}\n  = note: {queries} queries run (simplify the proof, raise timeout_ms, or try VerifyConfig::fuzz)"
+                    "warning[smt]: {invariant}\n  = phase: {phase}\n  = reason: {reason}\n  = note: {queries} queries run (simplify the proof, raise the timeout, or try VerifyConfig::fuzz)"
                 )
             }
         };
@@ -263,7 +310,7 @@ impl SmtReport {
                 method,
             } => {
                 out.push_str("\"status\":\"counterexample\",\"phase\":");
-                write_json_str(phase, &mut out);
+                write_json_str(&phase.to_string(), &mut out);
                 out.push_str(",\"invariant\":");
                 write_json_str(invariant, &mut out);
                 out.push_str(",\"method\":");
@@ -289,7 +336,7 @@ impl SmtReport {
                 reason,
             } => {
                 out.push_str("\"status\":\"unknown\",\"phase\":");
-                write_json_str(phase, &mut out);
+                write_json_str(&phase.to_string(), &mut out);
                 out.push_str(",\"invariant\":");
                 write_json_str(invariant, &mut out);
                 out.push_str(",\"reason\":");
@@ -323,10 +370,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phase_display_matches_report_text() {
+        for (phase, text, is_step) in [
+            (SmtPhase::Validation, "validation", false),
+            (SmtPhase::Init, "init", false),
+            (SmtPhase::Base, "base", false),
+            (
+                SmtPhase::Step("transfer".to_string()),
+                "step:transfer",
+                true,
+            ),
+            // A transition literally named "base" must not be mistaken for the base case.
+            (SmtPhase::Step("base".to_string()), "step:base", true),
+        ] {
+            assert_eq!(phase.to_string(), text);
+            assert_eq!(phase.is_step(), is_step);
+        }
+        assert_ne!(SmtPhase::Base, SmtPhase::Step("base".to_string()));
+    }
+
+    #[test]
     fn smt_report_synthetic_counterexample_and_unknown_formatters() {
         let multi_cex = SmtReport {
             outcome: SmtOutcome::Counterexample {
-                phase: "step:transfer".to_string(),
+                phase: SmtPhase::Step("transfer".to_string()),
                 invariant: "conservation".to_string(),
                 values: BTreeMap::from([("x".to_string(), -5_i128), ("y".to_string(), 15_i128)]),
                 method: "z3",
@@ -351,7 +418,7 @@ mod tests {
 
         let unknown = SmtReport {
             outcome: SmtOutcome::Unknown {
-                phase: "step:settle".to_string(),
+                phase: SmtPhase::Step("settle".to_string()),
                 invariant: "balance_ok".to_string(),
                 reason: "solver \"z3\" timed out\nafter \\5000ms".to_string(),
             },
@@ -361,7 +428,7 @@ mod tests {
         };
         assert_eq!(
             unknown.format_pretty(),
-            "warning[smt]: balance_ok\n  = phase: step:settle\n  = reason: solver \"z3\" timed out\nafter \\5000ms\n  = note: 4 queries run (simplify the proof, raise timeout_ms, or try VerifyConfig::fuzz)"
+            "warning[smt]: balance_ok\n  = phase: step:settle\n  = reason: solver \"z3\" timed out\nafter \\5000ms\n  = note: 4 queries run (simplify the proof, raise the timeout, or try VerifyConfig::fuzz)"
         );
         assert_eq!(unknown.to_string(), unknown.format_pretty());
         assert_eq!(

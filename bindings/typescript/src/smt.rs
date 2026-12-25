@@ -1,5 +1,7 @@
 //! N-API bindings for [`spectre::smt`] symbolic inductive safety prover.
 
+use std::time::Duration;
+
 use napi::{Error, JsBoolean, JsObject, JsString, JsUnknown, Result, Status, ValueType};
 use napi_derive::napi;
 use spectre::__private::{RawSmtProof as SmtProof, SymBool, SymInt};
@@ -518,7 +520,7 @@ fn convert_report(report: &SmtReport) -> JsSmtReport {
         } => (
             "counterexample".to_string(),
             Some((*method).to_string()),
-            Some(phase.clone()),
+            Some(phase.to_string()),
             Some(invariant.clone()),
             None,
             Some(
@@ -546,7 +548,7 @@ fn convert_report(report: &SmtReport) -> JsSmtReport {
         } => (
             "unknown".to_string(),
             None,
-            Some(phase.clone()),
+            Some(phase.to_string()),
             Some(invariant.clone()),
             Some(reason.clone()),
             None,
@@ -591,7 +593,7 @@ pub fn smt_verify_raw(
         if !t.is_finite() || t < 0.0 || t > (u64::MAX as f64) {
             return Err(type_err("timeoutMs must be a non-negative finite integer"));
         }
-        config = config.with_timeout_ms(t as u64);
+        config = config.with_timeout(Duration::from_millis(t as u64));
     }
     if let Some(p) = heuristic_probes {
         config = config.with_heuristic_probes(p as usize);

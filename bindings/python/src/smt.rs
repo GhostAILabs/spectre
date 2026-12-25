@@ -1,5 +1,7 @@
 //! PyO3 bindings for [`spectre::smt`] symbolic inductive safety prover.
 
+use std::time::Duration;
+
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyAssertionError, PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -893,7 +895,7 @@ impl PySmtConfig {
 impl PySmtConfig {
     fn to_rust(&self) -> SmtConfig {
         SmtConfig::default()
-            .with_timeout_ms(self.timeout_ms)
+            .with_timeout(Duration::from_millis(self.timeout_ms))
             .with_heuristic_probes(self.heuristic_probes)
             .with_rng_seed(self.rng_seed)
     }
@@ -958,7 +960,7 @@ impl PySmtReport {
     fn phase(&self) -> Option<String> {
         match &self.inner.outcome {
             SmtOutcome::Counterexample { phase, .. } | SmtOutcome::Unknown { phase, .. } => {
-                Some(phase.clone())
+                Some(phase.to_string())
             }
             SmtOutcome::Vacuous { .. } => Some("init".to_string()),
             _ => None,
@@ -1254,7 +1256,7 @@ impl PySmtProof {
         let resolved = resolve_backend(backend)?;
         let mut cfg = config.map(|c| c.to_rust()).unwrap_or_default();
         if let Some(t) = timeout_ms {
-            cfg = cfg.with_timeout_ms(t);
+            cfg = cfg.with_timeout(Duration::from_millis(t));
         }
         if let Some(p) = heuristic_probes {
             cfg = cfg.with_heuristic_probes(p);
