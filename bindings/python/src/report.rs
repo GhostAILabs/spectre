@@ -316,6 +316,17 @@ pub(crate) fn parse_fuzz_option(fuzz: Option<Bound<'_, PyAny>>) -> PyResult<Opti
     ))
 }
 
+pub(crate) struct PyScopeMeta {
+    pub(crate) max_states: usize,
+    pub(crate) max_depth: Option<usize>,
+    pub(crate) used_state_key: bool,
+    pub(crate) static_events_count: Option<usize>,
+    pub(crate) invariants: Vec<String>,
+    pub(crate) reachability: Vec<String>,
+    pub(crate) transitions: Vec<String>,
+    pub(crate) phase_rules: Vec<String>,
+}
+
 /// Summary returned by [`verify`].
 #[pyclass(name = "VerifyReport")]
 pub struct PyVerifyReport {
@@ -346,6 +357,7 @@ pub struct PyVerifyReport {
     #[pyo3(get)]
     pub assumptions: Py<PyList>,
     inner: SpectreVerifyReport<PyFormattedMachine>,
+    scope_summary_text: String,
 }
 
 fn compute_missing_phases<'py>(
@@ -404,6 +416,10 @@ impl PyVerifyReport {
 
     fn format_json(&self) -> String {
         self.inner.format_json()
+    }
+
+    fn scope_summary(&self) -> String {
+        self.scope_summary_text.clone()
     }
 
     #[pyo3(signature = (*, exhaustive = true, allow_lints = false))]
@@ -475,6 +491,7 @@ pub(crate) fn finalize_verify_result(
     warn_dead_ends: bool,
     expected_dead_events: Option<Vec<Py<PyAny>>>,
     lint_rules: Vec<NamedRule>,
+    scope_meta: PyScopeMeta,
 ) -> PyResult<Py<PyVerifyReport>> {
     if let Some(err) = ctx.py_err.take() {
         return Err(err);
@@ -506,6 +523,18 @@ pub(crate) fn finalize_verify_result(
                 report.assumptions
             };
             let py_assumptions = PyList::new(py, &assumptions)?;
+            let scope_summary_text = spectre::verify::render_scope_summary_v1(
+                scope_meta.max_states,
+                scope_meta.max_depth,
+                report.exhaustive,
+                scope_meta.used_state_key || report.used_state_key,
+                scope_meta.static_events_count,
+                &scope_meta.invariants,
+                &scope_meta.reachability,
+                &scope_meta.transitions,
+                &scope_meta.phase_rules,
+                &assumptions,
+            );
             inner.used_state_key = report.used_state_key;
             inner.dead_end_states = report.dead_end_states;
             inner.max_branching = report.max_branching;
@@ -529,6 +558,7 @@ pub(crate) fn finalize_verify_result(
                     maxima: py_maxima.unbind(),
                     assumptions: py_assumptions.unbind(),
                     inner,
+                    scope_summary_text,
                 },
             )?;
 
@@ -677,6 +707,18 @@ pub(crate) fn finalize_verify_result(
                     violation.phases_reached,
                 ));
             let py_assumptions = PyList::new(py, &assumption_names)?;
+            let scope_summary_text = spectre::verify::render_scope_summary_v1(
+                scope_meta.max_states,
+                scope_meta.max_depth,
+                false,
+                scope_meta.used_state_key,
+                scope_meta.static_events_count,
+                &scope_meta.invariants,
+                &scope_meta.reachability,
+                &scope_meta.transitions,
+                &scope_meta.phase_rules,
+                &assumption_names,
+            );
             let mut inner = SpectreVerifyReport::<PyFormattedMachine>::default();
             inner.states_explored = states_explored;
             inner.transitions_explored = transitions_explored;
@@ -700,6 +742,7 @@ pub(crate) fn finalize_verify_result(
                     maxima: PyDict::new(py).unbind(),
                     assumptions: py_assumptions.unbind(),
                     inner,
+                    scope_summary_text,
                 },
             )
         }

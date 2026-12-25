@@ -24,7 +24,10 @@ use std::collections::BTreeMap;
 use crate::{HasPhase, Machine, MachinePhase};
 
 use super::engine::fxhash::FxHashMap;
-use super::report::{LintWarning, TraceStep, VerifyReport, Violation, ViolationKind};
+use super::report::{
+    LintWarning, PhaseRuleScope, ProofScope, TraceStep, VerifyReport, Violation, ViolationKind,
+};
+use super::{DEFAULT_AUTO_MAX_STATES, Mode, VerifyConfig};
 
 /// Returns `Ok(())` when `cond` is true, or `Err(msg)` otherwise.
 #[inline]
@@ -119,6 +122,7 @@ pub(crate) type StepOutput<M> = (<M as Machine>::State, Vec<<M as Machine>::Effe
 pub(crate) struct Invariant<M: Machine> {
     pub(crate) name: Cow<'static, str>,
     pub(crate) check: InvariantFn<M>,
+    pub(crate) phase_scoped: bool,
 }
 
 /// Assumption restricting the explored `(state, event)` input space.
@@ -138,6 +142,7 @@ pub(crate) struct PostCondition<M: Machine> {
     pub(crate) name: Cow<'static, str>,
     pub(crate) check: PostConditionFn<M>,
     pub(crate) accepted_only: bool,
+    pub(crate) phase_scoped: bool,
 }
 
 /// Advisory lint hook evaluated on a passing [`VerifyReport`].
@@ -235,6 +240,7 @@ pub struct RuleSet<M: Machine> {
     pub(crate) state_maxima: Vec<(Cow<'static, str>, StateMetricFn<M>)>,
     pub(crate) lints: Vec<LintRule<M>>,
     pub(crate) phase_rule_triggers: Vec<(Cow<'static, str>, PhaseRuleTrigger<MachinePhase<M>>)>,
+    pub(crate) phase_rule_scopes: Vec<PhaseRuleScope<MachinePhase<M>>>,
     pub(crate) check_vacuous_rules: bool,
     pub(crate) event_formatter: Option<EventFormatter<M>>,
 }
@@ -274,6 +280,7 @@ impl<M: Machine> RuleSet<M> {
             state_maxima: Vec::new(),
             lints: Vec::new(),
             phase_rule_triggers: Vec::new(),
+            phase_rule_scopes: Vec::new(),
             check_vacuous_rules: false,
             event_formatter: None,
         }
@@ -286,6 +293,82 @@ impl<M: Machine> RuleSet<M> {
         trigger: PhaseRuleTrigger<MachinePhase<M>>,
     ) {
         self.phase_rule_triggers.push((name, trigger));
+    }
+
+    /// Register a phase-scoped rule entry for [`VerifyReport::scope_summary`].
+    pub(crate) fn register_phase_rule_scope(&mut self, scope: PhaseRuleScope<MachinePhase<M>>) {
+        self.phase_rule_scopes.push(scope);
+    }
+
+    /// Mark the most recently pushed invariant as phase-scoped so it appears only
+    /// under `phase_rules` (not duplicated under `invariants`) in `scope_summary()`.
+    pub(crate) fn mark_last_invariant_phase_scoped(&mut self) {
+        if let Some(last) = self.invariants.last_mut() {
+            last.phase_scoped = true;
+        }
+    }
+
+    /// Mark the most recently pushed post-condition as phase-scoped so it appears only
+    /// under `phase_rules` (not duplicated under `transitions`) in `scope_summary()`.
+    pub(crate) fn mark_last_post_phase_scoped(&mut self) {
+        if let Some(last) = self.post_conditions.last_mut() {
+            last.phase_scoped = true;
+        }
+    }
+
+    /// Extract proof-scope metadata from this rule set and resolved verification bounds.
+    pub(crate) fn extract_scope(
+        &self,
+        config: VerifyConfig,
+        used_state_key: bool,
+    ) -> ProofScope<MachinePhase<M>> {
+        let max_states = match config.mode {
+            Mode::Exhaustive { max_states } => max_states,
+            Mode::Auto => DEFAULT_AUTO_MAX_STATES,
+            Mode::Fuzz { .. } => 0,
+        };
+        self.extract_scope_parts(max_states, config.max_depth, used_state_key)
+    }
+
+    /// Extract proof-scope metadata from this rule set and explicit bounds.
+    pub(crate) fn extract_scope_parts(
+        &self,
+        max_states: usize,
+        max_depth: Option<usize>,
+        used_state_key: bool,
+    ) -> ProofScope<MachinePhase<M>> {
+        let invariants = self
+            .invariants
+            .iter()
+            .filter(|inv| !inv.phase_scoped)
+            .map(|inv| inv.name.clone().into_owned())
+            .collect();
+        let reachability = self
+            .reachability_targets
+            .iter()
+            .map(|(name, _)| name.clone().into_owned())
+            .collect();
+        let mut transitions: Vec<String> = self
+            .pre_conditions
+            .iter()
+            .map(|pre| pre.name.clone().into_owned())
+            .collect();
+        transitions.extend(
+            self.post_conditions
+                .iter()
+                .filter(|post| !post.phase_scoped)
+                .map(|post| post.name.clone().into_owned()),
+        );
+        ProofScope {
+            max_states,
+            max_depth,
+            used_state_key,
+            events: super::report::EventScope::Dynamic,
+            invariants,
+            reachability,
+            transitions,
+            phase_rules: self.phase_rule_scopes.clone(),
+        }
     }
 
     /// Enable vacuous phase-rule tracking for built-in `warn_vacuous_rules` lint.
@@ -549,6 +632,7 @@ impl<M: Machine> RuleSet<M> {
                     phases_reached: 0,
                     reached_phases: Vec::new(),
                     assumptions: self.assumption_names(),
+                    scope: ProofScope::default(),
                 }));
             }
         }
@@ -590,6 +674,7 @@ impl<M: Machine> RuleSet<M> {
                     phases_reached: 0,
                     reached_phases: Vec::new(),
                     assumptions: self.assumption_names(),
+                    scope: ProofScope::default(),
                 }));
             }
         }
@@ -620,6 +705,7 @@ impl<M: Machine> RuleSet<M> {
                     phases_reached: 0,
                     reached_phases: Vec::new(),
                     assumptions: self.assumption_names(),
+                    scope: ProofScope::default(),
                 }));
             }
         }

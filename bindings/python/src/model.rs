@@ -604,6 +604,73 @@ fn verify_impl(
         || state_key.is_some();
 
     let assumption_names: Vec<String> = assume_rules.iter().map(|r| r.name.clone()).collect();
+    let py_phase_label = |val: InternedVal| -> PyResult<String> {
+        let raw: String = ctx.get_py(py, val).bind(py).repr()?.extract()?;
+        Ok(raw
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .or_else(|| raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+            .map(str::to_owned)
+            .unwrap_or(raw))
+    };
+    let static_events_count = events
+        .cast::<PyStaticEvents>()
+        .ok()
+        .map(|s| s.borrow().events.bind(py).len());
+    let mut scope_reachability: Vec<String> = can_always_reach_rules
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    if can_always_reach_terminal {
+        scope_reachability.push("can_always_reach_terminal".to_owned());
+    }
+    let mut scope_transitions: Vec<String> = pre_rules.iter().map(|r| r.name.clone()).collect();
+    scope_transitions.extend(post_rules.iter().map(|r| r.name.clone()));
+    scope_transitions.extend(effect_requires_rules.iter().map(|r| r.name.clone()));
+    if terminal_immutable {
+        scope_transitions.push("terminal_immutable".to_owned());
+    }
+    let mut scope_phase_rules = Vec::new();
+    for r in &in_phase_interned {
+        scope_phase_rules.push(format!("{}:{}", py_phase_label(r.phase)?, r.name));
+    }
+    for r in &on_enter_interned {
+        scope_phase_rules.push(format!("enter({}):{}", py_phase_label(r.phase)?, r.name));
+    }
+    for r in &on_exit_interned {
+        scope_phase_rules.push(format!("exit({}):{}", py_phase_label(r.phase)?, r.name));
+    }
+    for r in &on_transition_interned {
+        scope_phase_rules.push(format!(
+            "{}->{}:{}",
+            py_phase_label(r.from_phase)?,
+            py_phase_label(r.to_phase)?,
+            r.name
+        ));
+    }
+    for &(from, to) in &forbid_transition_interned {
+        scope_phase_rules.push(format!(
+            "{}->{}:forbid_transition",
+            py_phase_label(from)?,
+            py_phase_label(to)?
+        ));
+    }
+    for &phase_val in &no_effects_in_interned {
+        scope_phase_rules.push(format!("{}:no_effects_in", py_phase_label(phase_val)?));
+    }
+    for r in &forbid_effect_in_interned {
+        scope_phase_rules.push(format!("{}:{}", py_phase_label(r.phase)?, r.name));
+    }
+    let scope_meta = crate::report::PyScopeMeta {
+        max_states,
+        max_depth,
+        used_state_key: state_key.is_some(),
+        static_events_count,
+        invariants: inv_rules.iter().map(|r| r.name.clone()).collect(),
+        reachability: scope_reachability,
+        transitions: scope_transitions,
+        phase_rules: scope_phase_rules,
+    };
 
     // Pure fuzz mode (max_states == 0 with fuzz enabled) skips BFS entirely.
     if let Some(f) = fuzz_opts
@@ -653,6 +720,7 @@ fn verify_impl(
             warn_dead_ends,
             expected_dead_events,
             lint_rules,
+            scope_meta,
         );
     }
 
@@ -683,6 +751,7 @@ fn verify_impl(
                 warn_dead_ends,
                 expected_dead_events,
                 lint_rules,
+                scope_meta,
             );
         }
 
@@ -755,6 +824,7 @@ fn verify_impl(
             warn_dead_ends,
             expected_dead_events,
             lint_rules,
+            scope_meta,
         );
     }
 
@@ -784,6 +854,7 @@ fn verify_impl(
             warn_dead_ends,
             expected_dead_events,
             lint_rules,
+            scope_meta,
         ),
         Ok(bfs_report) => {
             let f = fuzz_opts.unwrap();
@@ -832,6 +903,7 @@ fn verify_impl(
                 warn_dead_ends,
                 expected_dead_events,
                 lint_rules,
+                scope_meta,
             )
         }
         Err(failure) => {
@@ -899,6 +971,7 @@ fn verify_impl(
                 warn_dead_ends,
                 expected_dead_events,
                 lint_rules,
+                scope_meta,
             )
         }
     }

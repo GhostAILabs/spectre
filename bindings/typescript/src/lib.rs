@@ -1243,6 +1243,11 @@ fn finalize_verify_result(
     require_phases: Option<Vec<u32>>,
     warn_dead_ends: Option<bool>,
     lints: Option<Vec<JsRuleEntry>>,
+    rules: &RuleSet<JsMachine>,
+    effective_max_states: usize,
+    max_depth: Option<usize>,
+    static_events_count: Option<usize>,
+    has_state_key: bool,
 ) -> Result<JsVerifyReport> {
     if let Some(err) = take_runtime_error() {
         return Err(err);
@@ -1252,11 +1257,19 @@ fn finalize_verify_result(
     if report.assumptions.is_empty() {
         report.assumptions = assumption_names;
     }
+    report.set_binding_scope(
+        rules,
+        effective_max_states,
+        max_depth,
+        static_events_count,
+        has_state_key,
+    );
     apply_post_lints(env, &mut report, require_phases, warn_dead_ends, lints)?;
 
     let pretty = report.format_pretty();
     let compact = report.format_compact();
     let json = report.format_json();
+    let scope_summary = report.scope_summary();
     if let Some(err) = take_runtime_error() {
         return Err(err);
     }
@@ -1324,6 +1337,7 @@ fn finalize_verify_result(
         pretty,
         compact,
         json,
+        scope_summary,
     })
 }
 
@@ -1424,6 +1438,7 @@ pub struct JsVerifyOptions {
     pub state_key: Option<JsFunction>,
     pub fuzz_network: Option<JsFuzzNetwork>,
     pub classify_event: Option<JsFunction>,
+    pub static_events_count: Option<u32>,
 }
 
 #[napi(object)]
@@ -1483,6 +1498,7 @@ pub struct JsVerifyReport {
     pub pretty: String,
     pub compact: String,
     pub json: String,
+    pub scope_summary: String,
 }
 
 #[napi(object)]
@@ -1874,6 +1890,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
 
     let max_states = opts.max_states.map(|v| v as usize);
     let max_depth = opts.max_depth.map(|v| v as usize);
+    let static_events_count = opts.static_events_count.map(|v| v as usize);
     let fuzz_opts = opts.fuzz.map(|f| {
         (
             f.iterations
@@ -2046,6 +2063,10 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
             }
         }
     };
+    let effective_max_states = match fuzz_opts {
+        Some(_) if max_states == Some(0) => 0,
+        _ => max_states.unwrap_or(DEFAULT_AUTO_MAX_STATES),
+    };
     finalize_verify_result(
         env,
         result,
@@ -2053,6 +2074,11 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         require_phases,
         warn_dead_ends,
         lints,
+        &rules,
+        effective_max_states,
+        max_depth,
+        static_events_count,
+        has_state_key,
     )
 }
 

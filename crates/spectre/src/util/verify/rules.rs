@@ -3,6 +3,7 @@
 use core::fmt;
 use std::borrow::Cow;
 
+use crate::verify::PhaseRuleScope;
 use crate::verify::rules::{PhaseRuleTrigger, RuleOutcome, RuleSet, ensure};
 use crate::{HasPhase, Machine, MachinePhase};
 
@@ -33,13 +34,19 @@ impl<M: Machine> RuleSet<M> {
         let name: Cow<'static, str> = name.into();
         let err_name = name.clone();
         self.register_phase_rule_trigger(name.clone(), PhaseRuleTrigger::InPhase(phase.clone()));
-        self.invariant(name, move |state| {
+        self.register_phase_rule_scope(PhaseRuleScope::InPhase {
+            phase: phase.clone(),
+            name: name.clone().into_owned(),
+        });
+        let mut this = self.invariant(name, move |state| {
             if HasPhase::phase(state) == phase {
                 f(state).into_rule_result(&err_name)
             } else {
                 Ok(())
             }
-        })
+        });
+        this.mark_last_invariant_phase_scoped();
+        this
     }
 
     /// Add a state invariant forbidding the machine from ever reaching `phase`
@@ -80,13 +87,19 @@ impl<M: Machine> RuleSet<M> {
         let name: Cow<'static, str> = name.into();
         let err_name = name.clone();
         self.register_phase_rule_trigger(name.clone(), PhaseRuleTrigger::OnEnter(phase.clone()));
-        self.post(name, move |prev, ev, next, fx| {
+        self.register_phase_rule_scope(PhaseRuleScope::OnEnter {
+            phase: phase.clone(),
+            name: name.clone().into_owned(),
+        });
+        let mut this = self.post(name, move |prev, ev, next, fx| {
             if HasPhase::phase(prev) != phase && HasPhase::phase(next) == phase {
                 f(prev, ev, next, fx).into_rule_result(&err_name)
             } else {
                 Ok(())
             }
-        })
+        });
+        this.mark_last_post_phase_scoped();
+        this
     }
 
     /// Add a phase-scoped post-condition that runs `f(prev, ev, next, fx)` whenever
@@ -110,13 +123,19 @@ impl<M: Machine> RuleSet<M> {
         let name: Cow<'static, str> = name.into();
         let err_name = name.clone();
         self.register_phase_rule_trigger(name.clone(), PhaseRuleTrigger::OnExit(phase.clone()));
-        self.post(name, move |prev, ev, next, fx| {
+        self.register_phase_rule_scope(PhaseRuleScope::OnExit {
+            phase: phase.clone(),
+            name: name.clone().into_owned(),
+        });
+        let mut this = self.post(name, move |prev, ev, next, fx| {
             if HasPhase::phase(prev) == phase && HasPhase::phase(next) != phase {
                 f(prev, ev, next, fx).into_rule_result(&err_name)
             } else {
                 Ok(())
             }
-        })
+        });
+        this.mark_last_post_phase_scoped();
+        this
     }
 
     /// Add a phase-scoped post-condition that runs `f(prev, ev, next, fx)` whenever
@@ -143,13 +162,20 @@ impl<M: Machine> RuleSet<M> {
             name.clone(),
             PhaseRuleTrigger::OnTransition(from.clone(), to.clone()),
         );
-        self.post(name, move |prev, ev, next, fx| {
+        self.register_phase_rule_scope(PhaseRuleScope::OnTransition {
+            from: from.clone(),
+            to: to.clone(),
+            name: name.clone().into_owned(),
+        });
+        let mut this = self.post(name, move |prev, ev, next, fx| {
             if HasPhase::phase(prev) == from && HasPhase::phase(next) == to {
                 f(prev, ev, next, fx).into_rule_result(&err_name)
             } else {
                 Ok(())
             }
-        })
+        });
+        this.mark_last_post_phase_scoped();
+        this
     }
 
     /// Add a post-condition enforcing that every phase transition `(old_phase, next_phase)`
@@ -194,13 +220,19 @@ impl<M: Machine> RuleSet<M> {
     {
         let name: Cow<'static, str> = format!("forbid_transition({from:?} -> {to:?})").into();
         self.register_phase_rule_trigger(name.clone(), PhaseRuleTrigger::InPhase(from.clone()));
-        self.post(name, move |prev, _ev, next, _fx| {
+        self.register_phase_rule_scope(PhaseRuleScope::ForbidTransition {
+            from: from.clone(),
+            to: to.clone(),
+        });
+        let mut this = self.post(name, move |prev, _ev, next, _fx| {
             if HasPhase::phase(prev) == from && HasPhase::phase(next) == to {
                 Err(format!("forbidden transition {from:?} -> {to:?}"))
             } else {
                 Ok(())
             }
-        })
+        });
+        this.mark_last_post_phase_scoped();
+        this
     }
 
     /// Add a post-condition forbidding any effects from being emitted by transitions
@@ -215,13 +247,18 @@ impl<M: Machine> RuleSet<M> {
     {
         let name: Cow<'static, str> = format!("no_effects_in({phase:?})").into();
         self.register_phase_rule_trigger(name.clone(), PhaseRuleTrigger::InPhase(phase.clone()));
-        self.post(name, move |prev, _ev, _next, effects| {
+        self.register_phase_rule_scope(PhaseRuleScope::NoEffectsIn {
+            phase: phase.clone(),
+        });
+        let mut this = self.post(name, move |prev, _ev, _next, effects| {
             if HasPhase::phase(prev) == phase && !effects.is_empty() {
                 Err(format!("emitted effect(s) while in phase {phase:?}"))
             } else {
                 Ok(())
             }
-        })
+        });
+        this.mark_last_post_phase_scoped();
+        this
     }
 
     /// Add a post-condition forbidding any effect matching `pred` from being emitted
@@ -242,9 +279,15 @@ impl<M: Machine> RuleSet<M> {
     {
         let name: Cow<'static, str> = name.into();
         self.register_phase_rule_trigger(name.clone(), PhaseRuleTrigger::InPhase(phase.clone()));
-        self.post(name, move |prev, _ev, _next, effects| {
+        self.register_phase_rule_scope(PhaseRuleScope::ForbidEffectIn {
+            phase: phase.clone(),
+            name: name.clone().into_owned(),
+        });
+        let mut this = self.post(name, move |prev, _ev, _next, effects| {
             !(HasPhase::phase(prev) == phase && effects.iter().any(&pred))
-        })
+        });
+        this.mark_last_post_phase_scoped();
+        this
     }
 
     /// Add a post-condition requiring that whenever any emitted effect satisfies `is_effect`,

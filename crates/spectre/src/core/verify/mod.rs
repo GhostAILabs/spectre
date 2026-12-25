@@ -38,8 +38,10 @@ pub(crate) type SeededRunResult<M> = Result<
 
 pub use crate::StepOutcome;
 pub use proof::{Proof, ReplayOutcome};
+pub(crate) use report::PhaseRuleScope;
 pub use report::{
     FuzzRepro, LintWarning, TraceStep, VerifyReport, VerifyResultExt, Violation, ViolationKind,
+    render_scope_summary_v1,
 };
 pub use rules::RuleSet;
 

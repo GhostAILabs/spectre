@@ -124,6 +124,7 @@ pub(crate) fn make_reachability_violation<M: Machine>(
         phases_reached: 0,
         reached_phases: Vec::new(),
         assumptions: Vec::new(),
+        scope: Default::default(),
     })
 }
 
@@ -784,6 +785,7 @@ where
         lints,
         violation: None,
         fuzz_only: false,
+        scope: Default::default(),
     };
     let diag = RunDiagnostics {
         phase_rule_hits: local_phase_hits,

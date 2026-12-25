@@ -1024,6 +1024,7 @@ function hydrateReport(raw, bridge, isFuzzing = false) {
   const pretty = raw.pretty;
   const compact = raw.compact;
   const json = raw.json;
+  const scopeSummary = raw.scopeSummary;
   const report = {
     ok: raw.ok,
     statesExplored: raw.statesExplored,
@@ -1067,6 +1068,9 @@ function hydrateReport(raw, bridge, isFuzzing = false) {
     },
     formatJson() {
       return json;
+    },
+    scopeSummary() {
+      return scopeSummary;
     },
     missingPhases: buildMissingPhasesFn(reachedPhases),
   };
@@ -1725,11 +1729,14 @@ class Machine {
 
     if (spec.events === undefined) {
       this._events = undefined;
+      this._staticEventsCount = undefined;
     } else if (typeof spec.events === "function") {
       this._events = spec.events;
+      this._staticEventsCount = undefined;
     } else if (Array.isArray(spec.events)) {
       const staticEvents = spec.events.slice();
       this._events = () => staticEvents;
+      this._staticEventsCount = staticEvents.length;
     } else {
       throw new TypeError(
         "Machine: events must be a function (state) => Event[] or an array of events"
@@ -2210,6 +2217,7 @@ class Machine {
       stateKey: bridge.stateKeyFn,
       fuzzNetwork,
       classifyEvent,
+      staticEventsCount: this._staticEventsCount,
     });
     return hydrateReport(raw, bridge, fuzz !== undefined);
   }

@@ -4,6 +4,153 @@ use std::collections::BTreeMap;
 pub(crate) use crate::fmt_util::write_json_str;
 use crate::{HasPhase, Machine, MachinePhase};
 
+/// Internal event generation kind captured for [`VerifyReport::scope_summary`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum EventScope {
+    #[default]
+    Dynamic,
+    Finite(usize),
+}
+
+/// Internal phase-scoped rule descriptor captured for [`VerifyReport::scope_summary`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PhaseRuleScope<P> {
+    InPhase { phase: P, name: String },
+    OnEnter { phase: P, name: String },
+    OnExit { phase: P, name: String },
+    OnTransition { from: P, to: P, name: String },
+    ForbidTransition { from: P, to: P },
+    NoEffectsIn { phase: P },
+    ForbidEffectIn { phase: P, name: String },
+}
+
+fn format_phase_label(phase: &impl fmt::Debug) -> String {
+    let raw = format!("{phase:?}");
+    raw.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .map(str::to_owned)
+        .unwrap_or(raw)
+}
+
+impl<P: fmt::Debug> PhaseRuleScope<P> {
+    fn format_entry(&self) -> String {
+        match self {
+            Self::InPhase { phase, name } => format!("{}:{name}", format_phase_label(phase)),
+            Self::OnEnter { phase, name } => {
+                format!("enter({}):{name}", format_phase_label(phase))
+            }
+            Self::OnExit { phase, name } => {
+                format!("exit({}):{name}", format_phase_label(phase))
+            }
+            Self::OnTransition { from, to, name } => format!(
+                "{}->{}:{name}",
+                format_phase_label(from),
+                format_phase_label(to)
+            ),
+            Self::ForbidTransition { from, to } => format!(
+                "{}->{}:forbid_transition",
+                format_phase_label(from),
+                format_phase_label(to)
+            ),
+            Self::NoEffectsIn { phase } => {
+                format!("{}:no_effects_in", format_phase_label(phase))
+            }
+            Self::ForbidEffectIn { phase, name } => {
+                format!("{}:{name}", format_phase_label(phase))
+            }
+        }
+    }
+}
+
+/// Internal proof-scope metadata captured on [`VerifyReport`] for [`VerifyReport::scope_summary`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProofScope<P> {
+    pub(crate) max_states: usize,
+    pub(crate) max_depth: Option<usize>,
+    pub(crate) used_state_key: bool,
+    pub(crate) events: EventScope,
+    pub(crate) invariants: Vec<String>,
+    pub(crate) reachability: Vec<String>,
+    pub(crate) transitions: Vec<String>,
+    pub(crate) phase_rules: Vec<PhaseRuleScope<P>>,
+}
+
+impl<P> Default for ProofScope<P> {
+    fn default() -> Self {
+        Self {
+            max_states: 0,
+            max_depth: None,
+            used_state_key: false,
+            events: EventScope::Dynamic,
+            invariants: Vec::new(),
+            reachability: Vec::new(),
+            transitions: Vec::new(),
+            phase_rules: Vec::new(),
+        }
+    }
+}
+
+/// Render the canonical `spectre proof-scope v1` summary block from explicit parts.
+///
+/// Hidden plumbing shared by Rust, Python, and TypeScript bindings so all three
+/// surfaces emit byte-identical output.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn render_scope_summary_v1(
+    max_states: usize,
+    max_depth: Option<usize>,
+    exhaustive: bool,
+    used_state_key: bool,
+    static_events_count: Option<usize>,
+    invariants: &[String],
+    reachability: &[String],
+    transitions: &[String],
+    phase_rules: &[String],
+    assumptions: &[String],
+) -> String {
+    fn write_sorted_list(out: &mut String, label: &str, items: &[String]) {
+        let mut sorted: Vec<&str> = items.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        out.push('\n');
+        out.push_str(label);
+        out.push_str(": [");
+        for (idx, item) in sorted.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(item);
+        }
+        out.push(']');
+    }
+
+    let mut out = String::with_capacity(256);
+    out.push_str("spectre proof-scope v1\nbounds: max_states=");
+    let _ = write!(out, "{max_states} max_depth=");
+    match max_depth {
+        Some(d) => {
+            let _ = write!(out, "{d}");
+        }
+        None => out.push_str("none"),
+    }
+    let _ = write!(out, " exhaustive={exhaustive}");
+    out.push_str("\nstate_key: ");
+    out.push_str(if used_state_key { "custom" } else { "identity" });
+    out.push_str("\nevents: ");
+    match static_events_count {
+        Some(n) => {
+            let _ = write!(out, "finite({n})");
+        }
+        None => out.push_str("dynamic"),
+    }
+    write_sorted_list(&mut out, "invariants", invariants);
+    write_sorted_list(&mut out, "reachability", reachability);
+    write_sorted_list(&mut out, "transitions", transitions);
+    write_sorted_list(&mut out, "phase_rules", phase_rules);
+    write_sorted_list(&mut out, "assumptions", assumptions);
+    out
+}
+
 /// Category of verification rule that failed.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,6 +393,8 @@ pub struct Violation<M: Machine> {
     pub reached_phases: Vec<MachinePhase<M>>,
     /// Names of assumptions registered on the [`super::RuleSet`] during verification.
     pub assumptions: Vec<String>,
+    /// Internal proof-scope metadata captured during verification.
+    pub(crate) scope: ProofScope<MachinePhase<M>>,
 }
 
 impl<M: Machine> Violation<M> {
@@ -274,6 +423,7 @@ impl<M: Machine> Violation<M> {
             phases_reached: 0,
             reached_phases: Vec::new(),
             assumptions: Vec::new(),
+            scope: ProofScope::default(),
         }
     }
 
@@ -339,6 +489,7 @@ impl<M: Machine> Clone for Violation<M> {
             phases_reached: self.phases_reached,
             reached_phases: self.reached_phases.clone(),
             assumptions: self.assumptions.clone(),
+            scope: self.scope.clone(),
         }
     }
 }
@@ -490,6 +641,8 @@ pub struct VerifyReport<M: Machine> {
     pub violation: Option<Violation<M>>,
     /// Internal flag set when verification ran in fuzz-only mode (no BFS pass).
     pub(crate) fuzz_only: bool,
+    /// Internal proof-scope metadata captured for [`Self::scope_summary`].
+    pub(crate) scope: ProofScope<MachinePhase<M>>,
 }
 
 impl<M: Machine> Default for VerifyReport<M> {
@@ -509,6 +662,7 @@ impl<M: Machine> Default for VerifyReport<M> {
             lints: Vec::new(),
             violation: None,
             fuzz_only: false,
+            scope: ProofScope::default(),
         }
     }
 }
@@ -530,6 +684,7 @@ impl<M: Machine> Clone for VerifyReport<M> {
             lints: self.lints.clone(),
             violation: self.violation.clone(),
             fuzz_only: self.fuzz_only,
+            scope: self.scope.clone(),
         }
     }
 }
@@ -636,16 +791,74 @@ impl<M: Machine> VerifyReport<M> {
     pub fn from_result(result: super::VerifyResult<M>) -> Self {
         match result {
             Ok(report) => report,
-            Err(violation) => Self {
-                states_explored: violation.states_explored,
-                transitions_explored: violation.transitions_explored,
-                phases_reached: violation.phases_reached,
-                reached_phases: violation.reached_phases.clone(),
-                assumptions: violation.assumptions.clone(),
-                violation: Some(*violation),
-                ..Self::default()
-            },
+            Err(violation) => {
+                let scope = violation.scope.clone();
+                let used_state_key = scope.used_state_key;
+                Self {
+                    states_explored: violation.states_explored,
+                    transitions_explored: violation.transitions_explored,
+                    phases_reached: violation.phases_reached,
+                    used_state_key,
+                    reached_phases: violation.reached_phases.clone(),
+                    assumptions: violation.assumptions.clone(),
+                    violation: Some(*violation),
+                    scope,
+                    ..Self::default()
+                }
+            }
         }
+    }
+
+    /// Render a deterministic, diffable plain-text summary of what this proof checked
+    /// (`spectre proof-scope v1`), suitable for snapshot tests and PR review diffs.
+    #[must_use]
+    pub fn scope_summary(&self) -> String
+    where
+        MachinePhase<M>: fmt::Debug,
+    {
+        let phase_rules: Vec<String> = self
+            .scope
+            .phase_rules
+            .iter()
+            .map(PhaseRuleScope::format_entry)
+            .collect();
+        let static_events_count = match self.scope.events {
+            EventScope::Dynamic => None,
+            EventScope::Finite(n) => Some(n),
+        };
+        render_scope_summary_v1(
+            self.scope.max_states,
+            self.scope.max_depth,
+            self.exhaustive,
+            self.used_state_key || self.scope.used_state_key,
+            static_events_count,
+            &self.scope.invariants,
+            &self.scope.reachability,
+            &self.scope.transitions,
+            &phase_rules,
+            &self.assumptions,
+        )
+    }
+
+    /// Attach binding-provided scope metadata for [`Self::scope_summary`].
+    ///
+    /// Hidden plumbing for language bindings; not part of the public semver API.
+    #[doc(hidden)]
+    pub fn set_binding_scope(
+        &mut self,
+        rules: &super::RuleSet<M>,
+        max_states: usize,
+        max_depth: Option<usize>,
+        static_events_count: Option<usize>,
+        used_state_key: bool,
+    ) {
+        self.used_state_key = used_state_key;
+        let mut scope = rules.extract_scope_parts(max_states, max_depth, used_state_key);
+        scope.events = match static_events_count {
+            Some(n) => EventScope::Finite(n),
+            None => EventScope::Dynamic,
+        };
+        self.scope = scope;
     }
 
     /// Render a `rustc`-style human-readable report.

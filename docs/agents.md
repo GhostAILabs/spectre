@@ -73,6 +73,7 @@ The balance looks valid after both steps. The second effect is the first sign of
 
 - Keep the failing trace as a regression test. Assert the expected effects, not just the final balance.
 - Rerun verification with the original settings. Report the search limits, completeness, warnings and assumptions.
+- Snapshot or diff `report.scope_summary()` (Rust/Python) / `report.scopeSummary()` (TypeScript) in PR review so reviewers can see at a glance if bounds, `state_key`, event generation, rules, or assumptions changed.
 - Run the driver integration tests separately. List any provider behavior that remains untested and flag changes to the machine or rules for human review.
 
 Previous: [Tutorials](tutorials.md) | Next: [Conformance reference](conformance.md)
