@@ -2134,5 +2134,90 @@ class TestAutoModeReportParity(unittest.TestCase):
         self.assertNotIn("vacuous_rule", [w.rule for w in auto.lints])
 
 
+class TestEnvelopeKeyRegressions(unittest.TestCase):
+    def test_unnamed_flag_combinations_get_distinct_keys(self) -> None:
+        import enum
+        from unittest import mock
+
+        from spectre.core.system import _canonical_value_key
+
+        class Perm(enum.Flag):
+            R = 1
+            W = 2
+            X = 4
+
+        rw, rx = Perm.R | Perm.W, Perm.R | Perm.X
+        self.assertNotEqual(_canonical_value_key(rw), _canonical_value_key(rx))
+        # Older Pythons give composite flags `name is None`; force that shape so the
+        # regression is exercised on every interpreter.
+        with mock.patch.object(Perm, "name", None, create=True):
+            self.assertIsNone(rw.name)
+            self.assertNotEqual(_canonical_value_key(rw), _canonical_value_key(rx))
+            self.assertEqual(_canonical_value_key(rw), _canonical_value_key(Perm.W | Perm.R))
+        self.assertNotEqual(_canonical_value_key(Perm.R), _canonical_value_key(Perm.W))
+
+    def test_builtin_scalar_subclasses_are_never_deduplicated(self) -> None:
+        from spectre.core.system import _canonical_value_key, _envelope_dedup_keys
+
+        class Loud(str):
+            def __str__(self) -> str:
+                return "same"
+
+            __repr__ = __str__
+
+        class Tagged(int):
+            __repr__ = lambda self: "same"  # noqa: E731
+
+        class Blob(bytes):
+            __repr__ = lambda self: "same"  # noqa: E731
+
+        for a, b in ((Loud("a"), Loud("b")), (Tagged(1), Tagged(2)), (Blob(b"a"), Blob(b"b"))):
+            with self.subTest(type=type(a).__name__):
+                opaque = [False]
+                _canonical_value_key(a, opaque)
+                self.assertTrue(opaque[0])
+                envs = [{"from": "a", "to": "b", "event": ev} for ev in (a, b)]
+                self.assertEqual(_envelope_dedup_keys(envs), [None, None])
+        # Plain builtins keep structural, deduplicable keys.
+        plain = [{"from": "a", "to": "b", "event": ev} for ev in ("x", "x")]
+        keys = _envelope_dedup_keys(plain)
+        self.assertIsNotNone(keys[0])
+        self.assertEqual(keys[0], keys[1])
+
+
+class TestAutoModeDeadEvents(unittest.TestCase):
+    @staticmethod
+    def _machine() -> spectre.Machine:
+        def transition(s: int, ev: str):
+            if ev == "inc":
+                return (s + 1, []) if s < 50 else None
+            if ev == "boot":
+                # Active only in the initial state; inert everywhere else.
+                return (s, ["booted"] if s == 0 else [])
+            return (s, [])  # "noop" never does anything
+
+        return spectre.Machine(
+            init=0,
+            transition=transition,
+            events=["inc", "boot", "noop"],
+            phase=lambda _s: "p",
+        ).warn_dead_events()
+
+    def test_dead_events_use_activity_from_both_phases(self) -> None:
+        # BFS always sees `boot` emit an effect at the initial state. A single fuzz
+        # walk often only sees it inert; the combined run must still not call it dead.
+        for seed in range(1, 9):
+            with self.subTest(rng_seed=seed):
+                fuzz = spectre.FuzzOptions(iterations=1, max_steps=64, rng_seed=seed)
+                auto = self._machine().verify(5, fuzz=fuzz)
+                self.assertTrue(auto.ok)
+                self.assertFalse(auto.exhaustive)
+                dead = [w.message for w in auto.lints if w.rule == "dead_events"]
+                self.assertEqual(len(dead), 1)
+                self.assertIn("1 dead event(s)", dead[0])
+                self.assertIn("noop", dead[0])
+                self.assertNotIn("boot", dead[0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -65,20 +65,22 @@ def _canonical_value_key(val: Any, opaque: list[bool] | None = None) -> str:
     if ty is str:
         return "S:" + json.dumps(val)
     if isinstance(val, enum.Enum):
-        return f"E:{_type_tag(val)}:{json.dumps(val.name)}"
-    if isinstance(val, int):
-        return f"I:{int(val)}"
-    if isinstance(val, float):
+        if val.name is not None:
+            return f"E:{_type_tag(val)}:{json.dumps(val.name)}"
+        # Unnamed `enum.Flag` combinations have no name; their value tells them apart.
+        return f"E:{_type_tag(val)}:#{_canonical_value_key(val.value, opaque)}"
+    # Builtin scalars are matched by exact type. A subclass can carry extra state or
+    # override `__str__`/`__eq__`, so it falls through to the opaque `repr` key below
+    # and is never deduplicated against another payload.
+    if ty is float:
         if math.isnan(val):
             return "F:NaN"
         if val == 0.0:
             return "F:-0.0" if math.copysign(1.0, val) < 0 else "F:0.0"
         return f"F:{float(val)!r}"
-    if isinstance(val, str):
-        return "S:" + json.dumps(str(val))
-    if isinstance(val, bytes):
+    if ty is bytes:
         return "Y:" + val.hex()
-    if isinstance(val, bytearray):
+    if ty is bytearray:
         return "A:" + val.hex()
     if isinstance(val, tuple):
         body = ",".join(_canonical_value_key(x, opaque) for x in val)

@@ -160,6 +160,12 @@ function getNative() {
  * Preserves own `undefined` properties and uses `#`-tagged encodings for special
  * JS values so they can never collide with ordinary plain objects.
  */
+/** True for canonical array index keys ("0", "17"), false for expandos ("tag", "01"). */
+function isArrayIndexKey(key) {
+  const n = Number(key);
+  return Number.isInteger(n) && n >= 0 && n < 4294967295 && String(n) === key;
+}
+
 function canonicalize(value) {
   if (value === null) {
     return "null";
@@ -187,9 +193,10 @@ function canonicalize(value) {
   if (Array.isArray(value)) {
     const len = value.length;
     // Own enumerable string keys beyond the indices (`arr.tag = 1`) are part of the
-    // value: `Object.keys` lists present indices first, so any surplus is expando state.
+    // value. `Object.keys` lists index keys first, so expandos are the trailing
+    // non-index keys. Counting present elements instead would miss them whenever an
+    // index is non-enumerable or inherited.
     const keys = Object.keys(value);
-    let present = len;
     let out;
     if (
       len === 2 &&
@@ -211,7 +218,6 @@ function canonicalize(value) {
         } else {
           // Sparse holes (`[ , ]`) are distinct from explicit `[undefined]`.
           out += "#hole";
-          present--;
         }
       }
       out += "]";
@@ -221,10 +227,12 @@ function canonicalize(value) {
         "symbol-keyed properties cannot be safely canonicalized; use string keys or a custom stateKey"
       );
     }
-    if (keys.length === present) return out;
+    let firstExpando = keys.length;
+    while (firstExpando > 0 && !isArrayIndexKey(keys[firstExpando - 1])) firstExpando--;
+    if (firstExpando === keys.length) return out;
     let props = "";
-    for (let i = present; i < keys.length; i++) {
-      if (i > present) props += ",";
+    for (let i = firstExpando; i < keys.length; i++) {
+      if (i > firstExpando) props += ",";
       const k = keys[i];
       props += `${JSON.stringify(k)}:${canonicalize(value[k])}`;
     }

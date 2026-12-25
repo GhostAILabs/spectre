@@ -672,6 +672,8 @@ pub(crate) struct PyVerifyContext {
     pub(crate) observed_phases: DenseSet,
     pub(crate) observed_phase_order: Vec<InternedVal>,
     pub(crate) observed_events: DenseSet,
+    /// Per event id: whether any transition on it changed state or emitted effects.
+    pub(crate) event_activity: FxHashMap<usize, bool>,
     pub(crate) scratch: String,
     pub(crate) py_err: Option<PyErr>,
     pub(crate) fuzz_network: Option<SpectreNetwork>,
@@ -705,6 +707,7 @@ impl PyVerifyContext {
             observed_phases: DenseSet::with_capacity(64),
             observed_phase_order: Vec::with_capacity(64),
             observed_events: DenseSet::with_capacity(64),
+            event_activity: FxHashMap::default(),
             scratch: String::with_capacity(128),
             py_err: None,
             fuzz_network: None,
@@ -1010,7 +1013,17 @@ impl Machine for PyMachine {
             })();
 
             match result {
-                Ok(pair) => pair,
+                Ok(pair) => {
+                    let active = pair
+                        .as_ref()
+                        .is_some_and(|(next, effects)| next != state || !effects.is_empty());
+                    ACTIVE_CTX.with(|slot| {
+                        if let Some(ctx) = slot.borrow_mut().as_mut() {
+                            *ctx.event_activity.entry(event.0).or_insert(false) |= active;
+                        }
+                    });
+                    pair
+                }
                 Err(err) => {
                     record_py_err(err);
                     None

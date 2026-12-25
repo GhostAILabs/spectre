@@ -2393,3 +2393,60 @@ describe("Auto mode report parity", () => {
     expect(auto.lints.map((w) => w.rule)).not.toContain("vacuous_rule");
   });
 });
+
+describe("Review regressions: array expandos and Auto dead events", () => {
+  test("array expandos count even when an index is non-enumerable", () => {
+    // Seeded bug: a hidden index used to make the expando look like an index key,
+    // so `budget` was dropped and every state collapsed into the initial one.
+    type Tagged = number[] & { budget?: number };
+    const tagged = (budget: number): Tagged => {
+      const arr: Tagged = [1, 2];
+      Object.defineProperty(arr, 1, { value: 2, enumerable: false });
+      arr.budget = budget;
+      return arr;
+    };
+    const model = new Machine<Tagged, string>({
+      init: tagged(2),
+      transition: (s, ev) =>
+        ev === "spend" && (s.budget ?? 0) > 0 ? [tagged(s.budget! - 1), []] : null,
+      events: ["spend"],
+      phase: () => "p",
+    }).invariant("budget_never_exhausted", (s) => (s.budget ?? 0) > 0);
+
+    const rep = model.verify(100);
+    expect(rep.ok).toBe(false);
+    expect(rep.violation?.rule).toBe("budget_never_exhausted");
+    expect(rep.violation?.trace).toEqual(["spend", "spend"]);
+  });
+
+  test("Auto dead events use activity from both phases", () => {
+    const build = () =>
+      new Machine<number, string>({
+        init: 0,
+        transition: (s, ev) => {
+          if (ev === "inc") return s < 50 ? [s + 1, []] : null;
+          // `boot` is active only in the initial state; `noop` never is.
+          if (ev === "boot") return [s, s === 0 ? ["booted"] : []];
+          return [s, []];
+        },
+        events: ["inc", "boot", "noop"],
+        phase: () => "p",
+      }).warnDeadEvents();
+
+    // BFS always sees `boot` emit an effect; a single fuzz walk often only sees it
+    // inert. The combined run must not call it dead, and must still flag `noop`.
+    for (let rngSeed = 1; rngSeed <= 8; rngSeed++) {
+      const auto = build().verify({
+        maxStates: 5,
+        fuzz: { iterations: 1, maxSteps: 64, rngSeed },
+      });
+      expect(auto.ok).toBe(true);
+      expect(auto.exhaustive).toBe(false);
+      const dead = auto.lints.filter((w) => w.rule === "dead_events").map((w) => w.message);
+      expect(dead.length).toBe(1);
+      expect(dead[0]).toContain("1 dead event(s)");
+      expect(dead[0]).toContain("noop");
+      expect(dead[0]).not.toContain("boot");
+    }
+  });
+});

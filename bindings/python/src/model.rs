@@ -504,6 +504,7 @@ fn merge_auto_lints(
             .and_then(Option::take)
     };
     let mut merged = Vec::new();
+    let mut any_dead_lint = false;
     for lint in bfs_lints {
         match lint.rule.as_str() {
             // Valid for the combined run only if the fuzz phase agrees: a phase rule
@@ -518,9 +519,8 @@ fn merge_auto_lints(
                 Some(fuzz_hb) if fuzz_max_branching > bfs_max_branching => merged.push(fuzz_hb),
                 _ => merged.push(lint),
             },
-            // Each phase tracks dead events separately; the fuzz phase's view is kept
-            // when it has one (appended below).
-            "dead_events" => {}
+            // Recomputed below from the activity both phases recorded together.
+            "dead_events" => any_dead_lint = true,
             _ => {
                 let _ = take_fuzz(&|w| *w == lint);
                 merged.push(lint);
@@ -531,9 +531,52 @@ fn merge_auto_lints(
         fuzz_lints
             .into_iter()
             .flatten()
-            .filter(|w| w.rule != "vacuous_rule" && w.rule != "empty_exploration"),
+            .filter(|w| w.rule != "vacuous_rule" && w.rule != "empty_exploration")
+            .filter(|w| {
+                let dead = w.rule == "dead_events";
+                any_dead_lint |= dead;
+                !dead
+            }),
     );
+    // An event is dead for the combined run only if no transition on it, in either
+    // phase, changed state or emitted effects. If neither phase warned, every event
+    // was already active within a single phase.
+    if any_dead_lint {
+        let dead = combined_dead_events();
+        if !dead.is_empty() {
+            merged.push(SpectreLintWarning::new(
+                "dead_events",
+                format!(
+                    "{} dead event(s) never mutated state or emitted effects: {}",
+                    dead.len(),
+                    dead.join(", ")
+                ),
+            ));
+        }
+    }
     merged
+}
+
+/// Sorted names of events whose transitions never changed state or emitted effects
+/// across every engine phase run under the active verification context.
+fn combined_dead_events() -> Vec<String> {
+    let activity: Vec<(usize, bool)> = ACTIVE_CTX.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|ctx| ctx.event_activity.iter().map(|(k, v)| (*k, *v)).collect())
+            .unwrap_or_default()
+    });
+    let mut by_name: BTreeMap<String, bool> = BTreeMap::new();
+    for (id, active) in activity {
+        *by_name
+            .entry(format!("{:?}", InternedVal(id)))
+            .or_insert(false) |= active;
+    }
+    by_name
+        .into_iter()
+        .filter(|(_name, active)| !active)
+        .map(|(name, _active)| name)
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
