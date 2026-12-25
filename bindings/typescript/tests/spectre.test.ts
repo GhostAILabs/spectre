@@ -1298,8 +1298,14 @@ describe("spectre-fsm", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "spectre-native-test-"));
     try {
       fs.copyFileSync(path.join(__dirname, "..", "index.js"), path.join(tmpDir, "index.js"));
-      fs.copyFileSync(path.join(__dirname, "..", "smt_types.js"), path.join(tmpDir, "smt_types.js"));
-      fs.copyFileSync(path.join(__dirname, "..", "system.js"), path.join(tmpDir, "system.js"));
+      fs.mkdirSync(path.join(tmpDir, "core"));
+      for (const f of ["machine.js", "system.js", "smt.js"]) {
+        fs.copyFileSync(path.join(__dirname, "..", "core", f), path.join(tmpDir, "core", f));
+      }
+      fs.mkdirSync(path.join(tmpDir, "util"));
+      for (const f of ["network.js", "concurrency.js"]) {
+        fs.copyFileSync(path.join(__dirname, "..", "util", f), path.join(tmpDir, "util", f));
+      }
       fs.writeFileSync(path.join(tmpDir, "spectre_js.node"), "not a valid ELF/Mach-O binary");
       const proc = Bun.spawnSync(
         [

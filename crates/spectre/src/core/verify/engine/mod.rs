@@ -112,16 +112,7 @@ fn dispatch_verify_mode<M: Machine>(
                 rng_seed: seed,
             };
             match run_fuzz(fuzz_opts, FxHashSet::default()) {
-                Ok((mut report, _phases, diag)) => {
-                    if rules.checks_dead_ends() {
-                        report.lints.push(LintWarning {
-                            rule: "warn_dead_ends".to_owned(),
-                            message: "warn_dead_ends skipped in fuzz mode (dead-end detection requires BFS)"
-                                .to_owned(),
-                        });
-                    }
-                    (report, diag)
-                }
+                Ok((report, _phases, diag)) => (report, diag),
                 Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
             }
         }
@@ -182,6 +173,7 @@ fn dispatch_verify_mode<M: Machine>(
                     assumptions: rules.assumption_names(),
                     lints: bfs_report.lints,
                     violation: None,
+                    fuzz_only: false,
                 };
                 (combined, bfs_diag)
             }

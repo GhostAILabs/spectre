@@ -19,11 +19,12 @@ default = ["derive"]
 derive = ["dep:spectre-macros"]
 verify = []
 smt = ["verify"]
-tokio = ["dep:tokio"]
 
 [dependencies]
 spectre-macros = { version = "0.0.1-alpha.3", path = "../spectre-macros", optional = true }
-tokio = { version = "1", features = ["sync", "time", "macros", "rt"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["sync", "macros", "rt"] }
 
 [package.metadata.docs.rs]
 all-features = true

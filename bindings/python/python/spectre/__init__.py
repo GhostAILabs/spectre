@@ -6,14 +6,12 @@ from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, S
 import inspect
 from typing import Any, Literal, Protocol, Union
 
-from ._native import (
+from .core.machine import (
     BuiltIn,
     Cvc5,
     FuzzOptions,
     LintWarning,
-    LockOrderReport,
     Machine,
-    PhaseGraph,
     Preview,
     SmtConfig,
     SmtReport,
@@ -22,9 +20,8 @@ from ._native import (
     VerifyReport,
     Violation,
     Z3,
-    check_lock_order,
 )
-from ._smt_types import (
+from .core.smt import (
     Bool as _SmtBool,
     Enum as _SmtEnum,
     I32 as _SmtI32,
@@ -39,7 +36,9 @@ from ._smt_types import (
     when as _smt_when,
     when_with as _smt_when_with,
 )
-from ._system import Network, System, util
+from .core.system import Network, System
+from .util import util
+from .util.concurrency import LockOrderReport, PhaseGraph, check_lock_order
 
 RuleResult = Union[bool, str]
 TransitionFn = Callable[..., Union[tuple[Any, Iterable[Any]], None]]

@@ -1,23 +1,20 @@
-//! Verification rule primitives (Layer 0), derived utilities (Layer 1),
-//! and built-in graph diagnostic lints.
+//! Core Layer 0 verification primitives on [`RuleSet`].
 //!
 //! # Architecture
 //!
-//! - **Layer 0 (`primitives`)**: Minimal verification primitives on [`RuleSet`]:
-//!   [`RuleSet::invariant`], [`RuleSet::pre`], [`RuleSet::post`],
-//!   [`RuleSet::can_always_reach`], [`RuleSet::count_transitions`],
-//!   [`RuleSet::track_max`], and [`RuleSet::lint`].
-//! - **Layer 1 (`derived`)**: Ergonomic derived helpers (`never`, `in_phase`,
+//! - **Core (`primitives`)**: Minimal Layer 0 verification primitives on [`RuleSet`]:
+//!   [`RuleSet::assume`], [`RuleSet::invariant`], [`RuleSet::pre`],
+//!   [`RuleSet::post`], [`RuleSet::post_accepted`], [`RuleSet::can_always_reach`],
+//!   [`RuleSet::count_transitions`], [`RuleSet::track_max`], and [`RuleSet::lint`].
+//! - **Utilities (`crate::util`)**: Layer 1 derived helpers (`never`, `in_phase`,
 //!   `forbid_phase`, `on_enter`, `on_exit`, `on_transition`,
 //!   `allow_phase_transitions`, `forbid_transition`, `no_effects_in`,
-//!   `forbid_effect_in`, `terminal_immutable`, `can_always_reach_terminal`),
-//!   each implemented purely in terms of Layer 0 primitives.
-//! - **Built-in lints (`lints`)**: Graph diagnostics (`require_phases`,
-//!   `warn_dead_ends`, `warn_vacuous_rules`, `warn_high_branching`,
-//!   `warn_dead_events`).
+//!   `forbid_effect_in`, `effect_requires`, `terminal_immutable`,
+//!   `can_always_reach_terminal`) and built-in graph diagnostic lints
+//!   (`require_phases`, `warn_dead_ends`, `warn_vacuous_rules`,
+//!   `warn_high_branching`, `warn_dead_events`), implemented on [`RuleSet`] from
+//!   `crate::util` to preserve fluent chaining without leaking utility code into core.
 
-mod derived;
-mod lints;
 mod primitives;
 
 use core::fmt;
@@ -29,11 +26,7 @@ use crate::{HasPhase, Machine, MachinePhase};
 use super::engine::fxhash::FxHashMap;
 use super::report::{LintWarning, VerifyReport, Violation, ViolationKind};
 
-/// Returns `Ok(())` when `cond` is true, or `Err(msg)` otherwise.
-#[inline]
-pub fn ensure<E>(cond: bool, msg: E) -> Result<(), E> {
-    if cond { Ok(()) } else { Err(msg) }
-}
+pub use crate::util::verify::rules::ensure;
 
 /// Outcome returned by a [`RuleSet`] invariant, pre-condition, or post-condition closure.
 ///
@@ -239,7 +232,6 @@ pub struct RuleSet<M: Machine> {
     pub(crate) lints: Vec<LintRule<M>>,
     pub(crate) phase_rule_triggers: Vec<(Cow<'static, str>, PhaseRuleTrigger<MachinePhase<M>>)>,
     pub(crate) check_vacuous_rules: bool,
-    pub(crate) check_dead_ends: bool,
     pub(crate) event_formatter: Option<EventFormatter<M>>,
 }
 
@@ -279,18 +271,27 @@ impl<M: Machine> RuleSet<M> {
             lints: Vec::new(),
             phase_rule_triggers: Vec::new(),
             check_vacuous_rules: false,
-            check_dead_ends: false,
             event_formatter: None,
         }
     }
 
     /// Register a phase-scoped rule trigger for run-scoped vacuity tracking.
-    pub(super) fn register_phase_rule_trigger(
+    pub(crate) fn register_phase_rule_trigger(
         &mut self,
         name: Cow<'static, str>,
         trigger: PhaseRuleTrigger<MachinePhase<M>>,
     ) {
         self.phase_rule_triggers.push((name, trigger));
+    }
+
+    /// Enable vacuous phase-rule tracking for built-in `warn_vacuous_rules` lint.
+    pub(crate) fn enable_vacuous_rules_check(&mut self) {
+        self.check_vacuous_rules = true;
+    }
+
+    /// Enable dead-event tracking for built-in `warn_dead_events` lint.
+    pub(crate) fn enable_dead_events_check(&mut self, formatter: EventFormatter<M>) {
+        self.event_formatter = Some(formatter);
     }
 
     /// Returns `true` when at least one assumption is registered.
@@ -317,12 +318,6 @@ impl<M: Machine> RuleSet<M> {
     #[inline]
     pub(crate) fn has_liveness_targets(&self) -> bool {
         !self.liveness_targets.is_empty()
-    }
-
-    /// Returns `true` when [`Self::warn_dead_ends`] is enabled on this `RuleSet`.
-    #[inline]
-    pub(crate) fn checks_dead_ends(&self) -> bool {
-        self.check_dead_ends
     }
 
     /// Returns `true` when vacuous-rule tracking is active for this `RuleSet`.

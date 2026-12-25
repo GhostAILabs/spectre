@@ -414,14 +414,10 @@ fn fn_driver_and_with_driver_work_without_external_runtime() {
     );
 }
 
-#[cfg(feature = "tokio")]
 mod tokio_tests {
     use super::*;
     use std::convert::Infallible;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
-    use spectre::driver::TokioDriver;
 
     struct ChannelDriver {
         rx: tokio::sync::mpsc::Receiver<JobEvent>,
@@ -442,136 +438,6 @@ mod tokio_tests {
                 JobEffect::NotifyDone(_) | JobEffect::Fail => Ok(Vec::new()),
             }
         }
-    }
-
-    #[tokio::test]
-    async fn tokio_driver_on_tick_drives_to_terminal() {
-        let (_tx, rx) = tokio::sync::mpsc::channel(4);
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let seen_cb = Arc::clone(&seen);
-
-        let final_state = TokioDriver::<JobMachine>::new(
-            JobState {
-                count: 0,
-                done: false,
-            },
-            3,
-        )
-        .on_tick(Duration::from_millis(10), || JobEvent::Tick)
-        .run(rx, move |effect| {
-            let seen = Arc::clone(&seen_cb);
-            async move {
-                seen.lock().unwrap().push(effect);
-                Ok::<_, Infallible>(Vec::new())
-            }
-        })
-        .await
-        .unwrap();
-
-        assert_eq!(
-            final_state,
-            JobState {
-                count: 3,
-                done: true
-            }
-        );
-        assert_eq!(*seen.lock().unwrap(), vec![JobEffect::NotifyDone(3)]);
-    }
-
-    #[tokio::test]
-    async fn tokio_driver_exits_cleanly_on_channel_close() {
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.send(JobEvent::Tick).await.unwrap();
-        tx.send(JobEvent::Tick).await.unwrap();
-        drop(tx);
-
-        let final_state = TokioDriver::<JobMachine>::new(
-            JobState {
-                count: 0,
-                done: false,
-            },
-            10,
-        )
-        .run(rx, |_effect| async { Ok::<_, Infallible>(Vec::new()) })
-        .await
-        .unwrap();
-
-        assert_eq!(
-            final_state,
-            JobState {
-                count: 2,
-                done: false
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn tokio_driver_enforces_max_effect_steps() {
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.send(JobEvent::Step(1)).await.unwrap();
-        drop(tx);
-
-        let err = TokioDriver::<JobMachine>::new(
-            JobState {
-                count: 0,
-                done: false,
-            },
-            100,
-        )
-        .with_max_effect_steps(3)
-        .run(rx, |_effect| async {
-            Ok::<_, Infallible>(vec![JobEvent::Step(1)])
-        })
-        .await
-        .unwrap_err();
-
-        assert_eq!(err, DriverError::MaxEffectStepsExceeded { max_steps: 3 });
-    }
-
-    #[tokio::test]
-    async fn tokio_driver_returns_immediately_when_already_terminal() {
-        let (_tx, rx) = tokio::sync::mpsc::channel(4);
-        let final_state = TokioDriver::<JobMachine>::new(
-            JobState {
-                count: 5,
-                done: true,
-            },
-            5,
-        )
-        .on_tick(Duration::from_secs(60), || JobEvent::Tick)
-        .run(rx, |_effect| async { Ok::<_, Infallible>(Vec::new()) })
-        .await
-        .unwrap();
-        assert_eq!(
-            final_state,
-            JobState {
-                count: 5,
-                done: true
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn tokio_driver_propagates_effect_errors() {
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.send(JobEvent::Step(99)).await.unwrap();
-
-        let err = TokioDriver::<JobMachine>::new(
-            JobState {
-                count: 0,
-                done: false,
-            },
-            10,
-        )
-        .run(rx, |effect| async move {
-            match effect {
-                JobEffect::Fail => Err("tokio boom"),
-                _ => Ok(Vec::new()),
-            }
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(err, DriverError::Driver("tokio boom"));
     }
 
     #[tokio::test]
@@ -607,19 +473,6 @@ mod tokio_tests {
             *seen.lock().unwrap(),
             vec![JobEffect::EmitFollowUp(1), JobEffect::NotifyDone(3)]
         );
-    }
-
-    #[test]
-    #[should_panic(expected = "TokioDriver::on_tick interval must be non-zero")]
-    fn tokio_driver_on_tick_rejects_zero_duration() {
-        let _ = spectre::driver::TokioDriver::<JobMachine>::new(
-            JobState {
-                count: 0,
-                done: false,
-            },
-            1,
-        )
-        .on_tick(Duration::ZERO, || JobEvent::Tick);
     }
 }
 

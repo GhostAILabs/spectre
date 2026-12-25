@@ -8,7 +8,7 @@ import operator
 import sys
 from typing import Any, Generic, TypeVar
 
-from ._native import (
+from .._native import (
     BuiltIn,
     Cvc5,
     SmtConfig,

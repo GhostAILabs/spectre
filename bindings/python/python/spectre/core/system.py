@@ -5,7 +5,7 @@ import json
 import math
 from typing import Any
 
-from ._native import Machine
+from .._native import Machine
 
 def _canonical_pair(a: str, b: str) -> tuple[str, str]:
     return (a, b) if a <= b else (b, a)
@@ -240,38 +240,6 @@ class Network:
             f"partition_rate={self.partition_rate}, max_in_flight={self._max_in_flight}, "
             f"max_faults={self._max_faults})"
         )
-
-
-class _UtilNetwork:
-    """Preset `Network` configurations for common testing profiles."""
-
-    @staticmethod
-    def clean() -> Network:
-        """Reliable per-link FIFO network with no faults (`Network()`)."""
-        return Network()
-
-    @staticmethod
-    def flaky() -> Network:
-        """Flaky asynchronous network: 5% drop, 2% duplicate, out-of-order delivery."""
-        return Network().drop(0.05).duplicate(0.02).reorder(True)
-
-    @staticmethod
-    def chaos() -> Network:
-        """Full chaos network: 5% drop, 2% duplicate, reordering, 1% crash, 2% partition."""
-        return (
-            Network()
-            .drop(0.05)
-            .duplicate(0.02)
-            .reorder(True)
-            .crash(0.01)
-            .partition(0.02)
-        )
-
-
-class util:
-    """Utility helpers and preset configurations."""
-
-    network = _UtilNetwork
 
 
 class System:

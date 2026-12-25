@@ -2,9 +2,8 @@
 
 use core::fmt;
 
+use crate::verify::RuleSet;
 use crate::{Machine, MachinePhase};
-
-use super::RuleSet;
 
 impl<M: Machine> RuleSet<M> {
     /// Add a lint hook warning if any phase in `expected` was not reached during verification.
@@ -27,10 +26,14 @@ impl<M: Machine> RuleSet<M> {
     /// Add a lint hook warning if BFS discovered non-terminal dead-end states with no
     /// progress transitions (zero events or only self-loops).
     #[must_use]
-    pub fn warn_dead_ends(mut self) -> Self {
-        self.check_dead_ends = true;
+    pub fn warn_dead_ends(self) -> Self {
         self.lint("warn_dead_ends", |report| {
-            if report.dead_end_states == 0 {
+            if report.is_fuzz_only() {
+                Err(
+                    "warn_dead_ends skipped in fuzz mode (dead-end detection requires BFS)"
+                        .to_owned(),
+                )
+            } else if report.dead_end_states == 0 {
                 Ok(())
             } else {
                 Err(format!(
@@ -47,7 +50,7 @@ impl<M: Machine> RuleSet<M> {
     /// was never triggered during verification (0 hits).
     #[must_use]
     pub fn warn_vacuous_rules(mut self) -> Self {
-        self.check_vacuous_rules = true;
+        self.enable_vacuous_rules_check();
         self
     }
 
@@ -76,7 +79,7 @@ impl<M: Machine> RuleSet<M> {
     where
         M::Event: fmt::Debug,
     {
-        self.event_formatter = Some(Box::new(|ev| format!("{ev:?}")));
+        self.enable_dead_events_check(Box::new(|ev| format!("{ev:?}")));
         self
     }
 }

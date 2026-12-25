@@ -1,9 +1,55 @@
-use core::convert::Infallible;
-use core::fmt;
+//! Layer 1 driver utilities composed strictly on top of [`crate::core::driver`].
+//!
+//! - [`FnDriver`] / [`fn_driver`]: closure-based [`Driver`] adapter.
+//! - [`ReconcileDriver`] / [`ReconcileOutcome`]: bounded Kubernetes-style
+//!   `Observe -> Verified Transition -> Act` reconciliation loop built on [`Actor::standalone`]
+//!   and [`Actor::step`].
 
+use core::fmt;
+use core::future::Future;
+use std::collections::VecDeque;
+
+use crate::core::driver::{Actor, DEFAULT_MAX_EFFECT_STEPS, Driver, DriverError};
 use crate::{Machine, MachinePhase};
 
-use super::{Actor, DriverError, drive_bounded_sync};
+/// Closure-based [`Driver`] constructed with [`fn_driver`].
+pub struct FnDriver<NextEv, HandleFx> {
+    next_event: NextEv,
+    handle_effect: HandleFx,
+}
+
+/// Constructs a [`FnDriver`] from an async event source closure and an async effect handler closure.
+pub fn fn_driver<NextEv, HandleFx>(
+    next_event: NextEv,
+    handle_effect: HandleFx,
+) -> FnDriver<NextEv, HandleFx> {
+    FnDriver {
+        next_event,
+        handle_effect,
+    }
+}
+
+impl<M, NextEv, EvFut, HandleFx, FxFut, E> Driver<M> for FnDriver<NextEv, HandleFx>
+where
+    M: Machine,
+    NextEv: FnMut(&M::State) -> EvFut + Send,
+    EvFut: Future<Output = Option<M::Event>> + Send,
+    HandleFx: FnMut(M::Effect) -> FxFut + Send,
+    FxFut: Future<Output = Result<Vec<M::Event>, E>> + Send,
+{
+    type Error = E;
+
+    fn next_event(&mut self, state: &M::State) -> impl Future<Output = Option<M::Event>> + Send {
+        (self.next_event)(state)
+    }
+
+    fn handle(
+        &mut self,
+        effect: M::Effect,
+    ) -> impl Future<Output = Result<Vec<M::Event>, Self::Error>> + Send {
+        (self.handle_effect)(effect)
+    }
+}
 
 /// Outcome of a single [`ReconcileDriver::reconcile_once`] cycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +72,7 @@ pub enum ReconcileOutcome {
 /// `max_effect_steps` protection against runaway effect cycles.
 pub struct ReconcileDriver<M: Machine> {
     actor: Actor<M>,
+    max_effect_steps: usize,
 }
 
 impl<M: Machine> fmt::Debug for ReconcileDriver<M>
@@ -43,16 +90,18 @@ where
 impl<M: Machine> ReconcileDriver<M> {
     /// Creates a new reconciliation driver initialized at `initial_state` with context `ctx`.
     ///
-    /// Defaults `max_effect_steps` to [`super::DEFAULT_MAX_EFFECT_STEPS`] (`1_000`).
+    /// Defaults `max_effect_steps` to [`DEFAULT_MAX_EFFECT_STEPS`] (`1_000`).
     pub fn new(initial_state: M::State, ctx: M::Ctx) -> Self {
         Self {
             actor: Actor::standalone(initial_state, ctx),
+            max_effect_steps: DEFAULT_MAX_EFFECT_STEPS,
         }
     }
 
     /// Configures the maximum number of effect-triggered follow-up events permitted
     /// within a single reconciliation cycle.
     pub fn with_max_effect_steps(mut self, max_effect_steps: usize) -> Self {
+        self.max_effect_steps = max_effect_steps;
         self.actor = self.actor.with_max_effect_steps(max_effect_steps);
         self
     }
@@ -142,13 +191,39 @@ impl<M: Machine> ReconcileDriver<M> {
         event: M::Event,
         handle_effect: &mut impl FnMut(M::Effect) -> Option<M::Event>,
     ) -> Result<ReconcileOutcome, DriverError> {
-        let (transitions, effects_handled) = drive_bounded_sync::<M, _, Infallible, _>(
-            &mut self.actor.state,
-            &self.actor.ctx,
-            self.actor.max_effect_steps,
-            event,
-            |effect| Ok(handle_effect(effect)),
-        )?;
+        let mut queue = VecDeque::new();
+        queue.push_back(event);
+
+        let mut transitions = 0usize;
+        let mut effects_handled = 0usize;
+        let mut effect_steps = 0usize;
+
+        while let Some(ev) = queue.pop_front() {
+            if self.actor.is_terminal() {
+                break;
+            }
+            let outcome = self.actor.step(&ev);
+            if !outcome.accepted {
+                continue;
+            }
+            transitions += 1;
+
+            for effect in outcome.effects {
+                effects_handled += 1;
+                let follow_up = handle_effect(effect);
+                if !self.actor.is_terminal() {
+                    if let Some(follow_up) = follow_up {
+                        if effect_steps >= self.max_effect_steps {
+                            return Err(DriverError::MaxEffectStepsExceeded {
+                                max_steps: self.max_effect_steps,
+                            });
+                        }
+                        effect_steps += 1;
+                        queue.push_back(follow_up);
+                    }
+                }
+            }
+        }
 
         Ok(ReconcileOutcome::Reconciled {
             transitions,
