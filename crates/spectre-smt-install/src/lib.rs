@@ -23,7 +23,7 @@ use std::io::{self, ErrorKind, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -43,6 +43,9 @@ static CVC5_INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Age after which a leftover install lockfile is treated as stale and reclaimed.
 const INSTALL_LOCK_STALE_SECS: u64 = 120;
+
+/// How often a live install refreshes its lockfile mtime so peers never see it as stale.
+const INSTALL_LOCK_HEARTBEAT: Duration = Duration::from_secs(15);
 
 /// Maximum time to wait for a peer process holding the install lockfile.
 const INSTALL_LOCK_TIMEOUT_SECS: u64 = 180;
@@ -226,9 +229,11 @@ fn ensure_solver_installed(
             "unable to determine cache directory (set XDG_CACHE_HOME/HOME or LOCALAPPDATA, or install {solver_id} on PATH)"
         ))
     })?;
+    let cached_bin = normalize_cache_path(&cached_path, label)?;
+    let cached_path = PathBuf::from(&cached_bin);
 
     if cached_path.is_file() && is_binary_runnable(cached_path.as_os_str()) {
-        return Ok(cached_path.to_string_lossy().into_owned());
+        return Ok(cached_bin);
     }
 
     let asset = select_asset().ok_or_else(|| InstallError::UnsupportedPlatform {
@@ -252,7 +257,7 @@ fn ensure_solver_installed(
     // Re-check after acquiring both in-process and cross-process locks in case a
     // concurrent thread or process completed the installation while we waited.
     if cached_path.is_file() && is_binary_runnable(cached_path.as_os_str()) {
-        return Ok(cached_path.to_string_lossy().into_owned());
+        return Ok(cached_bin);
     }
 
     let temp_dir = TempDirGuard::new_in(cache_dir, solver_id).map_err(install)?;
@@ -298,7 +303,27 @@ fn ensure_solver_installed(
         )));
     }
 
-    Ok(cached_path.to_string_lossy().into_owned())
+    Ok(cached_bin)
+}
+
+/// Make the cache path absolute and require UTF-8, returning it as the `String` callers launch.
+///
+/// `Command::new` looks a bare relative filename up on `PATH` instead of running the cached
+/// file, and a lossy conversion of a non-UTF-8 path would name a file that does not exist.
+fn normalize_cache_path(path: &Path, label: &str) -> Result<String, InstallError> {
+    let absolute = std::path::absolute(path).map_err(|source| InstallError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    absolute
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| InstallError::Install {
+            message: format!(
+                "cached {label} binary path '{}' is not valid UTF-8",
+                absolute.display()
+            ),
+        })
 }
 
 fn pinned_z3_asset_for_host() -> Option<ReleaseAsset> {
@@ -388,10 +413,21 @@ struct FileLockGuard {
     path: PathBuf,
     /// Unique owner token written into the lockfile; [`Drop`] unlinks only if it still matches.
     token: String,
+    /// Refreshes the lockfile mtime while the install runs; dropping the sender stops it.
+    heartbeat: Option<(mpsc::Sender<()>, thread::JoinHandle<()>)>,
 }
 
 impl FileLockGuard {
     fn acquire(cache_dir: &Path, solver_id: &str, label: &str) -> Result<Self, String> {
+        Self::acquire_with_heartbeat(cache_dir, solver_id, label, INSTALL_LOCK_HEARTBEAT)
+    }
+
+    fn acquire_with_heartbeat(
+        cache_dir: &Path,
+        solver_id: &str,
+        label: &str,
+        heartbeat: Duration,
+    ) -> Result<Self, String> {
         let lock_path = cache_dir.join(format!(".{solver_id}.install.lock"));
         let deadline = Instant::now() + Duration::from_secs(INSTALL_LOCK_TIMEOUT_SECS);
         let mut backoff_ms = 50u64;
@@ -408,9 +444,10 @@ impl FileLockGuard {
                         .map_or(0, |d| d.as_nanos());
                     let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
                     let token = format!("pid={} nonce={nonce}-{seq}\n", std::process::id());
-                    let guard = Self {
+                    let mut guard = Self {
                         path: lock_path,
                         token,
+                        heartbeat: None,
                     };
                     file.write_all(guard.token.as_bytes()).map_err(|e| {
                         // `Drop` only unlinks a lockfile holding the full token.
@@ -420,6 +457,11 @@ impl FileLockGuard {
                             guard.path.display()
                         )
                     })?;
+                    guard.heartbeat = Some(spawn_lock_heartbeat(
+                        guard.path.clone(),
+                        guard.token.clone(),
+                        heartbeat,
+                    ));
                     return Ok(guard);
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -449,11 +491,40 @@ impl FileLockGuard {
 
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
+        if let Some((stop, thread)) = self.heartbeat.take() {
+            drop(stop);
+            let _ = thread.join();
+        }
         // A peer may have reclaimed our lock as stale; never unlink a lock we no longer own.
         if fs::read_to_string(&self.path).is_ok_and(|owner| owner == self.token) {
             let _ = fs::remove_file(&self.path);
         }
     }
+}
+
+/// Keep a held lockfile fresh: an install (300s download cap) can outlive the stale threshold.
+fn spawn_lock_heartbeat(
+    path: PathBuf,
+    token: String,
+    interval: Duration,
+) -> (mpsc::Sender<()>, thread::JoinHandle<()>) {
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let thread = thread::spawn(move || {
+        while stop_rx.recv_timeout(interval) == Err(mpsc::RecvTimeoutError::Timeout) {
+            // Stop once the lock is no longer ours; never refresh a peer's lock.
+            let owned = fs::read_to_string(&path).is_ok_and(|owner| owner == token);
+            let refreshed = owned
+                && OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|file| file.set_modified(SystemTime::now()))
+                    .is_ok();
+            if !refreshed {
+                break;
+            }
+        }
+    });
+    (stop_tx, thread)
 }
 
 fn is_lockfile_stale(path: &Path) -> bool {
@@ -1020,6 +1091,68 @@ mod tests {
                 asset.url.contains(&format!("/cvc5-{CVC5_VERSION}/")),
                 "{}",
                 asset.url
+            );
+        }
+    }
+
+    #[test]
+    fn held_install_lock_is_refreshed_and_never_goes_stale() {
+        let temp_dir = TempDirGuard::new_in(&env::temp_dir(), "spectre-heartbeat-test")
+            .expect("temp dir created");
+        let lock = FileLockGuard::acquire_with_heartbeat(
+            temp_dir.path(),
+            "z3",
+            "Z3",
+            Duration::from_millis(20),
+        )
+        .expect("lock acquired");
+        // Backdate the lock past the stale threshold, as if the install had run for an hour.
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        OpenOptions::new()
+            .write(true)
+            .open(&lock.path)
+            .and_then(|file| file.set_modified(hour_ago))
+            .expect("backdate lock");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while is_lockfile_stale(&lock.path) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !is_lockfile_stale(&lock.path),
+            "a live owner must keep its lock fresh"
+        );
+        let lock_path = lock.path.clone();
+        drop(lock);
+        assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn cache_path_is_made_absolute_and_must_be_utf8() {
+        // A bare filename would be resolved through `PATH` by `Command::new`.
+        let normalized = normalize_cache_path(Path::new("z3"), "Z3").expect("normalized");
+        assert_eq!(
+            PathBuf::from(&normalized),
+            env::current_dir().expect("cwd").join("z3")
+        );
+        assert!(Path::new(&normalized).is_absolute());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+            let bad = env::temp_dir().join(OsStr::from_bytes(b"spectre-\xff-cache/solver"));
+            let err = ensure_solver_installed(
+                "Test",
+                "spectre-no-such-solver",
+                "SPECTRE_TEST_UNSET_SOLVER_BIN",
+                Some(bad),
+                &LOCK,
+                || None,
+            )
+            .expect_err("non-UTF-8 cache path is rejected");
+            assert!(
+                matches!(&err, InstallError::Install { message } if message.contains("not valid UTF-8")),
+                "got: {err:?}"
             );
         }
     }

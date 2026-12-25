@@ -23,12 +23,12 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ### Fixed
 
-- **Verifier soundness**: `Mode::Auto` keeps fuzz-phase `counters` and reports `states_explored` as unique BFS states only; empty seeds never report `exhaustive`; `Mode::Fuzz` / `Mode::Exhaustive` are `#[non_exhaustive]` variants and `Network` fields are private, so zero-iteration fuzz modes and out-of-range rates cannot be constructed.
+- **Verifier soundness**: `Mode::Auto` keeps fuzz-phase `counters` and reports `states_explored` as unique BFS states only; empty seeds never report `exhaustive` and still emit lints (skipped liveness, untriggered rules); `Mode::Fuzz` / `Mode::Exhaustive` are `#[non_exhaustive]` variants and `Network` fields are private, so zero-iteration fuzz modes and out-of-range rates cannot be constructed.
 - **Replay diagnostics**: `Proof::replay` and `RuleSet::check_trace` share one checked loop whose violations populate `steps`, so `initial_state()` and pretty/JSON output show the real starting state and trajectory.
 - **`Proof::graph` honors `assume`**: assumed-away events no longer add phases or edges that verification never explores.
 - **Python zero-budget runs**: `report.assert_ok(...)` rejects a report that explored 0 states (such as `verify(0)`), even with `exhaustive=False`, matching Rust `assert_ok_bounded()`.
 - **`state_key` soundness check** compares events and effects with `PartialEq` instead of `Debug` output; a keyed `Proof::verify` now requires `Event: PartialEq` and `Effect: PartialEq` rather than `Debug`.
-- **SMT installer**: downloads time out after 300s, the install lock is only released by its owner, and `Z3::default()` / `Cvc5::default()` no longer spawn `--version` subprocesses.
+- **SMT installer**: downloads time out after 300s, the install lock is only released by its owner and is refreshed while an install runs (a live install is never reclaimed as stale), cache paths are made absolute and must be UTF-8, and `Z3::default()` / `Cvc5::default()` no longer spawn `--version` subprocesses.
 - **TypeScript**: sparse array holes and explicit `undefined` elements no longer share a canonical state encoding.
 
 ### Added

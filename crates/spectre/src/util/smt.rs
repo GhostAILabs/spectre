@@ -194,6 +194,10 @@ fn path_contains_binary(path_var: &OsStr, bin_name: &str) -> bool {
 }
 
 /// A non-executable regular file must not shadow a working cached solver.
+///
+/// This is a mode-bit check, not an `access(2)` call for the current credentials (that needs
+/// `unsafe` or a dependency, and `Default` must not spawn). A solver on `PATH` that only other
+/// users may execute is still selected; set `SPECTRE_Z3_BIN` / `SPECTRE_CVC5_BIN` to override.
 fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {

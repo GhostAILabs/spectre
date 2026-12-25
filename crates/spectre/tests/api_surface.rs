@@ -243,6 +243,18 @@ fn empty_seeds_assert_ok_has_clear_panic_message() {
 }
 
 #[test]
+fn empty_seeds_still_report_skipped_liveness_lint() {
+    let rules = RuleSet::<Job>::new().can_always_reach_terminal();
+    let proof = Proof::new(Job::Running(0), job_events, rules);
+    let report = proof.verify_from_seeds(&[], 100).unwrap();
+    assert!(!report.exhaustive);
+    assert!(
+        report.has_lints(),
+        "an empty search must still say the liveness rule was not checked"
+    );
+}
+
+#[test]
 fn assert_ok_bounded_allows_non_exhaustive_fuzz_runs_and_bounded_lints() {
     let rules = RuleSet::<Job>::new().can_always_reach_terminal();
     let proof = Proof::new(Job::Running(0), job_events, rules);

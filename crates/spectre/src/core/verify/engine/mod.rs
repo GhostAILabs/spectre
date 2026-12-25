@@ -97,11 +97,14 @@ fn dispatch_verify_mode<M: Machine>(
     }
     if seeds.is_empty() {
         // Nothing was explored: never claim an exhaustive proof (`assert_ok` rejects 0 states).
-        return Ok(VerifyReport {
+        let mut report = VerifyReport {
             assumptions: rules.assumption_names(),
             fuzz_only: matches!(config.mode, Mode::Fuzz { .. }),
             ..VerifyReport::default()
-        });
+        };
+        // Still lint: no rule was triggered and liveness was not checked.
+        rules.run_lints(&mut report, &Default::default());
+        return Ok(report);
     }
     let (mut report, diag) = match VerifyPlan::from(config) {
         VerifyPlan::Exhaustive {
