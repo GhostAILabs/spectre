@@ -2680,6 +2680,104 @@ describe("state identity soundness", () => {
     }
   });
 
+  test("stateKey class states: a shared DAG above a cycle is described once", () => {
+    // Seeded bug: shapes holding a back-reference were never cached, so every layer
+    // of a DAG whose bottom is cyclic was re-described per route (2^60 here).
+    type Layer = { left: Layer | null; right: Layer | null; n: number; self?: Layer };
+    const dag = (n: number): Layer => {
+      let layer: Layer = { left: null, right: null, n };
+      layer.self = layer;
+      for (let i = 0; i < 60; i++) layer = { left: layer, right: layer, n };
+      return layer;
+    };
+    class Holder {
+      constructor(readonly n: number, readonly dag: Layer) {}
+    }
+    const rep = new Machine<Holder, string>({
+      init: new Holder(0, dag(0)),
+      transition: (s, ev) =>
+        ev === "same"
+          ? [new Holder(s.n, dag(s.n)), []]
+          : s.n < 3
+            ? [new Holder(s.n + 1, dag(s.n + 1)), []]
+            : null,
+      events: ["inc", "same"],
+      phase: () => "p",
+      stateKey: (s) => s.n,
+    }).verify(100);
+    expect(rep.exhaustive).toBe(true);
+    expect(rep.statesExplored).toBe(4);
+    expect(rep.lints.map((w) => w.rule)).not.toContain("state_key_soundness");
+  });
+
+  test("stateKey class states: own properties of a nested Date / RegExp / typed array are part of the shape", () => {
+    // Seeded bug: these members were keyed by their built-in payload alone, so
+    // states differing only in a property set on them were interned as one.
+    const sym = Symbol("tag");
+    const make: Record<string, () => object> = {
+      Date: () => new Date(0),
+      RegExp: () => /x/g,
+      Uint8Array: () => new Uint8Array([1, 2]),
+      DataView: () => new DataView(new ArrayBuffer(2)),
+    };
+    class Holder {
+      constructor(readonly n: number, readonly member: any) {}
+    }
+    for (const kind of Object.keys(make)) {
+      for (const key of ["tag", sym]) {
+        const tagged = (ev: string) => Object.assign(make[kind](), { [key]: ev });
+        const rep = new Machine<Holder, string>({
+          init: new Holder(0, tagged("a")),
+          transition: (s, ev) => (s.n < 3 ? [new Holder(s.n + 1, tagged(ev)), []] : null),
+          events: ["a", "b"],
+          phase: (s) => s.member[key],
+          stateKey: (s) => s.n,
+        }).verify(100);
+        expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
+      }
+      // The payload still counts, and a fresh equal member is still the same state.
+      const plain = new Machine<Holder, string>({
+        init: new Holder(0, make[kind]()),
+        transition: (s) => (s.n < 3 ? [new Holder(s.n + 1, make[kind]()), []] : null),
+        events: ["inc"],
+        phase: () => "p",
+        stateKey: (s) => s.n,
+      }).verify(100);
+      expect(plain.statesExplored).toBe(4);
+      expect(plain.lints.map((w) => w.rule)).not.toContain("state_key_soundness");
+    }
+  });
+
+  test("stateKey class states: a cyclic smt.Enum variant is interned without overflowing", () => {
+    // Seeded bug: SmtValue members went straight to `canonicalize`, which recursed
+    // into a cyclic variant object without bound.
+    const variants = (tag: string) => {
+      const a: any = { name: "a", tag };
+      a.self = a;
+      return [a, { name: "b" }];
+    };
+    class Holder {
+      readonly choice: any;
+      constructor(readonly n: number, tag: string) {
+        const vs = variants(tag);
+        this.choice = spectre.smt.Enum(vs[0], vs);
+      }
+    }
+    const run = (tagOf: (ev: string) => string) =>
+      new Machine<Holder, string>({
+        init: new Holder(0, "a"),
+        transition: (s, ev) => (s.n < 3 ? [new Holder(s.n + 1, tagOf(ev)), []] : null),
+        events: ["a", "b"],
+        phase: (s) => s.choice.get().tag,
+        stateKey: (s) => s.n,
+      }).verify(100);
+    const same = run(() => "a");
+    expect(same.statesExplored).toBe(4);
+    expect(same.lints.map((w) => w.rule)).not.toContain("state_key_soundness");
+    // The variant's contents are still part of the shape.
+    expect(run((ev) => ev).lints.map((w) => w.rule)).toContain("state_key_soundness");
+  });
+
   test("custom class states without stateKey are still rejected", () => {
     class Plain {
       constructor(public n: number) {}

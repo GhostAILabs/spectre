@@ -342,8 +342,9 @@ function newShapeWalk(shapeIds = new Map()) {
   return {
     shapeIds, // full nested shape -> short id; outlives the walk when passed in
     active: new Map(), // enclosing objects -> depth, outermost is 0
-    memo: new Map(), // finished shapes that do not depend on the path
-    backRefs: 0, // `#back` references emitted so far
+    memo: new Map(), // every finished object -> what to emit on a later visit
+    walkRefs: 0, // walk-relative references (`#back`, `#seen`) emitted so far
+    cyclic: 0, // finished objects whose shape holds a walk-relative reference
   };
 }
 
@@ -363,7 +364,12 @@ function newShapeWalk(shapeIds = new Map()) {
  * Reference identity is used only where nothing visible describes the value:
  * functions, symbols, and objects with hidden internal state (WeakMap, Promise,
  * Error, ...). A reference back to an enclosing object is recorded as its depth, so
- * cycles terminate and equal cyclic structures get equal shapes.
+ * cycles terminate and equal cyclic structures get equal shapes. Every object is
+ * described at most once per walk, whatever mix of sharing and cycles it sits in.
+ *
+ * `Date`, `RegExp` and `ArrayBufferView` members pass their built-in payload in as
+ * `payload`; their own properties are walked like anyone else's (a typed array's
+ * elements are already in the payload, so only its expandos are).
  */
 function opaqueShape(value, walk = newShapeWalk()) {
   walk.active.set(value, walk.active.size);
@@ -378,7 +384,10 @@ function opaqueShape(value, walk = newShapeWalk()) {
     for (const v of SET_VALUES.call(value)) out += `${memberShape(v, walk)},`;
     out += "|";
   }
-  for (const k of Reflect.ownKeys(value)) {
+  let keys = Reflect.ownKeys(value);
+  // A typed array lists its `length` integer indices first; the payload has them.
+  if (utilTypes.isTypedArray(value)) keys = keys.slice(value.length);
+  for (const k of keys) {
     const isElement = isArray && typeof k === "string" && isArrayIndexKey(k);
     if (!isElement && !Object.prototype.propertyIsEnumerable.call(value, k)) continue;
     const name = typeof k === "symbol" ? `#sym(${refId(k)})` : JSON.stringify(k);
@@ -433,17 +442,21 @@ function memberShape(v, walk) {
   if (t !== "object" || v === null) return canonicalize(v);
   const depth = walk.active.get(v);
   if (depth !== undefined) {
-    walk.backRefs++;
+    walk.walkRefs++;
     return `#back(${depth})`;
   }
-  // A shape with no `#back` reference in it does not depend on where it was reached
-  // from, so an object shared by several members (a DAG) is described once instead
-  // of once per route to it.
+  // Every finished object is cached, so an object shared by several members is
+  // described once instead of once per route to it.
   const known = walk.memo.get(v);
-  if (known !== undefined) return known;
-  const backRefsBefore = walk.backRefs;
+  if (known !== undefined) {
+    if (known.startsWith("#seen(")) walk.walkRefs++;
+    return known;
+  }
+  const walkRefsBefore = walk.walkRefs;
   let shape = describeMember(v, walk);
-  if (walk.backRefs === backRefsBefore) {
+  if (walk.walkRefs === walkRefsBefore) {
+    // No walk-relative reference inside: the shape does not depend on where it was
+    // reached from, so its text can stand for it on every route.
     // Stand in a short id for the full text, so a shape repeated along many routes
     // does not make the enclosing key grow exponentially either. Equal text gets an
     // equal id, so equal-but-separate objects still describe the same.
@@ -456,29 +469,50 @@ function memberShape(v, walk) {
       shape = `#shape(${id})`;
     }
     walk.memo.set(v, shape);
+  } else {
+    // The shape holds a `#back` depth (or a `#seen` number) that is only meaningful
+    // on this route, so it cannot be repeated elsewhere. Number the object instead:
+    // its text appears once, tagged, and later visits name it. Without this a shared
+    // DAG above a cycle was re-described along every route (2^depth).
+    const id = ++walk.cyclic;
+    walk.memo.set(v, `#seen(${id})`);
+    shape = `#cyc(${id},${shape})`;
   }
   return shape;
 }
 
 function describeMember(v, walk) {
-  // Only values whose canonical form is a self-contained leaf (it never recurses into
-  // arbitrary members) are canonicalized. Everything else goes through `opaqueShape`,
-  // which handles cycles, caches shared members, and sees own properties of Map / Set.
-  if (
-    utilTypes.isDate(v) ||
-    utilTypes.isRegExp(v) ||
-    utilTypes.isArrayBufferView(v) ||
-    (SmtValue && v instanceof SmtValue)
-  ) {
+  // `canonicalize` is used only where it cannot recurse into arbitrary members.
+  // Everything that can goes through this walk, which handles cycles, caches shared
+  // members, and sees own properties.
+  if (SmtValue && v instanceof SmtValue) {
     try {
-      return canonicalize(v);
+      if (Object.getPrototypeOf(v) !== SmtEnumClass.prototype) {
+        return canonicalize(v); // Bool / Int fields: a primitive payload
+      }
+      // Variants may be objects, and those may be cyclic or shared.
+      const value = v.get(); // throws for a symbolic enum, before anything is walked
+      walk.active.set(v, walk.active.size);
+      const variants = memberShape(v.variants, walk);
+      const current = memberShape(value, walk);
+      walk.active.delete(v);
+      return `#smt(Enum,${variants},${current})`;
+    } catch (err) {
+      if (!(err instanceof TypeError)) throw err;
+    }
+  }
+  // The built-in payload of a Date / RegExp / typed array / DataView replaces its
+  // identity; its own properties are still described by `opaqueShape` below.
+  let hidden = hasHiddenState(v) ? `#ref(${refId(v)})` : "";
+  if (utilTypes.isDate(v) || utilTypes.isRegExp(v) || utilTypes.isArrayBufferView(v)) {
+    try {
+      hidden = canonicalize(v);
     } catch (err) {
       if (!(err instanceof TypeError)) throw err;
     }
   }
   const proto = Object.getPrototypeOf(v);
   const protoPart = proto === null ? 0 : refId(proto);
-  const hidden = hasHiddenState(v) ? `#ref(${refId(v)})` : "";
   return `#obj(${protoPart},${hidden}${opaqueShape(v, walk)})`;
 }
 const PREVIEW_RUNNER_ID = Symbol("spectre.previewRunnerId");
