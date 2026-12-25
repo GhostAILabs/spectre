@@ -29,4 +29,5 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["sync", "macros", "rt"] }
+trybuild = "1"
 spectre-smt-install = { path = "../spectre-smt-install" }

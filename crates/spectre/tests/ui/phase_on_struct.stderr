@@ -1,0 +1,5 @@
+error: #[derive(Phase)] can only be derived for enums
+ --> tests/ui/phase_on_struct.rs:2:1
+  |
+2 | struct Job;
+  | ^^^^^^
