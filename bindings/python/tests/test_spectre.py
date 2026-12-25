@@ -2076,6 +2076,11 @@ class TestSystemEnvelopeIdentity(unittest.TestCase):
             def __repr__(self) -> str:
                 return "Custom()"
 
+        def cyclic() -> object:
+            msg = Msg("m")
+            msg.kind = [msg]  # type: ignore[assignment]
+            return msg
+
         Deque, Ordered = native_dataclass(collections.deque), native_dataclass(collections.OrderedDict)
         Array, Stamp = native_dataclass(array.array), native_dataclass(datetime.datetime)
         Loud, Tagged, Blob = subclass(str), subclass(int), subclass(bytes)
@@ -2097,6 +2102,7 @@ class TestSystemEnvelopeIdentity(unittest.TestCase):
             (Labelled(1, 2), with_attr(Labelled(1, 2), label="b")),
             # Dataclasses with state outside their fields.
             (Msg("m"), with_attr(Msg("m"), extra=5)),
+            (cyclic(), cyclic()),  # no `RecursionError`
             (PostInit("m"), with_attr(PostInit("m"), stamp=1)),
             (Slotted("m"), with_attr(Slotted("m"), extra=1)),
             (IterSlotted("m"), with_attr(IterSlotted("m"), extra=2)),

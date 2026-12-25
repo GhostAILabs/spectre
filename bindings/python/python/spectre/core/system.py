@@ -64,7 +64,10 @@ def _has_undeclared_state(val: Any, declared: Iterable[str]) -> bool:
 
 
 def _canonical_value_key(
-    val: Any, opaque: list[bool] | None = None, exact_types: bool = False
+    val: Any,
+    opaque: list[bool] | None = None,
+    exact_types: bool = False,
+    seen: set[int] | None = None,
 ) -> str:
     """Deterministic, type-tagged key for an envelope payload.
 
@@ -76,10 +79,21 @@ def _canonical_value_key(
 
     `exact_types` adds `id(type)` to type tags so same-named classes differ. Such keys
     are for deduplication only: they are not stable across runs.
+
+    `seen` holds the ids of the values being descended into: a cycle is opaque.
     """
+    seen = {id(val)} if seen is None else seen
 
     def key(x: Any) -> str:
-        return _canonical_value_key(x, opaque, exact_types)
+        if id(x) in seen:
+            if opaque is not None:
+                opaque[0] = True
+            return "O:cycle"
+        seen.add(id(x))
+        try:
+            return _canonical_value_key(x, opaque, exact_types, seen)
+        finally:
+            seen.discard(id(x))
 
     def tagged(prefix: str, body: str) -> str:
         tag = json.dumps(ty.__module__) + ":" + json.dumps(ty.__qualname__)

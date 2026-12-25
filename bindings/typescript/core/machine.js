@@ -2,6 +2,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { types } = require("node:util");
 
 let _nativeCache = null;
 
@@ -385,6 +386,8 @@ function createInterner(stateKeyFn = null) {
       proto !== Object.prototype &&
       Object.prototype.toString.call(value) === "[object Object]" &&
       !(Symbol.toStringTag in value) &&
+      // Proxies and reparented built-ins (`WeakMap`, `Promise`, ...) hide their state.
+      !Object.values(types).some((is) => is(value)) &&
       Reflect.ownKeys(value).length === Object.keys(value).length
     ) {
       const userKey = canonicalize(stateKeyFn(value));

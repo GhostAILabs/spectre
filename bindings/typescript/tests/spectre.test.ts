@@ -2252,6 +2252,11 @@ describe("state identity soundness", () => {
       ) {}
     }
     class Inner {}
+    class Slots {
+      get tag() {
+        return Map.prototype.get.call(this, "tag");
+      }
+    }
     const named = (phase: string) =>
       class Node {
         constructor(readonly n: number) {}
@@ -2288,6 +2293,9 @@ describe("state identity soundness", () => {
       (n, tag) => Object.assign(new Tagged(n, tag), { [Symbol("s")]: 1 }),
       (n, tag) => Object.assign(new Map([[tag, n]]), { n, tag }),
       (n, tag) => new Sneaky(n, tag),
+      // Hidden state behind a proxy, or in the slots of a reparented built-in.
+      (n, tag) => new Proxy(Object.assign(new Inner(), { n }), { get: (t, k) => (k === "tag" ? tag : Reflect.get(t, k)) }),
+      (n, tag) => Object.assign(Object.setPrototypeOf(new Map([["tag", tag]]), Slots.prototype), { n }),
       self,
     ];
     for (const make of makers) {
