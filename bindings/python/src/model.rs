@@ -482,6 +482,19 @@ fn run_batched_bfs_py(
     Ok(Ok(report))
 }
 
+/// `(event name, changed state or emitted effects)` for every event transitioned
+/// under the active verification context, across all engine phases.
+fn event_activity() -> Vec<(String, bool)> {
+    ACTIVE_CTX.with(|slot| {
+        slot.borrow().as_ref().map_or_else(Vec::new, |ctx| {
+            ctx.event_activity
+                .iter()
+                .map(|(id, active)| (format!("{:?}", InternedVal(*id)), *active))
+                .collect()
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_impl(
     py: Python<'_>,
@@ -718,75 +731,14 @@ fn verify_impl(
             Ok(bfs_report) if bfs_report.exhaustive || fuzz_opts.is_none() => Ok(bfs_report),
             Ok(bfs_report) => {
                 let f = fuzz_opts.unwrap();
-                spectre_verify_from_seeds(
+                let fuzz_res = spectre_verify_from_seeds(
                     &seed_states,
                     &(),
                     &rules,
                     &events_cb,
                     VerifyConfig::fuzz(f.iterations, f.max_steps, f.rng_seed),
-                )
-                .map(|mut fuzz_report| {
-                    let union_phases = ACTIVE_CTX.with(|slot| {
-                        slot.borrow()
-                            .as_ref()
-                            .map_or(bfs_report.phases_reached, |c| c.observed_phases.len())
-                    });
-                    let max_branching = bfs_report.max_branching.max(fuzz_report.max_branching);
-                    if bfs_report.max_branching > fuzz_report.max_branching
-                        && let Some(bfs_hb) = bfs_report
-                            .lints
-                            .into_iter()
-                            .find(|w| w.rule == "high_branching")
-                    {
-                        if let Some(existing) = fuzz_report
-                            .lints
-                            .iter_mut()
-                            .find(|w| w.rule == "high_branching")
-                        {
-                            *existing = bfs_hb;
-                        } else {
-                            fuzz_report.lints.push(bfs_hb);
-                        }
-                    }
-                    let mut counters = bfs_report.counters;
-                    for (k, v) in fuzz_report.counters {
-                        *counters.entry(k).or_insert(0) += v;
-                    }
-                    let mut maxima = bfs_report.maxima;
-                    for (k, v) in fuzz_report.maxima {
-                        maxima
-                            .entry(k)
-                            .and_modify(|cur| *cur = (*cur).max(v))
-                            .or_insert(v);
-                    }
-                    let mut combined = SpectreVerifyReport::default();
-                    combined.states_explored =
-                        bfs_report.states_explored + fuzz_report.states_explored;
-                    combined.transitions_explored =
-                        bfs_report.transitions_explored + fuzz_report.transitions_explored;
-                    combined.phases_reached = union_phases;
-                    combined.exhaustive = false;
-                    combined.dead_end_states = bfs_report.dead_end_states;
-                    combined.max_branching = max_branching;
-                    combined.counters = counters;
-                    combined.maxima = maxima;
-                    combined.assumptions = bfs_report.assumptions;
-                    combined.lints = fuzz_report.lints;
-                    combined
-                })
-                .map_err(|mut violation| {
-                    let mut merged_phases = bfs_report.reached_phases.clone();
-                    for p in &violation.reached_phases {
-                        if !merged_phases.contains(p) {
-                            merged_phases.push(*p);
-                        }
-                    }
-                    violation.states_explored += bfs_report.states_explored;
-                    violation.transitions_explored += bfs_report.transitions_explored;
-                    violation.phases_reached = merged_phases.len();
-                    violation.reached_phases = merged_phases;
-                    violation
-                })
+                );
+                bfs_report.merge_auto(fuzz_res, event_activity)
             }
             Err(violation) => Err(violation),
         };
@@ -869,36 +821,7 @@ fn verify_impl(
             let ctx = guard
                 .take_ctx()
                 .ok_or_else(|| PyRuntimeError::new_err("Internal spectre context missing"))?;
-            let union_phases = ctx.observed_phases.len();
-            let result = fuzz_res
-                .map(|fuzz_report| {
-                    let mut combined = SpectreVerifyReport::default();
-                    combined.states_explored =
-                        bfs_report.states_explored + fuzz_report.states_explored;
-                    combined.transitions_explored =
-                        bfs_report.transitions_explored + fuzz_report.transitions_explored;
-                    combined.phases_reached = union_phases;
-                    combined.exhaustive = false;
-                    combined.dead_end_states = bfs_report.dead_end_states;
-                    combined.max_branching =
-                        bfs_report.max_branching.max(fuzz_report.max_branching);
-                    combined.assumptions = bfs_report.assumptions;
-                    combined.lints = fuzz_report.lints;
-                    combined
-                })
-                .map_err(|mut violation| {
-                    let mut merged_phases = bfs_report.reached_phases.clone();
-                    for p in &violation.reached_phases {
-                        if !merged_phases.contains(p) {
-                            merged_phases.push(*p);
-                        }
-                    }
-                    violation.states_explored += bfs_report.states_explored;
-                    violation.transitions_explored += bfs_report.transitions_explored;
-                    violation.phases_reached = merged_phases.len();
-                    violation.reached_phases = merged_phases;
-                    violation
-                });
+            let result = bfs_report.merge_auto(fuzz_res, event_activity);
             finalize_verify_result(
                 py,
                 ctx,

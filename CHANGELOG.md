@@ -25,6 +25,8 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 ### Fixed
 
 - **Verifier soundness**: `Mode::Auto` keeps fuzz-phase `counters` and reports `states_explored` as unique BFS states only; empty seeds never report `exhaustive` and still emit lints (skipped reachability, untriggered rules); `Mode::Fuzz` / `Mode::Exhaustive` are `#[non_exhaustive]` variants and `Network` fields are private, so zero-iteration fuzz modes and out-of-range rates cannot be constructed.
+- **Binding state and envelope identity** (Python/TypeScript): states that differ observably no longer share one state. TypeScript keys now include `RegExp.lastIndex`, array expando properties, and whether an object has a null prototype; a custom `stateKey` makes class-instance states verifiable (they were rejected before) while in-place mutation is still detected. Python `System` reorder/drop/duplicate deduplication keys dataclasses over every field and never merges payloads it can only `repr`.
+- **Auto-mode report parity** (Python/TypeScript): a BFS run that falls back to fuzzing reports `states_explored` as unique BFS states only, matching Rust, and keeps BFS-only lints such as `state_key_soundness` instead of dropping them.
 - **Replay diagnostics**: `Proof::replay` and `RuleSet::check_trace` share one checked loop whose violations populate `steps`, so `initial_state()` and pretty/JSON output show the real starting state and trajectory.
 - **`Proof::graph` honors `assume`**: assumed-away events no longer add phases or edges that verification never explores.
 - **Python zero-budget runs**: `report.assert_ok(...)` rejects a report that explored 0 states (such as `verify(0)`), even with `exhaustive=False`, matching Rust `assert_ok_bounded()`.

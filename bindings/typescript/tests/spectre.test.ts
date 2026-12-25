@@ -201,7 +201,8 @@ describe("spectre-fsm", () => {
 
     expect(r1.ok).toBe(true);
     expect(r1.exhaustive).toBe(false);
-    expect(r1.statesExplored).toBeGreaterThan(3);
+    // Unique BFS states only (Rust `Mode::Auto` parity); fuzz steps show up as transitions.
+    expect(r1.statesExplored).toBe(cappedBfs.statesExplored);
     expect(r1.transitionsExplored).toBeGreaterThan(20);
     expect(r1.statesExplored).toBe(r2.statesExplored);
     expect(r1.transitionsExplored).toBe(r2.transitionsExplored);
@@ -2052,5 +2053,375 @@ describe("spectre-fsm", () => {
     expect(blockedRep.ok).toBe(false);
     expect(blockedRep.assumptions).toEqual(["no_finish", "below_cap"]);
     expect(blockedRep.violation?.kind).toBe("reachability");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// State identity: values that differ observably must never share one state
+// ---------------------------------------------------------------------------
+
+describe("state identity soundness", () => {
+  const rules = (rep: { lints: Array<{ rule: string }> }) => rep.lints.map((w) => w.rule);
+
+  /** Counts the states of a machine that steps `n` from 0 to 3 through `make(n, ev)`. */
+  const walk = (
+    make: (n: number, ev: string) => any,
+    opts: { events?: string[]; phase?: (s: any) => unknown; stateKey?: (s: any) => unknown } = {}
+  ) => {
+    const { events = ["inc"], ...rest } = opts;
+    const steps = new Map<unknown, number>();
+    const tracked = (k: number, ev: string) => {
+      const s = make(k, ev);
+      steps.set(s, k);
+      return s;
+    };
+    return new Machine<any, string>({
+      init: tracked(0, events[0]),
+      transition: (s, ev) => (steps.get(s)! < 3 ? [tracked(steps.get(s)! + 1, ev), []] : null),
+      events,
+      phase: () => "p",
+      ...rest,
+    } as any).verify(100);
+  };
+
+  test("structural keys keep observably different values apart", () => {
+    const sticky = (lastIndex: number) => Object.assign(/a/y, { lastIndex });
+    const nullProto = (n: number) => Object.assign(Object.create(null), { n });
+    const hiddenIndex = (budget: number) => {
+      const arr: any = [1, 2];
+      Object.defineProperty(arr, 1, { value: 2, enumerable: false });
+      return Object.assign(arr, { budget });
+    };
+    const variants = [{ kind: "x" }, { kind: "x" }];
+    // Each family holds pairwise-distinct states.
+    const families: unknown[][] = [
+      [sticky(0), sticky(1), /a/g, /b/y],
+      [{}, Object.create(null), nullProto(1), { n: 1 }],
+      [
+        [1, 2],
+        Object.assign([1, 2], { budget: 1 }),
+        Object.assign([1, 2], { budget: undefined }),
+        Object.assign([1, 2], { other: 1 }),
+        Object.assign([], { budget: 1 }),
+        Object.assign([, 2], { budget: 1 }),
+        ["budget", 1],
+        { budget: 1 },
+        hiddenIndex(2), // a non-enumerable index must not hide the expando
+      ],
+      [spectre.smt.Enum(variants[0], variants), spectre.smt.Enum(variants[1], variants)],
+    ];
+    for (const family of families) {
+      const twice = [...family, ...family];
+      const rep = new Machine<{ v: unknown } | null, string>({
+        init: null,
+        transition: (s, ev) => (s === null ? [{ v: twice[Number(ev)] }, []] : null),
+        events: (s) => (s === null ? twice.map((_, i) => String(i)) : []),
+      }).verify(100);
+      expect(rep.assertOk().statesExplored).toBe(1 + family.length);
+    }
+    // Fresh equal copies are one state.
+    expect(walk((n) => nullProto(n % 2)).statesExplored).toBe(2);
+    expect(walk((n) => sticky(n % 2)).statesExplored).toBe(2);
+  });
+
+  test("seeded bug: a scanner state that differs only in RegExp.lastIndex", () => {
+    const model = new Machine<{ re: RegExp }, string>({
+      init: { re: /a/y },
+      transition: (s) => {
+        const re = Object.assign(new RegExp(s.re), { lastIndex: s.re.lastIndex });
+        return re.test("aaa") ? [{ re }, []] : null;
+      },
+      events: ["scan"],
+    }).invariant("never_consumes_whole_input", (s) => s.re.lastIndex < 3);
+    expect(model.verify(100).violation?.trace).toEqual(["scan", "scan", "scan"]);
+  });
+
+  test("values without a structural key fail closed unless stateKey is set", () => {
+    class Plain {
+      constructor(public n: number) {}
+    }
+    const cyclicArray = (n: number) => {
+      const s: any = [n];
+      s.self = s;
+      return s;
+    };
+    const cyclicRegExp = (n: number) => {
+      const re: any = /a/g;
+      re.lastIndex = re;
+      return { n, re };
+    };
+    const cases: Array<[(n: number) => any, RegExp, number]> = [
+      [(n) => new Plain(n), /custom class instance/, 4],
+      [(n) => Object.assign([n], { [Symbol("s")]: 1 }), /symbol-keyed properties/, 4],
+      [cyclicArray, /cyclic values/, 4],
+      [cyclicRegExp, /cyclic values/, 4],
+    ];
+    for (const [make, message, states] of cases) {
+      expect(() => walk(make)).toThrow(TypeError);
+      expect(() => walk(make)).toThrow(message);
+      const rep = walk(make, { stateKey: (s) => s.n ?? s[0] });
+      expect(rep.exhaustive).toBe(true);
+      expect(rep.statesExplored).toBe(states);
+    }
+    // Sharing without a cycle is still structural.
+    const shared = { a: 1 };
+    expect(walk((n) => ({ n, l: shared, r: [shared, new Set([shared])] })).statesExplored).toBe(4);
+  });
+
+  test("in-place mutation is detected, including fields stateKey ignores", () => {
+    class Tagged {
+      constructor(
+        public n: number,
+        public tag: string
+      ) {}
+    }
+    const mutators: Array<[any, (s: any) => void, object]> = [
+      [{ re: /a/g }, (s) => s.re.test("aaa"), {}],
+      [new Tagged(0, "a"), (s) => (s.n += 1), { stateKey: (s: Tagged) => s.n }],
+      [new Tagged(0, "a"), (s) => (s.tag = "b"), { stateKey: (s: Tagged) => s.n }],
+    ];
+    for (const [init, mutate, extra] of mutators) {
+      const model = new Machine<any, string>({
+        init,
+        transition: (s) => (mutate(s), null),
+        events: ["poke"],
+        ...extra,
+      });
+      expect(() => model.verify(100)).toThrow(/mutated input state in place/);
+    }
+  });
+
+  test("stateKey makes #private class states verifiable", () => {
+    class Account {
+      #balance: number;
+      constructor(balance: number) {
+        this.#balance = balance;
+      }
+      get balance(): number {
+        return this.#balance;
+      }
+    }
+    const build = () =>
+      new Machine<Account, string>({
+        init: new Account(3),
+        transition: (s, ev) =>
+          ev === "audit" ? [new Account(s.balance), []] : [new Account(s.balance - 1), []],
+        events: (s) => (s.balance > -2 ? ["withdraw", "audit"] : ["audit"]),
+        phase: (s) => (s.balance >= 0 ? "solvent" : "overdrawn"),
+        stateKey: (s) => s.balance,
+      });
+    const reference = () =>
+      new Machine<number, string>({
+        init: 3,
+        transition: (s, ev) => (ev === "audit" ? [s, []] : [s - 1, []]),
+        events: (s) => (s > -2 ? ["withdraw", "audit"] : ["audit"]),
+        phase: (s) => (s >= 0 ? "solvent" : "overdrawn"),
+        stateKey: (s) => s,
+      });
+
+    // Seeded bug: the #private balance goes negative after four withdrawals, under
+    // BFS and under the Auto fuzz fallback.
+    const overdrawn = () => build().invariant("never_overdrawn", (s) => s.balance >= 0);
+    expect(overdrawn().verify(100).violation?.trace).toEqual(Array(4).fill("withdraw"));
+    const fuzz = { iterations: 20, maxSteps: 16, rngSeed: 7 };
+    expect(overdrawn().verify({ maxStates: 2, fuzz }).violation?.rule).toBe("never_overdrawn");
+
+    // `audit` returns a fresh but equal instance: that is a no-op, exactly as for the
+    // same machine over plain numbers (dead end at -2, dead `audit` event, no self-loops).
+    const got = build().warnDeadEvents().verify(100);
+    const want = reference().warnDeadEvents().verify(100);
+    expect(got.exhaustive).toBe(true);
+    expect(got.statesExplored).toBe(6);
+    for (const field of ["statesExplored", "transitionsExplored", "deadEndStates", "lints"] as const) {
+      expect(got[field]).toEqual(want[field]);
+    }
+    expect(got.deadEndStates).toBe(1);
+    expect(got.lints.map((w) => w.message).join()).toContain("audit");
+    expect(build().graph(100).edges.length).toBe(reference().graph(100).edges.length);
+    expect(build().verify({ seeds: [new Account(1), new Account(0)] }).statesExplored).toBe(4);
+  });
+
+  test("a too-coarse stateKey is reported for every kind of opaque state", () => {
+    // `stateKey` keeps `n` and drops `tag`, which decides the phase. States that
+    // differ only in `tag` must stay distinct concrete states, however they are
+    // keyed, or `state_key_soundness` cannot see the collision.
+    class Tagged {
+      constructor(
+        readonly n: number,
+        readonly tag: string
+      ) {}
+    }
+    class Inner {}
+    class Slots {
+      get tag() {
+        return Map.prototype.get.call(this, "tag");
+      }
+    }
+    const named = (phase: string) =>
+      class Node {
+        constructor(readonly n: number) {}
+        get tag(): string {
+          return phase;
+        }
+      };
+    const [A, B] = [named("x"), named("y")];
+    // Internal [[NumberData]] hidden behind a plain-object `toStringTag`.
+    class Sneaky extends Number {
+      constructor(
+        readonly n: number,
+        tag: string
+      ) {
+        super(tag.charCodeAt(0));
+      }
+      get tag() {
+        return String.fromCharCode(this.valueOf());
+      }
+      get [Symbol.toStringTag]() {
+        return "Object";
+      }
+    }
+    const self = (n: number, tag: string) => {
+      const s: any = { n, tag };
+      s.self = s;
+      return s;
+    };
+    const makers: Array<(n: number, tag: string) => any> = [
+      (n, tag) => new Tagged(n, tag),
+      (n, tag) => (tag === "x" ? new A(n) : new B(n)), // same-named classes
+      (n, tag) => Object.assign(new Tagged(n, tag), { inner: new Inner() }),
+      (n, tag) => Object.assign(new Tagged(n, tag), { fn: () => 0 }),
+      (n, tag) => Object.assign(new Tagged(n, tag), { [Symbol("s")]: 1 }),
+      (n, tag) => Object.assign(new Map([[tag, n]]), { n, tag }),
+      (n, tag) => new Sneaky(n, tag),
+      // Hidden state behind a proxy, or in the slots of a reparented built-in.
+      (n, tag) => new Proxy(Object.assign(new Inner(), { n }), { get: (t, k) => (k === "tag" ? tag : Reflect.get(t, k)) }),
+      (n, tag) => Object.assign(Object.setPrototypeOf(new Map([["tag", tag]]), Slots.prototype), { n }),
+      self,
+    ];
+    for (const make of makers) {
+      const rep = walk(make, { events: ["x", "y"], phase: (s) => s.tag, stateKey: (s) => s.n });
+      expect(rules(rep)).toContain("state_key_soundness");
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Auto mode (BFS + fuzz fallback) report parity with Rust `Mode::Auto`
+// ---------------------------------------------------------------------------
+
+describe("Auto mode report parity", () => {
+  const FUZZ = { iterations: 20, maxSteps: 64, rngSeed: 1 };
+  const ONE_WALK = { iterations: 1, maxSteps: 64, rngSeed: 1 };
+  type Opts = Partial<ConstructorParameters<typeof Machine<any, string, string, string>>[0]>;
+  const counter = (extra: Opts = {}) =>
+    new Machine<any, string, string, string>({
+      init: 0,
+      transition: (s, ev) => (ev !== "inc" ? [s, []] : s < 50 ? [s + 1, []] : null),
+      events: ["inc"],
+      phase: () => "p",
+      ...extra,
+    });
+  const messages = (rep: { lints: Array<{ rule: string; message: string }> }, rule: string) =>
+    rep.lints.filter((w) => w.rule === rule).map((w) => w.message);
+
+  // Fast batched path and Rust BFS path (forced by `stateKey`).
+  for (const [label, extra] of [
+    ["batched BFS", {}],
+    ["keyed BFS", { stateKey: (s: number) => s }],
+  ] as Array<[string, Opts]>) {
+    test(`statesExplored counts unique BFS states only (${label})`, () => {
+      const bfs = counter(extra).verify({ maxStates: 5, fuzz: false });
+      const auto = counter(extra).verify({ maxStates: 5, fuzz: FUZZ });
+      expect([auto.ok, auto.exhaustive]).toEqual([true, false]);
+      // Fuzz walks revisit states: they add transitions, not unique states.
+      expect([bfs.statesExplored, auto.statesExplored]).toEqual([5, 5]);
+      expect(auto.transitionsExplored).toBeGreaterThan(bfs.transitionsExplored);
+
+      const bad = counter(extra).invariant("below_40", (s) => s < 40);
+      const rep = bad.verify({ maxStates: 5, fuzz: FUZZ });
+      expect(rep.violation?.rule).toBe("below_40");
+      expect(rep.statesExplored).toBe(5);
+      expect(rep.transitionsExplored).toBeGreaterThan(5);
+    });
+  }
+
+  test("BFS-only lints survive the fuzz fallback, once", () => {
+    // `stateKey` drops the flag that decides the phase. Fuzz never uses `stateKey`,
+    // so the warning has to be carried over from the BFS phase.
+    const build = () =>
+      counter({
+        init: [0, "x"],
+        transition: (s, ev) => (s[0] < 50 ? [[s[0] + 1, ev], []] : null),
+        events: ["x", "y"],
+        phase: (s) => s[1],
+        stateKey: (s) => s[0],
+      });
+    const bfs = build().verify({ maxStates: 5, fuzz: false });
+    expect(messages(bfs, "state_key_soundness").length).toBe(1);
+    const auto = build().verify({ maxStates: 5, fuzz: FUZZ });
+    expect([auto.ok, auto.exhaustive]).toEqual([true, false]);
+    expect(messages(auto, "state_key_soundness")).toEqual(messages(bfs, "state_key_soundness"));
+  });
+
+  test("a rule hit only by the fuzz phase is not vacuous", () => {
+    // `onEnter("late")` first fires at depth 30: beyond the BFS cap, within fuzz reach.
+    const build = () =>
+      counter({ phase: (s) => (s >= 30 ? "late" : "early"), stateKey: (s) => s })
+        .onEnter("late", "enter_late", () => true)
+        .warnVacuousRules();
+    expect(messages(build().verify({ maxStates: 5, fuzz: false }), "vacuous_rule").length).toBe(1);
+    const auto = build().verify({ maxStates: 5, fuzz: FUZZ });
+    expect(auto.ok).toBe(true);
+    expect(messages(auto, "vacuous_rule")).toEqual([]);
+  });
+
+  test("dead events use activity from both phases", () => {
+    // `boot` is active only in the initial state, which BFS always sees and a single
+    // fuzz walk often does not; `noop` never is.
+    const build = () =>
+      counter({
+        transition: (s, ev) => {
+          if (ev === "inc") return s < 50 ? [s + 1, []] : null;
+          return [s, ev === "boot" && s === 0 ? ["booted"] : []];
+        },
+        events: ["inc", "boot", "noop"],
+      }).warnDeadEvents();
+    for (let rngSeed = 1; rngSeed <= 8; rngSeed++) {
+      const auto = build().verify({ maxStates: 5, fuzz: { ...ONE_WALK, rngSeed } });
+      expect([auto.ok, auto.exhaustive]).toEqual([true, false]);
+      expect(messages(auto, "dead_events")).toEqual([
+        '1 dead event(s) never mutated state or emitted effects: "noop"',
+      ]);
+    }
+  });
+
+  test("user rules named like built-in lints survive the merge", () => {
+    // Lint names are not reserved: the "skipped" warning of a liveness rule that
+    // reuses a built-in lint name must not be dropped as that built-in lint.
+    const skipped = "skipped because exploration was not exhaustive";
+    const names = ["dead_events", "vacuous_rule", "empty_exploration", "high_branching"];
+    for (const warnDead of [false, true]) {
+      let m = counter({ events: ["inc", "noop"] });
+      for (const name of names) m = m.canAlwaysReach(name, (s) => s >= 0);
+      if (warnDead) m = m.warnDeadEvents();
+      const auto = m.verify({ maxStates: 5, fuzz: ONE_WALK });
+      expect([auto.ok, auto.exhaustive]).toEqual([true, false]);
+      for (const name of names) {
+        expect(messages(auto, name).filter((x) => x === skipped).length).toBe(1);
+      }
+      const dead = messages(auto, "dead_events").filter((x) => x !== skipped);
+      expect(dead.length).toBe(warnDead ? 1 : 0);
+    }
+  });
+
+  test("warnDeadEvents(events) keeps the fuzz phase's verdict", () => {
+    const auto = counter({ events: (s) => (s >= 20 ? ["inc", "late"] : ["inc"]) })
+      .warnDeadEvents(["inc", "late", "never"])
+      .verify({ maxStates: 5, fuzz: ONE_WALK });
+    expect(auto.exhaustive).toBe(false);
+    const ungenerated = messages(auto, "dead_events").filter((m) => m.includes("never generated"));
+    expect(ungenerated.length).toBe(1);
+    expect(ungenerated[0]).toContain("never");
+    expect(ungenerated[0]).not.toContain("late");
   });
 });

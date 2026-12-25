@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import abc
 from collections.abc import Callable, Iterable, Mapping, Sequence
+import dataclasses
+import enum
 import json
 import math
-from typing import Any
+import types
+from typing import Any, Generic, Protocol
 
 from .._native import Machine
 
@@ -39,42 +43,136 @@ def _validate_non_negative_int(name: str, value: int) -> int:
     return value
 
 
-def _canonical_value_key(val: Any) -> str:
+# Non-dataclass bases known to hold no instance state.
+_STATELESS_BASES: frozenset[type] = frozenset({object, abc.ABC, Generic, Protocol})
+
+
+def _has_undeclared_state(val: Any, declared: Iterable[str]) -> bool:
+    """True when `val` holds a `__dict__` entry or a filled slot outside `declared`."""
+    declared = set(declared)
+    if not declared.issuperset(getattr(val, "__dict__", ())):
+        return True
+    # Slots are found through their descriptors: `__slots__` itself may be a consumed
+    # iterator or have been reassigned since class creation.
+    return any(
+        isinstance(descr, types.MemberDescriptorType)
+        and name not in declared
+        and hasattr(val, name)
+        for klass in type(val).__mro__
+        for name, descr in vars(klass).items()
+    )
+
+
+def _canonical_value_key(
+    val: Any,
+    opaque: list[bool] | None = None,
+    exact_types: bool = False,
+    seen: set[int] | None = None,
+) -> str:
+    """Deterministic, type-tagged key for an envelope payload.
+
+    Only exact builtins, enums, plain named tuples, and pure dataclass hierarchies with
+    no state beyond their fields are keyed structurally, so equal keys imply
+    interchangeable values. Anything else (subclasses of builtins, custom objects)
+    falls back to `repr`, which is only good enough for a stable sort order, and sets
+    `opaque[0]` so callers never read equal keys as proof of identity.
+
+    `exact_types` adds `id(type)` to type tags so same-named classes differ. Such keys
+    are for deduplication only: they are not stable across runs.
+
+    `seen` holds the ids of the values being descended into: a cycle is opaque.
+    """
+    seen = {id(val)} if seen is None else seen
+
+    def key(x: Any) -> str:
+        if id(x) in seen:
+            if opaque is not None:
+                opaque[0] = True
+            return "O:cycle"
+        seen.add(id(x))
+        try:
+            return _canonical_value_key(x, opaque, exact_types, seen)
+        finally:
+            seen.discard(id(x))
+
+    def tagged(prefix: str, body: str) -> str:
+        tag = json.dumps(ty.__module__) + ":" + json.dumps(ty.__qualname__)
+        return f"{prefix}:{tag}{f'@{id(ty)}' if exact_types else ''}{body}"
+
+    ty = type(val)
     if val is None:
         return "N"
-    if isinstance(val, bool):
+    if ty is bool:
         return "B:1" if val else "B:0"
-    if isinstance(val, int):
+    if ty is int:
         return f"I:{val}"
-    if isinstance(val, float):
+    if ty is str:
+        return "S:" + json.dumps(val)
+    if ty is float:
         if math.isnan(val):
             return "F:NaN"
         if val == 0.0:
             return "F:-0.0" if math.copysign(1.0, val) < 0 else "F:0.0"
         return f"F:{val!r}"
-    if isinstance(val, str):
-        return "S:" + json.dumps(val)
-    if isinstance(val, bytes):
+    if ty is bytes:
         return "Y:" + val.hex()
-    if isinstance(val, tuple):
-        return "T(" + ",".join(_canonical_value_key(x) for x in val) + ")"
-    if isinstance(val, list):
-        return "L[" + ",".join(_canonical_value_key(x) for x in val) + "]"
-    if isinstance(val, dict):
-        items = (
-            (_canonical_value_key(k), _canonical_value_key(v))
-            for k, v in val.items()
-        )
-        return "D{" + ",".join(f"{k}:{v}" for k, v in items) + "}"
-    if isinstance(val, (set, frozenset)):
-        tag = "FS" if isinstance(val, frozenset) else "ST"
-        items = sorted(_canonical_value_key(x) for x in val)
-        return f"{tag}{{" + ",".join(items) + "}"
-    return f"O:{type(val).__qualname__}:{val!r}"
+    if ty is bytearray:
+        return "A:" + val.hex()
+    if ty is tuple:
+        return "T(" + ",".join(key(x) for x in val) + ")"
+    if ty is list:
+        return "L[" + ",".join(key(x) for x in val) + "]"
+    if ty is dict:
+        return "D{" + ",".join(f"{key(k)}:{key(v)}" for k, v in val.items()) + "}"
+    if ty is set or ty is frozenset:
+        tag = "FS" if ty is frozenset else "ST"
+        return f"{tag}{{" + ",".join(sorted(key(x) for x in val)) + "}"
+    if isinstance(val, enum.Enum):
+        # Unnamed `enum.Flag` combinations are told apart by their value.
+        name = val.name
+        return tagged("E", f":#{key(val.value)}" if name is None else ":" + json.dumps(name))
+    if dataclasses.is_dataclass(val):
+        # Structural over every declared field (`repr` may omit or override them). A
+        # non-dataclass base may hold state the fields do not cover -- for native bases
+        # (`list`, `deque`, `datetime`) not even inspectably -- so it stays opaque.
+        names = sorted(f.name for f in dataclasses.fields(val))
+        if all(
+            dataclasses.is_dataclass(base) or base in _STATELESS_BASES
+            for base in ty.__mro__
+        ) and not _has_undeclared_state(val, names):
+            body = ",".join(f"{json.dumps(n)}:{key(getattr(val, n))}" for n in names)
+            return tagged("DC", "{" + body + "}")
+    elif isinstance(val, tuple) and not _has_undeclared_state(val, ()):
+        # `NamedTuple` / `collections.namedtuple` without extra attributes.
+        return tagged("NT", "(" + ",".join(key(x) for x in val) + ")")
+    if opaque is not None:
+        opaque[0] = True
+    return f"O:{ty.__qualname__}:{val!r}"
 
 
 def _canonical_envelope_key(env: dict[str, Any]) -> tuple[str, str, str]:
     return (env["from"], env["to"], _canonical_value_key(env["event"]))
+
+
+def _envelope_dedup_keys(
+    in_flight: list[dict[str, Any]],
+) -> list[tuple[str, str, str] | None]:
+    """Identity keys used to collapse interchangeable in-flight envelopes.
+
+    `None` marks an envelope with an opaque payload: it is never merged.
+    """
+    keys: list[tuple[str, str, str] | None] = []
+    for env in in_flight:
+        opaque = [False]
+        key = _canonical_value_key(env["event"], opaque, exact_types=True)
+        keys.append(None if opaque[0] else (env["from"], env["to"], key))
+    return keys
+
+
+def _is_duplicate_of_previous(
+    keys: list[tuple[str, str, str] | None], idx: int
+) -> bool:
+    return idx > 0 and keys[idx] is not None and keys[idx] == keys[idx - 1]
 
 
 def _canonicalize_network(in_flight: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -677,17 +775,13 @@ class System:
                     for ev in items:
                         evts.append(("inject", nid, ev))
 
-            env_keys = (
-                [_canonical_envelope_key(env) for env in in_flight]
-                if allow_reorder
-                else None
-            )
+            env_keys = _envelope_dedup_keys(in_flight) if allow_reorder else None
 
             # 2. Network deliveries (canonical sorted bag when reorder=True, per-link FIFO otherwise)
             if allow_reorder:
                 assert env_keys is not None
                 for idx, env in enumerate(in_flight):
-                    if idx > 0 and env_keys[idx] == env_keys[idx - 1]:
+                    if _is_duplicate_of_previous(env_keys, idx):
                         continue
                     dst = env["to"]
                     node = nodes.get(dst)
@@ -716,14 +810,14 @@ class System:
             # 3. Message drops (gated by drop_rate > 0 and max_faults)
             if can_fault and allow_drop:
                 for idx in range(len(in_flight)):
-                    if env_keys is not None and idx > 0 and env_keys[idx] == env_keys[idx - 1]:
+                    if env_keys is not None and _is_duplicate_of_previous(env_keys, idx):
                         continue
                     evts.append(("drop", idx))
 
             # 4. Message duplications (gated by duplicate_rate > 0, max_in_flight, and max_faults)
             if can_fault and allow_dup and len(in_flight) < max_in_flight:
                 for idx in range(len(in_flight)):
-                    if env_keys is not None and idx > 0 and env_keys[idx] == env_keys[idx - 1]:
+                    if env_keys is not None and _is_duplicate_of_previous(env_keys, idx):
                         continue
                     evts.append(("duplicate", idx))
 

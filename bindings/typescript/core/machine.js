@@ -2,6 +2,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { types } = require("node:util");
 
 let _nativeCache = null;
 
@@ -155,12 +156,39 @@ function getNative() {
   );
 }
 
+/** True for canonical array index keys ("0", "17"), false for expandos ("tag", "01"). */
+function isArrayIndexKey(key) {
+  const n = Number(key);
+  return Number.isInteger(n) && n >= 0 && n < 4294967295 && String(n) === key;
+}
+
+/**
+ * Pushes container `value` onto `path` (its enclosing containers) before its members
+ * are serialized; the caller pops it afterwards. A container already on the path
+ * contains itself, which is a `TypeError` like any other value without a structural
+ * key (and not a stack overflow).
+ */
+function enterContainer(value, path) {
+  if (path === undefined) return [value];
+  if (path.includes(value)) {
+    throw new TypeError(
+      "cyclic values cannot be safely canonicalized; use acyclic data or provide a custom stateKey"
+    );
+  }
+  path.push(value);
+  return path;
+}
+
 /**
  * Deterministic, unambiguous canonical serialization with insertion-ordered object keys.
  * Preserves own `undefined` properties and uses `#`-tagged encodings for special
  * JS values so they can never collide with ordinary plain objects.
  */
 function canonicalize(value) {
+  return canonicalizeAt(value, undefined);
+}
+
+function canonicalizeAt(value, path) {
   if (value === null) {
     return "null";
   }
@@ -186,31 +214,45 @@ function canonicalize(value) {
   }
   if (Array.isArray(value)) {
     const len = value.length;
-    if (len === 0) return "[]";
-    // Sparse holes (`[ , ]`) are distinct from explicit `[undefined]`.
-    const item = (i) => (i in value ? canonicalize(value[i]) : "#hole");
-    if (len === 1) return `[${item(0)}]`;
-    if (len === 2) {
-      const a = value[0];
-      const b = value[1];
-      if (
-        typeof a === "number" &&
-        typeof b === "number" &&
-        Number.isFinite(a) &&
-        Number.isFinite(b) &&
-        !Object.is(a, -0) &&
-        !Object.is(b, -0)
-      ) {
-        return `[${a},${b}]`;
-      }
-      return `[${item(0)},${item(1)}]`;
+    const keys = Object.keys(value);
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      throw new TypeError(
+        "symbol-keyed properties cannot be safely canonicalized; use string keys or a custom stateKey"
+      );
     }
+    if (
+      len === 2 &&
+      keys.length === 2 &&
+      keys[1] === "1" &&
+      typeof value[0] === "number" &&
+      typeof value[1] === "number" &&
+      Number.isFinite(value[0]) &&
+      Number.isFinite(value[1]) &&
+      !Object.is(value[0], -0) &&
+      !Object.is(value[1], -0)
+    ) {
+      return `[${value[0]},${value[1]}]`;
+    }
+    path = enterContainer(value, path);
     let out = "[";
     for (let i = 0; i < len; i++) {
       if (i > 0) out += ",";
-      out += item(i);
+      // Sparse holes (`[ , ]`) are distinct from explicit `[undefined]`.
+      out += i in value ? canonicalizeAt(value[i], path) : "#hole";
     }
-    return out + "]";
+    out += "]";
+    // Expandos (`arr.tag = 1`) are part of the value. `Object.keys` lists index keys
+    // first, so they are the trailing non-index keys.
+    let firstExpando = keys.length;
+    while (firstExpando > 0 && !isArrayIndexKey(keys[firstExpando - 1])) firstExpando--;
+    if (firstExpando < keys.length) {
+      const props = keys
+        .slice(firstExpando)
+        .map((k) => `${JSON.stringify(k)}:${canonicalizeAt(value[k], path)}`);
+      out = `#array(${out},{${props.join(",")}})`;
+    }
+    path.pop();
+    return out;
   }
   if (value instanceof Date) {
     const ts = value.getTime();
@@ -219,18 +261,27 @@ function canonicalize(value) {
       : `#date(${JSON.stringify(value.toISOString())})`;
   }
   if (value instanceof Set) {
-    const items = Array.from(value, canonicalize);
+    path = enterContainer(value, path);
+    const items = Array.from(value, (v) => canonicalizeAt(v, path));
+    path.pop();
     return `#set([${items.join(",")}])`;
   }
   if (value instanceof Map) {
+    path = enterContainer(value, path);
     const entries = Array.from(
       value.entries(),
-      ([k, v]) => `[${canonicalize(k)},${canonicalize(v)}]`
+      ([k, v]) => `[${canonicalizeAt(k, path)},${canonicalizeAt(v, path)}]`
     );
+    path.pop();
     return `#map([${entries.join(",")}])`;
   }
   if (value instanceof RegExp) {
-    return `#regexp(${JSON.stringify(value.source)},${JSON.stringify(value.flags)})`;
+    // `lastIndex` decides where the next `exec`/`test` of a global or sticky pattern
+    // resumes. It is writable and may hold any value, hence the path entry.
+    path = enterContainer(value, path);
+    const lastIndex = canonicalizeAt(value.lastIndex, path);
+    path.pop();
+    return `#regexp(${JSON.stringify(value.source)},${JSON.stringify(value.flags)},${lastIndex})`;
   }
   if (ArrayBuffer.isView(value)) {
     const bytes = new Uint8Array(
@@ -248,7 +299,14 @@ function canonicalize(value) {
     if (SmtValue && value instanceof SmtValue) {
       const proto = Object.getPrototypeOf(value);
       if (proto === SmtEnumClass.prototype) {
-        return `#smt(Enum,${canonicalize(value.variants)},${canonicalize(value.get())})`;
+        // The selected variant's position is part of the value: variants are distinct
+        // by identity, so two of them may still serialize the same.
+        const current = value.get();
+        const index = value.variants.indexOf(current);
+        path = enterContainer(value, path);
+        const out = `#smt(Enum,${canonicalizeAt(value.variants, path)},${index},${canonicalizeAt(current, path)})`;
+        path.pop();
+        return out;
       }
       if (
         proto === SmtBoolClass.prototype ||
@@ -273,12 +331,16 @@ function canonicalize(value) {
       );
     }
     const keys = Object.keys(value);
-    let out = "{";
+    // `Object.create(null)` has no inherited members (`toString`, `hasOwnProperty`, ...),
+    // so it behaves differently from a `{}` with the same own keys.
+    let out = proto === null ? "#nullproto{" : "{";
+    path = enterContainer(value, path);
     for (let i = 0; i < keys.length; i++) {
       if (i > 0) out += ",";
       const k = keys[i];
-      out += `${JSON.stringify(k)}:${canonicalize(value[k])}`;
+      out += `${JSON.stringify(k)}:${canonicalizeAt(value[k], path)}`;
     }
+    path.pop();
     return out + "}";
   }
   throw new TypeError(`Unsupported value type in spectre canonicalize: ${t}`);
@@ -288,7 +350,55 @@ const EMPTY_ARRAY = [];
 const PREVIEW_RUNNER_ID = Symbol("spectre.previewRunnerId");
 let nextRunnerId = 1;
 
-function createInterner() {
+/**
+ * `stateKeyFn` is the user's `stateKey`, passed for the concrete states of a machine
+ * that has one. Object states `canonicalize` rejects are then interned instead of
+ * throwing:
+ *
+ * - a class instance whose own enumerable fields canonicalize is keyed by prototype
+ *   identity, `stateKey`, and those fields. A transition returning a fresh but equal
+ *   instance (`new Foo(sameFields)`) is still a no-op, while instances that share a
+ *   `stateKey` but visibly differ stay distinct for `state_key_soundness`. State held
+ *   only in `#private` fields is distinguished by `stateKey` alone;
+ * - anything else (cycles, symbol or non-enumerable keys, functions or class instances
+ *   inside, built-ins with internal slots) is keyed by object identity. That never
+ *   merges two states, so it cannot hide a bug; the cost is that a fresh equal copy is
+ *   a new state and an in-place mutation of such a state goes undetected.
+ */
+function createInterner(stateKeyFn = null) {
+  const refIds = new WeakMap();
+  let nextRefId = 1;
+  const refId = (obj) => {
+    let id = refIds.get(obj);
+    if (id === undefined) refIds.set(obj, (id = nextRefId++));
+    return id;
+  };
+  const keyFor = (value) => {
+    try {
+      return canonicalize(value);
+    } catch (err) {
+      const keyable = stateKeyFn !== null && typeof value === "object" && value !== null;
+      if (!keyable || !(err instanceof TypeError)) throw err;
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (
+      proto !== null &&
+      proto !== Object.prototype &&
+      Object.prototype.toString.call(value) === "[object Object]" &&
+      !(Symbol.toStringTag in value) &&
+      // Proxies and reparented built-ins (`WeakMap`, `Promise`, ...) hide their state.
+      !Object.values(types).some((is) => is(value)) &&
+      Reflect.ownKeys(value).length === Object.keys(value).length
+    ) {
+      const userKey = canonicalize(stateKeyFn(value));
+      try {
+        return `#instance(${refId(proto)},${userKey},${canonicalize({ ...value })})`;
+      } catch (err) {
+        if (!(err instanceof TypeError)) throw err;
+      }
+    }
+    return `#opaque(${refId(value)})`;
+  };
   const byKey = new Map();
   const byStr = new Map();
   const smallIntIds = new Int32Array(256).fill(-1);
@@ -323,7 +433,7 @@ function createInterner() {
         }
         return id;
       }
-      const key = canonicalize(value);
+      const key = keyFor(value);
       let id = byKey.get(key);
       if (id === undefined) {
         id = byId.length;
@@ -333,6 +443,8 @@ function createInterner() {
       }
       return id;
     },
+    /** The key `value` would be interned under right now. */
+    keyFor,
     internKey(key, value) {
       let id = byKey.get(key);
       if (id === undefined) {
@@ -478,7 +590,7 @@ function buildMachineBridge(opts, callerName = "Machine") {
   }
   const userTransition = resolveTransition(opts, callerName);
   const ctx = opts.ctx;
-  const states = createInterner();
+  const states = createInterner(typeof opts.stateKey === "function" ? opts.stateKey : null);
   const events = createInterner();
   const effects = createInterner();
   const phases = createInterner();
@@ -527,7 +639,7 @@ function buildMachineBridge(opts, callerName = "Machine") {
         ? states.keyOf(stateId)
         : null;
     const res = userTransition(state, event, ctx);
-    if (beforeKey !== null && canonicalize(state) !== beforeKey) {
+    if (beforeKey !== null && states.keyFor(state) !== beforeKey) {
       throw new TypeError(
         "transition mutated input state in place; return a new state instead"
       );
@@ -726,7 +838,7 @@ function buildMachineBridge(opts, callerName = "Machine") {
           }
         }
         const res = userTransition(state, ev, ctx);
-        if (beforeKey !== null && canonicalize(state) !== beforeKey) {
+        if (beforeKey !== null && states.keyFor(state) !== beforeKey) {
           throw new TypeError(
             "transition mutated input state in place; return a new state instead"
           );

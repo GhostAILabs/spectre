@@ -233,6 +233,8 @@ struct Runtime {
     can_always_reach: Vec<JsFunction>,
     count_transitions: Vec<JsFunction>,
     track_max: Vec<JsFunction>,
+    /// Per event id: whether any transition on it changed state or emitted effects.
+    event_activity: HashMap<u32, bool>,
     error: Option<Error>,
 }
 
@@ -444,7 +446,13 @@ fn call_transition(state: &JsState, event: &JsEvent) -> Option<(JsState, Vec<JsE
         })();
 
         match res {
-            Ok(pair) => pair,
+            Ok(pair) => {
+                let active = pair
+                    .as_ref()
+                    .is_some_and(|(next, effects)| next != state || !effects.is_empty());
+                *rt.event_activity.entry(event.0).or_insert(false) |= active;
+                pair
+            }
             Err(err) => {
                 rt.error = Some(err);
                 None
@@ -1773,6 +1781,20 @@ fn run_batched_bfs(
     Ok(Ok(report))
 }
 
+/// `(event name, changed state or emitted effects)` for every event transitioned
+/// under the active runtime, across all engine phases.
+fn event_activity() -> Vec<(String, bool)> {
+    let activity: Vec<(u32, bool)> = RUNTIME.with(|cell| {
+        cell.borrow().as_ref().map_or_else(Vec::new, |rt| {
+            rt.event_activity.iter().map(|(k, v)| (*k, *v)).collect()
+        })
+    });
+    activity
+        .into_iter()
+        .map(|(id, active)| (call_describe(KIND_EVENT, id), active))
+        .collect()
+}
+
 #[napi]
 pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
     if opts.seeds.is_empty() {
@@ -1930,6 +1952,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         can_always_reach: rule_cbs.can_always_reach,
         count_transitions: rule_cbs.count_transitions,
         track_max: rule_cbs.track_max,
+        event_activity: HashMap::new(),
         error: None,
     })?;
 
@@ -2010,79 +2033,14 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
             match run_bfs(cap)? {
                 Ok(bfs_report) if bfs_report.exhaustive => Ok(bfs_report),
                 Ok(bfs_report) => {
-                    let bfs_phases = bfs_report.reached_phases.clone();
-                    spectre_verify_from_seeds(
+                    let fuzz_res = spectre_verify_from_seeds(
                         &seeds,
                         &(),
                         &rules,
                         call_events,
                         VerifyConfig::fuzz(iterations, max_steps, rng_seed),
-                    )
-                    .map(|mut fuzz_report| {
-                        let mut merged_phases = bfs_report.reached_phases;
-                        for p in fuzz_report.reached_phases {
-                            if !merged_phases.contains(&p) {
-                                merged_phases.push(p);
-                            }
-                        }
-                        let max_branching = bfs_report.max_branching.max(fuzz_report.max_branching);
-                        if bfs_report.max_branching > fuzz_report.max_branching
-                            && let Some(bfs_hb) = bfs_report
-                                .lints
-                                .into_iter()
-                                .find(|w| w.rule == "high_branching")
-                        {
-                            if let Some(existing) = fuzz_report
-                                .lints
-                                .iter_mut()
-                                .find(|w| w.rule == "high_branching")
-                            {
-                                *existing = bfs_hb;
-                            } else {
-                                fuzz_report.lints.push(bfs_hb);
-                            }
-                        }
-                        let mut counters = bfs_report.counters;
-                        for (k, v) in fuzz_report.counters {
-                            *counters.entry(k).or_insert(0) += v;
-                        }
-                        let mut maxima = bfs_report.maxima;
-                        for (k, v) in fuzz_report.maxima {
-                            maxima
-                                .entry(k)
-                                .and_modify(|cur| *cur = (*cur).max(v))
-                                .or_insert(v);
-                        }
-                        let mut combined = SpectreVerifyReport::default();
-                        combined.states_explored =
-                            bfs_report.states_explored + fuzz_report.states_explored;
-                        combined.transitions_explored =
-                            bfs_report.transitions_explored + fuzz_report.transitions_explored;
-                        combined.phases_reached = merged_phases.len();
-                        combined.exhaustive = false;
-                        combined.used_state_key = bfs_report.used_state_key;
-                        combined.reached_phases = merged_phases;
-                        combined.dead_end_states = bfs_report.dead_end_states;
-                        combined.max_branching = max_branching;
-                        combined.counters = counters;
-                        combined.maxima = maxima;
-                        combined.assumptions = bfs_report.assumptions;
-                        combined.lints = fuzz_report.lints;
-                        combined
-                    })
-                    .map_err(|mut violation| {
-                        let mut merged_phases = bfs_phases;
-                        for p in &violation.reached_phases {
-                            if !merged_phases.contains(p) {
-                                merged_phases.push(*p);
-                            }
-                        }
-                        violation.states_explored += bfs_report.states_explored;
-                        violation.transitions_explored += bfs_report.transitions_explored;
-                        violation.phases_reached = merged_phases.len();
-                        violation.reached_phases = merged_phases;
-                        violation
-                    })
+                    );
+                    bfs_report.merge_auto(fuzz_res, event_activity)
                 }
                 Err(violation) => Err(violation),
             }
@@ -2124,6 +2082,7 @@ pub fn check_lock_order_raw(env: Env, opts: JsLockOrderOptions) -> Result<JsLock
         can_always_reach: Vec::new(),
         count_transitions: Vec::new(),
         track_max: Vec::new(),
+        event_activity: HashMap::new(),
         error: None,
     })?;
 
@@ -2234,6 +2193,7 @@ pub fn graph_raw(env: Env, opts: JsGraphOptions) -> Result<JsPhaseGraph> {
         can_always_reach: Vec::new(),
         count_transitions: Vec::new(),
         track_max: Vec::new(),
+        event_activity: HashMap::new(),
         error: None,
     })?;
 
