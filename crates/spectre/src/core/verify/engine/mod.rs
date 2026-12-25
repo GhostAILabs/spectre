@@ -5,6 +5,7 @@
 //! `shrink_trace_with_events`); the multi-seed engine entry points are
 //! `#[doc(hidden)]` plumbing for the language bindings, exempt from semver.
 
+mod auto;
 pub(crate) mod bfs;
 pub(crate) mod fuzz;
 pub(crate) mod fxhash;
@@ -159,49 +160,19 @@ fn dispatch_verify_mode<M: Machine>(
                     max_steps: fuzz_max_steps,
                     rng_seed: fuzz_seed,
                 };
-                let (fuzz_report, fuzz_phases, fuzz_diag) = match run_fuzz(fuzz_opts, bfs_phases) {
-                    Ok(res) => res,
-                    Err((seed_idx, mut violation)) => {
-                        violation.states_explored = bfs_report.states_explored;
-                        violation.transitions_explored += bfs_report.transitions_explored;
-                        return Err(shrink(seed_idx, violation));
+                let (fuzz, seed_idx) = match run_fuzz(fuzz_opts, bfs_phases) {
+                    Ok((fuzz_report, _phases, fuzz_diag)) => {
+                        bfs_diag.merge(fuzz_diag);
+                        (Ok(fuzz_report), 0)
                     }
+                    Err((seed_idx, violation)) => (Err(violation), seed_idx),
                 };
-
-                bfs_diag.merge(fuzz_diag);
-                let reached_phases: Vec<MachinePhase<M>> = fuzz_phases.into_iter().collect();
-                let mut maxima = bfs_report.maxima;
-                for (name, val) in fuzz_report.maxima {
-                    maxima
-                        .entry(name)
-                        .and_modify(|v| *v = (*v).max(val))
-                        .or_insert(val);
+                // Lints run once on the combined report below, so no event activity
+                // is needed to reconcile per-phase `dead_events` lints here.
+                match bfs_report.merge_auto(fuzz, Vec::new) {
+                    Ok(combined) => (combined, bfs_diag),
+                    Err(violation) => return Err(shrink(seed_idx, violation)),
                 }
-                let mut counters = bfs_report.counters;
-                for (name, val) in fuzz_report.counters {
-                    let total = counters.entry(name).or_insert(0);
-                    *total = total.saturating_add(val);
-                }
-                let combined = VerifyReport {
-                    // Unique BFS states only: fuzz walks revisit states, so their step
-                    // count is reported via `transitions_explored` instead.
-                    states_explored: bfs_report.states_explored,
-                    transitions_explored: bfs_report.transitions_explored
-                        + fuzz_report.transitions_explored,
-                    phases_reached: reached_phases.len(),
-                    exhaustive: false,
-                    used_state_key: bfs_report.used_state_key,
-                    reached_phases,
-                    dead_end_states: bfs_report.dead_end_states,
-                    max_branching: bfs_report.max_branching.max(fuzz_report.max_branching),
-                    counters,
-                    maxima,
-                    assumptions: rules.assumption_names(),
-                    lints: bfs_report.lints,
-                    violation: None,
-                    fuzz_only: false,
-                };
-                (combined, bfs_diag)
             }
         }
     };

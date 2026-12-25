@@ -4,7 +4,7 @@
 mod smt;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use napi::{
     Env, Error, JsFunction, JsObject, JsTypedArray, JsUnknown, Result, Status, TypedArrayType,
@@ -1781,158 +1781,17 @@ fn run_batched_bfs(
     Ok(Ok(report))
 }
 
-/// How [`merge_auto_lints`] treats a lint. Classification matches the built-in
-/// message as well as the rule name: lint names are not reserved, so a user rule (for
-/// example `can_always_reach("dead_events", ...)`, whose "skipped because exploration
-/// was not exhaustive" warning carries the user's name) must not be mistaken for the
-/// built-in diagnostic of the same name and dropped.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AutoLintKind {
-    /// Built-in `vacuous_rule` / `empty_exploration`: valid only if both phases agree.
-    NeverHappened,
-    /// Built-in `high_branching`.
-    HighBranching,
-    /// Built-in `dead_events` activity diagnostic.
-    DeadEvents,
-    /// The TypeScript `warnDeadEvents(events)` "never generated" lint. It reads the
-    /// observed-event set shared by both phases, so the later (fuzz) verdict is final.
-    UngeneratedEvents,
-    /// Anything else, including user rules that reuse a built-in name.
-    Other,
-}
-
-fn auto_lint_kind(lint: &LintWarning) -> AutoLintKind {
-    let msg = lint.message.as_str();
-    match lint.rule.as_str() {
-        "vacuous_rule"
-            if msg.starts_with("phase-scoped rule `")
-                && msg.ends_with("` was never triggered (0 hits)") =>
-        {
-            AutoLintKind::NeverHappened
-        }
-        "empty_exploration" if msg.starts_with("0 transitions explored") => {
-            AutoLintKind::NeverHappened
-        }
-        "high_branching" if msg.starts_with("observed max branching factor ") => {
-            AutoLintKind::HighBranching
-        }
-        "dead_events"
-            if msg
-                .split_once(" dead event(s) never mutated state or emitted effects: ")
-                .is_some_and(|(count, _)| count.parse::<usize>().is_ok()) =>
-        {
-            AutoLintKind::DeadEvents
-        }
-        "dead_events"
-            if lint
-                .message
-                .starts_with("event(s) never generated during verification: ") =>
-        {
-            AutoLintKind::UngeneratedEvents
-        }
-        _ => AutoLintKind::Other,
-    }
-}
-
-/// Merge the lints of an Auto run's BFS phase with those of its fuzz fallback.
-///
-/// The Rust engine lints the combined report once; the bindings run the two phases as
-/// separate engine calls, so each phase arrives with its own lint list. BFS-only
-/// diagnostics (e.g. `state_key_soundness`) must survive the merge, lints both phases
-/// emit are reported once, and "never happened" lints are kept only when neither
-/// phase saw the thing happen.
-fn merge_auto_lints(
-    bfs_lints: Vec<LintWarning>,
-    fuzz_lints: Vec<LintWarning>,
-    bfs_max_branching: usize,
-    fuzz_max_branching: usize,
-) -> Vec<LintWarning> {
-    let mut fuzz_lints: Vec<Option<LintWarning>> = fuzz_lints.into_iter().map(Some).collect();
-    let mut take_fuzz = |pred: &dyn Fn(&LintWarning) -> bool| -> Option<LintWarning> {
-        fuzz_lints
-            .iter_mut()
-            .find(|slot| slot.as_ref().is_some_and(pred))
-            .and_then(Option::take)
-    };
-    let mut merged = Vec::new();
-    let mut any_dead_lint = false;
-    for lint in bfs_lints {
-        match auto_lint_kind(&lint) {
-            // Valid for the combined run only if the fuzz phase agrees: a phase rule
-            // hit (or a transition taken) in either phase clears the warning.
-            AutoLintKind::NeverHappened => {
-                if take_fuzz(&|w| *w == lint).is_some() {
-                    merged.push(lint);
-                }
-            }
-            // Report the phase that observed the larger branching factor.
-            AutoLintKind::HighBranching => {
-                match take_fuzz(&|w| auto_lint_kind(w) == AutoLintKind::HighBranching) {
-                    Some(fuzz_hb) if fuzz_max_branching > bfs_max_branching => {
-                        merged.push(fuzz_hb);
-                    }
-                    _ => merged.push(lint),
-                }
-            }
-            // Recomputed below from the activity both phases recorded together.
-            AutoLintKind::DeadEvents => any_dead_lint = true,
-            // Superseded by the fuzz phase's verdict, which passes through below.
-            AutoLintKind::UngeneratedEvents => {}
-            AutoLintKind::Other => {
-                let _ = take_fuzz(&|w| *w == lint);
-                merged.push(lint);
-            }
-        }
-    }
-    merged.extend(
-        fuzz_lints
-            .into_iter()
-            .flatten()
-            .filter(|w| auto_lint_kind(w) != AutoLintKind::NeverHappened)
-            .filter(|w| {
-                let dead = auto_lint_kind(w) == AutoLintKind::DeadEvents;
-                any_dead_lint |= dead;
-                !dead
-            }),
-    );
-    // An event is dead for the combined run only if no transition on it, in either
-    // phase, changed state or emitted effects. If neither phase warned, every event
-    // was already active within a single phase.
-    if any_dead_lint {
-        let dead = combined_dead_events();
-        if !dead.is_empty() {
-            merged.push(LintWarning::new(
-                "dead_events",
-                format!(
-                    "{} dead event(s) never mutated state or emitted effects: {}",
-                    dead.len(),
-                    dead.join(", ")
-                ),
-            ));
-        }
-    }
-    merged
-}
-
-/// Sorted names of events whose transitions never changed state or emitted effects
-/// across every engine phase run under the active verification context.
-fn combined_dead_events() -> Vec<String> {
+/// `(event name, changed state or emitted effects)` for every event transitioned
+/// under the active runtime, across all engine phases.
+fn event_activity() -> Vec<(String, bool)> {
     let activity: Vec<(u32, bool)> = RUNTIME.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|rt| rt.event_activity.iter().map(|(k, v)| (*k, *v)).collect())
-            .unwrap_or_default()
+        cell.borrow().as_ref().map_or_else(Vec::new, |rt| {
+            rt.event_activity.iter().map(|(k, v)| (*k, *v)).collect()
+        })
     });
-    let mut by_name: BTreeMap<String, bool> = BTreeMap::new();
-    for (id, active) in activity {
-        *by_name
-            .entry(call_describe(KIND_EVENT, id))
-            .or_insert(false) |= active;
-    }
-    by_name
+    activity
         .into_iter()
-        .filter(|(_name, active)| !active)
-        .map(|(name, _active)| name)
+        .map(|(id, active)| (call_describe(KIND_EVENT, id), active))
         .collect()
 }
 
@@ -2174,70 +2033,14 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
             match run_bfs(cap)? {
                 Ok(bfs_report) if bfs_report.exhaustive => Ok(bfs_report),
                 Ok(bfs_report) => {
-                    let bfs_phases = bfs_report.reached_phases.clone();
-                    spectre_verify_from_seeds(
+                    let fuzz_res = spectre_verify_from_seeds(
                         &seeds,
                         &(),
                         &rules,
                         call_events,
                         VerifyConfig::fuzz(iterations, max_steps, rng_seed),
-                    )
-                    .map(|fuzz_report| {
-                        let mut merged_phases = bfs_report.reached_phases;
-                        for p in fuzz_report.reached_phases {
-                            if !merged_phases.contains(&p) {
-                                merged_phases.push(p);
-                            }
-                        }
-                        let max_branching = bfs_report.max_branching.max(fuzz_report.max_branching);
-                        let lints = merge_auto_lints(
-                            bfs_report.lints,
-                            fuzz_report.lints,
-                            bfs_report.max_branching,
-                            fuzz_report.max_branching,
-                        );
-                        let mut counters = bfs_report.counters;
-                        for (k, v) in fuzz_report.counters {
-                            *counters.entry(k).or_insert(0) += v;
-                        }
-                        let mut maxima = bfs_report.maxima;
-                        for (k, v) in fuzz_report.maxima {
-                            maxima
-                                .entry(k)
-                                .and_modify(|cur| *cur = (*cur).max(v))
-                                .or_insert(v);
-                        }
-                        let mut combined = SpectreVerifyReport::default();
-                        // Unique BFS states only: fuzz walks revisit states, so their step
-                        // count is reported via `transitions_explored` instead.
-                        combined.states_explored = bfs_report.states_explored;
-                        combined.transitions_explored =
-                            bfs_report.transitions_explored + fuzz_report.transitions_explored;
-                        combined.phases_reached = merged_phases.len();
-                        combined.exhaustive = false;
-                        combined.used_state_key = bfs_report.used_state_key;
-                        combined.reached_phases = merged_phases;
-                        combined.dead_end_states = bfs_report.dead_end_states;
-                        combined.max_branching = max_branching;
-                        combined.counters = counters;
-                        combined.maxima = maxima;
-                        combined.assumptions = bfs_report.assumptions;
-                        combined.lints = lints;
-                        combined
-                    })
-                    .map_err(|mut violation| {
-                        let mut merged_phases = bfs_phases;
-                        for p in &violation.reached_phases {
-                            if !merged_phases.contains(p) {
-                                merged_phases.push(*p);
-                            }
-                        }
-                        violation.states_explored = bfs_report.states_explored;
-                        violation.transitions_explored += bfs_report.transitions_explored;
-                        violation.phases_reached = merged_phases.len();
-                        violation.reached_phases = merged_phases;
-                        violation
-                    })
+                    );
+                    bfs_report.merge_auto(fuzz_res, event_activity)
                 }
                 Err(violation) => Err(violation),
             }
