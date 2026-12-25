@@ -9,6 +9,16 @@ on:
 permissions:
   contents: read
 
+# One release run at a time across all refs: the npm publish step reads `latest` and
+# then moves dist-tags, so overlapping runs could leave an older release on top.
+# This is workflow-level on purpose. GitHub keeps only one pending entry per group,
+# so a job-level group could drop a waiting npm publish after the same release had
+# already reached crates.io and PyPI. Here a displaced run is cancelled before any
+# of its jobs start, so it publishes nowhere and can simply be re-run.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -498,11 +508,6 @@ jobs:
 
   publish-npm:
     name: Publish to npm
-    # One npm publish at a time across all release refs: the step reads `latest` and
-    # then moves dist-tags, so overlapping runs could leave an older release on top.
-    concurrency:
-      group: release-publish-npm
-      cancel-in-progress: false
     # Publish only after every artifact build succeeded, so a failed wheel or addon
     # build cannot leave one registry released and the others missing.
     needs: [preflight, verify, build-pypi, build-npm-native]
