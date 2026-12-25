@@ -2889,6 +2889,70 @@ describe("state identity soundness", () => {
     expect(rep.statesExplored).toBe(4);
   });
 
+  test("stateKey opaque RegExp state: pattern, flags and a cyclic lastIndex count", () => {
+    // Seeded bug: a RegExp that is the state itself (opaque because `lastIndex` is
+    // cyclic) was described by its enumerable properties only.
+    const make = (n: number, source: string, flags = "g") => {
+      const re: any = new RegExp(source, flags);
+      re.lastIndex = re;
+      re.n = n;
+      return re;
+    };
+    const run = (next: (ev: string) => [string, string], phase: (s: any) => unknown) =>
+      new Machine<any, string>({
+        init: make(0, "a"),
+        transition: (s, ev) => (s.n < 3 ? [make(s.n + 1, ...next(ev)), []] : null),
+        events: ["a", "b"],
+        phase,
+        stateKey: (s) => s.n,
+      }).verify(100);
+    const same = run(() => ["a", "g"], () => "p");
+    expect(same.statesExplored).toBe(4);
+    expect(same.lints.map((w) => w.rule)).not.toContain("state_key_soundness");
+    const byPattern = run((ev) => [ev, "g"], (s) => s.source);
+    expect(byPattern.lints.map((w) => w.rule)).toContain("state_key_soundness");
+    const byFlags = run((ev) => ["a", ev === "a" ? "g" : "gi"], (s) => s.flags);
+    expect(byFlags.lints.map((w) => w.rule)).toContain("state_key_soundness");
+  });
+
+  test("stateKey class states: a nested RegExp's non-canonicalizable lastIndex counts", () => {
+    // Seeded bug: when `lastIndex` could not be canonicalized the RegExp fell back to
+    // its reference, so `lastIndex` was not described at all.
+    class Cursor {
+      constructor(public pos: number) {}
+    }
+    class Holder {
+      constructor(readonly n: number, readonly re: any) {}
+    }
+    const make = (pos: number) => Object.assign(/a/g, { lastIndex: new Cursor(pos) });
+    const run = (posOf: (ev: string) => number) =>
+      new Machine<Holder, string>({
+        init: new Holder(0, make(0)),
+        transition: (s, ev) => (s.n < 3 ? [new Holder(s.n + 1, make(posOf(ev))), []] : null),
+        events: ["a", "b"],
+        phase: (s) => s.re.lastIndex.pos,
+        stateKey: (s) => s.n,
+      }).verify(100);
+    // A fresh but equal RegExp is the same state; a different cursor is not.
+    const same = run(() => 0);
+    expect(same.statesExplored).toBe(4);
+    expect(same.lints.map((w) => w.rule)).not.toContain("state_key_soundness");
+    expect(run((ev) => (ev === "a" ? 0 : 1)).lints.map((w) => w.rule)).toContain(
+      "state_key_soundness"
+    );
+    const mutating = new Machine<Holder, string>({
+      init: new Holder(0, make(0)),
+      transition: (s) => {
+        s.re.lastIndex.pos++;
+        return null;
+      },
+      events: ["scan"],
+      phase: () => "p",
+      stateKey: (s) => s.n,
+    });
+    expect(() => mutating.verify(100)).toThrow(/mutated input state in place/);
+  });
+
   test("stateKey opaque typed arrays: raw bytes and the intrinsic element kind count", () => {
     class Holder {
       constructor(readonly n: number, readonly member: any) {}

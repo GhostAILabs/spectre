@@ -412,6 +412,30 @@ function enumVariantIndex(v) {
   return v.variants.indexOf(v.get());
 }
 
+// A RegExp's pattern and flags, read from its internal slots. `RegExp.prototype.flags`
+// is not enough on its own: it reads `this.global` etc. as ordinary properties, which
+// an own property or a replaced prototype can shadow.
+const REGEXP_SOURCE = Object.getOwnPropertyDescriptor(RegExp.prototype, "source").get;
+const REGEXP_FLAG_GETTERS = [..."dgimsuvy"].flatMap((flag) => {
+  const name = {
+    d: "hasIndices",
+    g: "global",
+    i: "ignoreCase",
+    m: "multiline",
+    s: "dotAll",
+    u: "unicode",
+    v: "unicodeSets",
+    y: "sticky",
+  }[flag];
+  const desc = Object.getOwnPropertyDescriptor(RegExp.prototype, name);
+  return desc && desc.get ? [[flag, desc.get]] : [];
+});
+function regExpFlags(re) {
+  let flags = "";
+  for (const [flag, get] of REGEXP_FLAG_GETTERS) if (get.call(re)) flags += flag;
+  return flags;
+}
+
 /** Per-walk bookkeeping shared by `opaqueShape` and `memberShape`. */
 function newShapeWalk(shapeIds = new Map()) {
   return {
@@ -444,8 +468,9 @@ function newShapeWalk(shapeIds = new Map()) {
  *
  * A typed array's element kind and raw bytes are written here too, read through its
  * internal slots, so the shape is complete whether the array is the state itself or a
- * member. Likewise the selected variant's position of an `smt.Enum` state. `Date`,
- * `RegExp` and `DataView` members add their built-in payload in `describeMember`;
+ * member. Likewise the selected variant's position of an `smt.Enum` state, and a
+ * `RegExp`'s pattern, flags and (non-enumerable, arbitrary-valued) `lastIndex`.
+ * `Date` and `DataView` members add their built-in payload in `describeMember`;
  * their own properties are walked like anyone else's.
  */
 function opaqueShape(value, walk = newShapeWalk()) {
@@ -481,6 +506,12 @@ function opaqueShape(value, walk = newShapeWalk()) {
       out += "])|";
       // Own keys list exactly the `length` indices first; the rest are expandos.
       keys = keys.slice(TYPED_ARRAY_LENGTH.call(value));
+    } else if (utilTypes.isRegExp(value)) {
+      // `lastIndex` may hold anything, the RegExp itself included, so it goes through
+      // the walk (the RegExp is already an enclosing object here).
+      const source = JSON.stringify(REGEXP_SOURCE.call(value));
+      const lastIndex = memberShape(value.lastIndex, walk);
+      out += `#regexp(${source},${JSON.stringify(regExpFlags(value))},${lastIndex})|`;
     }
     for (const k of keys) {
       const isElement = isArray && typeof k === "string" && isArrayIndexKey(k);
@@ -612,13 +643,15 @@ function describeMember(v, walk) {
       }
     }
   }
-  // The built-in payload of a Date / RegExp / DataView replaces its identity; its own
+  // The built-in payload of a Date / DataView replaces its identity; its own
   // properties are still described by `opaqueShape` below, which also writes a typed
-  // array's elements.
+  // array's elements and a RegExp's pattern, flags and `lastIndex`.
   let hidden = hasHiddenState(v) ? `#ref(${refId(v)})` : "";
   if (utilTypes.isTypedArray(v)) {
     hidden = "#typed";
-  } else if (utilTypes.isDate(v) || utilTypes.isRegExp(v) || utilTypes.isDataView(v)) {
+  } else if (utilTypes.isRegExp(v)) {
+    hidden = "#regexp";
+  } else if (utilTypes.isDate(v) || utilTypes.isDataView(v)) {
     try {
       hidden = canonicalize(v);
     } catch (err) {
