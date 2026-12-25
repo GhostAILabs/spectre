@@ -283,7 +283,18 @@ fn resolve_default_binary(env_var: &str, default_bin: &str, cached: Option<PathB
 
 /// Pure filesystem `PATH` lookup: `Default::default()` must never spawn a subprocess.
 fn path_contains_binary(path_var: &OsStr, bin_name: &str) -> bool {
-    env::split_paths(path_var).any(|dir| dir.join(bin_name).is_file())
+    env::split_paths(path_var).any(|dir| is_executable_file(&dir.join(bin_name)))
+}
+
+/// A non-executable regular file must not shadow a working cached solver.
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    path.is_file()
 }
 
 fn ensure_solver_installed(
@@ -528,6 +539,8 @@ impl FileLockGuard {
                         token,
                     };
                     file.write_all(guard.token.as_bytes()).map_err(|e| {
+                        // `Drop` only unlinks a lockfile holding the full token.
+                        let _ = fs::remove_file(&guard.path);
                         format!(
                             "failed to write {label} install lock at '{}': {e}",
                             guard.path.display()
@@ -1183,6 +1196,13 @@ mod tests {
         let regular = dir_path.join("bin");
         fs::write(&regular, b"ok").expect("write regular file");
         assert!(ensure_regular_non_symlink(&regular, "Z3").is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A non-executable file on `PATH` must not shadow the cached solver.
+            assert!(!path_contains_binary(dir_path.as_os_str(), "bin"));
+            fs::set_permissions(&regular, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+        }
         assert!(path_contains_binary(dir_path.as_os_str(), "bin"));
 
         drop(temp_dir);
