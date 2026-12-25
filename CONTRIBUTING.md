@@ -90,7 +90,7 @@ Ship shared changes in all supported languages in the same PR.
 | If you change… | Update | What CI checks |
 | --- | --- | --- |
 | A shared API name | [API manifest](conformance/api_surface.json) and bindings | The [parity lint](scripts/check_api_parity.py) looks for listed names in Rust, Python stubs and TypeScript declarations. |
-| Shared behavior | [Conformance cases](conformance/spec.json) | All three suites run the same cases against their implementations. |
+| Shared behavior | [Conformance cases](conformance/spec.json) (and [unsupported gaps](conformance/unsupported.json) if a binding doesn't implement a capability yet) | All language suites run the shared vectors; [docs/conformance.md](docs/conformance.md) auto-updates on merge to `main`. |
 
 #### Adding a rule
 
