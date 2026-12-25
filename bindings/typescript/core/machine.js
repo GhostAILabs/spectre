@@ -367,7 +367,10 @@ function isAcyclic(value, path) {
 /**
  * Visible shape of a value that `canonicalize` rejects (class instance, symbol-keyed
  * object, ...): every own enumerable property, string- or symbol-keyed, plus `length`
- * for arrays (so holes and expandos count) and the members of a Map / Set.
+ * for arrays (so holes and expandos count) and the members of a Map / Set. An array's
+ * own elements count even when non-enumerable: `arr[i]` and `i in arr` still see them,
+ * so skipping them would merge arrays that differ only there (or confuse one with a
+ * hole). Walking own keys rather than `0..length` keeps sparse arrays cheap.
  *
  * A member is keyed structurally when it canonicalizes. Otherwise it is described the
  * same way, recursively, together with its prototype's identity, so changing a public
@@ -379,7 +382,8 @@ function isAcyclic(value, path) {
  */
 function opaqueShape(value, path = []) {
   path.push(value);
-  let out = Array.isArray(value) ? `[${value.length}]{` : "{";
+  const isArray = Array.isArray(value);
+  let out = isArray ? `[${value.length}]{` : "{";
   if (value instanceof Map) {
     for (const [k, v] of value) out += `${memberShape(k, path)}=>${memberShape(v, path)},`;
     out += "|";
@@ -388,7 +392,8 @@ function opaqueShape(value, path = []) {
     out += "|";
   }
   for (const k of Reflect.ownKeys(value)) {
-    if (!Object.prototype.propertyIsEnumerable.call(value, k)) continue;
+    const isElement = isArray && typeof k === "string" && isArrayIndexKey(k);
+    if (!isElement && !Object.prototype.propertyIsEnumerable.call(value, k)) continue;
     const name = typeof k === "symbol" ? `#sym(${refId(k)})` : JSON.stringify(k);
     out += `${name}:${memberShape(value[k], path)},`;
   }

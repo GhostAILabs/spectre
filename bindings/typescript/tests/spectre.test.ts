@@ -2476,6 +2476,35 @@ describe("state identity soundness", () => {
     expect(holes.lints.map((w) => w.rule)).toContain("state_key_soundness");
   });
 
+  test("stateKey opaque arrays: non-enumerable elements are part of the shape", () => {
+    // Seeded bug: a non-enumerable own index was skipped, so arrays differing only
+    // in that element (or having a hole there) were interned as the same state.
+    const sym = Symbol("s");
+    const hidden = (n: number, kind: string): any => {
+      const arr: any = kind === "hole" ? [n, , 1] : [n, undefined, 1];
+      if (kind !== "hole") {
+        Object.defineProperty(arr, 1, { value: kind, enumerable: false, configurable: true });
+      }
+      arr[sym] = true; // symbol key: not structurally canonicalizable
+      return arr;
+    };
+    const run = (events: string[], phase: (s: any) => string) =>
+      new Machine<any, string>({
+        init: hidden(0, events[0]),
+        transition: (s, ev) => (s[0] < 3 ? [hidden(s[0] + 1, ev), []] : null),
+        events,
+        phase,
+        stateKey: (s) => s[0],
+      }).verify(100);
+
+    // Differ only in the value of the hidden element.
+    const values = run(["a", "b"], (s) => s[1]);
+    expect(values.lints.map((w) => w.rule)).toContain("state_key_soundness");
+    // Hidden element vs. a real hole at the same index.
+    const holes = run(["a", "hole"], (s) => (1 in s ? "full" : "hole"));
+    expect(holes.lints.map((w) => w.rule)).toContain("state_key_soundness");
+  });
+
   test("stateKey class states: cyclic states are interned without overflowing", () => {
     class Node {
       // Plain-object cycle first (used to recurse without bound), then a self-reference.
