@@ -63,21 +63,24 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-pub mod driver;
-mod machine;
-pub mod system;
+pub(crate) mod core;
 pub mod util;
 
-pub use driver::{Actor, Driver, DriverError, StepOutcome};
-pub use machine::{HasPhase, Machine, MachinePhase};
-pub use system::{Envelope, Network, NodeState, System, SystemContext, SystemEvent, SystemState};
+pub use core::driver;
+pub use core::system;
+
+pub use core::driver::{Actor, Driver, DriverError, StepOutcome};
+pub use core::machine::{HasPhase, Machine, MachinePhase};
+pub use core::system::{
+    Envelope, Network, NodeState, System, SystemContext, SystemEvent, SystemState,
+};
 
 /// Common imports for defining, composing, and verifying Spectre state machines.
 pub mod prelude {
     pub use crate::System;
-    pub use crate::driver::{Actor, Driver, DriverError, StepOutcome};
-    pub use crate::machine::{HasPhase, Machine, MachinePhase};
-    pub use crate::system::{
+    pub use crate::core::driver::{Actor, Driver, DriverError, StepOutcome};
+    pub use crate::core::machine::{HasPhase, Machine, MachinePhase};
+    pub use crate::core::system::{
         Envelope, Network, NodeState, SystemContext, SystemEvent, SystemState,
     };
 
@@ -87,7 +90,7 @@ pub mod prelude {
     pub use spectre_macros::Machine;
 
     #[cfg(feature = "verify")]
-    pub use crate::verify::{Proof, RuleSet, VerifyConfig, VerifyResultExt};
+    pub use crate::core::verify::{Proof, RuleSet, VerifyConfig, VerifyResultExt};
 }
 
 #[cfg(feature = "derive")]
@@ -96,17 +99,16 @@ pub use spectre_macros::{Machine, Phase};
 #[cfg(any(feature = "verify", feature = "smt"))]
 pub(crate) mod fmt_util;
 
-#[cfg(feature = "verify")]
-#[path = "util/concurrency.rs"]
-pub mod concurrency;
-#[cfg(feature = "verify")]
-pub mod graph;
 #[cfg(feature = "smt")]
-pub mod smt;
+pub use core::smt;
 #[cfg(feature = "verify")]
-pub mod verify;
+pub use core::verify;
 #[cfg(feature = "verify")]
-pub use verify::VerifyResultExt;
+pub use core::verify::VerifyResultExt;
+#[cfg(feature = "verify")]
+pub use util::concurrency;
+#[cfg(feature = "verify")]
+pub use util::verify::graph;
 
 /// Dispatches [`Machine::transition`] to small per-phase handler functions with
 /// compile-time exhaustiveness and zero runtime overhead.

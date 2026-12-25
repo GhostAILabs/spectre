@@ -1,18 +1,18 @@
-//! Utility helpers, derived verification rules, built-in lints, and preset configurations.
+//! Layer 1 utilities composed strictly on top of `core/`.
 //!
-//! Everything in `util/` composes on top of Spectre's core primitives (`Machine`,
-//! `System`, `Network`, and Layer 0 `RuleSet` primitives):
-//!
+//! Mirrors the `core/` subsystem structure:
 //! - [`network`]: preset [`crate::Network`] fault profiles (`clean`, `flaky`, `chaos`).
-//! - `util/concurrency.rs` (`verify` feature, exposed at `spectre::concurrency`): lock-order
-//!   cycle checking (`check_lock_order`).
-//! - `util/rules.rs` (`verify` feature): Layer 1 derived rules on `RuleSet` plus
-//!   `verify::rules::ensure`.
-//! - `util/lints.rs` (`verify` feature): built-in graph diagnostic lints on `RuleSet`.
+//! - `driver`: [`crate::driver::FnDriver`] / [`crate::driver::fn_driver`] and
+//!   [`crate::driver::ReconcileDriver`] (re-exported in `spectre::driver`).
+//! - `concurrency` (`verify` feature): lock-order cycle checking (re-exported as `spectre::concurrency`).
+//! - `verify` (`verify` feature): Layer 1 derived `RuleSet` rules, built-in lints, and
+//!   `PhaseGraph` (re-exported as `spectre::graph`).
 
+#[cfg(feature = "verify")]
+#[doc(hidden)]
+pub mod concurrency;
+pub(crate) mod driver;
 pub mod network;
 
 #[cfg(feature = "verify")]
-mod lints;
-#[cfg(feature = "verify")]
-pub(crate) mod rules;
+pub(crate) mod verify;

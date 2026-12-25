@@ -26,7 +26,7 @@ use crate::{HasPhase, Machine, MachinePhase};
 use super::engine::fxhash::FxHashMap;
 use super::report::{LintWarning, VerifyReport, Violation, ViolationKind};
 
-pub use crate::util::rules::ensure;
+pub use crate::util::verify::rules::ensure;
 
 /// Outcome returned by a [`RuleSet`] invariant, pre-condition, or post-condition closure.
 ///

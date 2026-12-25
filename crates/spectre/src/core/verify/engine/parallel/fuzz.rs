@@ -30,7 +30,14 @@ where
     F: Fn(&M::State) -> Vec<M::Event> + Sync,
 {
     if seeds.is_empty() {
-        return Ok((VerifyReport::default(), phases, RunDiagnostics::default()));
+        return Ok((
+            VerifyReport {
+                fuzz_only: true,
+                ..VerifyReport::default()
+            },
+            phases,
+            RunDiagnostics::default(),
+        ));
     }
 
     for (seed_idx, seed) in seeds.iter().enumerate() {

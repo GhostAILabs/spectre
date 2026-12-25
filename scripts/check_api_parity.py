@@ -115,9 +115,9 @@ def check_violation_kinds(
 
 def check_parity(surface: dict, errors: list[str]) -> None:
     rust_src = load_rust_sources()
-    rust_report = (RUST_SRC / "verify" / "report.rs").read_text(encoding="utf-8")
-    rust_smt_proof = (RUST_SRC / "smt" / "proof.rs").read_text(encoding="utf-8")
-    rust_smt_types = (RUST_SRC / "smt" / "types.rs").read_text(encoding="utf-8")
+    rust_report = (RUST_SRC / "core" / "verify" / "report.rs").read_text(encoding="utf-8")
+    rust_smt_proof = (RUST_SRC / "core" / "smt" / "proof.rs").read_text(encoding="utf-8")
+    rust_smt_types = (RUST_SRC / "core" / "smt" / "types.rs").read_text(encoding="utf-8")
     py_stub = PY_STUB.read_text(encoding="utf-8")
     ts_dts = TS_DTS.read_text(encoding="utf-8")
 
@@ -144,7 +144,7 @@ def check_parity(surface: dict, errors: list[str]) -> None:
             rust_smt_proof + "\n" + rust_smt_types, r"^impl\s+SmtProof\b[^{]*\{"
         )
     )
-    rust_system = (RUST_SRC / "system.rs").read_text(encoding="utf-8")
+    rust_system = (RUST_SRC / "core" / "system.rs").read_text(encoding="utf-8")
     rust_network_impls = "\n".join(
         extract_brace_blocks(rust_system, r"^impl\s+Network\b[^{]*\{")
     )

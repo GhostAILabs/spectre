@@ -18,8 +18,6 @@
 //! - `TokioDriver` (enabled with the `tokio` feature): async Tokio channel + periodic tick loop.
 
 mod actor;
-mod closure;
-mod reconcile;
 #[cfg(feature = "tokio")]
 mod tokio;
 
@@ -30,9 +28,8 @@ use std::collections::VecDeque;
 
 use crate::{HasPhase, Machine};
 
+pub use crate::util::driver::{FnDriver, ReconcileDriver, ReconcileOutcome, fn_driver};
 pub use actor::{Actor, StepOutcome};
-pub use closure::{FnDriver, fn_driver};
-pub use reconcile::{ReconcileDriver, ReconcileOutcome};
 #[cfg(feature = "tokio")]
 pub use tokio::TokioDriver;
 
@@ -197,55 +194,6 @@ pub trait Driver<M: Machine> {
         &mut self,
         effect: M::Effect,
     ) -> impl Future<Output = Result<Vec<M::Event>, Self::Error>> + Send;
-}
-
-pub(super) fn drive_bounded_sync<M, I, E, F>(
-    state: &mut M::State,
-    ctx: &M::Ctx,
-    max_effect_steps: usize,
-    event: M::Event,
-    mut handle_effect: F,
-) -> Result<(usize, usize), DriverError<E>>
-where
-    M: Machine,
-    I: IntoIterator<Item = M::Event>,
-    F: FnMut(M::Effect) -> Result<I, E>,
-{
-    let mut queue = VecDeque::new();
-    queue.push_back(event);
-
-    let mut transitions = 0usize;
-    let mut effects_handled = 0usize;
-    let mut effect_steps = 0usize;
-
-    while let Some(ev) = queue.pop_front() {
-        if HasPhase::is_terminal(state) {
-            break;
-        }
-        let Some((next, effects)) = M::transition(state, &ev, ctx) else {
-            continue;
-        };
-        *state = next;
-        transitions += 1;
-
-        for effect in effects {
-            effects_handled += 1;
-            let follow_ups = handle_effect(effect).map_err(DriverError::Driver)?;
-            if !HasPhase::is_terminal(state) {
-                for follow_up in follow_ups {
-                    if effect_steps >= max_effect_steps {
-                        return Err(DriverError::MaxEffectStepsExceeded {
-                            max_steps: max_effect_steps,
-                        });
-                    }
-                    effect_steps += 1;
-                    queue.push_back(follow_up);
-                }
-            }
-        }
-    }
-
-    Ok((transitions, effects_handled))
 }
 
 pub(super) trait AsyncEffectHandler<M: Machine> {
