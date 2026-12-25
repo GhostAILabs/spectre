@@ -319,28 +319,54 @@ const PREVIEW_RUNNER_ID = Symbol("spectre.previewRunnerId");
 let nextRunnerId = 1;
 
 /**
- * `identityFallback` is for concrete states of a machine with a custom `stateKey`:
- * values that cannot be canonicalized structurally (class instances, symbol-keyed
- * objects) are interned by object identity instead of throwing. Identity never merges
- * two distinct objects, so it cannot hide a state; deduplication of such states is
- * left entirely to the user's `stateKey`.
+ * `opaqueKeyFn` is the user's `stateKey`, passed for the concrete states of a machine
+ * that has one. Values that cannot be canonicalized structurally (class instances,
+ * symbol-keyed objects) are then interned by `stateKey(value)` instead of throwing,
+ * so a transition returning a fresh but equal instance (`new Foo(sameFields)`) maps
+ * back to the same id. Raw object identity would make every such no-op look like
+ * progress and hide dead ends, dead events, and no-op edges.
+ *
+ * The key also carries the prototype's identity and, when they canonicalize, the own
+ * enumerable properties: instances that share a `stateKey` but visibly differ stay
+ * distinct concrete states, so the verifier's `state_key_soundness` checks still see
+ * a too-coarse `stateKey`. State held only in `#private` fields is invisible here and
+ * is distinguished by `stateKey` alone.
  */
-function createInterner(identityFallback = false) {
-  const byRef = identityFallback ? new WeakMap() : null;
-  const opaqueIds = identityFallback ? new Set() : null;
-  const internByRef = (value) => {
-    let id = byRef.get(value);
+function createInterner(opaqueKeyFn = null) {
+  const byRef = opaqueKeyFn !== null ? new WeakMap() : null;
+  const opaqueIds = opaqueKeyFn !== null ? new Set() : null;
+  const protoIds = opaqueKeyFn !== null ? new WeakMap() : null;
+  let nextProtoId = 1;
+  const opaqueKey = (value) => {
+    const proto = Object.getPrototypeOf(value);
+    let protoId = 0;
+    if (proto !== null) {
+      protoId = protoIds.get(proto);
+      if (protoId === undefined) {
+        protoId = nextProtoId++;
+        protoIds.set(proto, protoId);
+      }
+    }
+    const userKey = canonicalize(opaqueKeyFn(value));
+    let shape = "?";
+    try {
+      shape = canonicalize(Array.isArray(value) ? Array.from(value) : { ...value });
+    } catch (err) {
+      if (!(err instanceof TypeError)) throw err;
+    }
+    return `#keyed(${protoId},${userKey},${shape})`;
+  };
+  const internOpaque = (value) => {
+    const key = opaqueKey(value);
+    let id = byKey.get(key);
     if (id === undefined) {
       id = byId.length;
-      byRef.set(value, id);
+      byKey.set(key, id);
       opaqueIds.add(id);
       byId.push(value);
-      const ctorName =
-        value.constructor && value.constructor.name
-          ? value.constructor.name
-          : "Object";
-      keysById.push(`#ref(${ctorName}#${id})`);
+      keysById.push(key);
     }
+    byRef.set(value, id);
     return id;
   };
   const byKey = new Map();
@@ -385,7 +411,7 @@ function createInterner(identityFallback = false) {
           key = canonicalize(value);
         } catch (err) {
           if (!(err instanceof TypeError)) throw err;
-          return internByRef(value);
+          return internOpaque(value);
         }
       } else {
         key = canonicalize(value);
@@ -399,7 +425,7 @@ function createInterner(identityFallback = false) {
       }
       return id;
     },
-    /** True when `id` was interned by identity rather than by structural key. */
+    /** True when `id` was interned through `opaqueKeyFn` rather than by structural key. */
     isOpaque(id) {
       return opaqueIds !== null && opaqueIds.has(id);
     },
@@ -549,7 +575,7 @@ function buildMachineBridge(opts, callerName = "Machine") {
   const userTransition = resolveTransition(opts, callerName);
   const ctx = opts.ctx;
   const hasStateKey = typeof opts.stateKey === "function";
-  const states = createInterner(hasStateKey);
+  const states = createInterner(hasStateKey ? opts.stateKey : null);
   const events = createInterner();
   const effects = createInterner();
   const phases = createInterner();
@@ -574,7 +600,7 @@ function buildMachineBridge(opts, callerName = "Machine") {
   const rawPhaseFn = resolvePhaseFn(opts.phase);
 
   // In-place mutation detection: snapshot the state before the user transition and
-  // compare afterwards. Identity-interned states have no structural key, so they are
+  // compare afterwards. Opaque states have no full structural key, so they are
   // compared through the user's `stateKey` projection instead.
   const snapshotBefore = (stateId, state) => {
     if (typeof state !== "object" || state === null) return null;

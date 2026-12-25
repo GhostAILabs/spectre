@@ -2298,6 +2298,106 @@ describe("state identity soundness", () => {
     });
     expect(() => model.verify(100)).toThrow(/custom class instance/);
   });
+
+  test("stateKey class states: a fresh equal instance is the same state", () => {
+    // Seeded bug: `stay` returns `new Cell(sameFields)`. Interning class states by
+    // object identity made that copy a different concrete state, so the stuck state
+    // looked like it had a way out and the no-op event looked active.
+    class Cell {
+      #n: number;
+      constructor(n: number) {
+        this.#n = n;
+      }
+      get n(): number {
+        return this.#n;
+      }
+    }
+    const build = (events: string[]) =>
+      new Machine<Cell, string>({
+        init: new Cell(0),
+        transition: (s, ev) => {
+          if (ev === "stay") return [new Cell(s.n), []];
+          return s.n < 2 ? [new Cell(s.n + 1), []] : null;
+        },
+        events,
+        phase: (s) => (s.n >= 2 ? "stuck" : "moving"),
+        stateKey: (s) => s.n,
+      });
+
+    // Reference: the same machine over plain numbers.
+    const plain = (events: string[]) =>
+      new Machine<number, string>({
+        init: 0,
+        transition: (s, ev) => {
+          if (ev === "stay") return [s, []];
+          return s < 2 ? [s + 1, []] : null;
+        },
+        events,
+        phase: (s) => (s >= 2 ? "stuck" : "moving"),
+        stateKey: (s) => s,
+      });
+
+    for (const events of [["inc", "stay"], ["stay"]]) {
+      const want = plain(events).warnDeadEvents().verify(100);
+      const got = build(events).warnDeadEvents().verify(100);
+      expect(got.ok).toBe(want.ok);
+      expect(got.exhaustive).toBe(true);
+      expect(got.statesExplored).toBe(want.statesExplored);
+      expect(got.transitionsExplored).toBe(want.transitionsExplored);
+      expect(got.deadEndStates).toBe(want.deadEndStates);
+      expect(got.lints).toEqual(want.lints);
+    }
+    const deadEnd = build(["inc", "stay"]).verify(100);
+    expect(deadEnd.deadEndStates).toBe(1);
+    const lints = build(["inc", "stay"]).warnDeadEvents().verify(100).lints;
+    expect(lints.filter((w) => w.rule === "dead_events").map((w) => w.message).join()).toContain(
+      "stay"
+    );
+
+    // The graph has no self-loop edges for the no-op either.
+    const g = build(["inc", "stay"]).graph(100);
+    const ref = plain(["inc", "stay"]).graph(100);
+    expect(g.edges.length).toBe(ref.edges.length);
+  });
+
+  test("stateKey class states: a too-coarse stateKey is still reported", () => {
+    // `stateKey` drops `tag`, which decides the phase. Instances that visibly differ
+    // must stay distinct concrete states so the soundness check can see the collision.
+    class Tagged {
+      constructor(
+        readonly n: number,
+        readonly tag: string
+      ) {}
+    }
+    const rep = new Machine<Tagged, string>({
+      init: new Tagged(0, "x"),
+      transition: (s, ev) => (s.n < 3 ? [new Tagged(s.n + 1, ev), []] : null),
+      events: ["x", "y"],
+      phase: (s) => s.tag,
+      stateKey: (s) => s.n,
+    }).verify(100);
+    expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
+
+    // Same-named classes with equal keys are not merged into one concrete state.
+    const make = (phase: string) =>
+      class Node {
+        constructor(readonly n: number) {}
+        phase(): string {
+          return phase;
+        }
+      };
+    const A = make("a");
+    const B = make("b");
+    type N = InstanceType<typeof A>;
+    const mixed = new Machine<N, string>({
+      init: new A(0),
+      transition: (s, ev) => (s.n < 2 ? [ev === "a" ? new A(s.n + 1) : new B(s.n + 1), []] : null),
+      events: ["a", "b"],
+      phase: (s) => s.phase(),
+      stateKey: (s) => s.n,
+    }).verify(100);
+    expect(mixed.lints.map((w) => w.rule)).toContain("state_key_soundness");
+  });
 });
 
 // ---------------------------------------------------------------------------

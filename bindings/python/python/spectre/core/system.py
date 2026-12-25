@@ -41,20 +41,60 @@ def _validate_non_negative_int(name: str, value: int) -> int:
     return value
 
 
-def _type_tag(val: Any) -> str:
+def _type_tag(val: Any, exact: bool = False) -> str:
     ty = type(val)
-    return json.dumps(ty.__module__) + ":" + json.dumps(ty.__qualname__)
+    tag = json.dumps(ty.__module__) + ":" + json.dumps(ty.__qualname__)
+    # Two classes can share `module:qualname` (e.g. created by the same factory
+    # function). With `exact`, the tag also pins the class object itself.
+    return f"{tag}@{id(ty)}" if exact else tag
 
 
-def _canonical_value_key(val: Any, opaque: list[bool] | None = None) -> str:
+_NON_STATE_SLOTS = frozenset({"__dict__", "__weakref__"})
+
+
+def _has_undeclared_state(val: Any, declared: frozenset[str] | set[str]) -> bool:
+    """True when `val` carries instance state outside the `declared` attribute names.
+
+    Covers both `__dict__` entries (set in `__post_init__`, or `obj.extra = 1`) and
+    filled `__slots__` inherited from any class in the MRO.
+    """
+    inst_dict = getattr(val, "__dict__", None)
+    if inst_dict and any(name not in declared for name in inst_dict):
+        return True
+    for klass in type(val).__mro__:
+        slots = klass.__dict__.get("__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for name in slots:
+            if name in declared or name in _NON_STATE_SLOTS:
+                continue
+            if name.startswith("__") and not name.endswith("__"):
+                name = f"_{klass.__name__.lstrip('_')}{name}"
+            if hasattr(val, name):
+                return True
+    return False
+
+
+def _canonical_value_key(
+    val: Any, opaque: list[bool] | None = None, exact_types: bool = False
+) -> str:
     """Deterministic, type-tagged key for an envelope payload.
 
-    Mirrors the structural canonicalization in `bindings/python/src/convert.rs`: builtin
-    containers, enums, named tuples, and dataclasses are keyed structurally, so equal keys
-    imply interchangeable values. Anything else falls back to `repr`, which is only good
+    Uses the tagging scheme of `bindings/python/src/convert.rs`, but more strictly: only
+    exact builtin containers, enums, plain named tuples, and dataclasses with no state
+    beyond their fields are keyed structurally, so equal keys imply interchangeable
+    values. Anything else falls back to `repr`, which is only good
     enough for a stable sort order; in that case `opaque[0]` is set so callers never treat
     two equal keys as proof that the values are identical.
+
+    `exact_types` adds class identity (`id(type)`) to every type tag. Such keys are only
+    comparable while the keyed values are alive and are not stable across runs, so they
+    are for deduplication, never for ordering.
     """
+
+    def key(x: Any) -> str:
+        return _canonical_value_key(x, opaque, exact_types)
+
     ty = type(val)
     if val is None:
         return "N"
@@ -65,13 +105,15 @@ def _canonical_value_key(val: Any, opaque: list[bool] | None = None) -> str:
     if ty is str:
         return "S:" + json.dumps(val)
     if isinstance(val, enum.Enum):
+        tag = _type_tag(val, exact_types)
         if val.name is not None:
-            return f"E:{_type_tag(val)}:{json.dumps(val.name)}"
+            return f"E:{tag}:{json.dumps(val.name)}"
         # Unnamed `enum.Flag` combinations have no name; their value tells them apart.
-        return f"E:{_type_tag(val)}:#{_canonical_value_key(val.value, opaque)}"
-    # Builtin scalars are matched by exact type. A subclass can carry extra state or
-    # override `__str__`/`__eq__`, so it falls through to the opaque `repr` key below
-    # and is never deduplicated against another payload.
+        return f"E:{tag}:#{key(val.value)}"
+    # Builtins are matched by exact type. A subclass can carry extra state or override
+    # `__str__`/`__eq__`/`__missing__` (`OrderedDict`, `defaultdict`, `Counter`, user
+    # subclasses), so it falls through to the opaque `repr` key below and is never
+    # deduplicated against another payload.
     if ty is float:
         if math.isnan(val):
             return "F:NaN"
@@ -82,33 +124,35 @@ def _canonical_value_key(val: Any, opaque: list[bool] | None = None) -> str:
         return "Y:" + val.hex()
     if ty is bytearray:
         return "A:" + val.hex()
-    if isinstance(val, tuple):
-        body = ",".join(_canonical_value_key(x, opaque) for x in val)
-        if ty is tuple:
-            return f"T({body})"
+    if ty is tuple:
+        return "T(" + ",".join(key(x) for x in val) + ")"
+    if ty is list:
+        return "L[" + ",".join(key(x) for x in val) + "]"
+    if ty is dict:
+        return "D{" + ",".join(f"{key(k)}:{key(v)}" for k, v in val.items()) + "}"
+    if ty is set or ty is frozenset:
+        tag = "FS" if ty is frozenset else "ST"
+        return f"{tag}{{" + ",".join(sorted(key(x) for x in val)) + "}"
+    is_dataclass = dataclasses.is_dataclass(val)
+    if isinstance(val, tuple) and not is_dataclass:
         # Tuple subclasses (`NamedTuple` / `collections.namedtuple`) are distinct types.
-        return f"NT:{_type_tag(val)}({body})"
-    if isinstance(val, list):
-        return "L[" + ",".join(_canonical_value_key(x, opaque) for x in val) + "]"
-    if isinstance(val, dict):
-        items = (
-            (_canonical_value_key(k, opaque), _canonical_value_key(v, opaque))
-            for k, v in val.items()
-        )
-        return "D{" + ",".join(f"{k}:{v}" for k, v in items) + "}"
-    if isinstance(val, (set, frozenset)):
-        tag = "FS" if isinstance(val, frozenset) else "ST"
-        items = sorted(_canonical_value_key(x, opaque) for x in val)
-        return f"{tag}{{" + ",".join(items) + "}"
-    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        # One that also carries attributes is not described by its items alone.
+        if not _has_undeclared_state(val, frozenset()):
+            body = ",".join(key(x) for x in val)
+            return f"NT:{_type_tag(val, exact_types)}({body})"
+    elif is_dataclass and all(
+        base.__module__ != "builtins" for base in ty.__mro__[:-1]
+    ):
         # Structural over every declared field: `repr` may omit `field(repr=False)`
-        # members or be overridden, so it cannot stand in for identity.
+        # members or be overridden, so it cannot stand in for identity. State outside
+        # the declared fields (or in a builtin base such as `list`) is not covered by
+        # the fields, so such instances stay opaque.
         names = sorted(f.name for f in dataclasses.fields(val))
-        body = ",".join(
-            f"{json.dumps(name)}:{_canonical_value_key(getattr(val, name), opaque)}"
-            for name in names
-        )
-        return f"DC:{_type_tag(val)}{{{body}}}"
+        if not _has_undeclared_state(val, set(names)):
+            body = ",".join(
+                f"{json.dumps(name)}:{key(getattr(val, name))}" for name in names
+            )
+            return f"DC:{_type_tag(val, exact_types)}{{{body}}}"
     if opaque is not None:
         opaque[0] = True
     return f"O:{ty.__qualname__}:{val!r}"
@@ -124,12 +168,13 @@ def _envelope_dedup_keys(
     """Per-envelope identity keys used to collapse interchangeable in-flight messages.
 
     An envelope whose payload contains an opaque value gets `None`: its key is not a
-    proof of identity, so it must never be merged with a neighbour.
+    proof of identity, so it must never be merged with a neighbour. Keys pin the exact
+    class of every typed value, so same-named classes are never merged either.
     """
     keys: list[tuple[str, str, str] | None] = []
     for env in in_flight:
         opaque = [False]
-        key = _canonical_value_key(env["event"], opaque)
+        key = _canonical_value_key(env["event"], opaque, exact_types=True)
         keys.append(None if opaque[0] else (env["from"], env["to"], key))
     return keys
 

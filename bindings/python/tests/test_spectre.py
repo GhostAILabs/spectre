@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import collections
+import dataclasses
+import enum
+from typing import NamedTuple
 import unittest
 from dataclasses import dataclass, field
 import spectre
@@ -2183,6 +2187,204 @@ class TestEnvelopeKeyRegressions(unittest.TestCase):
         keys = _envelope_dedup_keys(plain)
         self.assertIsNotNone(keys[0])
         self.assertEqual(keys[0], keys[1])
+
+    @staticmethod
+    def _dedup_keys(a: object, b: object) -> list:
+        from spectre.core.system import _envelope_dedup_keys
+
+        return _envelope_dedup_keys([{"from": "a", "to": "b", "event": ev} for ev in (a, b)])
+
+    def test_container_subclasses_are_never_deduplicated(self) -> None:
+        from spectre.core.system import _is_duplicate_of_previous
+
+        class Tagged(list):
+            def __init__(self, items, tag):
+                super().__init__(items)
+                self.tag = tag
+
+        class Bag(frozenset):
+            pass
+
+        pairs = [
+            # Same items, different behavior on a missing key.
+            (collections.defaultdict(int, {"k": 1}), collections.defaultdict(list, {"k": 1})),
+            # Same items, different order: `OrderedDict.__eq__` is order-sensitive and
+            # equal-length dicts would otherwise key identically after a reorder.
+            (collections.OrderedDict(a=1), collections.OrderedDict(a=1)),
+            (collections.Counter(a=1), collections.Counter(a=1)),
+            # Extra instance state that the items do not show.
+            (Tagged([1], "x"), Tagged([1], "y")),
+            (Bag({1}), Bag({1})),
+        ]
+
+        class Loose(set):
+            pass
+
+        pairs.append((Loose({1}), Loose({1})))
+        for a, b in pairs:
+            with self.subTest(type=type(a).__name__):
+                keys = self._dedup_keys(a, b)
+                self.assertEqual(keys, [None, None])
+                self.assertFalse(_is_duplicate_of_previous(keys, 1))
+                # Also when nested inside an exact builtin container.
+                self.assertEqual(self._dedup_keys(("w", [a]), ("w", [b])), [None, None])
+        # A subclass never collides with the exact builtin of the same contents.
+        plain, sub = self._dedup_keys({"k": 1}, collections.OrderedDict(k=1))
+        self.assertIsNotNone(plain)
+        self.assertIsNone(sub)
+        # Exact builtin containers stay structural and deduplicable.
+        for a, b in (([1], [1]), ({"k": [1]}, {"k": [1]}), ({1, 2}, {2, 1}), (frozenset({1}), frozenset({1}))):
+            keys = self._dedup_keys(a, b)
+            self.assertIsNotNone(keys[0])
+            self.assertEqual(keys[0], keys[1])
+
+    def test_dataclasses_with_non_field_state_are_never_deduplicated(self) -> None:
+        @dataclasses.dataclass
+        class Msg:
+            kind: str
+
+        @dataclasses.dataclass
+        class PostInit:
+            kind: str
+
+            def __post_init__(self) -> None:
+                self.stamp = 0
+
+        class SlotBase:
+            __slots__ = ("extra",)
+
+        @dataclasses.dataclass
+        class Slotted(SlotBase):
+            kind: str
+
+        class Derived(Msg):
+            def __init__(self, kind: str, hidden: int) -> None:
+                super().__init__(kind)
+                self.hidden = hidden
+
+        @dataclasses.dataclass
+        class ListBacked(list):
+            kind: str
+
+        # Baseline: identical field-only dataclasses merge.
+        keys = self._dedup_keys(Msg("m"), Msg("m"))
+        self.assertIsNotNone(keys[0])
+        self.assertEqual(keys[0], keys[1])
+
+        # Attribute added after construction.
+        extra = Msg("m")
+        extra.extra = 5  # type: ignore[attr-defined]
+        self.assertEqual(self._dedup_keys(Msg("m"), extra), [keys[0], None])
+
+        a, b = PostInit("m"), PostInit("m")
+        b.stamp = 1
+        self.assertEqual(self._dedup_keys(a, b), [None, None])
+
+        # Filled slot inherited from a non-dataclass base; an unset slot holds no state.
+        s1, s2 = Slotted("m"), Slotted("m")
+        unset = self._dedup_keys(s1, s2)
+        self.assertIsNotNone(unset[0])
+        self.assertEqual(unset[0], unset[1])
+        s2.extra = 1
+        self.assertEqual(self._dedup_keys(s1, s2), [unset[0], None])
+
+        self.assertEqual(self._dedup_keys(Derived("m", 1), Derived("m", 2)), [None, None])
+
+        l1, l2 = ListBacked("m"), ListBacked("m")
+        l2.append(1)
+        self.assertEqual(self._dedup_keys(l1, l2), [None, None])
+
+        # Named tuples follow the same rule.
+        Point = collections.namedtuple("Point", "x y")
+
+        class Labelled(Point):
+            pass
+
+        keys = self._dedup_keys(Point(1, 2), Point(1, 2))
+        self.assertIsNotNone(keys[0])
+        self.assertEqual(keys[0], keys[1])
+        p1, p2 = Labelled(1, 2), Labelled(1, 2)
+        p2.label = "b"
+        self.assertIsNone(self._dedup_keys(p1, p2)[1])
+
+    def test_same_named_local_classes_are_never_deduplicated(self) -> None:
+        from spectre.core.system import _canonical_value_key, _is_duplicate_of_previous
+
+        def make(reply: str):
+            @dataclasses.dataclass(frozen=True)
+            class Msg:
+                seq: int
+
+                def answer(self) -> str:
+                    return reply
+
+            class Kind(enum.Enum):
+                A = 1
+
+            class Pair(NamedTuple):
+                x: int
+
+            return Msg, Kind, Pair
+
+        first, second = make("ack"), make("nack")
+        for cls_a, cls_b, arg in zip(first, second, (1, 1, 1)):
+            with self.subTest(type=cls_a.__name__):
+                self.assertEqual(cls_a.__qualname__, cls_b.__qualname__)
+                a, b = cls_a(arg), cls_b(arg)
+                # The ordering key cannot tell the classes apart ...
+                self.assertEqual(_canonical_value_key(a), _canonical_value_key(b))
+                # ... but the dedup key can, also when nested.
+                for wrap in (lambda v: v, lambda v: {"k": (v,)}):
+                    keys = self._dedup_keys(wrap(a), wrap(b))
+                    self.assertIsNotNone(keys[0])
+                    self.assertIsNotNone(keys[1])
+                    self.assertFalse(_is_duplicate_of_previous(keys, 1))
+                    same = self._dedup_keys(wrap(a), wrap(cls_a(arg)))
+                    self.assertTrue(_is_duplicate_of_previous(same, 1))
+
+    def test_reorder_keeps_same_named_local_class_messages_apart(self) -> None:
+        # Seeded bug: two factory-made message classes share `module:qualname` and
+        # fields but behave differently. Merging them hid the "nack" delivery.
+        def make(reply: str):
+            @dataclasses.dataclass(frozen=True)
+            class Msg:
+                seq: int
+
+                def answer(self) -> str:
+                    return reply
+
+            return Msg
+
+        Ack, Nack = make("ack"), make("nack")
+
+        def send(state: str, event: str):
+            if state == "idle" and event == "go":
+                return ("sent", [Ack(1), Nack(1)])
+            return None
+
+        sender = spectre.Machine(
+            init="idle", transition=send, events=["go"], phase=lambda s: s
+        )
+        receiver = spectre.Machine(
+            init=(),
+            transition=lambda state, msg: (state + (msg.answer(),), []),
+            events=[],
+            phase=lambda s: len(s),
+        )
+        system = (
+            spectre.System(network=spectre.Network(reorder=True))
+            .node("a", sender)
+            .node("b", receiver)
+            .route("a", lambda fx: [("b", fx)])
+            .external("a", ["go"])
+            .invariant(
+                "nack_not_first", lambda s: s["nodes"]["b"]["state"][:1] != ("nack",)
+            )
+        )
+        rep = system.verify(1000)
+        self.assertFalse(rep.ok)
+        assert rep.violation is not None
+        self.assertEqual(rep.violation.rule, "nack_not_first")
 
 
 class TestAutoModeDeadEvents(unittest.TestCase):
