@@ -196,6 +196,20 @@ where
     }
 
     /// Extract a [`PhaseGraph`] starting from this verifier's initial state using the default state cap.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+    /// # use count::*;
+    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+    /// use spectre::verify::{Proof, RuleSet};
+    ///
+    /// let graph = Proof::new(N(0), |_| vec![1, 2], RuleSet::<Count>::new()).graph();
+    /// assert_eq!(graph.initial, false); // `Count`'s phase is "reached 3?"
+    /// assert!(graph.terminals.contains(&true));
+    /// assert!(graph.edges.contains_key(&(false, true)));
+    /// ```
     #[must_use]
     pub fn graph(&self) -> PhaseGraph<MachinePhase<M>>
     where
@@ -223,6 +237,21 @@ where
     ///
     /// Returns the final state together with all effects emitted along the trace, or
     /// the first [`Violation`] carrying the exact prefix trace that failed.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+    /// # use count::*;
+    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+    /// use spectre::verify::{Proof, RuleSet};
+    ///
+    /// let rules = RuleSet::<Count>::new().invariant("below_three", |s| s.0 < 3);
+    /// let proof = Proof::new(N(0), |_| vec![1, 2], rules);
+    ///
+    /// assert_eq!(proof.replay(&[1, 1]).unwrap().state, N(2));
+    /// assert_eq!(proof.replay(&[1, 2]).unwrap_err().rule, "below_three");
+    /// ```
     pub fn replay(&self, trace: &[M::Event]) -> Result<ReplayOutcome<M>, Box<Violation<M>>> {
         self.replay_from(&self.init, trace)
     }
@@ -258,6 +287,24 @@ where
     /// During verification and phase-graph extraction, visited states are deduplicated by
     /// `state_key(&state)` instead of hashing the full `M::State`, while transitions, rules,
     /// liveness checks, and counterexample shrinking still run on the full `M::State`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+    /// # use count::*;
+    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+    /// use spectre::VerifyResultExt;
+    /// use spectre::verify::{Proof, RuleSet};
+    ///
+    /// // Deduplicate on "finished?" only: BFS keeps one representative state per key.
+    /// let report = Proof::new(N(0), |_| vec![3], RuleSet::<Count>::new())
+    ///     .state_key(|s| s.0 == 3)
+    ///     .verify(100)
+    ///     .assert_ok();
+    /// assert!(report.used_state_key);
+    /// assert_eq!(report.states_explored, 2);
+    /// ```
     #[must_use]
     pub fn state_key<K, KF>(self, state_key: KF) -> KeyedProof<M, F, KF>
     where

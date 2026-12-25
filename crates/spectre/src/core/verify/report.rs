@@ -198,6 +198,23 @@ pub struct FuzzRepro {
 }
 
 /// Counterexample returned when a verification rule fails.
+///
+/// # Example
+///
+/// ```
+/// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+/// # use count::*;
+/// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+/// use spectre::verify::{Proof, RuleSet, ViolationKind};
+///
+/// let rules = RuleSet::<Count>::new().invariant("below_three", |s| s.0 < 3);
+/// let violation = Proof::new(N(0), |_| vec![1, 2], rules).verify(100).unwrap_err();
+///
+/// assert_eq!(violation.kind, ViolationKind::Invariant);
+/// assert_eq!(violation.rule, "below_three");
+/// assert_eq!(violation.trace.len(), 2); // BFS reports a shortest counterexample
+/// assert_eq!(*violation.state, N(3));
+/// ```
 #[non_exhaustive]
 pub struct Violation<M: Machine> {
     /// Category of rule that failed (invariant, pre-condition, post-condition, or liveness).
@@ -430,6 +447,21 @@ where
 }
 
 /// Summary returned when verification completes.
+///
+/// # Example
+///
+/// ```
+/// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+/// # use count::*;
+/// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+/// use spectre::VerifyResultExt;
+/// use spectre::verify::{Proof, RuleSet};
+///
+/// let report = Proof::new(N(0), |_| vec![1, 2], RuleSet::<Count>::new()).verify(100).assert_ok();
+/// assert!(report.is_ok() && report.exhaustive);
+/// assert_eq!((report.states_explored, report.phases_reached), (4, 2));
+/// assert!(report.missing_phases(&[false, true]).is_empty());
+/// ```
 #[non_exhaustive]
 pub struct VerifyReport<M: Machine> {
     /// Number of unique states explored by BFS ([`Mode::Exhaustive`](super::Mode::Exhaustive)
@@ -844,6 +876,21 @@ pub trait VerifyResultExt<M: Machine> {
     /// # Panics
     ///
     /// Panics if verification found a counterexample or explored 0 states.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+    /// # use count::*;
+    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+    /// use spectre::VerifyResultExt;
+    /// use spectre::verify::{Proof, RuleSet, VerifyConfig};
+    ///
+    /// let proof = Proof::new(N(0), |_| vec![1, 2], RuleSet::<Count>::new().terminal_immutable());
+    /// // 50 seeded random walks of up to 8 steps: reproducible, but never exhaustive.
+    /// let report = proof.verify(VerifyConfig::fuzz(50, 8, 42)).assert_ok_bounded();
+    /// assert!(!report.exhaustive);
+    /// ```
     #[track_caller]
     fn assert_ok_bounded(self) -> VerifyReport<M>
     where
@@ -870,7 +917,7 @@ impl<M: Machine> VerifyResultExt<M> for super::VerifyResult<M> {
         );
         assert!(
             report.states_explored > 0,
-            "verification explored 0 states (no initial seeds provided)"
+            "verification explored 0 states (no initial seeds or max_states == 0)"
         );
         assert!(
             report.exhaustive,
@@ -902,7 +949,7 @@ impl<M: Machine> VerifyResultExt<M> for super::VerifyResult<M> {
         );
         assert!(
             report.states_explored > 0,
-            "verification explored 0 states (no initial seeds provided)"
+            "verification explored 0 states (no initial seeds or max_states == 0)"
         );
         report
     }

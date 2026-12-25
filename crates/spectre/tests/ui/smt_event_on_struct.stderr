@@ -1,0 +1,5 @@
+error: #[derive(SmtEvent)] can only be derived for enums
+ --> tests/ui/smt_event_on_struct.rs:2:8
+  |
+2 | struct Tick;
+  |        ^^^^

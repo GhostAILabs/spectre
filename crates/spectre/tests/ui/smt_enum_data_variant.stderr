@@ -1,0 +1,5 @@
+error: #[derive(SmtEnum)] only supports unit variants without fields
+ --> tests/ui/smt_enum_data_variant.rs:4:5
+  |
+4 |     Fast(u8),
+  |     ^^^^^^^^

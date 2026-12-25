@@ -188,6 +188,24 @@ impl<M: Machine> Actor<M, ()> {
     ///
     /// When [`Machine::transition`] returns `None`, `self.state` is left untouched in place
     /// and `StepOutcome { accepted: false, effects: Vec::new() }` is returned.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+    /// # use count::*;
+    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+    /// use spectre::Actor;
+    ///
+    /// let mut actor = Actor::<Count>::standalone(N(0), ());
+    /// let outcome = actor.step(&2);
+    /// assert!(outcome.accepted);
+    /// assert_eq!(outcome.effects, [2]);
+    ///
+    /// let rejected = actor.step(&2); // 2 + 2 overshoots 3
+    /// assert!(!rejected.accepted && rejected.effects.is_empty());
+    /// assert_eq!(actor.state(), &N(2));
+    /// ```
     pub fn step(&mut self, event: &M::Event) -> StepOutcome<M> {
         match M::transition(&self.state, event, &self.ctx) {
             Some((next, effects)) => {

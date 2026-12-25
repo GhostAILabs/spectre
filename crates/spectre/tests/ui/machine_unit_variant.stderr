@@ -1,0 +1,5 @@
+error: #[derive(Machine)] variants must be single-field tuple variants like `Order(OrderMachine)`
+ --> tests/ui/machine_unit_variant.rs:3:5
+  |
+3 |     Idle,
+  |     ^^^^

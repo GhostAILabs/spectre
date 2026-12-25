@@ -112,6 +112,15 @@ pub struct SmtProof {
 }
 
 /// Configuration for [`super::SmtProofBuilder::verify_with`].
+///
+/// # Example
+///
+/// ```
+/// use spectre::smt::SmtConfig;
+///
+/// let config = SmtConfig::default().with_timeout_ms(1_000).with_rng_seed(7);
+/// assert_eq!((config.timeout_ms, config.heuristic_probes, config.rng_seed), (1_000, 256, 7));
+/// ```
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmtConfig {
@@ -194,6 +203,46 @@ pub enum SmtOutcome {
 }
 
 /// Summary report returned by [`super::SmtProofBuilder::verify`].
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "derive")] {
+/// # use spectre::{HasPhase, Machine};
+/// use spectre::smt::backend::BuiltIn;
+/// use spectre::smt::{self, SmtEvent, SmtProof, SmtState, Symbolic, U64};
+///
+/// #[derive(Clone, Debug, PartialEq, Eq, Hash, SmtState)]
+/// struct Counter { count: U64 }
+/// # impl HasPhase for Counter {
+/// #     type Phase = ();
+/// #     fn phase(&self) {}
+/// # }
+///
+/// #[derive(Clone, Debug, SmtEvent)]
+/// enum Event { Inc }
+///
+/// struct Unbounded;
+/// # impl Machine for Unbounded {
+/// #     type State = Counter; type Event = Event; type Effect = (); type Ctx = ();
+/// #     fn transition(s: &Counter, e: &Event, _: &()) -> Option<(Counter, Vec<()>)> {
+/// #         smt::run(Self::step(s, e))
+/// #     }
+/// # }
+/// impl Symbolic for Unbounded {
+///     fn step(s: &Counter, _: &Event) -> smt::Step<Counter> {
+///         smt::when(s.count.lt(1_000), Counter { count: s.count.clone() + 1 })
+///     }
+/// }
+///
+/// // `Inc` from 99 breaks the claimed bound, so the inductive step is refuted.
+/// let report = SmtProof::for_machine::<Unbounded>(&Counter { count: U64::new(0) })
+///     .invariant("below_100", |s| s.count.lt(100))
+///     .verify::<BuiltIn>();
+/// assert!(report.is_counterexample() && report.is_inductive_step());
+/// assert!(report.format_pretty().contains("below_100"));
+/// # }
+/// ```
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmtReport {

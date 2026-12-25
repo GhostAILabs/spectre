@@ -800,7 +800,7 @@ describe("spectre-fsm", () => {
           console.log("pure-js-ok:" + r.state);
         `,
       ],
-      { cwd: process.cwd() }
+      { cwd: path.join(__dirname, "..") }
     );
     expect(proc.exitCode).toBe(0);
     expect(proc.stdout.toString().trim()).toBe("pure-js-ok:1");

@@ -46,6 +46,18 @@ pub const DEFAULT_MAX_EFFECT_STEPS: usize = 1_000;
 /// post-transition state; any remaining unstarted effects stay in
 /// [`Actor::pending_effects`] and are automatically drained on the next
 /// [`Actor::run`] call.
+///
+/// # Example
+///
+/// ```
+/// use spectre::DriverError;
+///
+/// let err: DriverError = DriverError::MaxRoundsExceeded { max_rounds: 8 };
+/// assert_eq!(
+///     err.to_string(),
+///     "reconcile_until_idle exceeded max_rounds (8) without becoming idle"
+/// );
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriverError<E = Infallible> {

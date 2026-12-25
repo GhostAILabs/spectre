@@ -178,6 +178,21 @@ impl<M: Machine> RuleSet<M> {
     ///
     /// Registers a source-phase vacuity tracker so [`Self::warn_vacuous_rules`] warns
     /// if `from` is never reached during exploration.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+    /// # use count::*;
+    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+    /// use spectre::verify::{Proof, RuleSet, ViolationKind};
+    ///
+    /// let rules = RuleSet::<Count>::new().forbid_transition(false, true);
+    /// let violation = Proof::new(N(0), |_| vec![1, 2], rules).verify(100).unwrap_err();
+    ///
+    /// assert_eq!(violation.kind, ViolationKind::PostCondition);
+    /// assert_eq!(violation.rule, "forbid_transition(false -> true)");
+    /// ```
     #[must_use]
     pub fn forbid_transition(mut self, from: MachinePhase<M>, to: MachinePhase<M>) -> Self
     where
@@ -280,6 +295,23 @@ impl<M: Machine> RuleSet<M> {
     /// Checked via reverse-BFS after exhaustive BFS completes with no safety violation.
     /// When exploration is not exhaustive (bounded cap hit or fuzz mode), emits an
     /// advisory [`crate::verify::LintWarning`] instead of a false failure.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+    /// # use count::*;
+    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+    /// use spectre::VerifyResultExt;
+    /// use spectre::verify::{Proof, RuleSet, ViolationKind};
+    ///
+    /// let rules = || RuleSet::<Count>::new().can_always_reach_terminal();
+    /// Proof::new(N(0), |_| vec![1, 2], rules()).verify(100).assert_ok();
+    ///
+    /// // With increments of 2 only, `N(2)` is stuck short of the terminal `N(3)`.
+    /// let violation = Proof::new(N(0), |_| vec![2], rules()).verify(100).unwrap_err();
+    /// assert_eq!(violation.kind, ViolationKind::Liveness);
+    /// ```
     #[must_use]
     pub fn can_always_reach_terminal(self) -> Self {
         self.can_always_reach("can_always_reach_terminal", |s| s.is_terminal())

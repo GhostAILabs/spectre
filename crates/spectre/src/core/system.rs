@@ -56,6 +56,16 @@ fn validate_rate(name: &str, rate: f64) -> f64 {
 /// - In exhaustive BFS mode, any rate `> 0.0` enables the corresponding fault transition.
 /// - In Fuzz/DST mode, fault rates control category-weighted event sampling so fuzzing
 ///   does not spend the majority of steps crashing or partitioning nodes.
+///
+/// # Example
+///
+/// ```
+/// use spectre::Network;
+///
+/// let net = Network::new().drop(0.05).reorder(true).max_faults(2).max_in_flight(4);
+/// assert!(net.allows_drop() && !net.allows_crash());
+/// assert!(net.can_inject_fault(1) && !net.can_inject_fault(2));
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Network {
     /// Probability weight in `0.0..=1.0` for dropping an in-flight envelope.
@@ -493,6 +503,26 @@ impl<M: Machine> SystemContext<M> {
     }
 
     /// Attach a crash handler that transforms a node's state when [`SystemEvent::Crash`] occurs.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+    /// # use count::*;
+    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+    /// use spectre::{Actor, Network, System, SystemContext, SystemEvent};
+    ///
+    /// // Volatile state: a crashed node restarts from `N(0)`.
+    /// let ctx = SystemContext::<Count>::new((), Network::new().crash(0.1), |_, _| vec![])
+    ///     .with_on_crash(|_| N(0));
+    /// let init = System::<Count>::init_state([("a", N(2))]);
+    ///
+    /// let mut system = Actor::<System<Count>>::standalone(init, ctx);
+    /// assert!(system.step(&SystemEvent::Crash("a".into())).accepted);
+    /// assert!(!system.state().is_alive("a"));
+    /// assert!(system.step(&SystemEvent::Restart("a".into())).accepted);
+    /// assert_eq!(system.state().node_state("a"), Some(&N(0)));
+    /// ```
     #[must_use]
     pub fn with_on_crash(
         mut self,
@@ -508,6 +538,26 @@ impl<M: Machine> SystemContext<M> {
 /// For heterogeneous multi-machine systems (nodes running different [`Machine`] types,
 /// including multiple instances per role), derive `#[derive(Machine)]` on an enum whose
 /// variants wrap each [`Machine`] type and pass that enum as `M`.
+///
+/// # Example
+///
+/// ```
+/// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+/// # use count::*;
+/// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+/// use spectre::{Actor, Network, System, SystemContext, SystemEvent};
+///
+/// // Every effect emitted by node `a` forwards an increment of 1 to node `b`.
+/// let route = |from: &str, _fx: &u8| if from == "a" { vec![("b".to_string(), 1)] } else { vec![] };
+/// let ctx = SystemContext::<Count>::new((), Network::new(), route);
+/// let init = System::<Count>::init_state([("a", N(0)), ("b", N(0))]);
+///
+/// let mut system = Actor::<System<Count>>::standalone(init, ctx);
+/// assert!(system.step(&SystemEvent::Inject { to: "a".into(), event: 2 }).accepted);
+/// assert_eq!(system.state().in_flight(), 1);
+/// assert!(system.step(&SystemEvent::Deliver(0)).accepted);
+/// assert_eq!(system.state().node_state("b"), Some(&N(1)));
+/// ```
 pub struct System<M: Machine>(PhantomData<fn() -> M>);
 
 impl<M: Machine> System<M> {
@@ -647,6 +697,27 @@ impl<M: Machine> System<M> {
     ///
     /// Panics if any `(node_id, event)` in `external_events` references a node ID
     /// not present in `init.nodes`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+    /// # use count::*;
+    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+    /// use spectre::verify::RuleSet;
+    /// use spectre::{Network, System, SystemContext, VerifyResultExt};
+    ///
+    /// // Every effect emitted by node `a` forwards an increment of 1 to node `b`.
+    /// let route = |from: &str, _fx: &u8| if from == "a" { vec![("b".to_string(), 1)] } else { vec![] };
+    /// let ctx = SystemContext::<Count>::new((), Network::new().drop(0.1).max_faults(1), route);
+    /// let init = System::<Count>::init_state([("a", N(0)), ("b", N(0))]);
+    /// let rules = RuleSet::<System<Count>>::new()
+    ///     .invariant("b_never_ahead_of_a", |s| s.node_state("b") <= s.node_state("a"));
+    ///
+    /// // Explores every interleaving of injections, deliveries, and (at most one) message drop.
+    /// let report = System::proof(init, ctx, [("a", 1)], rules).verify(10_000).assert_ok();
+    /// assert!(report.exhaustive);
+    /// ```
     #[cfg(feature = "verify")]
     #[must_use]
     #[allow(clippy::type_complexity)]

@@ -98,6 +98,20 @@ impl<R: Clone + Ord> LockOrderGraph<R> {
     /// Verify the graph is acyclic using deterministic DFS.
     ///
     /// Returns `Err(Cycle { path })` with the exact cycle `[A, B, ..., A]` if a cycle exists.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use spectre::concurrency::LockOrderGraph;
+    ///
+    /// let mut graph = LockOrderGraph::new();
+    /// graph.add_edge("A", "B");
+    /// assert!(graph.check_acyclic().is_ok());
+    ///
+    /// graph.add_edge("B", "A"); // another path takes the locks in the opposite order
+    /// let cycle = graph.check_acyclic().unwrap_err();
+    /// assert_eq!(cycle.path.first(), cycle.path.last());
+    /// ```
     pub fn check_acyclic(&self) -> Result<(), Cycle<R>> {
         let mut colors: BTreeMap<R, Color> = BTreeMap::new();
         let mut stack: Vec<R> = Vec::new();

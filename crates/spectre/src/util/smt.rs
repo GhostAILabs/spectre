@@ -679,9 +679,9 @@ impl Drop for TempDirGuard {
     }
 }
 
-#[cfg(not(windows))]
 fn download_file(label: &str, url: &str, dest: &Path) -> Result<(), String> {
-    let output = Command::new("curl")
+    // `curl.exe` ships with Windows 10 1803+, so one bounded (`--max-time`) path covers every OS.
+    let output = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" })
         .args([
             "-fsSL",
             "--retry",
@@ -696,26 +696,6 @@ fn download_file(label: &str, url: &str, dest: &Path) -> Result<(), String> {
         .arg(url)
         .output()
         .map_err(|e| format!("failed to run `curl` to download {label} from {url}: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "failed to download {label} from {url} (status {}): {}",
-            output.status,
-            stderr.trim()
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn download_file(label: &str, url: &str, dest: &Path) -> Result<(), String> {
-    const SCRIPT: &str = "$ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri $env:SPECTRE_DL_URL -OutFile $env:SPECTRE_DL_DEST";
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .env("SPECTRE_DL_URL", url)
-        .env("SPECTRE_DL_DEST", dest)
-        .output()
-        .map_err(|e| format!("failed to run PowerShell to download {label} from {url}: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
