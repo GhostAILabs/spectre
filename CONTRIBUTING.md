@@ -2,13 +2,14 @@
 
 ## Philosophy
 
-We believe in **complete software**. Once the core does its job well, it should
-rarely change.
+We believe in **complete software**: once the core components do their job well,
+they should rarely change. Spectre is the human-facing API for agentic software
+development. Frequent API changes make it harder for people to read, review and
+trust the models their agents produce.
 
-Spectre is the human-facing API for agentic software development. A stable API
-helps people read, review and trust the models their agents produce.
+Thus, we prefer the following types of changes:
 
-| Changes we prefer | Examples |
+| Change type | Examples |
 | --- | --- |
 | Performance | Explore more states per second or use less memory. |
 | Bug fixes | Fix a verifier that reports an incomplete search as a pass. |
