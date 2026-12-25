@@ -62,7 +62,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y z3
           z3 --version
-          SPECTRE_REQUIRE_Z3=1 SPECTRE_REQUIRE_CVC5=1 cargo test -p spectre-fsm --test smt_differential --features smt
+          SPECTRE_REQUIRE_Z3=1 SPECTRE_REQUIRE_CVC5=1 cargo test -p spectre-fsm --test smt_differential --features smt-install
           SPECTRE_REQUIRE_Z3=1 SPECTRE_REQUIRE_CVC5=1 cargo test -p spectre-examples --features smt --bin concurrent-payments
 
   msrv:

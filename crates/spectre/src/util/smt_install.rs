@@ -1034,7 +1034,15 @@ mod tests {
             "SPECTRE_NO_SUCH_SOLVER_BIN",
             Some(file.join("sub/solver")),
             &LOCK,
-            || Some(pinned_z3_asset_for_host().expect("host has a pinned Z3 asset")),
+            // Cache-dir creation fails before the asset is read, so a dummy keeps this
+            // case host-independent (no pinned asset required).
+            || {
+                Some(ReleaseAsset {
+                    url: "",
+                    sha256: "",
+                    inner_bin: "",
+                })
+            },
         )
         .unwrap_err();
         fs::remove_file(&file).expect("remove blocker file");
