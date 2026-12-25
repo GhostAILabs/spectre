@@ -1726,7 +1726,7 @@ describe("spectre-fsm", () => {
       path.join("target", "debug", "libspectre_js.so"),
     ]);
 
-    // Candidate order on macOS arm64 & Windows x64
+    // Candidate order on macOS arm64, macOS x64 & Windows x64
     const darwinArm64 = internalNative
       .getNativeCandidates({
         platform: "darwin",
@@ -1736,6 +1736,20 @@ describe("spectre-fsm", () => {
       .map((c) => path.relative("/pkg", c.path));
     expect(darwinArm64).toEqual([
       "spectre_js.darwin-arm64.node",
+      "spectre_js.node",
+      path.join("target", "release", "libspectre_js.dylib"),
+      path.join("target", "debug", "libspectre_js.dylib"),
+    ]);
+
+    const darwinX64 = internalNative
+      .getNativeCandidates({
+        platform: "darwin",
+        arch: "x64",
+        baseDir: "/pkg",
+      })
+      .map((c) => path.relative("/pkg", c.path));
+    expect(darwinX64).toEqual([
+      "spectre_js.darwin-x64.node",
       "spectre_js.node",
       path.join("target", "release", "libspectre_js.dylib"),
       path.join("target", "debug", "libspectre_js.dylib"),
@@ -1792,6 +1806,50 @@ describe("spectre-fsm", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test("importing spectre-fsm and running Machine/Actor does not load node:util", () => {
+    const pkgDir = path.resolve(__dirname, "..");
+    const proc = Bun.spawnSync(
+      [
+        "node",
+        "-e",
+        `
+          const Module = require("node:module");
+          const origLoad = Module._load;
+          Module._load = function (request, ...rest) {
+            if (request === "node:util" || request === "util") {
+              throw new Error("unexpected node:util import during runtime usage");
+            }
+            return origLoad.call(this, request, ...rest);
+          };
+          const { Machine } = require("./index.js");
+          const m = new Machine({
+            init: 0,
+            transition: (s, ev) => [s + ev, ["fx"]],
+            events: [1],
+            phase: String,
+          });
+          const inputs = [1, 1];
+          const effects = [];
+          m.actor({
+            nextEvent: () => inputs.shift(),
+            handle: (fx) => { effects.push(fx); },
+          }).then((finalState) => {
+            if (finalState !== 2 || effects.length !== 2) {
+              process.exit(2);
+            }
+            console.log("ok");
+          }).catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+        `,
+      ],
+      { cwd: pkgDir }
+    );
+    expect(proc.exitCode).toBe(0);
+    expect(proc.stdout.toString().trim()).toBe("ok");
   });
 
   test("postAccepted skips rejected null transitions and checks accepted ones", () => {
