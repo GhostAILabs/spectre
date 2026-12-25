@@ -2287,6 +2287,137 @@ describe("state identity soundness", () => {
     expect(() => model.verify(100)).toThrow(/mutated input state in place/);
   });
 
+  test("stateKey class states: mutating a field stateKey ignores is detected", () => {
+    class Tagged {
+      constructor(
+        public n: number,
+        public tag: string
+      ) {}
+    }
+    const model = new Machine<Tagged, string>({
+      init: new Tagged(0, "a"),
+      transition: (s) => {
+        s.tag = "b";
+        return null;
+      },
+      events: ["poke"],
+      phase: (s) => s.tag,
+      stateKey: (s) => s.n,
+    });
+    expect(() => model.verify(100)).toThrow(/mutated input state in place/);
+  });
+
+  test("stateKey class states: uncanonicalizable members never merge distinct states", () => {
+    // Seeded bug: one uncanonicalizable property (nested class instance, function,
+    // symbol key) replaced the whole shape with a shared "?" so states that differ in
+    // `tag` collapsed into one and the too-coarse `stateKey` went unreported.
+    class Inner {
+      constructor(readonly v: number) {}
+    }
+    const shared = new Inner(0);
+    const fn = () => 0;
+    const sym = Symbol("s");
+    const variants: Array<(n: number, tag: string) => object> = [
+      (n, tag) => Object.assign(Object.create({ kind: "nested" }), { n, tag, inner: shared }),
+      (n, tag) => Object.assign(Object.create({ kind: "fn" }), { n, tag, fn }),
+      (n, tag) => Object.assign(Object.create({ kind: "sym" }), { n, tag, [sym]: 1 }),
+    ];
+    for (const make of variants) {
+      const build = (events: string[]) =>
+        new Machine<any, string>({
+          init: make(0, "x"),
+          transition: (s, ev) => (s.n < 3 ? [make(s.n + 1, ev), []] : null),
+          events,
+          phase: (s) => s.tag,
+          stateKey: (s) => s.n,
+        });
+      const rep = build(["x", "y"]).verify(100);
+      expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
+    }
+
+    // Members that differ only by identity keep states apart ...
+    class Holder {
+      constructor(
+        readonly n: number,
+        readonly inner: Inner
+      ) {}
+    }
+    const a = new Inner(1);
+    const b = new Inner(2);
+    const split = new Machine<Holder, string>({
+      init: new Holder(0, a),
+      transition: (s, ev) => (s.n < 2 ? [new Holder(s.n + 1, ev === "a" ? a : b), []] : null),
+      events: ["a", "b"],
+      phase: (s) => String(s.inner.v),
+      stateKey: (s) => s.n,
+    }).verify(100);
+    expect(split.lints.map((w) => w.rule)).toContain("state_key_soundness");
+
+    // ... while a fresh instance around the same members is still the same state.
+    const stay = new Machine<Holder, string>({
+      init: new Holder(0, a),
+      transition: (s) => [new Holder(s.n, s.inner), []],
+      events: ["stay"],
+      phase: () => "p",
+      stateKey: (s) => s.n,
+    }).verify(100);
+    expect(stay.exhaustive).toBe(true);
+    expect(stay.statesExplored).toBe(1);
+  });
+
+  test("stateKey opaque arrays: expandos and holes are part of the shape", () => {
+    const sym = Symbol("s");
+    const make = (n: number, tag: string): any => {
+      const arr: any = [n];
+      arr[sym] = true; // symbol key: not structurally canonicalizable
+      arr.tag = tag;
+      return arr;
+    };
+    const rep = new Machine<any, string>({
+      init: make(0, "x"),
+      transition: (s, ev) => (s[0] < 3 ? [make(s[0] + 1, ev), []] : null),
+      events: ["x", "y"],
+      phase: (s) => s.tag,
+      stateKey: (s) => s[0],
+    }).verify(100);
+    expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
+
+    const sparse = (n: number, hole: boolean): any => {
+      const arr: any = hole ? [n, , 1] : [n, undefined, 1];
+      arr[sym] = true;
+      return arr;
+    };
+    const holes = new Machine<any, string>({
+      init: sparse(0, false),
+      transition: (s, ev) => (s[0] < 3 ? [sparse(s[0] + 1, ev === "hole"), []] : null),
+      events: ["hole", "full"],
+      phase: (s) => (1 in s ? "full" : "hole"),
+      stateKey: (s) => s[0],
+    }).verify(100);
+    expect(holes.lints.map((w) => w.rule)).toContain("state_key_soundness");
+  });
+
+  test("stateKey class states: cyclic states are interned without overflowing", () => {
+    class Node {
+      // Plain-object cycle first (used to recurse without bound), then a self-reference.
+      box: { list: unknown[]; owner?: Node } = { list: [] };
+      self: Node = this;
+      constructor(readonly n: number) {
+        this.box.list.push(this.box);
+        this.box.owner = this;
+      }
+    }
+    const rep = new Machine<Node, string>({
+      init: new Node(0),
+      transition: (s) => (s.n < 3 ? [new Node(s.n + 1), []] : null),
+      events: ["inc"],
+      phase: () => "p",
+      stateKey: (s) => s.n,
+    }).verify(100);
+    expect(rep.exhaustive).toBe(true);
+    expect(rep.statesExplored).toBe(4);
+  });
+
   test("custom class states without stateKey are still rejected", () => {
     class Plain {
       constructor(public n: number) {}

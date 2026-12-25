@@ -2035,6 +2035,88 @@ class TestSystemEnvelopeIdentity(unittest.TestCase):
         self.assertTrue(_is_duplicate_of_previous(keys, 1))
         self.assertFalse(_is_duplicate_of_previous(keys, 2))
 
+    def test_dataclass_with_non_dataclass_base_is_never_deduplicated(self) -> None:
+        import abc
+        import array
+        import datetime
+        from typing import Generic, TypeVar
+
+        from spectre.core.system import _canonical_value_key, _envelope_dedup_keys
+
+        # `init=False` leaves construction to the native base, so the instances below
+        # differ only in native state while fields and `repr` are identical.
+        # Seeded bug: only `builtins` bases kept a dataclass opaque, so native bases
+        # from other modules (state held at the C level, invisible to `__dict__` and
+        # `__slots__`) were keyed by their declared fields alone and merged.
+        @dataclass(init=False, repr=False)
+        class DequeMsg(collections.deque):
+            kind: str = "m"
+
+            def __repr__(self) -> str:
+                return "same"
+
+        @dataclass(init=False, repr=False)
+        class OrderedMsg(collections.OrderedDict):
+            kind: str = "m"
+
+            def __repr__(self) -> str:
+                return "same"
+
+        @dataclass(init=False, repr=False)
+        class ArrayMsg(array.array):
+            kind: str = "m"
+
+            def __repr__(self) -> str:
+                return "same"
+
+        @dataclass(init=False, repr=False)
+        class StampMsg(datetime.datetime):
+            kind: str = "m"
+
+            def __repr__(self) -> str:
+                return "same"
+
+        class PlainBase:
+            pass
+
+        @dataclass
+        class MixedMsg(PlainBase):
+            kind: str = "m"
+
+        pairs = [
+            (DequeMsg([1]), DequeMsg([2])),
+            (OrderedMsg(a=1), OrderedMsg(a=2)),
+            (ArrayMsg("i", [1]), ArrayMsg("i", [2])),
+            (StampMsg(2020, 1, 1), StampMsg(2021, 1, 1)),
+            (MixedMsg(), MixedMsg()),
+        ]
+        for a, b in pairs:
+            with self.subTest(type=type(a).__name__):
+                opaque = [False]
+                _canonical_value_key(a, opaque)
+                self.assertTrue(opaque[0])
+                envs = [{"from": "a", "to": "b", "event": ev} for ev in (a, b)]
+                self.assertEqual(_envelope_dedup_keys(envs), [None, None])
+
+        # Dataclass-only hierarchies and stateless typing/abc bases stay structural.
+        T = TypeVar("T")
+
+        @dataclass
+        class Base:
+            a: int
+
+        @dataclass
+        class Child(Base, Generic[T], abc.ABC):
+            b: int
+
+        envs = [{"from": "a", "to": "b", "event": Child(1, 2)} for _ in range(2)]
+        keys = _envelope_dedup_keys(envs)
+        self.assertIsNotNone(keys[0])
+        self.assertEqual(keys[0], keys[1])
+        envs[1]["event"] = Child(1, 3)
+        keys = _envelope_dedup_keys(envs)
+        self.assertNotEqual(keys[0], keys[1])
+
     def test_opaque_payloads_are_never_deduplicated(self) -> None:
         from spectre.core.system import _envelope_dedup_keys, _is_duplicate_of_previous
 
@@ -2280,13 +2362,12 @@ class TestEnvelopeKeyRegressions(unittest.TestCase):
         b.stamp = 1
         self.assertEqual(self._dedup_keys(a, b), [None, None])
 
-        # Filled slot inherited from a non-dataclass base; an unset slot holds no state.
+        # A non-dataclass base may hold state the fields do not cover (here a slot;
+        # for native bases it is not even inspectable), so it always stays opaque.
         s1, s2 = Slotted("m"), Slotted("m")
-        unset = self._dedup_keys(s1, s2)
-        self.assertIsNotNone(unset[0])
-        self.assertEqual(unset[0], unset[1])
+        self.assertEqual(self._dedup_keys(s1, s2), [None, None])
         s2.extra = 1
-        self.assertEqual(self._dedup_keys(s1, s2), [unset[0], None])
+        self.assertEqual(self._dedup_keys(s1, s2), [None, None])
 
         self.assertEqual(self._dedup_keys(Derived("m", 1), Derived("m", 2)), [None, None])
 

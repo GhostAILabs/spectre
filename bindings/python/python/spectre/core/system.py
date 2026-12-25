@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import abc
 from collections.abc import Callable, Iterable, Mapping, Sequence
 import dataclasses
 import enum
 import json
 import math
-from typing import Any
+from typing import Any, Generic, Protocol
 
 from .._native import Machine
 
@@ -75,6 +76,10 @@ def _has_undeclared_state(val: Any, declared: frozenset[str] | set[str]) -> bool
     return False
 
 
+# Non-dataclass bases known to hold no instance state.
+_STATELESS_BASES: frozenset[type] = frozenset({object, abc.ABC, Generic, Protocol})
+
+
 def _canonical_value_key(
     val: Any, opaque: list[bool] | None = None, exact_types: bool = False
 ) -> str:
@@ -141,12 +146,16 @@ def _canonical_value_key(
             body = ",".join(key(x) for x in val)
             return f"NT:{_type_tag(val, exact_types)}({body})"
     elif is_dataclass and all(
-        base.__module__ != "builtins" for base in ty.__mro__[:-1]
+        dataclasses.is_dataclass(base) or base in _STATELESS_BASES
+        for base in ty.__mro__
     ):
         # Structural over every declared field: `repr` may omit `field(repr=False)`
         # members or be overridden, so it cannot stand in for identity. State outside
-        # the declared fields (or in a builtin base such as `list`) is not covered by
-        # the fields, so such instances stay opaque.
+        # the declared fields is not covered by them, so such instances stay opaque.
+        # That includes any non-dataclass base: a native one (`list`,
+        # `collections.deque`, `datetime.datetime`, extension types) keeps state at the
+        # C level where `_has_undeclared_state` cannot see it, and nothing reliably
+        # tells such a base from a pure-Python one.
         names = sorted(f.name for f in dataclasses.fields(val))
         if not _has_undeclared_state(val, set(names)):
             body = ",".join(

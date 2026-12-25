@@ -315,6 +315,88 @@ function canonicalize(value) {
 }
 
 const EMPTY_ARRAY = [];
+
+// Identity ids for values that have no structural key. Objects and functions are held
+// weakly; symbols cannot all be WeakMap keys, so they get a (tiny) strong map.
+const refIdsByObject = new WeakMap();
+const refIdsBySymbol = new Map();
+let nextRefId = 1;
+function refId(value) {
+  const ids = typeof value === "symbol" ? refIdsBySymbol : refIdsByObject;
+  let id = ids.get(value);
+  if (id === undefined) {
+    id = nextRefId++;
+    ids.set(value, id);
+  }
+  return id;
+}
+
+/** False when following own enumerable properties / Map / Set members revisits an ancestor. */
+function isAcyclic(value, path) {
+  if (typeof value !== "object" || value === null) return true;
+  if (path.has(value)) return false;
+  path.add(value);
+  let ok = true;
+  if (value instanceof Map) {
+    for (const [k, v] of value) {
+      if (!isAcyclic(k, path) || !isAcyclic(v, path)) {
+        ok = false;
+        break;
+      }
+    }
+  } else if (value instanceof Set) {
+    for (const v of value) {
+      if (!isAcyclic(v, path)) {
+        ok = false;
+        break;
+      }
+    }
+  }
+  if (ok) {
+    for (const k of Object.keys(value)) {
+      if (!isAcyclic(value[k], path)) {
+        ok = false;
+        break;
+      }
+    }
+  }
+  path.delete(value);
+  return ok;
+}
+
+/**
+ * Visible shape of a value that `canonicalize` rejects (class instance, symbol-keyed
+ * object, ...): every own enumerable property, string- or symbol-keyed, plus `length`
+ * for arrays (so holes and expandos count).
+ *
+ * A property value is keyed structurally when it canonicalizes. Otherwise (nested class
+ * instance, function, symbol, cyclic reference) it is keyed by reference identity, so
+ * two shapes are equal only if those members are the very same objects. Distinct states
+ * therefore never share a shape, and cycles cannot recurse without bound.
+ */
+function opaqueShape(value) {
+  let out = Array.isArray(value) ? `[${value.length}]{` : "{";
+  for (const k of Reflect.ownKeys(value)) {
+    if (!Object.prototype.propertyIsEnumerable.call(value, k)) continue;
+    const v = value[k];
+    const t = typeof v;
+    let part;
+    if (t === "function" || t === "symbol") {
+      part = `#ref(${refId(v)})`;
+    } else if (t === "object" && v !== null && !isAcyclic(v, new Set([value]))) {
+      part = `#ref(${refId(v)})`;
+    } else {
+      try {
+        part = canonicalize(v);
+      } catch (err) {
+        if (!(err instanceof TypeError) || t !== "object" || v === null) throw err;
+        part = `#ref(${refId(v)})`;
+      }
+    }
+    out += `${typeof k === "symbol" ? `#sym(${refId(k)})` : JSON.stringify(k)}:${part},`;
+  }
+  return out + "}";
+}
 const PREVIEW_RUNNER_ID = Symbol("spectre.previewRunnerId");
 let nextRunnerId = 1;
 
@@ -326,10 +408,10 @@ let nextRunnerId = 1;
  * back to the same id. Raw object identity would make every such no-op look like
  * progress and hide dead ends, dead events, and no-op edges.
  *
- * The key also carries the prototype's identity and, when they canonicalize, the own
- * enumerable properties: instances that share a `stateKey` but visibly differ stay
- * distinct concrete states, so the verifier's `state_key_soundness` checks still see
- * a too-coarse `stateKey`. State held only in `#private` fields is invisible here and
+ * The key also carries the prototype's identity and the visible shape (see
+ * `opaqueShape`): instances that share a `stateKey` but visibly differ stay distinct
+ * concrete states, so the verifier's `state_key_soundness` checks still see a
+ * too-coarse `stateKey`. State held only in `#private` fields is invisible here and
  * is distinguished by `stateKey` alone.
  */
 function createInterner(opaqueKeyFn = null) {
@@ -348,13 +430,7 @@ function createInterner(opaqueKeyFn = null) {
       }
     }
     const userKey = canonicalize(opaqueKeyFn(value));
-    let shape = "?";
-    try {
-      shape = canonicalize(Array.isArray(value) ? Array.from(value) : { ...value });
-    } catch (err) {
-      if (!(err instanceof TypeError)) throw err;
-    }
-    return `#keyed(${protoId},${userKey},${shape})`;
+    return `#keyed(${protoId},${userKey},${opaqueShape(value)})`;
   };
   const internOpaque = (value) => {
     const key = opaqueKey(value);
@@ -424,6 +500,10 @@ function createInterner(opaqueKeyFn = null) {
         keysById.push(key);
       }
       return id;
+    },
+    /** Current key of an opaque value: `stateKey`, prototype identity, and visible shape. */
+    opaqueKeyOf(value) {
+      return opaqueKey(value);
     },
     /** True when `id` was interned through `opaqueKeyFn` rather than by structural key. */
     isOpaque(id) {
@@ -601,17 +681,14 @@ function buildMachineBridge(opts, callerName = "Machine") {
 
   // In-place mutation detection: snapshot the state before the user transition and
   // compare afterwards. Opaque states have no full structural key, so they are
-  // compared through the user's `stateKey` projection instead.
+  // compared through their interning key: the user's `stateKey` projection plus the
+  // visible shape, so a mutated field that `stateKey` ignores is caught as well.
   const snapshotBefore = (stateId, state) => {
     if (typeof state !== "object" || state === null) return null;
-    return states.isOpaque(stateId)
-      ? canonicalize(opts.stateKey(state))
-      : states.keyOf(stateId);
+    return states.keyOf(stateId);
   };
   const snapshotAfter = (stateId, state) =>
-    states.isOpaque(stateId)
-      ? canonicalize(opts.stateKey(state))
-      : canonicalize(state);
+    states.isOpaque(stateId) ? states.opaqueKeyOf(state) : canonicalize(state);
 
   const getPhaseId = (stateId) => {
     let pId = statePhases[stateId];
