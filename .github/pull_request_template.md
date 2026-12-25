@@ -8,8 +8,9 @@
 
 ## Checklist
 
-- [ ] Kept the diff focused, with one canonical approach and no redundant aliases.
+- [ ] Kept the diff focused. For replacements during alpha, removed the old API and migrated callers.
 - [ ] Added regression tests for changed behavior and updated shared conformance cases where applicable.
+- [ ] Implemented and tested any public API change in every supported language in this PR.
 - [ ] Checked API parity with `python3 scripts/check_api_parity.py`.
 
 ## Checks run

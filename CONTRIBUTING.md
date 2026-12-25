@@ -15,33 +15,28 @@ Thus, we prefer the following types of changes:
   assumptions behind its guarantees.
 - **Ergonomics** — make counterexamples clearer or common checks easier to write.
 
-### Core and utilities
-
-Keep capabilities on the core types and put reusable presets under `util`.
-For example, `Network` defines how messages can be dropped or reordered.
-`util::network::flaky()` combines those settings into a preset.
-
-```text
-                Core                 Utility
-Rust            Network::new()       util::network::flaky()
-Python          Network()            util.network.flaky()
-TypeScript      new Network()        util.network.flaky()
-```
-
-For a new mix of existing faults, add a preset. If `Network` can't model the
-fault at all, discuss the missing capability before changing the core.
-
 ### Keeping changes small
 
-- **Keep one canonical way to do each thing.** When replacing a bad design,
-  delete the old one and migrate its callers. Don't keep aliases or layer a
-  second design on top.
+- **Prefer composition.** Build on existing primitives. If they can't express
+  the behavior you need, explain what's missing before adding a new one.
+- **While Spectre is in alpha, replace rather than deprecate.** Keep one
+  canonical way to do each thing. When replacing a design, remove the old one
+  and migrate its callers in the same PR instead of keeping compatibility aliases.
 - **Keep the diff focused and modular.** Share logic across modules instead of
   copying it or growing one huge file. Improve existing examples and docs in
   place rather than adding parallel versions.
-- **Discuss public APIs first.** Open an issue or discussion before proposing a
-  new public API or changing a signature in Rust, Python or TypeScript. Show the
-  use case and how the change would look in all three languages.
+
+### Designing public APIs
+
+Before adding or changing a public API, open an issue or discussion. Start with
+one language-independent example: what goes in, what should happen and how
+failure is reported. Show how each supported language can express that behavior
+without relying on a feature unique to one language. Future bindings should be
+able to follow the same contract.
+
+Implement and test the change in **every supported language in the same PR**.
+Today that means Rust, Python and TypeScript. Use the same example as a
+conformance test so reviewers can compare behavior, not just signatures.
 
 ## AI-assisted contributions
 
