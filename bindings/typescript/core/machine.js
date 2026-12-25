@@ -367,35 +367,63 @@ function isAcyclic(value, path) {
 /**
  * Visible shape of a value that `canonicalize` rejects (class instance, symbol-keyed
  * object, ...): every own enumerable property, string- or symbol-keyed, plus `length`
- * for arrays (so holes and expandos count).
+ * for arrays (so holes and expandos count) and the members of a Map / Set.
  *
- * A property value is keyed structurally when it canonicalizes. Otherwise (nested class
- * instance, function, symbol, cyclic reference) it is keyed by reference identity, so
- * two shapes are equal only if those members are the very same objects. Distinct states
- * therefore never share a shape, and cycles cannot recurse without bound.
+ * A member is keyed structurally when it canonicalizes. Otherwise it is described the
+ * same way, recursively, together with its prototype's identity, so changing a public
+ * field of a nested class instance changes the shape, and a fresh but equal nested
+ * instance does not. Reference identity is used only where nothing visible describes
+ * the value: functions, symbols, and objects with hidden internal state (WeakMap,
+ * Promise, Error, ...). A reference back to an enclosing object is recorded as its
+ * depth, so cycles terminate and equal cyclic structures get equal shapes.
  */
-function opaqueShape(value) {
+function opaqueShape(value, path = []) {
+  path.push(value);
   let out = Array.isArray(value) ? `[${value.length}]{` : "{";
+  if (value instanceof Map) {
+    for (const [k, v] of value) out += `${memberShape(k, path)}=>${memberShape(v, path)},`;
+    out += "|";
+  } else if (value instanceof Set) {
+    for (const v of value) out += `${memberShape(v, path)},`;
+    out += "|";
+  }
   for (const k of Reflect.ownKeys(value)) {
     if (!Object.prototype.propertyIsEnumerable.call(value, k)) continue;
-    const v = value[k];
-    const t = typeof v;
-    let part;
-    if (t === "function" || t === "symbol") {
-      part = `#ref(${refId(v)})`;
-    } else if (t === "object" && v !== null && !isAcyclic(v, new Set([value]))) {
-      part = `#ref(${refId(v)})`;
-    } else {
-      try {
-        part = canonicalize(v);
-      } catch (err) {
-        if (!(err instanceof TypeError) || t !== "object" || v === null) throw err;
-        part = `#ref(${refId(v)})`;
-      }
-    }
-    out += `${typeof k === "symbol" ? `#sym(${refId(k)})` : JSON.stringify(k)}:${part},`;
+    const name = typeof k === "symbol" ? `#sym(${refId(k)})` : JSON.stringify(k);
+    out += `${name}:${memberShape(value[k], path)},`;
   }
+  path.pop();
   return out + "}";
+}
+
+const VISIBLE_OBJECT_TAGS = new Set([
+  "[object Object]",
+  "[object Array]",
+  "[object Map]",
+  "[object Set]",
+]);
+
+function memberShape(v, path) {
+  const t = typeof v;
+  if (t === "function" || t === "symbol") return `#ref(${refId(v)})`;
+  if (t !== "object" || v === null) return canonicalize(v);
+  const depth = path.indexOf(v);
+  if (depth !== -1) return `#back(${depth})`;
+  if (isAcyclic(v, new Set(path))) {
+    try {
+      return canonicalize(v);
+    } catch (err) {
+      if (!(err instanceof TypeError)) throw err;
+    }
+  }
+  const proto = Object.getPrototypeOf(v);
+  const protoPart = proto === null ? 0 : refId(proto);
+  // Anything but a plain object / class instance / Array / Map / Set may keep state in
+  // internal slots that no property shows, so it also keeps its own identity.
+  const hidden = VISIBLE_OBJECT_TAGS.has(Object.prototype.toString.call(v))
+    ? ""
+    : `#ref(${refId(v)})`;
+  return `#obj(${protoPart},${hidden}${opaqueShape(v, path)})`;
 }
 const PREVIEW_RUNNER_ID = Symbol("spectre.previewRunnerId");
 let nextRunnerId = 1;

@@ -6,6 +6,7 @@ import dataclasses
 import enum
 import json
 import math
+import types
 from typing import Any, Generic, Protocol
 
 from .._native import Machine
@@ -50,9 +51,6 @@ def _type_tag(val: Any, exact: bool = False) -> str:
     return f"{tag}@{id(ty)}" if exact else tag
 
 
-_NON_STATE_SLOTS = frozenset({"__dict__", "__weakref__"})
-
-
 def _has_undeclared_state(val: Any, declared: frozenset[str] | set[str]) -> bool:
     """True when `val` carries instance state outside the `declared` attribute names.
 
@@ -63,16 +61,18 @@ def _has_undeclared_state(val: Any, declared: frozenset[str] | set[str]) -> bool
     if inst_dict and any(name not in declared for name in inst_dict):
         return True
     for klass in type(val).__mro__:
-        slots = klass.__dict__.get("__slots__", ())
-        if isinstance(slots, str):
-            slots = (slots,)
-        for name in slots:
-            if name in declared or name in _NON_STATE_SLOTS:
+        # Slots are found through the descriptors the class actually got, not through
+        # `__slots__`: that attribute may be a one-shot iterator that class creation
+        # already consumed, or may have been reassigned since. Descriptors are stored
+        # under the (already name-mangled) attribute name.
+        for name, descr in vars(klass).items():
+            if not isinstance(descr, types.MemberDescriptorType) or name in declared:
                 continue
-            if name.startswith("__") and not name.endswith("__"):
-                name = f"_{klass.__name__.lstrip('_')}{name}"
-            if hasattr(val, name):
-                return True
+            try:
+                descr.__get__(val, klass)
+            except AttributeError:
+                continue
+            return True
     return False
 
 

@@ -2045,11 +2045,15 @@ class TestSystemEnvelopeIdentity(unittest.TestCase):
 
         # `init=False` leaves construction to the native base, so the instances below
         # differ only in native state while fields and `repr` are identical.
+        # The docstrings are load-bearing: without one, Python 3.9's `dataclass` builds
+        # it from `inspect.signature(cls)`, which raises for these native bases.
         # Seeded bug: only `builtins` bases kept a dataclass opaque, so native bases
         # from other modules (state held at the C level, invisible to `__dict__` and
         # `__slots__`) were keyed by their declared fields alone and merged.
         @dataclass(init=False, repr=False)
         class DequeMsg(collections.deque):
+            """DequeMsg."""
+
             kind: str = "m"
 
             def __repr__(self) -> str:
@@ -2057,6 +2061,8 @@ class TestSystemEnvelopeIdentity(unittest.TestCase):
 
         @dataclass(init=False, repr=False)
         class OrderedMsg(collections.OrderedDict):
+            """OrderedMsg."""
+
             kind: str = "m"
 
             def __repr__(self) -> str:
@@ -2064,6 +2070,8 @@ class TestSystemEnvelopeIdentity(unittest.TestCase):
 
         @dataclass(init=False, repr=False)
         class ArrayMsg(array.array):
+            """ArrayMsg."""
+
             kind: str = "m"
 
             def __repr__(self) -> str:
@@ -2071,6 +2079,8 @@ class TestSystemEnvelopeIdentity(unittest.TestCase):
 
         @dataclass(init=False, repr=False)
         class StampMsg(datetime.datetime):
+            """StampMsg."""
+
             kind: str = "m"
 
             def __repr__(self) -> str:
@@ -2370,6 +2380,19 @@ class TestEnvelopeKeyRegressions(unittest.TestCase):
         self.assertEqual(self._dedup_keys(s1, s2), [None, None])
 
         self.assertEqual(self._dedup_keys(Derived("m", 1), Derived("m", 2)), [None, None])
+
+        # Seeded bug: slots were read from `__slots__`, which is an exhausted iterator
+        # here, so the filled `extra` slot went unseen and distinct messages merged.
+        class IterSlotted(Msg):
+            __slots__ = iter(("extra",))
+
+            def __init__(self, kind: str, extra: int) -> None:
+                super().__init__(kind)
+                self.extra = extra
+
+        self.assertEqual(
+            self._dedup_keys(IterSlotted("m", 1), IterSlotted("m", 2)), [None, None]
+        )
 
         l1, l2 = ListBacked("m"), ListBacked("m")
         l2.append(1)

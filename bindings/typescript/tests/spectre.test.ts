@@ -2365,6 +2365,85 @@ describe("state identity soundness", () => {
     expect(stay.statesExplored).toBe(1);
   });
 
+  test("stateKey class states: nested class instances are keyed by their visible fields", () => {
+    class Inner {
+      constructor(public v: number) {}
+    }
+    class Outer {
+      constructor(
+        readonly n: number,
+        readonly inner: Inner,
+        readonly items: Map<string, Inner> = new Map()
+      ) {}
+    }
+    // Seeded bug: a nested instance was keyed by reference only, so mutating one of
+    // its public fields left the state's key unchanged and went undetected.
+    const mutators: Array<(s: Outer) => void> = [
+      (s) => void (s.inner.v += 1),
+      (s) => void (s.items.get("k")!.v += 1),
+    ];
+    for (const mutate of mutators) {
+      const model = new Machine<Outer, string>({
+        init: new Outer(0, new Inner(0), new Map([["k", new Inner(0)]])),
+        transition: (s) => {
+          mutate(s);
+          return null;
+        },
+        events: ["poke"],
+        phase: () => "p",
+        stateKey: (s) => s.n,
+      });
+      expect(() => model.verify(100)).toThrow(/mutated input state in place/);
+    }
+
+    // Fresh but equal nested instances are the same state ...
+    const stay = new Machine<Outer, string>({
+      init: new Outer(0, new Inner(0)),
+      transition: (s) => [new Outer(s.n, new Inner(s.inner.v)), []],
+      events: ["stay"],
+      phase: () => "p",
+      stateKey: (s) => s.n,
+    }).verify(100);
+    expect(stay.exhaustive).toBe(true);
+    expect(stay.statesExplored).toBe(1);
+
+    // ... while nested instances that differ in a field, or only in class, are not.
+    class Other {
+      constructor(public v: number) {}
+    }
+    const split = new Machine<any, string>({
+      init: new Outer(0, new Inner(0)),
+      transition: (s, ev) =>
+        s.n < 2
+          ? [new Outer(s.n + 1, ev === "other" ? new Other(0) : new Inner(ev === "one" ? 1 : 0)), []]
+          : null,
+      events: ["zero", "one", "other"],
+      phase: (s) => `${s.inner.constructor.name}${s.inner.v}`,
+      stateKey: (s) => s.n,
+    }).verify(100);
+    expect(split.lints.map((w) => w.rule)).toContain("state_key_soundness");
+
+    // Members with hidden internal state (here a WeakMap) keep their identity.
+    class Cache {
+      constructor(
+        readonly n: number,
+        readonly seen: WeakMap<object, number>
+      ) {}
+    }
+    const token = {};
+    const hidden = new Machine<Cache, string>({
+      init: new Cache(0, new WeakMap()),
+      transition: (s, ev) =>
+        s.n < 2
+          ? [new Cache(s.n + 1, new WeakMap(ev === "mark" ? [[token, 1]] : [])), []]
+          : null,
+      events: ["mark", "skip"],
+      phase: (s) => (s.seen.has(token) ? "marked" : "clean"),
+      stateKey: (s) => s.n,
+    }).verify(100);
+    expect(hidden.lints.map((w) => w.rule)).toContain("state_key_soundness");
+  });
+
   test("stateKey opaque arrays: expandos and holes are part of the shape", () => {
     const sym = Symbol("s");
     const make = (n: number, tag: string): any => {
