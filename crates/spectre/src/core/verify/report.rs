@@ -119,7 +119,16 @@ pub fn render_scope_summary_v1(
             if idx > 0 {
                 out.push_str(", ");
             }
-            out.push_str(item);
+            let needs_quote = item.is_empty()
+                || item.trim() != *item
+                || item
+                    .chars()
+                    .any(|c| matches!(c, ',' | '[' | ']' | '"' | '\\') || c.is_control());
+            if needs_quote {
+                let _ = write!(out, "{item:?}");
+            } else {
+                out.push_str(item);
+            }
         }
         out.push(']');
     }
@@ -469,6 +478,13 @@ impl<M: Machine> Violation<M> {
         let mut out = String::new();
         write_violation_json(self, &mut out);
         out
+    }
+
+    /// Whether keyed BFS deduplication actually ran during this verification.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn used_state_key(&self) -> bool {
+        self.scope.used_state_key
     }
 }
 
@@ -826,10 +842,15 @@ impl<M: Machine> VerifyReport<M> {
             EventScope::Dynamic => None,
             EventScope::Finite(n) => Some(n),
         };
+        let scope_exhaustive = self.exhaustive
+            || self
+                .violation
+                .as_ref()
+                .is_some_and(|v| v.kind == ViolationKind::Reachability);
         render_scope_summary_v1(
             self.scope.max_states,
             self.scope.max_depth,
-            self.exhaustive,
+            scope_exhaustive,
             self.used_state_key || self.scope.used_state_key,
             static_events_count,
             &self.scope.invariants,
@@ -850,10 +871,8 @@ impl<M: Machine> VerifyReport<M> {
         max_states: usize,
         max_depth: Option<usize>,
         static_events_count: Option<usize>,
-        used_state_key: bool,
     ) {
-        self.used_state_key = used_state_key;
-        let mut scope = rules.extract_scope_parts(max_states, max_depth, used_state_key);
+        let mut scope = rules.extract_scope_parts(max_states, max_depth, self.used_state_key);
         scope.events = match static_events_count {
             Some(n) => EventScope::Finite(n),
             None => EventScope::Dynamic,

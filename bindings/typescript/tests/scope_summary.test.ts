@@ -118,4 +118,24 @@ describe("VerifyReport.scopeSummary", () => {
       ].join("\n")
     );
   });
+
+  it("normalizes fuzz-only maxDepth/stateKey and marks reachability failures exhaustive", () => {
+    const fuzzReport = makeLedgerMachine(false, true).verify({
+      maxStates: 0,
+      maxDepth: 1,
+      fuzz: { iterations: 2, maxSteps: 8, seed: 1 },
+    });
+    expect(fuzzReport.scopeSummary()).toContain(
+      "bounds: max_states=0 max_depth=none exhaustive=false\nstate_key: identity"
+    );
+
+    const reachFail = makeLedgerMachine(false, false)
+      .canAlwaysReach("impossible", (s) => s.balance > 999)
+      .verify(10_000);
+    expect(reachFail.ok).toBe(false);
+    expect(reachFail.exhaustive).toBe(false);
+    expect(reachFail.scopeSummary()).toContain(
+      "bounds: max_states=10000 max_depth=none exhaustive=true"
+    );
+  });
 });

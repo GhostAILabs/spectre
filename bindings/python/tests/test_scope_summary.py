@@ -92,6 +92,55 @@ class TestScopeSummary(unittest.TestCase):
         )
         self.assertEqual(report.scope_summary(), expected)
 
+    def test_fuzz_only_zero_states_reachability_failure_and_custom_phase_objects(self):
+        # 1. Fuzz-only with state_key and max_depth normalizes max_depth=none and state_key=identity.
+        fuzz_report = make_ledger_machine(dynamic_events=False, use_state_key=True).verify(
+            0, max_depth=1, fuzz=spectre.FuzzOptions(iterations=2, max_steps=8, seed=1)
+        )
+        self.assertIn(
+            "bounds: max_states=0 max_depth=none exhaustive=false\nstate_key: identity",
+            fuzz_report.scope_summary(),
+        )
+
+        # 2. Reachability failure reports exhaustive=true.
+        reach_fail = (
+            make_ledger_machine(dynamic_events=False, use_state_key=False)
+            .can_always_reach("impossible", lambda s: s[1] > 999)
+            .verify(10_000)
+        )
+        self.assertFalse(reach_fail.ok)
+        self.assertFalse(reach_fail.exhaustive)
+        self.assertIn(
+            "bounds: max_states=10000 max_depth=none exhaustive=true",
+            reach_fail.scope_summary(),
+        )
+
+        # 3. Custom phase objects with default repr (memory address) or raising repr stay stable.
+        class DefaultReprPhase:
+            pass
+
+        class RaisingReprPhase:
+            def __repr__(self):
+                raise RuntimeError("boom")
+
+        p1 = DefaultReprPhase()
+        p2 = RaisingReprPhase()
+        m = (
+            spectre.Machine(
+                init=0,
+                phase=lambda s: p1 if s == 0 else p2,
+                terminal=lambda s: s == 1,
+                events=["step"],
+                transition=lambda s, e: (1, []) if s == 0 else None,
+            )
+            .in_phase(p1, "at_start", lambda s: s == 0)
+            .in_phase(p2, "at_end", lambda s: s == 1)
+        )
+        summary = m.verify(100).assert_ok().scope_summary()
+        self.assertNotIn("0x", summary)
+        self.assertIn("DefaultReprPhase:at_start", summary)
+        self.assertIn("RaisingReprPhase:at_end", summary)
+
 
 if __name__ == "__main__":
     unittest.main()

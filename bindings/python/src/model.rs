@@ -604,15 +604,69 @@ fn verify_impl(
         || state_key.is_some();
 
     let assumption_names: Vec<String> = assume_rules.iter().map(|r| r.name.clone()).collect();
-    let py_phase_label = |val: InternedVal| -> PyResult<String> {
-        let raw: String = ctx.get_py(py, val).bind(py).repr()?.extract()?;
-        Ok(raw
-            .strip_prefix('\'')
-            .and_then(|s| s.strip_suffix('\''))
-            .or_else(|| raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
-            .map(str::to_owned)
-            .unwrap_or(raw))
-    };
+    fn format_py_phase_label(py: Python<'_>, obj: &Bound<'_, PyAny>) -> String {
+        if let Ok(s) = obj.extract::<String>() {
+            return s;
+        }
+        if obj.is_none() {
+            return "None".to_owned();
+        }
+        if let Ok(b) = obj.extract::<bool>() {
+            return if b { "True" } else { "False" }.to_owned();
+        }
+        if let Ok(i) = obj.extract::<i128>() {
+            return i.to_string();
+        }
+        if let Ok(tuple) = obj.cast::<pyo3::types::PyTuple>() {
+            let parts: Vec<String> = tuple
+                .iter()
+                .map(|item| format_py_phase_label(py, &item))
+                .collect();
+            return format!("({})", parts.join(", "));
+        }
+        if let Ok(enum_mod) = py.import("enum")
+            && let Ok(enum_cls) = enum_mod.getattr("Enum")
+            && obj.is_instance(&enum_cls).unwrap_or(false)
+            && let Ok(name) = obj.getattr("name").and_then(|n| n.extract::<String>())
+        {
+            let type_name = obj
+                .get_type()
+                .qualname()
+                .and_then(|q| q.extract::<String>())
+                .unwrap_or_default();
+            return if type_name.is_empty() {
+                name
+            } else {
+                format!("{type_name}.{name}")
+            };
+        }
+        let uses_default_repr = py
+            .import("builtins")
+            .and_then(|b| b.getattr("object"))
+            .and_then(|o| o.getattr("__repr__"))
+            .and_then(|obj_repr| {
+                let ty_repr = obj.get_type().getattr("__repr__")?;
+                Ok(ty_repr.is(&obj_repr))
+            })
+            .unwrap_or(true);
+        if !uses_default_repr
+            && let Ok(r) = obj.repr()
+            && let Ok(raw) = r.extract::<String>()
+        {
+            return raw
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .or_else(|| raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+                .map(str::to_owned)
+                .unwrap_or(raw);
+        }
+        obj.get_type()
+            .qualname()
+            .and_then(|q| q.extract::<String>())
+            .unwrap_or_else(|_| "<phase>".to_owned())
+    }
+    let py_phase_label =
+        |val: InternedVal| -> String { format_py_phase_label(py, ctx.get_py(py, val).bind(py)) };
     let static_events_count = events
         .cast::<PyStaticEvents>()
         .ok()
@@ -632,39 +686,38 @@ fn verify_impl(
     }
     let mut scope_phase_rules = Vec::new();
     for r in &in_phase_interned {
-        scope_phase_rules.push(format!("{}:{}", py_phase_label(r.phase)?, r.name));
+        scope_phase_rules.push(format!("{}:{}", py_phase_label(r.phase), r.name));
     }
     for r in &on_enter_interned {
-        scope_phase_rules.push(format!("enter({}):{}", py_phase_label(r.phase)?, r.name));
+        scope_phase_rules.push(format!("enter({}):{}", py_phase_label(r.phase), r.name));
     }
     for r in &on_exit_interned {
-        scope_phase_rules.push(format!("exit({}):{}", py_phase_label(r.phase)?, r.name));
+        scope_phase_rules.push(format!("exit({}):{}", py_phase_label(r.phase), r.name));
     }
     for r in &on_transition_interned {
         scope_phase_rules.push(format!(
             "{}->{}:{}",
-            py_phase_label(r.from_phase)?,
-            py_phase_label(r.to_phase)?,
+            py_phase_label(r.from_phase),
+            py_phase_label(r.to_phase),
             r.name
         ));
     }
     for &(from, to) in &forbid_transition_interned {
         scope_phase_rules.push(format!(
             "{}->{}:forbid_transition",
-            py_phase_label(from)?,
-            py_phase_label(to)?
+            py_phase_label(from),
+            py_phase_label(to)
         ));
     }
     for &phase_val in &no_effects_in_interned {
-        scope_phase_rules.push(format!("{}:no_effects_in", py_phase_label(phase_val)?));
+        scope_phase_rules.push(format!("{}:no_effects_in", py_phase_label(phase_val)));
     }
     for r in &forbid_effect_in_interned {
-        scope_phase_rules.push(format!("{}:{}", py_phase_label(r.phase)?, r.name));
+        scope_phase_rules.push(format!("{}:{}", py_phase_label(r.phase), r.name));
     }
     let scope_meta = crate::report::PyScopeMeta {
         max_states,
-        max_depth,
-        used_state_key: state_key.is_some(),
+        max_depth: if max_states == 0 { None } else { max_depth },
         static_events_count,
         invariants: inv_rules.iter().map(|r| r.name.clone()).collect(),
         reachability: scope_reachability,

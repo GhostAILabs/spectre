@@ -202,3 +202,59 @@ phase_rules: []
 assumptions: [single_writer]"
     );
 }
+
+#[test]
+fn scope_summary_edge_cases_fuzz_depth_state_key_reachability_and_escaping() {
+    // 1. Keyed fuzz-only with max_depth set must normalize max_depth=none and state_key=identity.
+    let keyed_fuzz = Proof::new(init_ledger(), all_events, make_rules_order_a())
+        .state_key(|s| (s.phase, s.balance, s.version, s.active_tx))
+        .verify(VerifyConfig::fuzz(5, 4, 7).with_max_depth(1))
+        .unwrap();
+    assert!(!keyed_fuzz.used_state_key);
+    assert!(
+        keyed_fuzz
+            .scope_summary()
+            .contains("bounds: max_states=0 max_depth=none exhaustive=false\nstate_key: identity")
+    );
+
+    // 2. Reachability failure ran exhaustive BFS, so scope_summary reports exhaustive=true.
+    let unreachable = Proof::new(
+        init_ledger(),
+        all_events,
+        RuleSet::<LedgerMachine>::new().can_always_reach("impossible", |s| s.balance > 999),
+    );
+    let reach_fail = VerifyReport::from_result(unreachable.verify(10_000));
+    assert!(!reach_fail.is_ok());
+    assert!(!reach_fail.exhaustive);
+    assert!(
+        reach_fail
+            .scope_summary()
+            .contains("bounds: max_states=10000 max_depth=none exhaustive=true")
+    );
+
+    // 3. Rule names containing commas or newlines are quoted/escaped so lists are unambiguous.
+    let tricky_a = Proof::new(
+        init_ledger(),
+        all_events,
+        RuleSet::<LedgerMachine>::new()
+            .invariant("a, b", |_| true)
+            .invariant("line1\nline2", |_| true),
+    )
+    .verify(10_000)
+    .assert_ok();
+    let tricky_b = Proof::new(
+        init_ledger(),
+        all_events,
+        RuleSet::<LedgerMachine>::new()
+            .invariant("a", |_| true)
+            .invariant("b", |_| true),
+    )
+    .verify(10_000)
+    .assert_ok();
+    assert_ne!(tricky_a.scope_summary(), tricky_b.scope_summary());
+    assert!(
+        tricky_a
+            .scope_summary()
+            .contains(r#"invariants: ["a, b", "line1\nline2"]"#)
+    );
+}

@@ -97,7 +97,13 @@ fn dispatch_verify_mode<M: Machine>(
         assert!(iterations > 0, "Mode::Fuzz requires iterations > 0");
         assert!(max_steps > 0, "Mode::Fuzz requires max_steps > 0");
     }
-    let scope = rules.extract_scope(config, used_state_key);
+    let effective_used_state_key = used_state_key
+        && !seeds.is_empty()
+        && !matches!(
+            config.mode,
+            Mode::Fuzz { .. } | Mode::Exhaustive { max_states: 0 }
+        );
+    let scope = rules.extract_scope(config, effective_used_state_key);
     let attach_err_scope = |mut v: Box<Violation<M>>| {
         v.scope = scope.clone();
         v
@@ -105,7 +111,6 @@ fn dispatch_verify_mode<M: Machine>(
     if seeds.is_empty() {
         // Nothing was explored: never claim an exhaustive proof (`assert_ok` rejects 0 states).
         let mut report = VerifyReport {
-            used_state_key,
             assumptions: rules.assumption_names(),
             fuzz_only: matches!(config.mode, Mode::Fuzz { .. }),
             scope,

@@ -319,7 +319,6 @@ pub(crate) fn parse_fuzz_option(fuzz: Option<Bound<'_, PyAny>>) -> PyResult<Opti
 pub(crate) struct PyScopeMeta {
     pub(crate) max_states: usize,
     pub(crate) max_depth: Option<usize>,
-    pub(crate) used_state_key: bool,
     pub(crate) static_events_count: Option<usize>,
     pub(crate) invariants: Vec<String>,
     pub(crate) reachability: Vec<String>,
@@ -527,7 +526,7 @@ pub(crate) fn finalize_verify_result(
                 scope_meta.max_states,
                 scope_meta.max_depth,
                 report.exhaustive,
-                scope_meta.used_state_key || report.used_state_key,
+                report.used_state_key,
                 scope_meta.static_events_count,
                 &scope_meta.invariants,
                 &scope_meta.reachability,
@@ -686,6 +685,8 @@ pub(crate) fn finalize_verify_result(
             fmt_violation.shrunk_from = violation.shrunk_from;
             fmt_violation.fuzz_repro = violation.fuzz_repro;
 
+            let used_state_key = violation.used_state_key();
+            let scope_exhaustive = violation.kind == ViolationKind::Reachability;
             let py_violation = Py::new(
                 py,
                 PyViolation {
@@ -710,8 +711,8 @@ pub(crate) fn finalize_verify_result(
             let scope_summary_text = spectre::verify::render_scope_summary_v1(
                 scope_meta.max_states,
                 scope_meta.max_depth,
-                false,
-                scope_meta.used_state_key,
+                scope_exhaustive,
+                used_state_key,
                 scope_meta.static_events_count,
                 &scope_meta.invariants,
                 &scope_meta.reachability,
@@ -723,6 +724,7 @@ pub(crate) fn finalize_verify_result(
             inner.states_explored = states_explored;
             inner.transitions_explored = transitions_explored;
             inner.phases_reached = phases_reached;
+            inner.used_state_key = used_state_key;
             inner.assumptions = assumption_names;
             inner.violation = Some(fmt_violation);
             Py::new(

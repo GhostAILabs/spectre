@@ -322,12 +322,13 @@ impl<M: Machine> RuleSet<M> {
         config: VerifyConfig,
         used_state_key: bool,
     ) -> ProofScope<MachinePhase<M>> {
-        let max_states = match config.mode {
-            Mode::Exhaustive { max_states } => max_states,
-            Mode::Auto => DEFAULT_AUTO_MAX_STATES,
-            Mode::Fuzz { .. } => 0,
+        let (max_states, max_depth) = match config.mode {
+            Mode::Exhaustive { max_states: 0 } => (0, None),
+            Mode::Exhaustive { max_states } => (max_states, config.max_depth),
+            Mode::Auto => (DEFAULT_AUTO_MAX_STATES, config.max_depth),
+            Mode::Fuzz { .. } => (0, None),
         };
-        self.extract_scope_parts(max_states, config.max_depth, used_state_key)
+        self.extract_scope_parts(max_states, max_depth, used_state_key)
     }
 
     /// Extract proof-scope metadata from this rule set and explicit bounds.

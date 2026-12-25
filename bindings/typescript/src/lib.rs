@@ -1236,6 +1236,13 @@ fn apply_post_lints(
     Ok(())
 }
 
+struct BindingScopeMeta<'a> {
+    rules: &'a RuleSet<JsMachine>,
+    max_states: usize,
+    max_depth: Option<usize>,
+    static_events_count: Option<usize>,
+}
+
 fn finalize_verify_result(
     env: Env,
     result: spectre::verify::VerifyResult<JsMachine>,
@@ -1243,11 +1250,7 @@ fn finalize_verify_result(
     require_phases: Option<Vec<u32>>,
     warn_dead_ends: Option<bool>,
     lints: Option<Vec<JsRuleEntry>>,
-    rules: &RuleSet<JsMachine>,
-    effective_max_states: usize,
-    max_depth: Option<usize>,
-    static_events_count: Option<usize>,
-    has_state_key: bool,
+    scope_meta: BindingScopeMeta<'_>,
 ) -> Result<JsVerifyReport> {
     if let Some(err) = take_runtime_error() {
         return Err(err);
@@ -1258,11 +1261,10 @@ fn finalize_verify_result(
         report.assumptions = assumption_names;
     }
     report.set_binding_scope(
-        rules,
-        effective_max_states,
-        max_depth,
-        static_events_count,
-        has_state_key,
+        scope_meta.rules,
+        scope_meta.max_states,
+        scope_meta.max_depth,
+        scope_meta.static_events_count,
     );
     apply_post_lints(env, &mut report, require_phases, warn_dead_ends, lints)?;
 
@@ -2067,6 +2069,11 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         Some(_) if max_states == Some(0) => 0,
         _ => max_states.unwrap_or(DEFAULT_AUTO_MAX_STATES),
     };
+    let effective_max_depth = if effective_max_states == 0 {
+        None
+    } else {
+        max_depth
+    };
     finalize_verify_result(
         env,
         result,
@@ -2074,11 +2081,12 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         require_phases,
         warn_dead_ends,
         lints,
-        &rules,
-        effective_max_states,
-        max_depth,
-        static_events_count,
-        has_state_key,
+        BindingScopeMeta {
+            rules: &rules,
+            max_states: effective_max_states,
+            max_depth: effective_max_depth,
+            static_events_count,
+        },
     )
 }
 
