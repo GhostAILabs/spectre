@@ -24,7 +24,11 @@
       "Proof",
       "RuleSet",
       "VerifyConfig",
-      "VerifyResultExt"
+      "VerifyResultExt",
+      "Worker",
+      "Remote",
+      "RemoteState",
+      "RemoteError"
     ],
     "rust_and_python": [
       "LockOrderReport"

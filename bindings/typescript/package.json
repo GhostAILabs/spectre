@@ -10,6 +10,10 @@
     ".": {
       "types": "./index.d.ts",
       "default": "./index.js"
+    },
+    "./worker": {
+      "types": "./worker.d.ts",
+      "default": "./worker.js"
     }
   },
   "files": [
@@ -17,6 +21,8 @@
     "README.md",
     "index.js",
     "index.d.ts",
+    "worker.js",
+    "worker.d.ts",
     "core",
     "util",
     "spectre_js.node",

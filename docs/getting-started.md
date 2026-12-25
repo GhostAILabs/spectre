@@ -8,7 +8,7 @@ Choose one language. These commands install the `0.0.1-alpha.4` release:
 
 | Language | Command | Import |
 | --- | --- | --- |
-| Rust 1.85+ | `cargo add spectre-fsm@0.0.1-alpha.4 --features verify` | `spectre` |
+| Rust 1.85+ | `cargo add spectre-fsm@0.0.1-alpha.4 --features verify` (add `interop` for cross-language workers: `--features verify,interop`) | `spectre` |
 | Python 3.9+ | `python -m pip install spectre-fsm==0.0.1a4` | `spectre` |
 | TypeScript | `npm install spectre-fsm@0.0.1-alpha.4` | `spectre-fsm` |
 

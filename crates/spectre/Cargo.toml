@@ -19,9 +19,12 @@ default = ["derive"]
 derive = ["dep:spectre-macros"]
 verify = []
 smt = ["verify"]
+interop = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 spectre-macros = { version = "0.0.1-alpha.4", path = "../spectre-macros", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", features = ["raw_value"], optional = true }
 
 [package.metadata.docs.rs]
 all-features = true

@@ -21,7 +21,7 @@ The verifier replaces the driver with an event generator. It can try both a late
 | Layer | What it provides | Example |
 | --- | --- | --- |
 | [Core (Layer 0)](../crates/spectre/src/core/) | Runtime contracts, `System` and `Network`, verification primitives, search and symbolic proof engines. | `post` inspects a transition and its effects. |
-| [Util (Layer 1)](../crates/spectre/src/util/) | Derived rules, diagnostics, phase graphs, driver adapters, network presets and lock-order analysis. | `no_effects_in` installs a `post` guarded by the source phase. |
+| [Util (Layer 1)](../crates/spectre/src/util/) | Derived rules, diagnostics, phase graphs, driver adapters, network presets, lock-order analysis and optional `interop` worker RPC. | `no_effects_in` installs a `post` guarded by the source phase. |
 
 The optional [spectre-macros](../crates/spectre-macros/) crate is Layer 1 Rust shorthand. The default `derive` feature enables derives such as `Phase` and `Machine`; the latter dispatches between node types in a [system](systems.md). Derives don't add proof obligations. Use `--no-default-features` to implement traits by hand. Enable `verify` for explicit checks or `smt` for symbolic proofs (it enables `verify` too). See the [feature definitions](../crates/spectre/Cargo.toml).
 

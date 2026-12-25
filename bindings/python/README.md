@@ -56,4 +56,16 @@ By default, the verifier preserves dictionary insertion order. `{"a": 1, "b": 2}
 - `machine.graph()` extracts a `PhaseGraph` with `.to_mermaid()`, `.to_dot()`, and `.to_latex()`.
 - `spectre.check_lock_order` returns a `LockOrderReport` with `ok`, `cycle`, `states_explored` and `is_exhaustive`. Require both `ok` and `is_exhaustive` to rule out cycles in the model.
 
+## Cross-language worker (`spectre.worker`)
+
+To verify a Python machine alongside a Rust `System`, serve it over NDJSON stdio (`spectre-worker/v1`):
+
+```python
+from spectre.worker import serve
+
+serve({"worker": {"machine": machine, "on_crash": lambda s: {**s, "pending": None}}})
+```
+
+`serve()` redirects `sys.stdout` to `sys.stderr` during callbacks so `print()` never corrupts protocol `stdout`. States and effects must be plain JSON types (`None`, `bool`, `int` within `±(2**53 - 1)`, finite `float` excluding `-0.0`, `str`, `list`, `dict` with `str` keys).
+
 [Repository](https://github.com/GhostAILabs/spectre) · [Verification](https://github.com/GhostAILabs/spectre/blob/main/docs/verification.md) · [Tutorials](https://github.com/GhostAILabs/spectre/blob/main/docs/tutorials.md) · [Documentation](https://github.com/GhostAILabs/spectre/blob/main/docs/README.md)

@@ -9,6 +9,7 @@
   },
   "include": [
     "index.d.ts",
+    "worker.d.ts",
     "bench.ts",
     "tests/types.check.ts"
   ]

@@ -52,4 +52,18 @@ console.assert(!actor.step("retry").accepted);
 
 The verifier preserves object key enumeration order. `{ a: 1, b: 2 }` and `{ b: 2, a: 1 }` can count as different states. If order never affects transitions or rules, construct objects in a consistent order or supply a [state key](https://github.com/GhostAILabs/spectre/blob/main/docs/verification.md#state-abstraction).
 
+## Cross-language worker (`spectre-fsm/worker`)
+
+To verify a TypeScript/JavaScript machine alongside a Rust `System`, expose it over NDJSON stdio (`spectre-worker/v1`):
+
+```ts
+import { serve } from "spectre-fsm/worker";
+
+serve({
+  client: { machine, onCrash: (s) => ({ ...s, pending: null }) },
+});
+```
+
+`serve()` redirects `console` to `stderr` so logs never corrupt protocol `stdout`. States and effects must be plain JSON values (no `-0`, `NaN`/`Infinity`, `undefined` properties, accessors, array expandos, symbols, cycles, or non-plain class instances), and `transition()` must return explicit `null` to reject.
+
 [Repository](https://github.com/GhostAILabs/spectre) · [Verification](https://github.com/GhostAILabs/spectre/blob/main/docs/verification.md) · [Tutorials](https://github.com/GhostAILabs/spectre/blob/main/docs/tutorials.md) · [Documentation](https://github.com/GhostAILabs/spectre/blob/main/docs/README.md)
