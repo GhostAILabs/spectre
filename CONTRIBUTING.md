@@ -25,18 +25,8 @@ Thus, we prefer the following types of changes:
 - **Keep the diff focused and modular.** Share logic across modules instead of
   copying it or growing one huge file. Improve existing examples and docs in
   place rather than adding parallel versions.
-
-### Designing public APIs
-
-Before adding or changing a public API, open an issue or discussion. Start with
-one language-independent example: what goes in, what should happen and how
-failure is reported. Show how each supported language can express that behavior
-without relying on a feature unique to one language. Future bindings should be
-able to follow the same contract.
-
-Implement and test the change in **every supported language in the same PR**.
-Today that means Rust, Python and TypeScript. Use the same example as a
-conformance test so reviewers can compare behavior, not just signatures.
+- **Discuss public API changes first.** Open an issue or discussion with one
+  example of the behavior you need, independent of language.
 
 ## AI-assisted contributions
 
@@ -89,9 +79,10 @@ thin: convert inputs at the boundary and call Rust. Match the behavior, not the
 spelling: Rust and Python use `.verify(...).assert_ok()`, TypeScript uses
 `.verify(...).assertOk()`.
 
-For shared API changes, update the bindings, Python stubs, TypeScript declarations
-and [API manifest](conformance/api_surface.json) together. Run the
-[parity check](scripts/check_api_parity.py) below to catch missing names.
+Ship shared API changes in all supported languages in the same PR. CI runs the
+[parity lint](scripts/check_api_parity.py) against the [API manifest](conformance/api_surface.json)
+to catch missing names in Rust, Python stubs and TypeScript declarations.
+The [shared test cases](conformance/spec.json) check behavior across languages.
 
 - **Layer 1: derived helper.** Start here. Compose existing primitives in
   `verify/rules/derived.rs` and test equivalence in
