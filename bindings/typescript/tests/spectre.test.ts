@@ -2449,4 +2449,48 @@ describe("Review regressions: array expandos and Auto dead events", () => {
       expect(dead[0]).not.toContain("boot");
     }
   });
+
+  test("user rules named like built-in lints survive the Auto merge", () => {
+    // Lint names are not reserved. The "skipped" warning of a liveness rule that
+    // reuses a built-in lint name must not be dropped as that built-in lint.
+    const skipped = "skipped because exploration was not exhaustive";
+    const names = ["dead_events", "vacuous_rule", "empty_exploration", "high_branching"];
+    for (const warnDead of [false, true]) {
+      let m = new Machine<number, string, string, string>({
+        init: 0,
+        transition: (s, ev) => (ev === "inc" ? (s < 50 ? [s + 1, []] : null) : [s, []]),
+        events: ["inc", "noop"],
+        phase: () => "p",
+      });
+      for (const name of names) m = m.canAlwaysReach(name, (s) => s >= 0);
+      if (warnDead) m = m.warnDeadEvents();
+      const auto = m.verify({ maxStates: 5, fuzz: { iterations: 1, maxSteps: 64, rngSeed: 1 } });
+      expect(auto.ok).toBe(true);
+      expect(auto.exhaustive).toBe(false);
+      for (const name of names) {
+        const msgs = auto.lints.filter((w) => w.rule === name).map((w) => w.message);
+        expect(msgs.filter((x) => x === skipped).length).toBe(1);
+      }
+      const dead = auto.lints.filter((w) => w.rule === "dead_events" && w.message !== skipped);
+      expect(dead.length).toBe(warnDead ? 1 : 0);
+    }
+  });
+
+  test("Auto keeps the fuzz phase's verdict for warnDeadEvents(events)", () => {
+    const auto = new Machine<number, string, string, string>({
+      init: 0,
+      transition: (s, ev) => (ev === "inc" ? (s < 50 ? [s + 1, []] : null) : [s, []]),
+      events: (s) => (s >= 20 ? ["inc", "late"] : ["inc"]),
+      phase: () => "p",
+    })
+      .warnDeadEvents(["inc", "late", "never"])
+      .verify({ maxStates: 5, fuzz: { iterations: 1, maxSteps: 64, rngSeed: 1 } });
+    expect(auto.exhaustive).toBe(false);
+    const ungenerated = auto.lints
+      .filter((w) => w.rule === "dead_events" && w.message.includes("never generated"))
+      .map((w) => w.message);
+    expect(ungenerated.length).toBe(1);
+    expect(ungenerated[0]).toContain("never");
+    expect(ungenerated[0]).not.toContain("late");
+  });
 });

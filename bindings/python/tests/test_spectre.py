@@ -2218,6 +2218,39 @@ class TestAutoModeDeadEvents(unittest.TestCase):
                 self.assertIn("noop", dead[0])
                 self.assertNotIn("boot", dead[0])
 
+    def test_user_rules_named_like_builtin_lints_survive_the_merge(self) -> None:
+        # Lint names are not reserved. The "skipped" warning of a liveness rule that
+        # reuses a built-in lint name must not be dropped as that built-in lint.
+        skipped = "skipped because exploration was not exhaustive"
+        names = ["dead_events", "vacuous_rule", "empty_exploration", "high_branching"]
+        fuzz = spectre.FuzzOptions(iterations=1, max_steps=64, rng_seed=1)
+        for warn_dead in (False, True):
+            with self.subTest(warn_dead_events=warn_dead):
+                m = spectre.Machine(
+                    init=0,
+                    transition=lambda s, ev: (
+                        ((s + 1, []) if s < 50 else None) if ev == "inc" else (s, [])
+                    ),
+                    events=["inc", "noop"],
+                    phase=lambda _s: "p",
+                )
+                for name in names:
+                    m = m.can_always_reach(name, lambda s: s >= 0)
+                if warn_dead:
+                    m = m.warn_dead_events()
+                auto = m.verify(5, fuzz=fuzz)
+                self.assertTrue(auto.ok)
+                self.assertFalse(auto.exhaustive)
+                for name in names:
+                    msgs = [w.message for w in auto.lints if w.rule == name]
+                    self.assertEqual(msgs.count(skipped), 1, (name, msgs))
+                dead = [
+                    w.message
+                    for w in auto.lints
+                    if w.rule == "dead_events" and w.message != skipped
+                ]
+                self.assertEqual(len(dead), 1 if warn_dead else 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -482,6 +482,49 @@ fn run_batched_bfs_py(
     Ok(Ok(report))
 }
 
+/// How [`merge_auto_lints`] treats a lint. Classification matches the built-in
+/// message as well as the rule name: lint names are not reserved, so a user rule (for
+/// example `can_always_reach("dead_events", ...)`, whose "skipped because exploration
+/// was not exhaustive" warning carries the user's name) must not be mistaken for the
+/// built-in diagnostic of the same name and dropped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutoLintKind {
+    /// Built-in `vacuous_rule` / `empty_exploration`: valid only if both phases agree.
+    NeverHappened,
+    /// Built-in `high_branching`.
+    HighBranching,
+    /// Built-in `dead_events` activity diagnostic.
+    DeadEvents,
+    /// Anything else, including user rules that reuse a built-in name.
+    Other,
+}
+
+fn auto_lint_kind(lint: &SpectreLintWarning) -> AutoLintKind {
+    let msg = lint.message.as_str();
+    match lint.rule.as_str() {
+        "vacuous_rule"
+            if msg.starts_with("phase-scoped rule `")
+                && msg.ends_with("` was never triggered (0 hits)") =>
+        {
+            AutoLintKind::NeverHappened
+        }
+        "empty_exploration" if msg.starts_with("0 transitions explored") => {
+            AutoLintKind::NeverHappened
+        }
+        "high_branching" if msg.starts_with("observed max branching factor ") => {
+            AutoLintKind::HighBranching
+        }
+        "dead_events"
+            if msg
+                .split_once(" dead event(s) never mutated state or emitted effects: ")
+                .is_some_and(|(count, _)| count.parse::<usize>().is_ok()) =>
+        {
+            AutoLintKind::DeadEvents
+        }
+        _ => AutoLintKind::Other,
+    }
+}
+
 /// Merge the lints of an Auto run's BFS phase with those of its fuzz fallback.
 ///
 /// The Rust engine lints the combined report once; the bindings run the two phases as
@@ -506,22 +549,26 @@ fn merge_auto_lints(
     let mut merged = Vec::new();
     let mut any_dead_lint = false;
     for lint in bfs_lints {
-        match lint.rule.as_str() {
+        match auto_lint_kind(&lint) {
             // Valid for the combined run only if the fuzz phase agrees: a phase rule
             // hit (or a transition taken) in either phase clears the warning.
-            "vacuous_rule" | "empty_exploration" => {
+            AutoLintKind::NeverHappened => {
                 if take_fuzz(&|w| *w == lint).is_some() {
                     merged.push(lint);
                 }
             }
             // Report the phase that observed the larger branching factor.
-            "high_branching" => match take_fuzz(&|w| w.rule == "high_branching") {
-                Some(fuzz_hb) if fuzz_max_branching > bfs_max_branching => merged.push(fuzz_hb),
-                _ => merged.push(lint),
-            },
+            AutoLintKind::HighBranching => {
+                match take_fuzz(&|w| auto_lint_kind(w) == AutoLintKind::HighBranching) {
+                    Some(fuzz_hb) if fuzz_max_branching > bfs_max_branching => {
+                        merged.push(fuzz_hb);
+                    }
+                    _ => merged.push(lint),
+                }
+            }
             // Recomputed below from the activity both phases recorded together.
-            "dead_events" => any_dead_lint = true,
-            _ => {
+            AutoLintKind::DeadEvents => any_dead_lint = true,
+            AutoLintKind::Other => {
                 let _ = take_fuzz(&|w| *w == lint);
                 merged.push(lint);
             }
@@ -531,9 +578,9 @@ fn merge_auto_lints(
         fuzz_lints
             .into_iter()
             .flatten()
-            .filter(|w| w.rule != "vacuous_rule" && w.rule != "empty_exploration")
+            .filter(|w| auto_lint_kind(w) != AutoLintKind::NeverHappened)
             .filter(|w| {
-                let dead = w.rule == "dead_events";
+                let dead = auto_lint_kind(w) == AutoLintKind::DeadEvents;
                 any_dead_lint |= dead;
                 !dead
             }),
