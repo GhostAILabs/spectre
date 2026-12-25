@@ -49,11 +49,12 @@ pub use types::{
 #[cfg(feature = "derive")]
 pub use spectre_macros::{SmtEnum, SmtEvent, SmtState};
 
-/// Internal SMT IR primitives used by derive macros, FFI bindings, and solver soundness tests.
+/// Internal SMT IR primitives used by derive macros, FFI bindings, and solver soundness tests,
+/// re-exported as `spectre::__private`.
 ///
 /// Not part of the public API — construct SMT proofs exclusively via [`SmtProof::for_machine`].
 #[doc(hidden)]
-pub mod __internal {
+pub(crate) mod internal {
     use super::backend::SmtBackend;
     pub use super::expr::{SymBool, SymInt};
     use super::proof::{SmtConfig, SmtProof, SmtReport};

@@ -655,11 +655,11 @@ describe("spectre-fsm", () => {
         authorized: 10,
         captured: 10,
         refunded: 20,
-      }).actor()
+      }).actor({ checkRules: true })
     ).toThrow(/FAIL \[invariant\] refunded_le_captured/);
 
     const buggyModel = makeBuggyModel(PAYMENT_INIT);
-    const runner = buggyModel.actor();
+    const runner = buggyModel.actor({ checkRules: true });
     expect(runner.phase).toBe("Draft");
     expect(runner.trace).toEqual([]);
 
@@ -833,7 +833,7 @@ describe("spectre-fsm", () => {
     expect(bounded.trace).toEqual(["inc", "dec"]);
 
     // Transactional preview -> commit / rollback + validate
-    const tx = model.actor({ init: { count: 5 } });
+    const tx = model.actor({ init: { count: 5 }, checkRules: true });
     expect(tx.state.count).toBe(5);
     const prev = tx.state;
     const p1 = tx.preview("inc");
@@ -899,8 +899,8 @@ describe("spectre-fsm", () => {
     expect(() => tx.validate({ count: 0 })).not.toThrow();
     expect(() => tx.validate({ count: -1 })).toThrow(/FAIL \[invariant\] non_negative/);
 
-    // checkRules: false skips invariant checks
-    const unchecked = model.actor({ checkRules: false });
+    // Like Rust, an actor skips rule checks unless asked: `checkRules` defaults to false
+    const unchecked = model.actor();
     expect(unchecked.preview("bad").next).toEqual({ count: -1 });
     expect(unchecked.step("bad").state).toEqual({ count: -1 });
   });
@@ -949,7 +949,7 @@ describe("spectre-fsm", () => {
     expect(failRep.ok).toBe(false);
     expect(failRep.violation?.kind).toBe("post");
     expect(failRep.violation?.rule).toBe("must_handle_ignored");
-    expect(() => strict.actor().step("ignored")).toThrow(/FAIL \[post\] must_handle_ignored/);
+    expect(() => strict.actor({ checkRules: true }).step("ignored")).toThrow(/FAIL \[post\] must_handle_ignored/);
 
     // Soundness: returning undefined MUST throw (never silently treated as rejection)
     const buggyUndef = new Machine({
@@ -1858,7 +1858,7 @@ describe("spectre-fsm", () => {
     expect(rustBfsFail.transitionsExplored).toBeGreaterThan(0);
 
     // Actor also skips `postAccepted` on rejected `null` steps and enforces it on accepted steps.
-    const runner = failModel.actor();
+    const runner = failModel.actor({ checkRules: true });
     runner.step("rejected");
     runner.step("accept");
     expect(() => runner.step("accept")).toThrow(/FAIL \[post\] no_reach_two/);
@@ -1904,10 +1904,13 @@ describe("spectre-fsm", () => {
       "noop",
       "finish",
     ];
-    const actor = machine.actor({
-      nextEvent: () => queue.shift() ?? null,
-      handle: () => {},
-    });
+    const actor = machine.actor(
+      {
+        nextEvent: () => queue.shift() ?? null,
+        handle: () => {},
+      },
+      { checkRules: true }
+    );
     await expect(actor.run()).rejects.toThrow(/FAIL \[pre\] no_bad/);
     expect(actor.pendingEvents).toEqual([]);
     const finalState = await actor.run();

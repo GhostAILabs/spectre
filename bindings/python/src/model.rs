@@ -2055,7 +2055,7 @@ impl PyModel {
         })
     }
 
-    #[pyo3(signature = (init=None, *, history_limit=1024, check_rules=true))]
+    #[pyo3(signature = (init=None, *, history_limit=1024, check_rules=false))]
     fn _create_actor_core(
         &self,
         py: Python<'_>,
@@ -2136,7 +2136,7 @@ impl PyModel {
         self.terminal.as_ref().map(|f| f.clone_ref(py))
     }
 
-    #[pyo3(signature = (driver=None, *, init=None, history_limit=1024, check_rules=true, max_effect_steps = 1000))]
+    #[pyo3(signature = (driver=None, *, init=None, history_limit=1024, check_rules=false, max_effect_steps = 1000))]
     fn actor(
         slf: PyRef<'_, Self>,
         py: Python<'_>,

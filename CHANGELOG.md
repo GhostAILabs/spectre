@@ -16,10 +16,15 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ### Changed
 
+- **Actor defaults** (breaking, Python/TypeScript): `machine.actor()` no longer checks safety rules on every step, matching Rust's `Actor`. Opt in with `check_rules=True` / `{ checkRules: true }`; `replay` still checks rules.
+- **`Z3::ensure_installed` / `Cvc5::ensure_installed`** return a typed `smt::backend::SmtBackendError` instead of `String`.
+- **Rust API surface**: binding plumbing (`smt::__internal`, `system::select_weighted_event`) moved to the hidden, semver-exempt `spectre::__private`; `system::{canonicalize_network, canonical_pair, is_partitioned_pair}` are now crate-private.
+- **`VerifyConfig::from(0usize)`** no longer panics; a zero cap explores nothing and reports non-exhaustive.
 - **Unified verification naming** (#14, #15): standardize around `Proof` / `SmtProof` / `assert_ok()` (and `assert_ok_bounded()`), removing `verify::Runner` and standalone `Actor::drive` / `try_drive` / `run_async`.
 
 ### Added
 
+- **`Proof::verify_parallel`**: parallel BFS directly on `Proof`, same report as `Proof::verify`.
 - **Proof assumptions** (#16): add `.assume(name, ...)` and `report.assumptions` across explicit-state BFS and SMT proofs.
 - **Cross-language API parity & PEP 484 generics** (#17): add full generic typing in Python (`__init__.pyi`), lock cross-language API surface parity in `conformance/api_surface.json`, and enforce it in CI via `scripts/check_api_parity.py`.
 - **Dual-mode SMT machine types & `SmtProof::for_machine`** (#21): add `smt::{I64, U64, I32, U32, Int, Bool, Enum, Step, when, when_with, run}`, `#[derive(SmtEnum, SmtState, SmtEvent)]` (Rust), and `SmtProof::for_machine` / `SmtProof.forMachine` across Rust, Python, and TypeScript so one `Machine` runs in `Actor`, BFS `Proof`, and inductive `SmtProof` without a separate symbolic mirror (replacing `check_conformance`).

@@ -10,7 +10,7 @@ Suppose a payment provider times out. Should the server send another charge? Giv
 | `Driver` | Call the provider with an idempotency key and return its reply. | Supply events through `next_event` (`nextEvent`), execute effects through `handle` and return follow-up events. |
 | `Actor` | Remember that authorization is pending when a duplicate submission arrives. | Hold the state and process one event at a time. Use `step` for a script or await an actor with a driver. |
 
-The verifier replaces the driver with an event generator. It can try both a late success and a retry from the same state. The actor follows one execution. Rust's actor doesn't run a `RuleSet`; `machine.actor()` in Python and TypeScript checks safety rules by default, not reachability.
+The verifier replaces the driver with an event generator. It can try both a late success and a retry from the same state. The actor follows one execution. In every language the actor only runs transitions; it doesn't check rules. In Python and TypeScript, `machine.actor(check_rules=True)` (`{ checkRules: true }`) opts in to checking safety rules, not reachability, on every step.
 
 **State is more than phase.** Two `Captured` payments can have different remaining balances. For asynchronous refunds, store pending and completed amounts. Reserve the money before emitting `Refund`; a timeout alone isn't evidence that it's safe to release the reservation. In Rust, `HasPhase` supplies `phase` and `is_terminal`; the bindings accept `phase` and `terminal` callbacks.
 

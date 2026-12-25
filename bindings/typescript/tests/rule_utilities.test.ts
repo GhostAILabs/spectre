@@ -274,7 +274,7 @@ describe("RuleSet utility wrappers on Machine", () => {
     expect(repMixed.violation?.rule).toBe("no_forbidden_in_active");
     expect(repMixed.violation?.trace).toEqual(["Start", "EmitMixed"]);
 
-    const r = mMixed.actor();
+    const r = mMixed.actor({ checkRules: true });
     r.step("Start");
     r.step("EmitAllowed");
     expect(() => r.step("EmitMixed")).toThrow(/no_forbidden_in_active/);
@@ -474,7 +474,7 @@ describe("RuleSet utility wrappers on Machine", () => {
       /must return boolean or string/
     );
 
-    expect(() => mFast.actor()).toThrow(TypeError);
+    expect(() => mFast.actor({ checkRules: true })).toThrow(TypeError);
   });
 
   test("terminalImmutable: passes on clean terminal, catches mutation & effects", () => {
@@ -509,7 +509,7 @@ describe("RuleSet utility wrappers on Machine", () => {
     expect(repMut.violation?.rule).toBe("terminal_immutable");
     expect(repMut.violation?.trace).toEqual(["Finish", "PokeDone"]);
 
-    const r = mMut.actor();
+    const r = mMut.actor({ checkRules: true });
     r.step("Finish");
     expect(() => r.step("PokeDone")).toThrow(/terminal_immutable/);
   });
@@ -537,7 +537,7 @@ describe("RuleSet utility wrappers on Machine", () => {
     expect(repBad.violation?.message).toContain("Allowed emitted outside Active");
     expect(repBad.violation?.trace).toEqual(["EmitAllowed"]);
 
-    const r = mBad.actor();
+    const r = mBad.actor({ checkRules: true });
     expect(() => r.step("EmitAllowed")).toThrow(/allowed_only_in_active/);
   });
 

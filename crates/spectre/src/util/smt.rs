@@ -40,6 +40,34 @@ const INSTALL_LOCK_STALE_SECS: u64 = 120;
 /// Maximum time to wait for a peer process holding the install lockfile.
 const INSTALL_LOCK_TIMEOUT_SECS: u64 = 180;
 
+/// Why [`Z3::ensure_installed`] or [`Cvc5::ensure_installed`] could not provide a runnable solver.
+///
+/// Each variant carries the human-readable message shown by [`Display`](std::fmt::Display).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmtBackendError {
+    /// The `SPECTRE_Z3_BIN` / `SPECTRE_CVC5_BIN` override names a binary that does not run.
+    InvalidOverride(String),
+    /// No pinned release asset exists for the host OS and architecture.
+    UnsupportedPlatform(String),
+    /// The downloaded archive's SHA-256 digest differs from the pinned digest.
+    ChecksumMismatch(String),
+    /// Locating the cache, downloading, extracting, or installing the solver failed.
+    Install(String),
+}
+
+impl std::fmt::Display for SmtBackendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::InvalidOverride(msg)
+        | Self::UnsupportedPlatform(msg)
+        | Self::ChecksumMismatch(msg)
+        | Self::Install(msg)) = self;
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for SmtBackendError {}
+
 /// External Z3 solver backend (`z3 -in -smt2`).
 ///
 /// Runs the fast pure-Rust Stage 1 (boundary refutation) and Stage 2
@@ -105,10 +133,10 @@ impl Z3 {
     ///
     /// # Errors
     ///
-    /// Returns an `Err(String)` describing the failure if `SPECTRE_Z3_BIN` is
-    /// invalid, the host platform has no pinned asset, the download or archive
-    /// extraction fails, or the SHA-256 checksum does not match.
-    pub fn ensure_installed() -> Result<Self, String> {
+    /// Returns an [`SmtBackendError`] if `SPECTRE_Z3_BIN` is invalid, the host
+    /// platform has no pinned asset, the download or archive extraction fails,
+    /// or the SHA-256 checksum does not match.
+    pub fn ensure_installed() -> Result<Self, SmtBackendError> {
         let bin = ensure_solver_installed(
             "Z3",
             "z3",
@@ -202,10 +230,10 @@ impl Cvc5 {
     ///
     /// # Errors
     ///
-    /// Returns an `Err(String)` describing the failure if `SPECTRE_CVC5_BIN` is
-    /// invalid, the host platform has no pinned asset, the download or archive
-    /// extraction fails, or the SHA-256 checksum does not match.
-    pub fn ensure_installed() -> Result<Self, String> {
+    /// Returns an [`SmtBackendError`] if `SPECTRE_CVC5_BIN` is invalid, the host
+    /// platform has no pinned asset, the download or archive extraction fails,
+    /// or the SHA-256 checksum does not match.
+    pub fn ensure_installed() -> Result<Self, SmtBackendError> {
         let bin = ensure_solver_installed(
             "cvc5",
             "cvc5",
@@ -304,14 +332,15 @@ fn ensure_solver_installed(
     cached_path: Option<PathBuf>,
     install_lock: &'static OnceLock<Mutex<()>>,
     select_asset: fn() -> Result<ReleaseAsset, String>,
-) -> Result<String, String> {
+) -> Result<String, SmtBackendError> {
+    use SmtBackendError::{ChecksumMismatch, Install, InvalidOverride, UnsupportedPlatform};
     if let Some(env_bin) = env_var_non_empty(env_var) {
         if is_binary_runnable(OsStr::new(&env_bin)) {
             return Ok(env_bin);
         }
-        return Err(format!(
+        return Err(InvalidOverride(format!(
             "{env_var} is set to '{env_bin}', but `{env_bin} --version` failed to run"
-        ));
+        )));
     }
 
     if is_binary_runnable(OsStr::new(solver_id)) {
@@ -319,19 +348,19 @@ fn ensure_solver_installed(
     }
 
     let cached_path = cached_path.ok_or_else(|| {
-        format!(
+        Install(format!(
             "unable to determine cache directory (set XDG_CACHE_HOME/HOME or LOCALAPPDATA, or install {solver_id} on PATH)"
-        )
+        ))
     })?;
 
     if cached_path.is_file() && is_binary_runnable(cached_path.as_os_str()) {
         return Ok(cached_path.to_string_lossy().into_owned());
     }
 
-    let asset = select_asset()?;
+    let asset = select_asset().map_err(UnsupportedPlatform)?;
     let cache_dir = cached_path
         .parent()
-        .ok_or_else(|| format!("invalid cached {label} binary path"))?;
+        .ok_or_else(|| Install(format!("invalid cached {label} binary path")))?;
 
     let _in_proc_guard = install_lock
         .get_or_init(|| Mutex::new(()))
@@ -339,13 +368,13 @@ fn ensure_solver_installed(
         .unwrap_or_else(|e| e.into_inner());
 
     fs::create_dir_all(cache_dir).map_err(|e| {
-        format!(
+        Install(format!(
             "failed to create {label} cache directory '{}': {e}",
             cache_dir.display()
-        )
+        ))
     })?;
 
-    let _file_lock = FileLockGuard::acquire(cache_dir, solver_id, label)?;
+    let _file_lock = FileLockGuard::acquire(cache_dir, solver_id, label).map_err(Install)?;
 
     // Re-check after acquiring both in-process and cross-process locks in case a
     // concurrent thread or process completed the installation while we waited.
@@ -353,22 +382,22 @@ fn ensure_solver_installed(
         return Ok(cached_path.to_string_lossy().into_owned());
     }
 
-    let temp_dir = TempDirGuard::new_in(cache_dir, solver_id)?;
+    let temp_dir = TempDirGuard::new_in(cache_dir, solver_id).map_err(Install)?;
     let zip_path = temp_dir.path().join(format!("{solver_id}.zip"));
 
-    download_file(label, asset.url, &zip_path)?;
+    download_file(label, asset.url, &zip_path).map_err(Install)?;
 
-    let actual_sha256 = sha256_file(&zip_path)?;
+    let actual_sha256 = sha256_file(&zip_path).map_err(Install)?;
     if actual_sha256 != asset.sha256 {
-        return Err(format!(
+        return Err(ChecksumMismatch(format!(
             "SHA-256 mismatch for {}: expected {}, got {}",
             asset.url, asset.sha256, actual_sha256
-        ));
+        )));
     }
 
     let extract_dir = temp_dir.path().join("extract");
     fs::create_dir_all(&extract_dir)
-        .map_err(|e| format!("failed to create extract directory: {e}"))?;
+        .map_err(|e| Install(format!("failed to create extract directory: {e}")))?;
 
     let bin_name = solver_bin_filename(solver_id);
     let staged_bin = extract_archive_binary(
@@ -378,24 +407,25 @@ fn ensure_solver_installed(
         asset.inner_bin,
         &bin_name,
         cache_dir,
-    )?;
-    ensure_regular_non_symlink(&staged_bin, label)?;
-    set_executable_permissions(&staged_bin)?;
+    )
+    .map_err(Install)?;
+    ensure_regular_non_symlink(&staged_bin, label).map_err(Install)?;
+    set_executable_permissions(&staged_bin).map_err(Install)?;
 
     if let Err(rename_err) = fs::rename(&staged_bin, &cached_path) {
         if !(cached_path.is_file() && is_binary_runnable(cached_path.as_os_str())) {
-            return Err(format!(
+            return Err(Install(format!(
                 "failed to move extracted {label} binary into '{}': {rename_err}",
                 cached_path.display()
-            ));
+            )));
         }
     }
 
     if !is_binary_runnable(cached_path.as_os_str()) {
-        return Err(format!(
+        return Err(Install(format!(
             "downloaded {label} binary at '{}' failed `--version` smoke check",
             cached_path.display()
-        ));
+        )));
     }
 
     Ok(cached_path.to_string_lossy().into_owned())
@@ -1207,6 +1237,30 @@ mod tests {
 
         drop(temp_dir);
         assert!(!dir_path.exists());
+    }
+
+    #[test]
+    fn ensure_solver_installed_reports_typed_errors() {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let install = |cached: Option<PathBuf>| {
+            ensure_solver_installed(
+                "Nope",
+                "spectre-no-such-solver",
+                "SPECTRE_NO_SUCH_SOLVER_BIN",
+                cached,
+                &LOCK,
+                || Err("no pinned asset".to_string()),
+            )
+        };
+        let err = install(Some(env::temp_dir().join("spectre-no-such-dir/solver"))).unwrap_err();
+        assert_eq!(
+            err,
+            SmtBackendError::UnsupportedPlatform("no pinned asset".to_string())
+        );
+        assert_eq!(err.to_string(), "no pinned asset");
+        let source: &dyn std::error::Error = &err;
+        assert!(source.source().is_none());
+        assert!(matches!(install(None), Err(SmtBackendError::Install(_))));
     }
 
     #[test]

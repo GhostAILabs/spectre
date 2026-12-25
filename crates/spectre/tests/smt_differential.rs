@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::process::Command;
 
-use spectre::smt::__internal::{RawSmtProof as SmtProof, SymBool, SymInt};
+use spectre::__private::{RawSmtProof as SmtProof, SymBool, SymInt};
 use spectre::smt::backend::{BuiltIn, Cvc5, Z3};
 use spectre::smt::{SmtConfig, SmtOutcome};
 

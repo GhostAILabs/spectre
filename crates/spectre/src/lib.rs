@@ -109,6 +109,16 @@ pub use util::concurrency;
 #[cfg(feature = "verify")]
 pub use util::verify::graph;
 
+/// Plumbing for Spectre's derive macros and language bindings.
+///
+/// Not public API: exempt from semver and may change in any release.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::core::sampling::select_weighted_event;
+    #[cfg(feature = "smt")]
+    pub use crate::core::smt::internal::{RawSmtProof, SymBool, SymInt};
+}
+
 /// Dispatches [`Machine::transition`] to small per-phase handler functions with
 /// compile-time exhaustiveness and zero runtime overhead.
 ///

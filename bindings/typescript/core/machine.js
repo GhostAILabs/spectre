@@ -1132,7 +1132,7 @@ class Actor {
         : undefined;
     this._ctx = this._machine ? this._machine._ctx : options.ctx;
     this._historyLimit = historyLimit;
-    this._checkRules = options.checkRules !== false;
+    this._checkRules = options.checkRules === true;
     this._history = [];
     this._actorId = nextRunnerId++;
     this._revision = 0;
@@ -2170,7 +2170,7 @@ class Machine {
   }
 
   replay(trace) {
-    const a = this.actor();
+    const a = this.actor({ checkRules: true });
     const effects = [];
     for (const event of trace) {
       const outcome = a.step(event);

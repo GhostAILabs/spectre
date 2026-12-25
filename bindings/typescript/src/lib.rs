@@ -11,9 +11,10 @@ use napi::{
     ValueType,
 };
 use napi_derive::napi;
+use spectre::__private::select_weighted_event;
 use spectre::concurrency::check_lock_order as spectre_check_lock_order;
 use spectre::graph::{DEFAULT_MAX_STATES as DEFAULT_GRAPH_MAX_STATES, PhaseGraph};
-use spectre::system::{Network as SpectreNetwork, SystemEventKind, select_weighted_event};
+use spectre::system::{Network as SpectreNetwork, SystemEventKind};
 use spectre::verify::engine::{
     shrink_trace_with_events, verify as spectre_verify_from_seeds,
     verify_with_key as spectre_verify_from_seeds_with_key,

@@ -4,7 +4,7 @@ use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyAssertionError, PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyIterator, PyString};
-use spectre::smt::__internal::{RawSmtProof as SmtProof, SymBool, SymInt};
+use spectre::__private::{RawSmtProof as SmtProof, SymBool, SymInt};
 use spectre::smt::backend::{BuiltIn, Cvc5, SmtBackend, Z3};
 use spectre::smt::{SmtConfig, SmtOutcome, SmtReport};
 
@@ -781,7 +781,7 @@ impl PyZ3 {
     fn ensure_installed(py: Python<'_>) -> PyResult<Self> {
         let inner = py
             .detach(Z3::ensure_installed)
-            .map_err(PyRuntimeError::new_err)?;
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(Self { inner })
     }
 
@@ -835,7 +835,7 @@ impl PyCvc5 {
     fn ensure_installed(py: Python<'_>) -> PyResult<Self> {
         let inner = py
             .detach(Cvc5::ensure_installed)
-            .map_err(PyRuntimeError::new_err)?;
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(Self { inner })
     }
 

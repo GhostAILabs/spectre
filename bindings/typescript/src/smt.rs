@@ -2,7 +2,7 @@
 
 use napi::{Error, JsBoolean, JsObject, JsString, JsUnknown, Result, Status, ValueType};
 use napi_derive::napi;
-use spectre::smt::__internal::{RawSmtProof as SmtProof, SymBool, SymInt};
+use spectre::__private::{RawSmtProof as SmtProof, SymBool, SymInt};
 use spectre::smt::backend::{BuiltIn, Cvc5, Z3};
 use spectre::smt::{SmtConfig, SmtOutcome, SmtReport};
 
@@ -671,10 +671,10 @@ pub fn smt_ensure_installed_raw(solver: String) -> Result<String> {
     match solver.as_str() {
         "z3" => Z3::ensure_installed()
             .map(|z| z.binary().to_string())
-            .map_err(|e| Error::new(Status::GenericFailure, e)),
+            .map_err(|e| Error::new(Status::GenericFailure, e.to_string())),
         "cvc5" => Cvc5::ensure_installed()
             .map(|c| c.binary().to_string())
-            .map_err(|e| Error::new(Status::GenericFailure, e)),
+            .map_err(|e| Error::new(Status::GenericFailure, e.to_string())),
         other => Err(type_err(format!("unknown external SMT solver '{other}'"))),
     }
 }

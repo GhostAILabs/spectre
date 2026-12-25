@@ -112,9 +112,12 @@ impl From<Mode> for VerifyConfig {
     }
 }
 
+/// A plain `usize` is an exhaustive BFS state cap. Unlike [`VerifyConfig::exhaustive`], the
+/// conversion never panics: a cap of `0` explores nothing and yields a non-exhaustive report
+/// with zero states, which `assert_ok()` rejects.
 impl From<usize> for VerifyConfig {
     fn from(max_states: usize) -> Self {
-        Self::exhaustive(max_states)
+        Mode::Exhaustive { max_states }.into()
     }
 }
 

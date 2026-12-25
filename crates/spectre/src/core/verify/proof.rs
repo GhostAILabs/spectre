@@ -165,6 +165,24 @@ where
         )
     }
 
+    /// [`Proof::verify`] using the parallel BFS engine: the same checks and the same report.
+    pub fn verify_parallel(&self, config: impl Into<VerifyConfig>) -> VerifyResult<M>
+    where
+        M::State: Hash + Send + Sync,
+        M::Event: Send + Sync,
+        M::Ctx: Sync,
+        MachinePhase<M>: Send + Sync,
+        F: Sync,
+    {
+        engine::verify_parallel(
+            core::slice::from_ref(&self.init),
+            &self.ctx,
+            &self.rules,
+            &self.events,
+            config.into(),
+        )
+    }
+
     /// Verify this machine starting from one or more initial `seeds`.
     pub fn verify_from_seeds(
         &self,
