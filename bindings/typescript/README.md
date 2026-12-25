@@ -1,6 +1,6 @@
 # Spectre for TypeScript, Node, and Bun
 
-Install `spectre-fsm` for Node or Bun. The `spectre` package on npm is unrelated.
+Define a state machine in TypeScript, step through it in JavaScript and check its event sequences with the Rust verifier. Install `spectre-fsm` for Node.js or Bun.
 
 ```sh
 npm install spectre-fsm@alpha
@@ -8,9 +8,9 @@ npm install spectre-fsm@alpha
 
 `Machine`, `Actor` and `machine.replay(trace)` run in JavaScript. `verify()`, `graph()` and `checkLockOrder()` require the native Rust addon. Prebuilt addons ship for Linux (x64 & arm64, glibc & Alpine/musl), macOS (arm64), and Windows (x64). To build from source, install Rust and Node.js, then run `npm run build:release` in `bindings/typescript` in a repository checkout.
 
-## Quickstart
+## Check a retry limit
 
-A job can retry twice. Finishing the job must stop further retries.
+The example uses `Machine` from [the current checkout](https://github.com/GhostAILabs/spectre/blob/main/docs/getting-started.md#install), not the older npm alpha. A job can retry twice. Once it finishes, another retry must leave it unchanged.
 
 ```ts
 import { Machine } from "spectre-fsm";
@@ -50,6 +50,6 @@ console.assert(!actor.step("retry").accepted);
 
 ## State identity
 
-The verifier preserves object key enumeration order. `{ a: 1, b: 2 }` and `{ b: 2, a: 1 }` can count as different states. If order never affects transitions or rules, construct objects in a consistent order or supply a [state key](https://github.com/GhostAILabs/spectre/blob/main/docs/guide.md#state-abstraction).
+The verifier preserves object key enumeration order. `{ a: 1, b: 2 }` and `{ b: 2, a: 1 }` can count as different states. If order never affects transitions or rules, construct objects in a consistent order or supply a [state key](https://github.com/GhostAILabs/spectre/blob/main/docs/verification.md#state-abstraction).
 
-[Repository](https://github.com/GhostAILabs/spectre) · [Writing proofs](https://github.com/GhostAILabs/spectre/blob/main/docs/guide.md)
+[Repository](https://github.com/GhostAILabs/spectre) · [Verification](https://github.com/GhostAILabs/spectre/blob/main/docs/verification.md) · [Tutorials](https://github.com/GhostAILabs/spectre/blob/main/docs/tutorials.md) · [Documentation](https://github.com/GhostAILabs/spectre/blob/main/docs/README.md)

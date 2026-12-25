@@ -1,6 +1,6 @@
 # Spectre for Python
 
-Spectre runs its Rust verifier in your Python process. Install `spectre-fsm` for Python 3.9+ and import it as `spectre`. The `spectre` package on PyPI is unrelated.
+Write a state machine in Python and check its event sequences with the Rust verifier in the same process. For Python 3.9+, install `spectre-fsm` and import `spectre`.
 
 ```sh
 pip install spectre-fsm==0.0.1a3
@@ -8,9 +8,9 @@ pip install spectre-fsm==0.0.1a3
 
 Prebuilt wheels target Linux (x64 & arm64, glibc & Alpine/musl), macOS (arm64), and Windows (x64). To build from source, install Rust and run `python -m pip install ./bindings/python` from the repository root in a virtual environment.
 
-## Quickstart
+## Check a retry limit
 
-A job can retry twice. Finishing the job must stop further retries.
+The example targets [the current checkout](https://github.com/GhostAILabs/spectre/blob/main/docs/getting-started.md#install), which may be ahead of PyPI. A job can retry twice. Once it finishes, another retry must leave it unchanged.
 
 ```python
 import spectre
@@ -19,7 +19,7 @@ import spectre
 def transition(job, event):
     if event == "finish":
         return {**job, "done": True}, []
-    if not job["done"] and job["retries"] < 2:
+    if event == "retry" and not job["done"] and job["retries"] < 2:
         return {**job, "retries": job["retries"] + 1}, []
     return None
 
@@ -47,7 +47,7 @@ assert not actor.step("retry").accepted
 
 ## State identity
 
-By default, the verifier preserves dictionary insertion order. `{"a": 1, "b": 2}` and `{"b": 2, "a": 1}` can count as different states. If order never affects transitions or rules, build dictionaries in a consistent order or supply a [state key](https://github.com/GhostAILabs/spectre/blob/main/docs/guide.md#state-abstraction).
+By default, the verifier preserves dictionary insertion order. `{"a": 1, "b": 2}` and `{"b": 2, "a": 1}` can count as different states. If order never affects transitions or rules, build dictionaries in a consistent order or supply a [state key](https://github.com/GhostAILabs/spectre/blob/main/docs/verification.md#state-abstraction).
 
 ## Running and inspecting the machine
 
@@ -56,4 +56,4 @@ By default, the verifier preserves dictionary insertion order. `{"a": 1, "b": 2}
 - `machine.graph()` extracts a `PhaseGraph` with `.to_mermaid()`, `.to_dot()`, and `.to_latex()`.
 - `spectre.check_lock_order` returns a `LockOrderReport` with `ok`, `cycle`, `states_explored` and `is_exhaustive`. Require both `ok` and `is_exhaustive` to rule out cycles in the model.
 
-[Repository](https://github.com/GhostAILabs/spectre) · [Writing proofs](https://github.com/GhostAILabs/spectre/blob/main/docs/guide.md)
+[Repository](https://github.com/GhostAILabs/spectre) · [Verification](https://github.com/GhostAILabs/spectre/blob/main/docs/verification.md) · [Tutorials](https://github.com/GhostAILabs/spectre/blob/main/docs/tutorials.md) · [Documentation](https://github.com/GhostAILabs/spectre/blob/main/docs/README.md)

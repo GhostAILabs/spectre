@@ -24,7 +24,7 @@ stateDiagram-v2
 
 ## What the model checks
 
-The verification model limits bodies to 4 bytes while the live server allows 1,024 bytes. It uses [`stateKey`](../../../docs/guide.md#state-abstraction) to keep the phase, classified partial-line buffer state, header flags, keep-alive flag, declared length, and body length in the search key without exploding on raw payload bytes.
+The verification model limits bodies to 4 bytes while the live server allows 1,024 bytes. It uses [`stateKey`](../../../docs/verification.md#state-abstraction) to keep the phase, classified partial-line buffer state, header flags, keep-alive flag, declared length, and body length in the search key without exploding on raw payload bytes.
 
 - `Content-Length` and `Transfer-Encoding` never co-occur (prevents CL+TE request smuggling).
 - Leaving `ReadingHeaders` into `ReadingBody` or `200 OK` requires `Host` and forbids `Transfer-Encoding`.

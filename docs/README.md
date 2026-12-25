@@ -1,20 +1,22 @@
 # Spectre documentation
 
-## Getting started
+## Guides
 
-- [Write and debug a proof](guide.md) — check a duplicate payment request and turn a failure into a regression test.
-- [Run an example](../examples/README.md) — try payments, access controls or an HTTP server in all three languages.
-- [Work with a coding agent](agents.md) — decide what to model and review the proof it produces.
+1. [Getting started](getting-started.md) — verify a one-shot notification, then run it with a driver in Rust, Python or TypeScript.
+2. [Concepts](concepts.md) — decide what belongs in state, where I/O starts and what a passing check guarantees.
+3. [Explicit-state verification](verification.md) — choose rules, explore events and replay a failure.
+4. [Symbolic proofs](smt.md) — prove integer bounds without visiting every value.
+5. [Systems](systems.md) — route messages, inject faults and check lock order.
 
-## Verification reference
+## Tutorials
 
-- [Core primitives](spec/primitives.md) — runtime roles, verification engines and rule callbacks.
-- [Derived helpers and diagnostics](spec/utilities.md) — check phase changes, spot untested rules and inspect lock order.
-- [Guarantees and limits](spec/guarantees.md) — see what a pass proves and when a state key can hide a bug.
+6. [Five runnable examples](tutorials.md) — go from access controls and HTTP framing to inventory, payments and stale writes.
+7. [Working with coding agents](agents.md) — agree on guarantees, reproduce a failure and review the fix.
 
-## Installation and quickstarts
+## Reference
 
-- [Rust](../README.md#the-job-that-retried-three-times)
+- [Rule callbacks](verification.md#rule-callbacks) · [Derived helpers](verification.md#derived-helpers) · [Fault profiles](systems.md#fault-profiles)
+- [Cross-language conformance](conformance.md) — generated from the shared test cases.
+- [Source map](../CONTRIBUTING.md#where-to-work) · [Local checks](../CONTRIBUTING.md#local-checks) · [Example index](../examples/README.md)
 
-- [Python](../bindings/python/README.md)
-- [TypeScript](../bindings/typescript/README.md)
+Previous: [Spectre](../README.md) | Next: [Getting started](getting-started.md)

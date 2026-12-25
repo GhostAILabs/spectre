@@ -14,7 +14,7 @@
 
 Locked by `conformance/api_surface.json` and `python3 scripts/check_api_parity.py` in CI. Never reintroduce retired terms (`MachineRunner`, `SmtVerifier`, `assert_proved`, `AsyncioDriver.dispatch`, `Actor.start`, `verify::Runner`, `transitions_checked`, `phases_covered`).
 
-Use the [source map](CONTRIBUTING.md#where-to-work) and [PR checklist](CONTRIBUTING.md#pr-checklist).
+Use the [source map](CONTRIBUTING.md#where-to-work) and [pull request guidelines](CONTRIBUTING.md#pull-requests).
 Never edit `README.md` or `CONTRIBUTING.md` unless the user explicitly requests it.
 
 ## Architecture
@@ -31,7 +31,7 @@ Never edit `README.md` or `CONTRIBUTING.md` unless the user explicitly requests 
 - Build Layer 1 helpers in `crates/spectre/src/util/verify/rules.rs` from the
   Layer 0 primitives in `crates/spectre/src/core/verify/rules/primitives.rs`. Add equivalence tests in
   `crates/spectre/tests/primitive_completeness.rs`. Justify any new primitive
-  and update `docs/spec/primitives.md`.
+  and update [the rule reference](docs/verification.md#rule-callbacks).
 - Keep proof claims within the model and explored bounds. Preserve the example
   README checks against `PhaseGraph::to_mermaid()` and the quickstart test in
   `crates/spectre/tests/readme_quickstart.rs`.
