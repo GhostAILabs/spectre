@@ -268,6 +268,11 @@ jobs:
             manylinux: ""
             target: aarch64-apple-darwin
             sdist: false
+          - os: macos-latest
+            artifact_name: macos-x64
+            manylinux: ""
+            target: x86_64-apple-darwin
+            sdist: false
           - os: windows-latest
             artifact_name: windows-x64
             manylinux: ""
@@ -295,6 +300,10 @@ jobs:
           command: sdist
           args: --out ${{ runner.temp }}/spectre-sdist
 
+      - name: Install Rust target for macOS x64 cross-compilation
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: rustup target add x86_64-apple-darwin
+
       - name: Build wheel (${{ matrix.artifact_name }})
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -309,7 +318,7 @@ jobs:
         run: sudo rm -rf target bindings/python/target
 
       - name: Smoke-test built Python wheel (native Unix)
-        if: runner.os != 'Windows' && !startsWith(matrix.manylinux, 'musllinux')
+        if: runner.os != 'Windows' && !startsWith(matrix.manylinux, 'musllinux') && matrix.artifact_name != 'macos-x64'
         run: |
           python3 -m venv "${{ runner.temp }}/spectre-wheel-smoke"
           "${{ runner.temp }}/spectre-wheel-smoke/bin/pip" install --no-deps bindings/python/dist/*.whl
@@ -404,6 +413,7 @@ jobs:
           test -n "$(find dist -maxdepth 1 -name '*manylinux*aarch64*.whl' -print -quit)"
           test -n "$(find dist -maxdepth 1 -name '*musllinux*aarch64*.whl' -print -quit)"
           test -n "$(find dist -maxdepth 1 -name '*macosx*arm64*.whl' -print -quit)"
+          test -n "$(find dist -maxdepth 1 -name '*macosx*x86_64*.whl' -print -quit)"
           test -n "$(find dist -maxdepth 1 -name '*win_amd64*.whl' -print -quit)"
           test -n "$(find dist -maxdepth 1 -name '*.tar.gz' -print -quit)"
 
@@ -443,6 +453,11 @@ jobs:
             platform_arch: darwin-arm64
             lib_name: libspectre_js.dylib
             musl: false
+          - os: macos-latest
+            platform_arch: darwin-x64
+            lib_name: libspectre_js.dylib
+            target: x86_64-apple-darwin
+            musl: false
           - os: windows-latest
             platform_arch: win32-x64
             lib_name: spectre_js.dll
@@ -466,16 +481,33 @@ jobs:
         with:
           workspaces: bindings/typescript -> target
 
+      - name: Install Rust cross-compilation target (${{ matrix.target }})
+        if: ${{ !matrix.musl && matrix.target }}
+        run: rustup target add "${{ matrix.target }}"
+
       - name: Build native addon (${{ matrix.platform_arch }})
         if: ${{ !matrix.musl }}
         shell: bash
         working-directory: bindings/typescript
         run: |
-          cargo build --release
-          cp "target/release/${{ matrix.lib_name }}" "spectre_js.${{ matrix.platform_arch }}.node"
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --release --target "${{ matrix.target }}"
+            cp "target/${{ matrix.target }}/release/${{ matrix.lib_name }}" "spectre_js.${{ matrix.platform_arch }}.node"
+          else
+            cargo build --release
+            cp "target/release/${{ matrix.lib_name }}" "spectre_js.${{ matrix.platform_arch }}.node"
+          fi
+
+      - name: Verify cross-compiled native addon architecture (${{ matrix.platform_arch }})
+        if: ${{ !matrix.musl && matrix.target == 'x86_64-apple-darwin' }}
+        shell: bash
+        working-directory: bindings/typescript
+        run: |
+          file "spectre_js.${{ matrix.platform_arch }}.node"
+          file "spectre_js.${{ matrix.platform_arch }}.node" | grep -q "x86_64"
 
       - name: Smoke-test native addon with Node
-        if: ${{ !matrix.musl }}
+        if: ${{ !matrix.musl && !matrix.target }}
         shell: bash
         working-directory: bindings/typescript
         run: |
@@ -540,6 +572,7 @@ jobs:
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/spectre_js.linux-arm64.node"
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/spectre_js.linux-arm64-musl.node"
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/spectre_js.darwin-arm64.node"
+          tar -tzf "/tmp/${TARBALL}" | grep -qx "package/spectre_js.darwin-x64.node"
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/spectre_js.win32-x64.node"
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/LICENSE"
           tar -tzf "/tmp/${TARBALL}" | grep -qx "package/README.md"

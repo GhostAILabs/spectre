@@ -2,12 +2,19 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { types } = require("node:util");
 
 let _nativeCache = null;
+let _utilTypes = null;
+
+function getUtilTypes() {
+  if (_utilTypes === null) {
+    _utilTypes = require("node:util").types;
+  }
+  return _utilTypes;
+}
 
 const PREBUILT_PLATFORMS_NOTE =
-  "Prebuilt native verification binaries target Linux x64 & arm64 (glibc & Alpine/musl), macOS arm64, and Windows x64, while pure-JS runtime APIs (Machine, Actor, replay) work on all platforms.";
+  "Prebuilt native verification binaries target Linux x64 & arm64 (glibc & Alpine/musl), macOS arm64 & x64, and Windows x64, while pure-JS runtime APIs (Machine, Actor, replay) work on all platforms.";
 
 function isMusl(env = {}) {
   const platform = env.platform ?? process.platform;
@@ -387,7 +394,7 @@ function createInterner(stateKeyFn = null) {
       Object.prototype.toString.call(value) === "[object Object]" &&
       !(Symbol.toStringTag in value) &&
       // Proxies and reparented built-ins (`WeakMap`, `Promise`, ...) hide their state.
-      !Object.values(types).some((is) => is(value)) &&
+      !Object.values(getUtilTypes()).some((is) => is(value)) &&
       Reflect.ownKeys(value).length === Object.keys(value).length
     ) {
       const userKey = canonicalize(stateKeyFn(value));

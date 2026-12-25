@@ -20,16 +20,16 @@ To track `main` instead, use a checkout. Don't mix registry and checkout install
 - Python: in a virtual environment, run `python -m pip install "$SPECTRE/bindings/python"`.
 - TypeScript: run `(cd "$SPECTRE/bindings/typescript" && npm run build)` and then `npm install "$SPECTRE/bindings/typescript"` in your app.
 
-**Prebuilt native targets.** Released Python wheels and the npm package ship the native verifier for six targets:
+**Prebuilt native targets.** Released Python wheels and the npm package ship the native verifier for seven targets:
 
 | OS | x64 | arm64 |
 | --- | --- | --- |
 | Linux (glibc) | Prebuilt | Prebuilt |
 | Linux (musl, Alpine) | Prebuilt | Prebuilt |
-| macOS | Not prebuilt yet | Prebuilt |
+| macOS | Prebuilt | Prebuilt |
 | Windows | Prebuilt | Not prebuilt yet |
 
-On macOS x64, Windows arm64 and any other target, verification requires building from source with a Rust toolchain. `pip` does this automatically from the source distribution. In TypeScript the pure-JS runtime API (`Machine`, `Actor`, `replay`) still works without the addon, but `verify()`, `graph()` and `checkLockOrder()` throw until you build the addon from a checkout (`npm run build:release` in `bindings/typescript`).
+On Windows arm64 and any other target, verification requires building from source with a Rust toolchain. `pip` does this automatically from the source distribution. In TypeScript the pure-JS runtime API (`Machine`, `Actor`, `replay`) still works without the addon, but `verify()`, `graph()` and `checkLockOrder()` throw until you build the addon from a checkout (`npm run build:release` in `bindings/typescript`).
 
 Building the bindings requires Rust. See [local checks](../CONTRIBUTING.md#local-checks) for platform and toolchain details.
 
