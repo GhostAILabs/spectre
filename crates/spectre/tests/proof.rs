@@ -1,7 +1,7 @@
 #![cfg(feature = "verify")]
 
 use spectre::verify::rules::ensure;
-use spectre::verify::{Proof, ReplayOutcome, RuleSet, VerifyResultExt, ViolationKind};
+use spectre::verify::{Proof, RuleSet, VerifyResultExt, ViolationKind};
 use spectre::{HasPhase, Machine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -188,13 +188,8 @@ fn model_verify_seeds_graph_and_replay() {
 
     // Proof::replay (empty trace and multi-step trace)
     let empty_out = model.replay(&[]).expect("empty replay should pass");
-    assert_eq!(
-        empty_out,
-        ReplayOutcome {
-            state: init.clone(),
-            effects: Vec::new(),
-        }
-    );
+    assert_eq!(empty_out.state, init);
+    assert!(empty_out.effects.is_empty());
 
     let trace = vec![
         VaultEvent::Unlock,
@@ -272,6 +267,60 @@ fn model_verify_seeds_graph_and_replay() {
             VaultEvent::Deposit(6),
         ]
     );
+}
+
+#[test]
+fn replay_violation_reports_initial_state_and_full_trajectory() {
+    let init = VaultState {
+        phase: VaultPhase::Locked,
+        balance: 0,
+        failed_attempts: 0,
+    };
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: true,
+    };
+    let rules = vault_rules(&ctx).pre("no_zero_deposit", |_s, ev| {
+        ensure(!matches!(ev, VaultEvent::Deposit(0)), "deposit must be > 0")
+    });
+    let proof = Proof::with_ctx(init.clone(), ctx, vault_events, rules);
+    let overflow = [
+        VaultEvent::Unlock,
+        VaultEvent::Deposit(6),
+        VaultEvent::Deposit(6),
+        VaultEvent::Lock,
+    ];
+
+    let err = proof.replay(&overflow).unwrap_err();
+    assert_eq!(err.rule, "balance_bounded");
+    assert_ne!(*err.state, init, "violating state is not the initial state");
+    assert_eq!(err.initial_state(), &init);
+    assert_eq!(err.steps.len(), 3);
+    assert_eq!(err.steps[0].prev_state, init);
+    assert_eq!(err.steps[1].next_state.balance, 6);
+    assert_eq!(err.steps[2].event, VaultEvent::Deposit(6));
+    assert_eq!(err.steps[2].next_state, *err.state);
+    assert!(err.format_pretty().contains("Locked"));
+
+    // A blocked pre-condition keeps the pre-state on its final step.
+    let pre = proof
+        .replay(&[VaultEvent::Unlock, VaultEvent::Deposit(0)])
+        .unwrap_err();
+    assert_eq!(pre.kind, ViolationKind::PreCondition);
+    assert_eq!(pre.initial_state(), &init);
+    assert_eq!(pre.steps.len(), 2);
+    assert_eq!(pre.steps[1].prev_state, pre.steps[1].next_state);
+
+    // `replay_from` and `KeyedProof::replay` report the seed they actually started from.
+    let seed = VaultState {
+        balance: 2,
+        ..init.clone()
+    };
+    let keyed = proof.state_key(|s: &VaultState| s.clone());
+    assert_eq!(keyed.replay(&overflow).unwrap_err().initial_state(), &init);
+    let from = keyed.replay_from(&seed, &overflow).unwrap_err();
+    assert_eq!(from.initial_state(), &seed);
+    assert_eq!(from.steps.len(), 3);
 }
 
 #[test]

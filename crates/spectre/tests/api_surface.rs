@@ -232,6 +232,13 @@ fn empty_seeds_assert_ok_has_clear_panic_message() {
     let proof = Proof::new(Job::Running(0), job_events, RuleSet::<Job>::new());
     let report = proof.verify_from_seeds(&[], 100).unwrap();
     assert!(!report.exhaustive, "0 explored states is not a proof");
+    // The parallel engine agrees on a search that explores nothing.
+    let parallel = proof.verify_parallel(0).unwrap();
+    assert_eq!(parallel, proof.verify(0).unwrap());
+    assert_eq!(
+        (parallel.states_explored, parallel.exhaustive),
+        (report.states_explored, report.exhaustive)
+    );
     let _ = proof.verify_from_seeds(&[], 100).assert_ok();
 }
 

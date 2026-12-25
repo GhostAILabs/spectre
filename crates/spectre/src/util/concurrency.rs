@@ -9,6 +9,7 @@ use crate::fmt_util::write_json_str;
 use crate::verify::engine::fxhash::FxHashSet;
 
 /// Directed resource acquisition cycle (e.g. `[A, B, A]`).
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cycle<R> {
     /// Ordered sequence of resources forming the cycle, starting and ending with the same resource.

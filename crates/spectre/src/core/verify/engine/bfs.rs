@@ -394,8 +394,8 @@ struct KeyedDeduper<'a, M: Machine, F, K, KF> {
 impl<'a, M, F, K, KF> KeyedDeduper<'a, M, F, K, KF>
 where
     M: Machine,
-    M::Event: core::fmt::Debug,
-    M::Effect: core::fmt::Debug,
+    M::Event: PartialEq,
+    M::Effect: PartialEq,
     F: Fn(&M::State) -> Vec<M::Event>,
     K: Eq + Hash,
     KF: Fn(&M::State) -> K,
@@ -496,8 +496,8 @@ where
 impl<M, F, K, KF> BfsDeduper<M> for KeyedDeduper<'_, M, F, K, KF>
 where
     M: Machine,
-    M::Event: core::fmt::Debug,
-    M::Effect: core::fmt::Debug,
+    M::Event: PartialEq,
+    M::Effect: PartialEq,
     F: Fn(&M::State) -> Vec<M::Event>,
     K: Eq + Hash,
     KF: Fn(&M::State) -> K,
@@ -883,46 +883,32 @@ fn check_key_behavioral_congruence<M, F, K, KF>(
 ) -> CongruenceOutcome<M>
 where
     M: Machine,
-    M::Event: core::fmt::Debug,
-    M::Effect: core::fmt::Debug,
+    M::Event: PartialEq,
+    M::Effect: PartialEq,
     F: Fn(&M::State) -> Vec<M::Event>,
     K: Eq + Hash,
     KF: Fn(&M::State) -> K,
 {
-    let compare_pair = |idx: usize,
-                        rep_res: StepCheckResult<M>,
-                        other_res: StepCheckResult<M>|
-     -> Option<String> {
-        match (rep_res, other_res) {
-            (Ok(None), Ok(None)) => None,
-            (Ok(Some(_)), Ok(None)) | (Ok(None), Ok(Some(_))) => Some(format!(
-                "state_key abstraction collided two distinct concrete states with the same key that disagree on 1-step behavior (event #{idx}: one state accepted the event while the other returned None); verification result may be unsound — refine state_key to distinguish these states"
-            )),
+    let mismatch = |detail: core::fmt::Arguments<'_>| {
+        CongruenceOutcome::Mismatch(format!(
+            "state_key abstraction collided two distinct concrete states with the same key that disagree on 1-step behavior ({detail}); verification result may be unsound — refine state_key to distinguish these states"
+        ))
+    };
+    let compare_pair = |rep_res: StepCheckResult<M>, other_res: StepCheckResult<M>| {
+        Some(match (rep_res, other_res) {
+            (Ok(None), Ok(None)) | (Err(_), Err(_)) => return None,
             (Ok(Some((rep_next, rep_fx))), Ok(Some((other_next, other_fx)))) => {
                 if state_key(&rep_next) != state_key(&other_next) {
-                    return Some(format!(
-                        "state_key abstraction collided two distinct concrete states with the same key that disagree on 1-step behavior (event #{idx}: transitions produced different next state_key values); verification result may be unsound — refine state_key to distinguish these states"
-                    ));
+                    "transitions produced different next state_key values"
+                } else if rep_fx != other_fx {
+                    "transitions emitted different effects"
+                } else {
+                    return None;
                 }
-                if rep_fx.len() != other_fx.len() {
-                    return Some(format!(
-                        "state_key abstraction collided two distinct concrete states with the same key that disagree on 1-step behavior (event #{idx}: transitions emitted different effect counts, {} vs {}); verification result may be unsound — refine state_key to distinguish these states",
-                        rep_fx.len(),
-                        other_fx.len()
-                    ));
-                }
-                if !rep_fx.is_empty() && format!("{rep_fx:?}") != format!("{other_fx:?}") {
-                    return Some(format!(
-                        "state_key abstraction collided two distinct concrete states with the same key that disagree on 1-step behavior (event #{idx}: transitions emitted different effects, {rep_fx:?} vs {other_fx:?}); verification result may be unsound — refine state_key to distinguish these states"
-                    ));
-                }
-                None
             }
-            (Err(_), Ok(_)) | (Ok(_), Err(_)) => Some(format!(
-                "state_key abstraction collided two distinct concrete states with the same key that disagree on 1-step behavior (event #{idx}: one state triggered a rule violation while the other did not); verification result may be unsound — refine state_key to distinguish these states"
-            )),
-            (Err(_), Err(_)) => None,
-        }
+            (Ok(_), Ok(_)) => "one state accepted the event while the other returned None",
+            _ => "one state triggered a rule violation while the other did not",
+        })
     };
 
     let mut other_events = events(other);
@@ -931,36 +917,27 @@ where
         other_events.retain(|ev| rules.check_assumptions(other, ev));
         rep_events.retain(|ev| rules.check_assumptions(rep, ev));
     }
-
-    let mut other_event_set: Vec<String> = other_events.iter().map(|e| format!("{e:?}")).collect();
-    other_event_set.sort_unstable();
-    other_event_set.dedup();
-    let mut rep_event_set: Vec<String> = rep_events.iter().map(|e| format!("{e:?}")).collect();
-    rep_event_set.sort_unstable();
-    rep_event_set.dedup();
+    let same_event_set = rep_events.iter().all(|ev| other_events.contains(ev))
+        && other_events.iter().all(|ev| rep_events.contains(ev));
 
     for (idx, ev) in other_events.into_iter().enumerate() {
         let other_res = rules.check_step(other, &ev, ctx);
         if let Err(violation) = other_res {
             return CongruenceOutcome::Violation(ev, violation);
         }
-        let rep_res = rules.check_step(rep, &ev, ctx);
-        if let Some(msg) = compare_pair(idx, rep_res, other_res) {
-            return CongruenceOutcome::Mismatch(msg);
+        if let Some(why) = compare_pair(rules.check_step(rep, &ev, ctx), other_res) {
+            return mismatch(format_args!("event #{idx}: {why}"));
         }
     }
 
-    if rep_event_set != other_event_set {
-        return CongruenceOutcome::Mismatch(format!(
-            "state_key abstraction collided two distinct concrete states with the same key that disagree on 1-step behavior (colliding states enable different event sets: {rep_event_set:?} vs {other_event_set:?}); verification result may be unsound — refine state_key to distinguish these states"
-        ));
+    if !same_event_set {
+        return mismatch(format_args!("colliding states enable different event sets"));
     }
 
-    for (idx, ev) in rep_events.into_iter().enumerate() {
-        let rep_res = rules.check_step(rep, &ev, ctx);
-        let other_res = rules.check_step(other, &ev, ctx);
-        if let Some(msg) = compare_pair(idx, rep_res, other_res) {
-            return CongruenceOutcome::Mismatch(msg);
+    for (idx, ev) in rep_events.iter().enumerate() {
+        let rep_res = rules.check_step(rep, ev, ctx);
+        if let Some(why) = compare_pair(rep_res, rules.check_step(other, ev, ctx)) {
+            return mismatch(format_args!("event #{idx}: {why}"));
         }
     }
 
@@ -982,8 +959,8 @@ pub(crate) fn verify_bfs_seeds_with_key<M, F, K, KF>(
 ) -> SeededRunResult<M>
 where
     M: Machine,
-    M::Event: core::fmt::Debug,
-    M::Effect: core::fmt::Debug,
+    M::Event: PartialEq,
+    M::Effect: PartialEq,
     F: Fn(&M::State) -> Vec<M::Event>,
     K: Eq + Hash,
     KF: Fn(&M::State) -> K,

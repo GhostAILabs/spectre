@@ -4,9 +4,11 @@ use core::hash::Hash;
 use crate::graph::{DEFAULT_MAX_STATES, PhaseGraph};
 use crate::{Machine, MachinePhase};
 
+use super::report::build_trace_steps;
 use super::{RuleSet, VerifyConfig, VerifyResult, Violation, engine};
 
 /// Output of a checked trace replay via [`Proof::replay`] or [`Proof::replay_from`].
+#[non_exhaustive]
 pub struct ReplayOutcome<M: Machine> {
     /// Resulting machine state after applying all events in the trace.
     pub state: M::State,
@@ -275,6 +277,8 @@ where
                 Ok(None) => {}
                 Err(mut violation) => {
                     violation.trace = trace[..=idx].to_vec();
+                    violation.steps =
+                        build_trace_steps(init, &self.ctx, &violation.trace, violation.kind);
                     return Err(violation);
                 }
             }
@@ -354,8 +358,8 @@ where
     where
         K: Eq + Hash,
         KF: Fn(&M::State) -> K,
-        M::Event: fmt::Debug,
-        M::Effect: fmt::Debug,
+        M::Event: PartialEq,
+        M::Effect: PartialEq,
     {
         engine::verify_with_key(
             core::slice::from_ref(&self.proof.init),
@@ -376,8 +380,8 @@ where
     where
         K: Eq + Hash,
         KF: Fn(&M::State) -> K,
-        M::Event: fmt::Debug,
-        M::Effect: fmt::Debug,
+        M::Event: PartialEq,
+        M::Effect: PartialEq,
     {
         engine::verify_with_key(
             seeds,

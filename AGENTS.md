@@ -5,7 +5,7 @@
 | Concept | Rust | Python | TypeScript |
 | --- | --- | --- | --- |
 | Core model / I/O / runtime | `Machine`, `Driver`, `Actor` | `Machine`, `Driver`, `Actor` | `Machine`, `Driver`, `Actor` |
-| Multi-machine composition | `System`, `Network` (`fifo`, `unreliable`) | `System`, `Network` (`fifo`, `unreliable`) | `System`, `Network` (`fifo`, `unreliable`) |
+| Multi-machine composition | `System`, `Network` (`clean`, `flaky`, `chaos`) | `System`, `Network` (`clean`, `flaky`, `chaos`) | `System`, `Network` (`clean`, `flaky`, `chaos`) |
 | Finite-state verification | `Proof`, `RuleSet`, `VerifyReport` | `Machine.verify(...) -> VerifyReport` | `machine.verify(...) -> VerifyReport` |
 | Unbounded symbolic proof | `SmtProof`, `SmtReport`, `SymInt`, `SymBool` | `SmtProof`, `SmtReport`, `SymInt`, `SymBool` | `SmtProof`, `SmtReport`, `SymInt`, `SymBool` |
 | Report assertions | `.assert_ok()`, `.assert_ok_bounded()` | `.assert_ok(exhaustive=...)` | `.assertOk({ exhaustive })` |

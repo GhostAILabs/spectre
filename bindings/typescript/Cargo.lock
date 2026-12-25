@@ -189,6 +189,7 @@ dependencies = [
  "napi-build",
  "napi-derive",
  "spectre-fsm",
+ "spectre-smt-install",
 ]
 
 [[package]]
@@ -199,6 +200,10 @@ dependencies = [
  "quote",
  "syn",
 ]
+
+[[package]]
+name = "spectre-smt-install"
+version = "0.0.1-alpha.3"
 
 [[package]]
 name = "syn"

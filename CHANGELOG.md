@@ -6,7 +6,7 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ### Changed
 
-- **Sealed API**: `Network` fields are private (read via `drop_rate()`, `duplicate_rate()`, `reorder_enabled()`, `crash_rate()`, `partition_rate()`, `in_flight_limit()`, `fault_limit()`); `StepOutcome`, `SystemEvent`, `SystemEventKind`, `SystemState`, `NodeState`, `Envelope`, `SystemContext`, `FuzzRepro`, and the `Mode::Fuzz` / `Mode::Exhaustive` variants are `#[non_exhaustive]` (build modes with `VerifyConfig::fuzz` / `VerifyConfig::exhaustive`); `verify::engine::{verify, verify_with_key, verify_parallel}` are `#[doc(hidden)]` binding plumbing, with `Proof` / `KeyedProof` the canonical API; `spectre::util::concurrency` is gone (use `spectre::concurrency`).
+- **Sealed API**: `Network` fields are private (read via `drop_rate()`, `duplicate_rate()`, `reorder_enabled()`, `crash_rate()`, `partition_rate()`, `in_flight_limit()`, `fault_limit()`); `StepOutcome`, `SystemEvent`, `SystemEventKind`, `SystemState`, `NodeState`, `Envelope`, `SystemContext`, `FuzzRepro`, `ReplayOutcome`, `ReconcileOutcome`, `Cycle`, `SmtFieldSpec`, `SymbolicEvent` (build the last two with `::new`), and the `Mode::Fuzz` / `Mode::Exhaustive` variants are `#[non_exhaustive]` (build modes with `VerifyConfig::fuzz` / `VerifyConfig::exhaustive`); `verify::engine::{verify, verify_with_key, verify_parallel}` are `#[doc(hidden)]` binding plumbing, with `Proof` / `KeyedProof` the canonical API; `spectre::util::concurrency` is gone (use `spectre::concurrency`).
 - **Solver installer moved out of `spectre-fsm`** (breaking, Rust): `Z3::ensure_installed` / `Cvc5::ensure_installed` and `SmtBackendError` are gone from the core crate, which now ships no downloader code. The workspace crate `spectre-smt-install` provides `ensure_z3` / `ensure_cvc5` returning a typed `InstallError`; Python and TypeScript `ensure_installed` are unchanged.
 - **`Machine::Ctx` is immutable**: `Actor::ctx_mut` and `ReconcileDriver::ctx_mut` are removed.
 - **Failure lines**: a bool-returning rule whose message equals its name prints the name once (`FAIL [post] viewers never emit WriteOk`).
@@ -22,6 +22,8 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 ### Fixed
 
 - **Verifier soundness**: `Mode::Auto` keeps fuzz-phase `counters` and reports `states_explored` as unique BFS states only; empty seeds never report `exhaustive`; `Mode::Fuzz` / `Mode::Exhaustive` are `#[non_exhaustive]` variants and `Network` fields are private, so zero-iteration fuzz modes and out-of-range rates cannot be constructed.
+- **`Proof::replay` diagnostics**: replay violations populate `steps`, so `initial_state()` and pretty/JSON output show the real starting state and trajectory.
+- **`state_key` soundness check** compares events and effects with `PartialEq` instead of `Debug` output; `KeyedProof::verify` now requires `Event: PartialEq` and `Effect: PartialEq` rather than `Debug`.
 - **SMT installer**: downloads time out after 300s, the install lock is only released by its owner, and `Z3::default()` / `Cvc5::default()` no longer spawn `--version` subprocesses.
 - **TypeScript**: sparse array holes and explicit `undefined` elements no longer share a canonical state encoding.
 

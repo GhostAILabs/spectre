@@ -5,10 +5,11 @@
 //! Kept outside `spectre-fsm` so the core library ships no `curl`, archive, or
 //! lockfile code. Pass the backend's cache path and wrap the returned binary:
 //!
-//! ```ignore
+//! ```no_run
 //! use spectre::smt::backend::Z3;
 //!
-//! let z3 = Z3::with_binary(spectre_smt_install::ensure_z3(Z3::cached_binary_path())?);
+//! let z3 = spectre_smt_install::ensure_z3(Z3::cached_binary_path()).map(Z3::with_binary)?;
+//! # Ok::<(), spectre_smt_install::InstallError>(())
 //! ```
 
 #![forbid(unsafe_code)]

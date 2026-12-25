@@ -57,8 +57,8 @@ fn verify_with_key<M, F, K, KF>(
 ) -> VerifyResult<M>
 where
     M: Machine,
-    M::Event: core::fmt::Debug,
-    M::Effect: core::fmt::Debug,
+    M::Event: PartialEq,
+    M::Effect: PartialEq,
     F: Fn(&M::State) -> Vec<M::Event>,
     K: Eq + core::hash::Hash,
     KF: Fn(&M::State) -> K,

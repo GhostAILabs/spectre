@@ -76,6 +76,7 @@ where
 }
 
 /// Outcome of a single [`ReconcileDriver::reconcile_once`] cycle.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconcileOutcome {
     /// Nothing to do: the machine is already terminal or `observe` returned `None`.
