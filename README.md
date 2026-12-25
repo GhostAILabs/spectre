@@ -12,45 +12,49 @@ A state-machine library for writing production services and testing them with te
 
 [Install](#install) · [Guide](docs/guide.md) · [Examples](#more-examples) · [Docs](docs/README.md)
 
-<a id="the-job-that-retried-three-times"></a>
+## Simple Example
 
-## Example
-
-**Can a job retry more than twice?** Test the same `Job` you run in production. Specify the rule and possible events, not the sequence.
+**Viewers can read, but only editors can write.** This rule from the [access-control example](examples/rust/access_controls/access_controls.rs) checks that a viewer’s session never emits `WriteOk`:
 
 ```rust
-let rules = RuleSet::<Job>::new().invariant("retry_limit", |s| {
-    if matches!(s, Job::Running(3..)) { Err("too many retries") } else { Ok(()) }
-});
-let proof = Proof::new(Job::Running(0), |_| vec![Event::Retry, Event::Finish], rules);
-proof.verify(100).assert_ok();
+let rules = RuleSet::<AccessControlMachine>::new()
+    .forbid_effect_in(SessionPhase::Viewer, "viewers never emit WriteOk", |fx| {
+        *fx == Fx::WriteOk
+    });
+Proof::new(S::SignedOut, events, rules).verify(10_000).assert_ok();
 ```
 
-**The bug.** The worker accepts a third `Retry`:
+**The bug.** Suppose `Write` accepts the same roles as `Read`. You supply the possible events. Spectre finds the sequence:
 
 ```text
 verification failed with violation:
-FAIL [invariant] retry_limit: too many retries
-  init: Running(0) [phase: Running]
-  1. Retry -> Running(1) [phase: Running]
-  2. Retry -> Running(2) [phase: Running]
-  3. Retry -> Running(3) [phase: Running]  <-- violated `retry_limit`
-  note: 4 states explored, bounded
+FAIL [post] viewers never emit WriteOk: viewers never emit WriteOk
+  init: SignedOut [phase: SignedOut]
+  1. LoginViewer -> Viewer [phase: Viewer]
+  2. Write -> Viewer [phase: Viewer]  <-- violated `viewers never emit WriteOk`
+    diff: prev = Viewer -> next = Viewer
+  note: 2 states explored, bounded
 ```
 
-**The fix.** Look one step before the arrow. At `Running(2)`, both retries are already used:
+**The fix.** The `diff` shows `Viewer` before and after `Write`. The role is correct, but the handler still returned `WriteOk`. Restrict the `Write` arm to editors:
 
 ```diff
-- (Job::Running(attempts), Event::Retry) if attempts <= 2 =>
-+ (Job::Running(attempts), Event::Retry) if attempts < 2 =>
+- (S::Viewer | S::Editor, Ev::Write) => Some((*s, vec![Fx::WriteOk])),
++ (S::Editor, Ev::Write) => Some((*s, vec![Fx::WriteOk])),
 ```
 
-**After the fix:** 4 reachable states, 6 accepted transitions, no violations.
+Run the fixed test from the repository root. To reproduce the failure, swap the `+` line for the `-` line above.
+
+```sh
+cargo test -p spectre-examples --bin access-controls verify_access_controls
+```
+
+<a id="the-job-that-retried-three-times"></a>
 
 <details>
-<summary>Run the full Rust test</summary>
+<summary>Standalone Rust test: limiting a job to two retries</summary>
 
-[Install Spectre](#install), save this as `tests/retry.rs`, and run `cargo test --test retry`. Change `< 2` to `<= 2` to reproduce the failure. The full test also checks that finished jobs stay finished.
+[Install Spectre](#install), save this as `tests/retry.rs`, and run `cargo test --test retry`. Change `< 2` to `<= 2` to see the retry limit fail.
 
 ```rust
 use spectre::{Machine, Phase};
@@ -91,30 +95,17 @@ fn retries_are_bounded() {
 }
 ```
 
-</details>
-
-<details>
-<summary>Another counterexample: a late retry reopens a finished job</summary>
-
-Start with the fixed test. Add this arm before `_ => None` to simulate a worker that restarts a completed job:
-
-```rust
-(Job::Done, Event::Retry) => Some((Job::Running(0), vec![])),
-```
-
-Run `cargo test --test retry` again:
-
 ```text
 verification failed with violation:
-FAIL [post] terminal_immutable: terminal state mutated or emitted effects
+FAIL [invariant] retry_limit: too many retries
   init: Running(0) [phase: Running]
-  1. Finish -> Done [phase: Done]
-  2. Retry -> Running(0) [phase: Running]  <-- violated `terminal_immutable`
-    diff: prev = Done -> next = Running(0)
-  note: 3 states explored, bounded
+  1. Retry -> Running(1) [phase: Running]
+  2. Retry -> Running(2) [phase: Running]
+  3. Retry -> Running(3) [phase: Running]  <-- violated `retry_limit`
+  note: 4 states explored, bounded
 ```
 
-`Running(0)` is a valid starting state, so the retry limit still holds. The problem is **how the job got there**. The `diff` shows that `Retry` took it out of `Done`. Remove the new arm so a late `Retry` falls through to `_ => None`.
+At `Running(2)`, both retries are already used. The guard must be `< 2` to reject the third `Retry`.
 
 </details>
 
