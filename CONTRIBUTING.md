@@ -7,9 +7,7 @@ they should rarely change. Spectre is the human-facing API for agentic software
 development. Frequent API changes make it harder for people to read, review and
 trust the models their agents produce.
 
-### What a good change looks like
-
-We prefer four kinds of changes:
+Thus, we prefer the following types of changes:
 
 - **Performance** — explore more states in the same time or use less memory.
 - **Bug fixes** — correct behavior that contradicts the model or its guarantees.
