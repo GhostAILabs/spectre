@@ -170,6 +170,12 @@ impl PartialEq for BoolRepr {
 
 /// Dual-mode boolean (`bool` concretely; `{0, 1}` boolean formula symbolically).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// # Panics
+///
+/// The derived `PartialEq` and `Hash` impls compare / hash concrete values only and
+/// panic on symbolic ones. In code that may run symbolically, use `.eq()` / `.ne()`
+/// or check [`as_concrete`](Self::as_concrete) first.
 pub struct Bool(BoolRepr);
 
 impl Bool {
@@ -545,6 +551,12 @@ macro_rules! define_smt_int {
     ($(#[$meta:meta])* pub struct $Name:ident($Prim:ty, bounds = $bounds:expr, signed = $signed:tt);) => {
         $(#[$meta])*
         #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        ///
+        /// # Panics
+        ///
+        /// The derived `PartialEq` and `Hash` impls compare / hash concrete values only and
+        /// panic on symbolic ones. In code that may run symbolically, use `.eq()` / `.ne()`
+        /// or check [`as_concrete`](Self::as_concrete) first.
         pub struct $Name(IntVal<$Prim>);
 
         impl $Name {
@@ -683,6 +695,12 @@ impl<T: PartialEq> PartialEq for EnumRepr<T> {
 
 /// Dual-mode unit enum (`T` concretely; integer discriminant `0..T::COUNT` symbolically).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// # Panics
+///
+/// The derived `PartialEq` and `Hash` impls compare / hash concrete values only and
+/// panic on symbolic ones. In code that may run symbolically, use `.eq()` / `.ne()`
+/// or check [`as_concrete`](Self::as_concrete) first.
 pub struct Enum<T: SmtEnum>(EnumRepr<T>);
 
 impl<T: SmtEnum> Enum<T> {

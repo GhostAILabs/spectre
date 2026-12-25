@@ -187,6 +187,7 @@ impl LintWarning {
 }
 
 /// Deterministic fuzzing parameters that reproduce a fuzz-discovered [`Violation`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FuzzRepro {
     /// Number of fuzzing iterations configured.
@@ -1026,9 +1027,10 @@ where
         match stats {
             Some((states_explored, exhaustive)) => {
                 let mode = if exhaustive { "exhaustive" } else { "bounded" };
+                let states = plural_states(states_explored);
                 let _ = write!(
                     out,
-                    "\n  note: shrunk from {orig} steps to {step_count} ({states_explored} states explored, {mode})"
+                    "\n  note: shrunk from {orig} steps to {step_count} ({states} explored, {mode})"
                 );
             }
             None => {
@@ -1037,7 +1039,8 @@ where
         }
     } else if let Some((states_explored, exhaustive)) = stats {
         let mode = if exhaustive { "exhaustive" } else { "bounded" };
-        let _ = write!(out, "\n  note: {states_explored} states explored, {mode}");
+        let states = plural_states(states_explored);
+        let _ = write!(out, "\n  note: {states} explored, {mode}");
     }
 
     if let Some(repro) = violation.fuzz_repro {
@@ -1145,6 +1148,14 @@ where
         out.push_str("]}");
     }
     out.push_str("]}");
+}
+
+fn plural_states(n: usize) -> String {
+    if n == 1 {
+        "1 state".to_string()
+    } else {
+        format!("{n} states")
+    }
 }
 
 #[cfg(test)]

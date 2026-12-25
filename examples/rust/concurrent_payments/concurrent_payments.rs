@@ -332,7 +332,8 @@ fn resolve_z3() -> Option<Z3> {
         Some(default)
     } else if std::env::var("SPECTRE_REQUIRE_Z3").as_deref() == Ok("1") {
         Some(
-            Z3::ensure_installed()
+            spectre_smt_install::ensure_z3(Z3::cached_binary_path())
+                .map(Z3::with_binary)
                 .expect("SPECTRE_REQUIRE_Z3=1 is set, but `z3` could not be located or installed"),
         )
     } else {
@@ -346,9 +347,11 @@ fn resolve_cvc5() -> Option<Cvc5> {
         Some(default)
     } else if std::env::var("SPECTRE_REQUIRE_CVC5").as_deref() == Ok("1") {
         Some(
-            Cvc5::ensure_installed().expect(
-                "SPECTRE_REQUIRE_CVC5=1 is set, but `cvc5` could not be located or installed",
-            ),
+            spectre_smt_install::ensure_cvc5(Cvc5::cached_binary_path())
+                .map(Cvc5::with_binary)
+                .expect(
+                    "SPECTRE_REQUIRE_CVC5=1 is set, but `cvc5` could not be located or installed",
+                ),
         )
     } else {
         None

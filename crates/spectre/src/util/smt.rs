@@ -1,7 +1,8 @@
 //! External [`Z3`] / [`Cvc5`] solver backends (pure solver invocation).
 //!
-//! The pinned-release auto-installer (`ensure_installed`) lives in `smt_install`
-//! behind the `smt-install` feature.
+//! Downloading solvers is not part of this crate: the workspace's
+//! `spectre-smt-install` helper installs the pinned releases into the cache path
+//! that [`Z3::default`] / [`Cvc5::default`] already search.
 //!
 //! Re-exported as `spectre::smt::backend::{Z3, Cvc5}`.
 
@@ -13,16 +14,11 @@ use std::path::{Path, PathBuf};
 use crate::core::smt::backend::{SmtBackend, solve_via_incremental_smtlib_command};
 use crate::core::smt::{SmtConfig, SmtProof, SmtReport};
 
-#[cfg(feature = "smt-install")]
-use super::smt_install as install;
-#[cfg(feature = "smt-install")]
-pub use super::smt_install::SmtBackendError;
-
 /// Pinned official `Z3Prover/z3` release version cached by Spectre.
-pub(super) const PINNED_Z3_VERSION: &str = "4.13.4";
+const PINNED_Z3_VERSION: &str = "4.13.4";
 
 /// Pinned official `cvc5/cvc5` release version cached by Spectre.
-pub(super) const PINNED_CVC5_VERSION: &str = "1.5.0";
+const PINNED_CVC5_VERSION: &str = "1.5.0";
 
 /// External Z3 solver backend (`z3 -in -smt2`).
 ///
@@ -33,9 +29,7 @@ pub(super) const PINNED_CVC5_VERSION: &str = "1.5.0";
 ///
 /// [`Z3::default`] checks `SPECTRE_Z3_BIN`, `z3` on `PATH`, and Spectre's
 /// local cache ([`Z3::cached_binary_path`]) without spawning a subprocess or
-/// performing any network requests. With the `smt-install` feature, call `Z3::ensure_installed` to automatically download,
-/// SHA-256-verify, and cache the pinned official Z3 binary when `z3` is not
-/// yet installed.
+/// performing any network requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Z3 {
     bin: String,
@@ -74,36 +68,6 @@ impl Z3 {
     pub fn cached_binary_path() -> Option<PathBuf> {
         cached_solver_path("z3", PINNED_Z3_VERSION)
     }
-
-    /// Resolve a runnable `z3` binary, downloading and caching the pinned
-    /// official `Z3Prover/z3` release if necessary.
-    ///
-    /// Resolution order:
-    /// 1. `SPECTRE_Z3_BIN` environment variable (fails immediately if set to a
-    ///    non-runnable path).
-    /// 2. `z3` already available on `PATH` (zero network).
-    /// 3. Already-cached binary at [`Z3::cached_binary_path`] (zero network).
-    /// 4. Download the pinned official GitHub release archive for the host
-    ///    `(OS, ARCH)`, verify its exact SHA-256 digest in pure Rust, extract
-    ///    the `z3` executable, and atomically install it into the cache path.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`SmtBackendError`] if `SPECTRE_Z3_BIN` is invalid, the host
-    /// platform has no pinned asset, the download or archive extraction fails,
-    /// or the SHA-256 checksum does not match.
-    #[cfg(feature = "smt-install")]
-    pub fn ensure_installed() -> Result<Self, SmtBackendError> {
-        let bin = install::ensure_solver_installed(
-            "Z3",
-            "z3",
-            "SPECTRE_Z3_BIN",
-            Self::cached_binary_path(),
-            &install::Z3_INSTALL_LOCK,
-            install::pinned_z3_asset_for_host,
-        )?;
-        Ok(Self::with_binary(bin))
-    }
 }
 
 impl SmtBackend for Z3 {
@@ -131,9 +95,7 @@ impl SmtBackend for Z3 {
 ///
 /// [`Cvc5::default`] checks `SPECTRE_CVC5_BIN`, `cvc5` on `PATH`, and Spectre's
 /// local cache ([`Cvc5::cached_binary_path`]) without spawning a subprocess or
-/// performing any network requests. With the `smt-install` feature, call `Cvc5::ensure_installed` to automatically download,
-/// SHA-256-verify, and cache the pinned official cvc5 binary when `cvc5` is not
-/// yet installed.
+/// performing any network requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cvc5 {
     bin: String,
@@ -172,36 +134,6 @@ impl Cvc5 {
     pub fn cached_binary_path() -> Option<PathBuf> {
         cached_solver_path("cvc5", PINNED_CVC5_VERSION)
     }
-
-    /// Resolve a runnable `cvc5` binary, downloading and caching the pinned
-    /// official `cvc5/cvc5` release if necessary.
-    ///
-    /// Resolution order:
-    /// 1. `SPECTRE_CVC5_BIN` environment variable (fails immediately if set to a
-    ///    non-runnable path).
-    /// 2. `cvc5` already available on `PATH` (zero network).
-    /// 3. Already-cached binary at [`Cvc5::cached_binary_path`] (zero network).
-    /// 4. Download the pinned official GitHub release archive for the host
-    ///    `(OS, ARCH)`, verify its exact SHA-256 digest in pure Rust, extract
-    ///    the `cvc5` executable, and atomically install it into the cache path.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`SmtBackendError`] if `SPECTRE_CVC5_BIN` is invalid, the host
-    /// platform has no pinned asset, the download or archive extraction fails,
-    /// or the SHA-256 checksum does not match.
-    #[cfg(feature = "smt-install")]
-    pub fn ensure_installed() -> Result<Self, SmtBackendError> {
-        let bin = install::ensure_solver_installed(
-            "cvc5",
-            "cvc5",
-            "SPECTRE_CVC5_BIN",
-            Self::cached_binary_path(),
-            &install::CVC5_INSTALL_LOCK,
-            install::pinned_cvc5_asset_for_host,
-        )?;
-        Ok(Self::with_binary(bin))
-    }
 }
 
 impl SmtBackend for Cvc5 {
@@ -220,9 +152,6 @@ impl SmtBackend for Cvc5 {
     }
 }
 
-// ============================================================================
-// Solver Auto-Install & Cache Helpers (Z3 & cvc5)
-// ============================================================================
 fn cached_solver_path(solver_id: &str, version: &str) -> Option<PathBuf> {
     let base = cache_base_dir()?;
     let bin_name = solver_bin_filename(solver_id);
@@ -234,7 +163,7 @@ fn cached_solver_path(solver_id: &str, version: &str) -> Option<PathBuf> {
     )
 }
 
-pub(super) fn solver_bin_filename(solver_id: &str) -> String {
+fn solver_bin_filename(solver_id: &str) -> String {
     if cfg!(windows) {
         format!("{solver_id}.exe")
     } else {
@@ -260,7 +189,7 @@ fn resolve_default_binary(env_var: &str, default_bin: &str, cached: Option<PathB
 }
 
 /// Pure filesystem `PATH` lookup: `Default::default()` must never spawn a subprocess.
-pub(super) fn path_contains_binary(path_var: &OsStr, bin_name: &str) -> bool {
+fn path_contains_binary(path_var: &OsStr, bin_name: &str) -> bool {
     env::split_paths(path_var).any(|dir| is_executable_file(&dir.join(bin_name)))
 }
 
@@ -275,7 +204,7 @@ fn is_executable_file(path: &Path) -> bool {
     path.is_file()
 }
 
-pub(super) fn env_var_non_empty(key: &str) -> Option<String> {
+fn env_var_non_empty(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.is_empty())
 }
 
@@ -294,5 +223,39 @@ fn cache_base_dir() -> Option<PathBuf> {
             return Some(PathBuf::from(dir));
         }
         env_var_non_empty("HOME").map(|home| PathBuf::from(home).join(".cache"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_paths_pin_versions_and_path_lookup_requires_an_executable() {
+        if let (Some(z3), Some(cvc5)) = (Z3::cached_binary_path(), Cvc5::cached_binary_path()) {
+            assert!(
+                z3.to_string_lossy()
+                    .contains(&format!("z3-{PINNED_Z3_VERSION}"))
+            );
+            assert!(
+                cvc5.to_string_lossy()
+                    .contains(&format!("cvc5-{PINNED_CVC5_VERSION}"))
+            );
+        }
+
+        let dir = env::temp_dir().join(format!("spectre-path-lookup-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create dir");
+        let bin = dir.join("bin");
+        assert!(!path_contains_binary(dir.as_os_str(), "bin"));
+        fs::write(&bin, b"ok").expect("write file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A non-executable file on `PATH` must not shadow the cached solver.
+            assert!(!path_contains_binary(dir.as_os_str(), "bin"));
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+        }
+        assert!(path_contains_binary(dir.as_os_str(), "bin"));
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

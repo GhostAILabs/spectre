@@ -62,11 +62,13 @@ pub enum Mode {
     #[default]
     Auto,
     /// Breadth-first search only up to `max_states` unique states (no fuzzing).
+    #[non_exhaustive]
     Exhaustive {
         /// Maximum number of unique states to explore via BFS.
         max_states: usize,
     },
     /// Deterministic random-walk fuzzing only (skips BFS; for huge state spaces).
+    #[non_exhaustive]
     Fuzz {
         /// Number of random-walk iterations to execute.
         iterations: usize,
@@ -85,14 +87,14 @@ pub enum Mode {
 /// use spectre::verify::{Mode, VerifyConfig};
 ///
 /// let bfs = VerifyConfig::exhaustive(10_000).with_max_depth(32);
-/// assert_eq!(bfs.mode, Mode::Exhaustive { max_states: 10_000 });
+/// assert!(matches!(bfs.mode, Mode::Exhaustive { max_states: 10_000, .. }));
 /// assert_eq!(bfs.max_depth, Some(32));
 ///
 /// let fuzz = VerifyConfig::fuzz(500, 64, 0xDEAD_BEEF);
-/// assert_eq!(
+/// assert!(matches!(
 ///     fuzz.mode,
-///     Mode::Fuzz { iterations: 500, max_steps: 64, rng_seed: 0xDEAD_BEEF }
-/// );
+///     Mode::Fuzz { iterations: 500, max_steps: 64, rng_seed: 0xDEAD_BEEF, .. }
+/// ));
 /// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

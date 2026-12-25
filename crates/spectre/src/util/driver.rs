@@ -180,11 +180,6 @@ impl<M: Machine> ReconcileDriver<M> {
         self.actor.ctx()
     }
 
-    /// Returns a mutable reference to the machine context.
-    pub fn ctx_mut(&mut self) -> &mut M::Ctx {
-        self.actor.ctx_mut()
-    }
-
     /// Returns the coarse phase projection of the current state.
     pub fn phase(&self) -> MachinePhase<M> {
         self.actor.phase()

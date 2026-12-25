@@ -156,7 +156,7 @@ fn golden_post_condition_violation_exact_snapshots() {
             "  init: Active(0) [phase: Active]\n",
             "  1. Inc -> Active(1) [phase: Active]  <-- violated `no_ticks`\n",
             "    diff: prev = Active(0) -> next = Active(1)\n",
-            "  note: 1 states explored, bounded"
+            "  note: 1 state explored, bounded"
         )
     );
     assert_eq!(

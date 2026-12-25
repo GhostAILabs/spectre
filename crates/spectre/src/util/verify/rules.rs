@@ -3,14 +3,8 @@
 use core::fmt;
 use std::borrow::Cow;
 
-use crate::verify::rules::{PhaseRuleTrigger, RuleOutcome, RuleSet};
+use crate::verify::rules::{PhaseRuleTrigger, RuleOutcome, RuleSet, ensure};
 use crate::{HasPhase, Machine, MachinePhase};
-
-/// Returns `Ok(())` when `cond` is true, or `Err(msg)` otherwise.
-#[inline]
-pub fn ensure<E>(cond: bool, msg: E) -> Result<(), E> {
-    if cond { Ok(()) } else { Err(msg) }
-}
 
 impl<M: Machine> RuleSet<M> {
     /// Add a state invariant that fails whenever `pred(state)` returns `true`.

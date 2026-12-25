@@ -12,7 +12,6 @@ use std::collections::VecDeque;
 
 use spectre::concurrency::check_lock_order;
 use spectre::driver::fn_driver;
-use spectre::verify::engine::verify_parallel;
 use spectre::verify::{Mode, Proof, RuleSet, VerifyConfig, VerifyResultExt};
 use spectre::{Actor, Machine, Phase};
 
@@ -98,7 +97,10 @@ fn ruleset_works_with_verify_and_verify_parallel() {
 #[test]
 fn usize_zero_converts_without_panicking_and_proves_nothing() {
     let config = VerifyConfig::from(0);
-    assert_eq!(config.mode, Mode::Exhaustive { max_states: 0 });
+    assert!(matches!(
+        config.mode,
+        Mode::Exhaustive { max_states: 0, .. }
+    ));
 
     let proof = Proof::new(Job::Running(0), job_events, job_rules());
     for report in [proof.verify(0).unwrap(), proof.verify_parallel(0).unwrap()] {
@@ -230,9 +232,6 @@ fn empty_seeds_assert_ok_has_clear_panic_message() {
     let proof = Proof::new(Job::Running(0), job_events, RuleSet::<Job>::new());
     let report = proof.verify_from_seeds(&[], 100).unwrap();
     assert!(!report.exhaustive, "0 explored states is not a proof");
-    let parallel =
-        verify_parallel(&[], &(), &RuleSet::<Job>::new(), job_events, 100.into()).unwrap();
-    assert_eq!(parallel, report);
     let _ = proof.verify_from_seeds(&[], 100).assert_ok();
 }
 

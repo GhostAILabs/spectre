@@ -1,8 +1,18 @@
-//! Pinned-release auto-installer for the external [`Z3`] / [`Cvc5`] backends
-//! (download, SHA-256 verification, cross-process install lock, local cache).
+//! Pinned-release installer for the external Z3 / cvc5 solvers used by
+//! `spectre::smt::backend::{Z3, Cvc5}` (download, SHA-256 verification,
+//! cross-process install lock, local cache).
 //!
-//! Compiled only with the `smt-install` feature, so plain `smt` builds contain no
-//! `curl`, archive, or lockfile code.
+//! Kept outside `spectre-fsm` so the core library ships no `curl`, archive, or
+//! lockfile code. Pass the backend's cache path and wrap the returned binary:
+//!
+//! ```ignore
+//! use spectre::smt::backend::Z3;
+//!
+//! let z3 = Z3::with_binary(spectre_smt_install::ensure_z3(Z3::cached_binary_path())?);
+//! ```
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 use std::env;
 use std::ffi::OsStr;
@@ -16,17 +26,19 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-#[cfg(doc)]
-use super::smt::{Cvc5, Z3};
-use super::smt::{env_var_non_empty, solver_bin_filename};
+/// Pinned official `Z3Prover/z3` release version installed by [`ensure_z3`].
+pub const Z3_VERSION: &str = "4.13.4";
+
+/// Pinned official `cvc5/cvc5` release version installed by [`ensure_cvc5`].
+pub const CVC5_VERSION: &str = "1.5.0";
 
 /// Counter for unique temporary staging directories during downloads.
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Per-solver in-process mutexes preventing concurrent threads from racing on
 /// downloading or installing into the shared cache directory.
-pub(super) static Z3_INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-pub(super) static CVC5_INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static Z3_INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static CVC5_INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Age after which a leftover install lockfile is treated as stale and reclaimed.
 const INSTALL_LOCK_STALE_SECS: u64 = 120;
@@ -34,10 +46,10 @@ const INSTALL_LOCK_STALE_SECS: u64 = 120;
 /// Maximum time to wait for a peer process holding the install lockfile.
 const INSTALL_LOCK_TIMEOUT_SECS: u64 = 180;
 
-/// Why [`Z3::ensure_installed`] or [`Cvc5::ensure_installed`] could not provide a runnable solver.
+/// Why [`ensure_z3`] or [`ensure_cvc5`] could not provide a runnable solver.
 #[non_exhaustive]
 #[derive(Debug)]
-pub enum SmtBackendError {
+pub enum InstallError {
     /// The `SPECTRE_Z3_BIN` / `SPECTRE_CVC5_BIN` override names a binary that does not run.
     InvalidOverride {
         /// Name of the override environment variable.
@@ -77,7 +89,7 @@ pub enum SmtBackendError {
     },
 }
 
-impl std::fmt::Display for SmtBackendError {
+impl std::fmt::Display for InstallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidOverride { env_var, binary } => write!(
@@ -108,7 +120,7 @@ impl std::fmt::Display for SmtBackendError {
     }
 }
 
-impl std::error::Error for SmtBackendError {
+impl std::error::Error for InstallError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
@@ -118,30 +130,87 @@ impl std::error::Error for SmtBackendError {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ReleaseAsset {
+struct ReleaseAsset {
     url: &'static str,
     sha256: &'static str,
     inner_bin: &'static str,
 }
 
-pub(super) fn ensure_solver_installed(
+/// Resolve a runnable `z3` binary, downloading the pinned official release if necessary.
+///
+/// Resolution order:
+/// 1. `SPECTRE_Z3_BIN` (fails immediately if set to a non-runnable path).
+/// 2. `z3` already on `PATH` (zero network).
+/// 3. An already-installed binary at `cached_path` (zero network).
+/// 4. Download the pinned GitHub release archive for the host `(OS, ARCH)`, verify
+///    its SHA-256 digest in pure Rust, and atomically install it at `cached_path`.
+///
+/// Pass `Z3::cached_binary_path()` so `Z3::default()` finds the installed binary.
+///
+/// # Errors
+///
+/// Returns an [`InstallError`] if `SPECTRE_Z3_BIN` is invalid, the host platform has
+/// no pinned asset, the download or extraction fails, or the checksum does not match.
+pub fn ensure_z3(cached_path: Option<PathBuf>) -> Result<String, InstallError> {
+    ensure_solver_installed(
+        "Z3",
+        "z3",
+        "SPECTRE_Z3_BIN",
+        cached_path,
+        &Z3_INSTALL_LOCK,
+        pinned_z3_asset_for_host,
+    )
+}
+
+/// Resolve a runnable `cvc5` binary, downloading the pinned official release if necessary.
+///
+/// Same resolution order and errors as [`ensure_z3`], using `SPECTRE_CVC5_BIN`,
+/// `cvc5` on `PATH`, and `Cvc5::cached_binary_path()`.
+///
+/// # Errors
+///
+/// Returns an [`InstallError`] under the same conditions as [`ensure_z3`].
+pub fn ensure_cvc5(cached_path: Option<PathBuf>) -> Result<String, InstallError> {
+    ensure_solver_installed(
+        "cvc5",
+        "cvc5",
+        "SPECTRE_CVC5_BIN",
+        cached_path,
+        &CVC5_INSTALL_LOCK,
+        pinned_cvc5_asset_for_host,
+    )
+}
+
+fn env_var_non_empty(key: &str) -> Option<String> {
+    env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn solver_bin_filename(solver_id: &str) -> String {
+    if cfg!(windows) {
+        format!("{solver_id}.exe")
+    } else {
+        solver_id.to_string()
+    }
+}
+
+fn ensure_solver_installed(
     label: &str,
     solver_id: &str,
     env_var: &str,
     cached_path: Option<PathBuf>,
     install_lock: &'static OnceLock<Mutex<()>>,
     select_asset: fn() -> Option<ReleaseAsset>,
-) -> Result<String, SmtBackendError> {
-    let install = |message| SmtBackendError::Install { message };
+) -> Result<String, InstallError> {
+    let install = |message| InstallError::Install { message };
     let io_at = |path: &Path| {
         let path = path.to_path_buf();
-        move |source| SmtBackendError::Io { path, source }
+        move |source| InstallError::Io { path, source }
     };
     if let Some(env_bin) = env_var_non_empty(env_var) {
         if is_binary_runnable(OsStr::new(&env_bin)) {
             return Ok(env_bin);
         }
-        return Err(SmtBackendError::InvalidOverride {
+        return Err(InstallError::InvalidOverride {
             env_var: env_var.to_string(),
             binary: env_bin,
         });
@@ -161,7 +230,7 @@ pub(super) fn ensure_solver_installed(
         return Ok(cached_path.to_string_lossy().into_owned());
     }
 
-    let asset = select_asset().ok_or_else(|| SmtBackendError::UnsupportedPlatform {
+    let asset = select_asset().ok_or_else(|| InstallError::UnsupportedPlatform {
         solver: solver_id.to_string(),
         os: env::consts::OS,
         arch: env::consts::ARCH,
@@ -192,7 +261,7 @@ pub(super) fn ensure_solver_installed(
 
     let actual_sha256 = sha256_file(&zip_path).map_err(install)?;
     if actual_sha256 != asset.sha256 {
-        return Err(SmtBackendError::ChecksumMismatch {
+        return Err(InstallError::ChecksumMismatch {
             url: asset.url.to_string(),
             expected: asset.sha256.to_string(),
             actual: actual_sha256,
@@ -231,7 +300,7 @@ pub(super) fn ensure_solver_installed(
     Ok(cached_path.to_string_lossy().into_owned())
 }
 
-pub(super) fn pinned_z3_asset_for_host() -> Option<ReleaseAsset> {
+fn pinned_z3_asset_for_host() -> Option<ReleaseAsset> {
     match (env::consts::OS, env::consts::ARCH) {
         ("linux", "x86_64") => Some(ReleaseAsset {
             url: "https://github.com/Z3Prover/z3/releases/download/z3-4.13.4/z3-4.13.4-x64-glibc-2.35.zip",
@@ -267,7 +336,7 @@ pub(super) fn pinned_z3_asset_for_host() -> Option<ReleaseAsset> {
     }
 }
 
-pub(super) fn pinned_cvc5_asset_for_host() -> Option<ReleaseAsset> {
+fn pinned_cvc5_asset_for_host() -> Option<ReleaseAsset> {
     match (env::consts::OS, env::consts::ARCH) {
         ("linux", "x86_64") => Some(ReleaseAsset {
             url: "https://github.com/cvc5/cvc5/releases/download/cvc5-1.5.0/cvc5-Linux-x86_64-static.zip",
@@ -905,9 +974,6 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::smt::{
-        Cvc5, PINNED_CVC5_VERSION, PINNED_Z3_VERSION, Z3, path_contains_binary,
-    };
     use super::*;
 
     #[test]
@@ -940,19 +1006,19 @@ mod tests {
     }
 
     #[test]
-    fn cached_binary_path_contains_pinned_version() {
-        if let Some(path) = Z3::cached_binary_path() {
-            let rendered = path.to_string_lossy();
+    fn pinned_assets_match_exported_versions() {
+        if let Some(asset) = pinned_z3_asset_for_host() {
             assert!(
-                rendered.contains(&format!("z3-{PINNED_Z3_VERSION}")),
-                "expected cached path to contain pinned Z3 version, got: {rendered}"
+                asset.url.contains(&format!("/z3-{Z3_VERSION}/")),
+                "{}",
+                asset.url
             );
         }
-        if let Some(path) = Cvc5::cached_binary_path() {
-            let rendered = path.to_string_lossy();
+        if let Some(asset) = pinned_cvc5_asset_for_host() {
             assert!(
-                rendered.contains(&format!("cvc5-{PINNED_CVC5_VERSION}")),
-                "expected cached path to contain pinned cvc5 version, got: {rendered}"
+                asset.url.contains(&format!("/cvc5-{CVC5_VERSION}/")),
+                "{}",
+                asset.url
             );
         }
     }
@@ -977,20 +1043,9 @@ mod tests {
         assert!(lock_path.exists(), "drop must not unlink a peer's lock");
         fs::remove_file(&lock_path).expect("remove peer lock");
 
-        // `Default::default()` resolves `PATH` binaries by filesystem lookup, not by spawning.
-        assert!(!path_contains_binary(dir_path.as_os_str(), "bin"));
-
         let regular = dir_path.join("bin");
         fs::write(&regular, b"ok").expect("write regular file");
         assert!(ensure_regular_non_symlink(&regular, "Z3").is_ok());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // A non-executable file on `PATH` must not shadow the cached solver.
-            assert!(!path_contains_binary(dir_path.as_os_str(), "bin"));
-            fs::set_permissions(&regular, fs::Permissions::from_mode(0o755)).expect("chmod +x");
-        }
-        assert!(path_contains_binary(dir_path.as_os_str(), "bin"));
 
         drop(temp_dir);
         assert!(!dir_path.exists());
@@ -1011,7 +1066,7 @@ mod tests {
         };
         let err = install(Some(env::temp_dir().join("spectre-no-such-dir/solver"))).unwrap_err();
         assert!(
-            matches!(&err, SmtBackendError::UnsupportedPlatform { solver, os, .. }
+            matches!(&err, InstallError::UnsupportedPlatform { solver, os, .. }
                 if solver == "spectre-no-such-solver" && *os == env::consts::OS),
             "{err:?}"
         );
@@ -1020,10 +1075,7 @@ mod tests {
                 .starts_with("no pinned spectre-no-such-solver release asset")
         );
         assert!(std::error::Error::source(&err).is_none());
-        assert!(matches!(
-            install(None),
-            Err(SmtBackendError::Install { .. })
-        ));
+        assert!(matches!(install(None), Err(InstallError::Install { .. })));
 
         // I/O failures keep the path and expose the `io::Error` through `source()`.
         let file = env::temp_dir().join(format!("spectre-not-a-dir-{}", std::process::id()));
@@ -1047,47 +1099,25 @@ mod tests {
         .unwrap_err();
         fs::remove_file(&file).expect("remove blocker file");
         assert!(
-            matches!(&err, SmtBackendError::Io { path, .. } if *path == file.join("sub")),
+            matches!(&err, InstallError::Io { path, .. } if *path == file.join("sub")),
             "{err:?}"
         );
         assert!(std::error::Error::source(&err).is_some());
     }
 
     #[test]
-    fn ensure_installed_resolves_runnable_z3() {
-        let default = Z3::default();
-        let runnable = is_binary_runnable(OsStr::new(default.binary()));
-        let required = env::var("SPECTRE_REQUIRE_Z3").as_deref() == Ok("1");
-        if !runnable && !required {
-            eprintln!(
-                "skipping ensure_installed_resolves_runnable_z3: `z3` not found and SPECTRE_REQUIRE_Z3!=1"
-            );
-            return;
+    fn ensure_resolves_solvers_already_on_path_without_a_cache() {
+        type Ensure = fn(Option<PathBuf>) -> Result<String, InstallError>;
+        let solvers: [(&str, &str, Ensure); 2] = [
+            ("z3", "SPECTRE_Z3_BIN", ensure_z3),
+            ("cvc5", "SPECTRE_CVC5_BIN", ensure_cvc5),
+        ];
+        for (solver, env_var, ensure) in solvers {
+            if env_var_non_empty(env_var).is_some() || !is_binary_runnable(OsStr::new(solver)) {
+                eprintln!("skipping {solver}: not on PATH (or {env_var} is set)");
+                continue;
+            }
+            assert_eq!(ensure(None).expect("PATH solver resolves"), solver);
         }
-        let z3 = Z3::ensure_installed().expect("Z3::ensure_installed() should succeed");
-        assert!(
-            is_binary_runnable(OsStr::new(z3.binary())),
-            "resolved Z3 binary '{}' must be runnable",
-            z3.binary()
-        );
-    }
-
-    #[test]
-    fn ensure_installed_resolves_runnable_cvc5() {
-        let default = Cvc5::default();
-        let runnable = is_binary_runnable(OsStr::new(default.binary()));
-        let required = env::var("SPECTRE_REQUIRE_CVC5").as_deref() == Ok("1");
-        if !runnable && !required {
-            eprintln!(
-                "skipping ensure_installed_resolves_runnable_cvc5: `cvc5` not found and SPECTRE_REQUIRE_CVC5!=1"
-            );
-            return;
-        }
-        let cvc5 = Cvc5::ensure_installed().expect("Cvc5::ensure_installed() should succeed");
-        assert!(
-            is_binary_runnable(OsStr::new(cvc5.binary())),
-            "resolved cvc5 binary '{}' must be runnable",
-            cvc5.binary()
-        );
     }
 }

@@ -62,7 +62,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y z3
           z3 --version
-          SPECTRE_REQUIRE_Z3=1 SPECTRE_REQUIRE_CVC5=1 cargo test -p spectre-fsm --test smt_differential --features smt-install
+          SPECTRE_REQUIRE_Z3=1 SPECTRE_REQUIRE_CVC5=1 cargo test -p spectre-fsm --test smt_differential --features smt
           SPECTRE_REQUIRE_Z3=1 SPECTRE_REQUIRE_CVC5=1 cargo test -p spectre-examples --features smt --bin concurrent-payments
 
   msrv:
@@ -160,6 +160,7 @@ jobs:
       - name: Verify cargo package (spectre-macros) & npm pack dry-run
         run: |
           cargo package --list -p spectre-macros | grep -qx "LICENSE"
+          cargo package --list -p spectre-fsm | grep -qx "src/lib.rs"
           (cd bindings/typescript && npm pack --dry-run)
 
   python:

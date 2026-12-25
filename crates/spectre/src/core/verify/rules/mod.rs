@@ -26,7 +26,11 @@ use crate::{HasPhase, Machine, MachinePhase};
 use super::engine::fxhash::FxHashMap;
 use super::report::{LintWarning, VerifyReport, Violation, ViolationKind};
 
-pub use crate::util::verify::rules::ensure;
+/// Returns `Ok(())` when `cond` is true, or `Err(msg)` otherwise.
+#[inline]
+pub fn ensure<E>(cond: bool, msg: E) -> Result<(), E> {
+    if cond { Ok(()) } else { Err(msg) }
+}
 
 /// Outcome returned by a [`RuleSet`] invariant, pre-condition, or post-condition closure.
 ///

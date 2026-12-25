@@ -780,9 +780,11 @@ impl PyZ3 {
     #[staticmethod]
     fn ensure_installed(py: Python<'_>) -> PyResult<Self> {
         let inner = py
-            .detach(Z3::ensure_installed)
+            .detach(|| spectre_smt_install::ensure_z3(Z3::cached_binary_path()))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: Z3::with_binary(inner),
+        })
     }
 
     #[getter]
@@ -834,9 +836,11 @@ impl PyCvc5 {
     #[staticmethod]
     fn ensure_installed(py: Python<'_>) -> PyResult<Self> {
         let inner = py
-            .detach(Cvc5::ensure_installed)
+            .detach(|| spectre_smt_install::ensure_cvc5(Cvc5::cached_binary_path()))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: Cvc5::with_binary(inner),
+        })
     }
 
     #[getter]

@@ -4,7 +4,7 @@ use spectre::graph::{DEFAULT_MAX_STATES, PhaseGraph};
 use spectre::verify::engine::{self, shrink_trace, verify as verify_from_seeds};
 use spectre::verify::rules::ensure;
 use spectre::verify::{
-    Mode, Proof, RuleSet, VerifyConfig, VerifyReport, VerifyResult, VerifyResultExt, ViolationKind,
+    Proof, RuleSet, VerifyConfig, VerifyReport, VerifyResult, VerifyResultExt, ViolationKind,
 };
 use spectre::{HasPhase, Machine, MachinePhase};
 
@@ -219,11 +219,7 @@ fn fuzz_is_deterministic_and_finds_bug() {
         max_balance: 10,
         allow_bug: false,
     };
-    let cfg = VerifyConfig::from(Mode::Fuzz {
-        iterations: 300,
-        max_steps: 20,
-        rng_seed: 42,
-    });
+    let cfg = VerifyConfig::fuzz(300, 20, 42);
     let r1 = verify(
         &init_vault(),
         &valid_ctx,
@@ -316,48 +312,6 @@ fn verify_auto_falls_back_to_fuzz_and_shrinks() {
 
     assert_eq!(violation.rule, "balance_bounded");
     assert_eq!(violation.trace.len(), 3);
-}
-
-#[test]
-#[should_panic(expected = "Mode::Fuzz requires iterations > 0")]
-fn fuzz_mode_literal_rejects_zero_iterations() {
-    let ctx = VaultCtx {
-        max_balance: 10,
-        allow_bug: true,
-    };
-    let mode = Mode::Fuzz {
-        iterations: 0,
-        max_steps: 20,
-        rng_seed: 1,
-    };
-    let _ = verify(
-        &init_vault(),
-        &ctx,
-        &vault_rules(&ctx),
-        vault_events,
-        mode.into(),
-    );
-}
-
-#[test]
-#[should_panic(expected = "Mode::Fuzz requires max_steps > 0")]
-fn fuzz_mode_literal_rejects_zero_max_steps() {
-    let ctx = VaultCtx {
-        max_balance: 10,
-        allow_bug: true,
-    };
-    let mode = Mode::Fuzz {
-        iterations: 20,
-        max_steps: 0,
-        rng_seed: 1,
-    };
-    let _ = verify_parallel(
-        &init_vault(),
-        &ctx,
-        &vault_rules(&ctx),
-        vault_events,
-        mode.into(),
-    );
 }
 
 #[test]

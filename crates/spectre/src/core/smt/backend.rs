@@ -1,24 +1,6 @@
-//! Pluggable solver backends for [`SmtProof`].
-//!
-//! Spectre ships with three built-in backends:
-//!
-//! - [`BuiltIn`]: pure-Rust, zero-dependency boundary refuter and interval-refinement
-//!   prover. Proves per-variable bounds and guard-protected updates in microseconds
-//!   without spawning any subprocess.
-//! - [`Z3`]: runs the fast pure-Rust stages first, then discharges remaining relational
-//!   or non-linear obligations via `z3 -in -smt2`.
-//! - [`Cvc5`]: runs the fast pure-Rust stages first, then discharges remaining relational
-//!   or non-linear obligations via `cvc5 --lang smt2 --produce-models`.
-//!
-//! Custom SMT-LIB2 solvers (such as `yices-smt2`) can be integrated in a
-//! few lines by implementing [`SmtBackend`] and delegating to
-//! [`solve_via_smtlib_command`].
+//! The [`SmtBackend`] trait, the pure-Rust [`BuiltIn`] backend, and SMT-LIB2 subprocess plumbing.
 
 use super::proof::{SmtConfig, SmtProof, SmtReport};
-
-#[cfg(feature = "smt-install")]
-pub use crate::util::smt::SmtBackendError;
-pub use crate::util::smt::{Cvc5, Z3};
 
 /// Internal descriptor passed from [`solve_via_smtlib_command`] or
 /// [`solve_via_incremental_smtlib_command`] into the verification pipeline.
@@ -45,7 +27,7 @@ pub trait SmtBackend {
 /// (sound interval & guard refinement) without spawning any external process.
 /// Proves per-variable bounds and guard-protected updates in microseconds;
 /// returns [`super::SmtOutcome::Unknown`] for relational invariants (such as
-/// `x + y == 10`) that require an SMT solver such as [`Z3`].
+/// `x + y == 10`) that require an SMT solver such as `backend::Z3`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltIn;
 

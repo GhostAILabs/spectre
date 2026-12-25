@@ -11,7 +11,7 @@
 use spectre::concurrency::{Cycle, LockOrderReport, check_lock_order};
 use spectre::verify::engine;
 use spectre::verify::rules::ensure;
-use spectre::verify::{Mode, RuleSet, VerifyConfig, VerifyResult, ViolationKind};
+use spectre::verify::{RuleSet, VerifyConfig, VerifyResult, ViolationKind};
 use spectre::{HasPhase, Machine, MachinePhase, Phase};
 
 fn verify<M, F>(
@@ -823,11 +823,7 @@ fn stat_trackers_are_deterministic_across_seq_parallel_keyed_and_visible_to_lint
     assert!(json.contains("\"maxima\":{\"max_bucket_id\":159,\"max_weight\":7}"));
 
     // Fuzz mode determinism between single-threaded and parallel fuzzing.
-    let fuzz_cfg = VerifyConfig::from(Mode::Fuzz {
-        iterations: 256,
-        max_steps: 8,
-        rng_seed: 0xDEAD_BEEF,
-    });
+    let fuzz_cfg = VerifyConfig::fuzz(256, 8, 0xDEAD_BEEF);
     let fuzz_seq = verify(&GridState::Start, &(), &rules, wide_grid_events, fuzz_cfg)
         .expect("seq fuzz must pass");
     let fuzz_par = verify_parallel(&GridState::Start, &(), &rules, wide_grid_events, fuzz_cfg)

@@ -1,0 +1,9 @@
+[package]
+name = "spectre-smt-install"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pinned-release Z3 / cvc5 downloader for Spectre's external SMT backends."

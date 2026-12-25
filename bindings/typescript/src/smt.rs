@@ -669,11 +669,9 @@ pub fn smt_cached_binary_path_raw(solver: String) -> Result<Option<String>> {
 #[napi]
 pub fn smt_ensure_installed_raw(solver: String) -> Result<String> {
     match solver.as_str() {
-        "z3" => Z3::ensure_installed()
-            .map(|z| z.binary().to_string())
+        "z3" => spectre_smt_install::ensure_z3(Z3::cached_binary_path())
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string())),
-        "cvc5" => Cvc5::ensure_installed()
-            .map(|c| c.binary().to_string())
+        "cvc5" => spectre_smt_install::ensure_cvc5(Cvc5::cached_binary_path())
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string())),
         other => Err(type_err(format!("unknown external SMT solver '{other}'"))),
     }

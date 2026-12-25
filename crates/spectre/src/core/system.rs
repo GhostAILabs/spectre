@@ -258,6 +258,7 @@ impl Network {
 }
 
 /// Event category used to weight fault events during Fuzz/DST sampling.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemEventKind {
     /// Normal progress or recovery event (`Inject`, `Deliver`, `Restart`, `Heal`).
@@ -275,6 +276,7 @@ pub enum SystemEventKind {
 pub(crate) use super::sampling::select_weighted_event;
 
 /// An in-flight network message from node `from` to node `to`.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Envelope<E> {
     /// Sending node identifier.
@@ -331,6 +333,7 @@ pub(crate) fn is_partitioned_pair(
 }
 
 /// Local state and liveness flag of a single node in a [`System`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NodeState<S> {
     /// Current local state of the node's machine.
@@ -340,6 +343,7 @@ pub struct NodeState<S> {
 }
 
 /// Global snapshot of a homogeneous multi-machine [`System`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SystemState<S, E> {
     /// Deterministic map from node ID to its [`NodeState`].
@@ -418,6 +422,7 @@ impl<S: HasPhase, E> HasPhase for SystemState<S, E> {
 }
 
 /// Event applied to a multi-machine [`System`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SystemEvent<E> {
     /// Inject an external event directly into node `to`.
@@ -460,6 +465,7 @@ impl<E> SystemEvent<E> {
 }
 
 /// Static configuration and routing context for [`System<M>`].
+#[non_exhaustive]
 pub struct SystemContext<M: Machine> {
     /// Shared static context passed to every node's [`Machine::transition`].
     pub node_ctx: M::Ctx,

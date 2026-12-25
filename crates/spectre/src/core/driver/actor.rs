@@ -101,11 +101,6 @@ impl<M: Machine, D> Actor<M, D> {
         &self.ctx
     }
 
-    /// Returns a mutable reference to the machine context.
-    pub fn ctx_mut(&mut self) -> &mut M::Ctx {
-        &mut self.ctx
-    }
-
     /// Consumes the actor and returns the current machine state.
     pub fn into_state(self) -> M::State {
         self.state

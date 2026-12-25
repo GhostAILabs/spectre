@@ -455,16 +455,9 @@ fn z3_differential_soundness() {
         if runnable {
             default
         } else if std::env::var("SPECTRE_REQUIRE_Z3").as_deref() == Ok("1") {
-            #[cfg(feature = "smt-install")]
-            {
-                Z3::ensure_installed().expect(
-                    "SPECTRE_REQUIRE_Z3=1 is set, but `z3` could not be located or installed",
-                )
-            }
-            #[cfg(not(feature = "smt-install"))]
-            panic!(
-                "SPECTRE_REQUIRE_Z3=1 is set, but `z3` is not runnable (put it on PATH or enable `smt-install`)"
-            )
+            spectre_smt_install::ensure_z3(Z3::cached_binary_path())
+                .map(Z3::with_binary)
+                .expect("SPECTRE_REQUIRE_Z3=1 is set, but `z3` could not be located or installed")
         } else {
             eprintln!("skipping z3_differential_soundness: `z3` not found");
             return;
@@ -543,16 +536,11 @@ fn differential_builtin_vs_cvc5_random_formulas() {
         if runnable {
             default
         } else if std::env::var("SPECTRE_REQUIRE_CVC5").as_deref() == Ok("1") {
-            #[cfg(feature = "smt-install")]
-            {
-                Cvc5::ensure_installed().expect(
+            spectre_smt_install::ensure_cvc5(Cvc5::cached_binary_path())
+                .map(Cvc5::with_binary)
+                .expect(
                     "SPECTRE_REQUIRE_CVC5=1 is set, but `cvc5` could not be located or installed",
                 )
-            }
-            #[cfg(not(feature = "smt-install"))]
-            panic!(
-                "SPECTRE_REQUIRE_CVC5=1 is set, but `cvc5` is not runnable (put it on PATH or enable `smt-install`)"
-            )
         } else {
             eprintln!("skipping differential_builtin_vs_cvc5_random_formulas: `cvc5` not found");
             return;

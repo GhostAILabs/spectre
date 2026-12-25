@@ -14,4 +14,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = { version = "0.29", features = ["extension-module", "abi3-py39"] }
-spectre = { package = "spectre-fsm", path = "../../crates/spectre", features = ["verify", "smt-install"] }
+spectre = { package = "spectre-fsm", path = "../../crates/spectre", features = ["verify", "smt"] }
+spectre-smt-install = { path = "../../crates/spectre-smt-install" }

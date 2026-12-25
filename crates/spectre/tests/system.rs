@@ -14,7 +14,6 @@
 
 use spectre::prelude::*;
 use spectre::util::network as net_presets;
-use spectre::verify::Mode;
 
 // ============================================================================
 // 1. Dynamic 3-Node Raft Cluster (Split-Brain + Durable Crash Recovery)
@@ -861,11 +860,7 @@ fn weighted_fuzz_sampling_obeys_fault_rates_instead_of_uniform_flat_vec() {
         });
 
     let report = System::proof(init, ctx, [("n1", KvEvent::Write)], rules)
-        .verify(Mode::Fuzz {
-            iterations: 400,
-            max_steps: 25,
-            rng_seed: 42,
-        })
+        .verify(VerifyConfig::fuzz(400, 25, 42))
         .assert_ok_bounded();
 
     let faults = *report.counters.get("fault_steps").unwrap_or(&0);

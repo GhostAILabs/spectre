@@ -1,20 +1,4 @@
-//! Production state-machine runtime built on 3 concepts:
-//!
-//! 1. **[`Machine`]** — pure, formally verified state machine (`transition`, `phase`, `is_terminal`).
-//! 2. **[`Driver<M>`]** — your unverified I/O struct (e.g. `struct HttpConn { stream: TcpStream }`)
-//!    sharing `&mut self` across event production (`next_event`) and effect execution (`handle`).
-//!    For closure-based drivers, use [`fn_driver`] ([`FnDriver`]).
-//! 3. **[`Actor<M, D>`]** — pairs a [`Machine`] with a [`Driver<M>`] and implements
-//!    [`core::future::IntoFuture`], so you can `.await` it directly or spawn it onto *any* async
-//!    runtime (`tokio::spawn(actor.into_future())`, `smol::spawn(...)`, etc.) with zero hidden
-//!    spawning.
-//!
-//! For synchronous stepping without a [`Driver<M>`] implementation, use
-//! [`Actor::standalone`] (`Actor<M, ()>`), which provides [`Actor::step`].
-//!
-//! Additional specialized drivers live in this module:
-//! - [`ReconcileDriver`]: zero-dependency Kubernetes-style `Observe -> Verified Transition -> Act`
-//!   reconciliation loop with bounded effect steps and bounded rounds.
+//! Layer 0 runtime primitives: [`Driver`], [`Actor`], [`StepOutcome`], [`DriverError`].
 
 mod actor;
 
@@ -25,7 +9,6 @@ use std::collections::VecDeque;
 
 use crate::{HasPhase, Machine};
 
-pub use crate::util::driver::{FnDriver, ReconcileDriver, ReconcileOutcome, fn_driver};
 pub use actor::{Actor, StepOutcome};
 
 /// Default upper bound on effect-triggered follow-up events per event/reconciliation cycle.
@@ -167,8 +150,11 @@ impl<E: std::error::Error + 'static> std::error::Error for DriverError<E> {
 ///
 /// let driver = VecDriver { events: VecDeque::from([()]), log: Vec::new() };
 /// let mut actor = Actor::<LightMachine, _>::new(Light::Off, (), driver);
-/// // Drive with any async runtime (or `actor.await` via `IntoFuture`).
-/// let _ = actor.state();
+///
+/// // Any executor works (or `actor.await` via `IntoFuture`); `Actor` never spawns on its own.
+/// let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+/// assert_eq!(rt.block_on(actor.run()).unwrap(), &Light::On);
+/// assert_eq!(actor.driver().log, ["click"]);
 /// ```
 pub trait Driver<M: Machine> {
     /// Error type returned when executing an effect fails.
