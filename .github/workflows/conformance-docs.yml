@@ -1,0 +1,36 @@
+name: Update Conformance Matrix
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "conformance/spec.json"
+      - "conformance/unsupported.json"
+      - "scripts/conformance_matrix.py"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-conformance-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Regenerate docs/conformance.md
+        run: python3 scripts/conformance_matrix.py
+
+      - name: Commit updated conformance matrix
+        run: |
+          if git diff --quiet -- docs/conformance.md; then
+            echo "docs/conformance.md is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/conformance.md
+          git commit -m "docs(conformance): auto-update capability support matrix [skip ci]"
+          git push
