@@ -353,48 +353,6 @@ class SmtReport {
   }
 }
 
-function buildVarRecord(entries) {
-  const out = {};
-  for (const entry of entries) {
-    Object.defineProperty(out, entry.name, {
-      value: parseCounterexampleValue(entry.value),
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
-  }
-  return out;
-}
-
-function serializeVarMap(obj, context) {
-  const proto = obj !== null && typeof obj === "object" ? Object.getPrototypeOf(obj) : undefined;
-  if (
-    obj === null ||
-    typeof obj !== "object" ||
-    Array.isArray(obj) ||
-    (proto !== Object.prototype && proto !== null)
-  ) {
-    throw new TypeError(`${context} must return a plain object mapping variable names to integers`);
-  }
-  const entries = [];
-  for (const [k, v] of Object.entries(obj)) {
-    let valStr;
-    if (typeof v === "boolean") {
-      valStr = v ? "1" : "0";
-    } else if (typeof v === "bigint") {
-      valStr = v.toString();
-    } else if (typeof v === "number" && Number.isSafeInteger(v)) {
-      valStr = String(v);
-    } else {
-      throw new TypeError(
-        `${context}[${JSON.stringify(k)}] must be a safe integer, bigint, or boolean`
-      );
-    }
-    entries.push({ name: k, value: valStr });
-  }
-  return entries;
-}
-
 function resolveSmtBackend(backend) {
   if (backend === undefined || backend === null || backend instanceof BuiltIn) {
     return { kind: "builtin", binary: undefined };

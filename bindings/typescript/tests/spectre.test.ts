@@ -1313,7 +1313,7 @@ describe("spectre-fsm", () => {
     try {
       fs.copyFileSync(path.join(__dirname, "..", "index.js"), path.join(tmpDir, "index.js"));
       fs.mkdirSync(path.join(tmpDir, "core"));
-      for (const f of ["machine.js", "system.js", "smt.js"]) {
+      for (const f of fs.readdirSync(path.join(__dirname, "..", "core"))) {
         fs.copyFileSync(path.join(__dirname, "..", "core", f), path.join(tmpDir, "core", f));
       }
       fs.mkdirSync(path.join(tmpDir, "util"));

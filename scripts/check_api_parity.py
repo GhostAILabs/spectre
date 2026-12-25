@@ -116,7 +116,9 @@ def check_violation_kinds(
 def check_parity(surface: dict, errors: list[str]) -> None:
     rust_src = load_rust_sources()
     rust_report = (RUST_SRC / "core" / "verify" / "report.rs").read_text(encoding="utf-8")
-    rust_smt_proof = (RUST_SRC / "core" / "smt" / "proof.rs").read_text(encoding="utf-8")
+    rust_smt_proof = "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted((RUST_SRC / "core" / "smt" / "proof").glob("*.rs"))
+    )
     rust_smt_types = (RUST_SRC / "core" / "smt" / "types.rs").read_text(encoding="utf-8")
     py_stub = PY_STUB.read_text(encoding="utf-8")
     ts_dts = TS_DTS.read_text(encoding="utf-8")
