@@ -25,6 +25,8 @@ def _validate_json(value: Any, seen: set[int]) -> None:
     if t is float:
         if math.isnan(value) or math.isinf(value):
             raise TypeError(f"cannot serialize non-finite float ({value!r})")
+        if value.is_integer() and abs(value) > _MAX_SAFE_INT:
+            raise TypeError(f"integer {value} exceeds JSON safe-integer bounds (±{_MAX_SAFE_INT})")
         if value == 0.0 and math.copysign(1.0, value) < 0:
             raise TypeError("cannot serialize -0.0; normalize to 0.0")
         return
@@ -130,13 +132,15 @@ def serve(
     stderr: TextIO | None = None,
 ) -> None:
     """Serve Spectre `Machine` instances over NDJSON stdio (`spectre-worker/v1`)."""
+    handle = _create_line_handler(machines)
     in_s = input
+    detach_input = False
     if in_s is None:
-        in_s = (
-            io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="strict")
-            if hasattr(sys.stdin, "buffer")
-            else sys.stdin
-        )
+        if hasattr(sys.stdin, "buffer"):
+            in_s = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="strict")
+            detach_input = True
+        else:
+            in_s = sys.stdin
     out_s = output
     detach_output = False
     if out_s is None:
@@ -146,7 +150,6 @@ def serve(
         else:
             out_s = sys.stdout
     err_s = sys.stderr if stderr is None else stderr
-    handle = _create_line_handler(machines)
     try:
         for raw_line in in_s:
             line = raw_line.strip()
@@ -162,6 +165,8 @@ def serve(
             out_s.write(resp + "\n")
             out_s.flush()
     finally:
+        if detach_input:
+            in_s.detach()
         if detach_output:
             out_s.flush()
             out_s.detach()

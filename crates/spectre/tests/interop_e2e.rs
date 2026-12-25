@@ -382,6 +382,26 @@ fn fail_closed_poisoning_timeout_unknown_unbound_and_unsafe_int() {
         );
     }
 
+    let raw_edge: Remote<serde_json::Value, Box<serde_json::value::RawValue>, serde_json::Value> =
+        worker.machine("edge_cases").unwrap();
+    let pretty_raw = serde_json::value::RawValue::from_string("{\n  \"a\": 1\n}".into()).unwrap();
+    assert!(matches!(
+        raw_edge.try_step(&init, &pretty_raw),
+        Err(RemoteError::Decode {
+            target: "event",
+            ..
+        })
+    ));
+
+    // Unrepresentable Duration::MAX timeout returns RemoteError instead of panicking
+    let max_timeout_worker = spawn_ts_worker().unwrap().with_timeout(Duration::MAX);
+    let max_edge: Remote<serde_json::Value, &str, serde_json::Value> =
+        max_timeout_worker.machine("edge_cases").unwrap();
+    assert!(matches!(
+        max_edge.init(),
+        Err(RemoteError::Worker { op: "init", .. })
+    ));
+
     // Worker crash -> EOF poisons transport; next call fails immediately with poisoned
     let edge: Remote<serde_json::Value, &str, serde_json::Value> =
         worker.machine("edge_cases").unwrap();

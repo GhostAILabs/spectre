@@ -229,7 +229,9 @@ impl WorkerInner {
         req_json: &str,
     ) -> Result<T, RemoteError> {
         let timeout = self.timeout.lock().map(|d| *d).unwrap_or(DEFAULT_TIMEOUT);
-        let deadline = Instant::now() + timeout;
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return Err(self.worker_err(op, "timeout deadline is not representable".into()));
+        };
         let mut guard = self.transport.lock().unwrap_or_else(|e| e.into_inner());
 
         if let Some(reason) = &guard.poisoned {
@@ -548,9 +550,14 @@ impl ser::Serializer for StrictEventValidator {
     }
     fn serialize_newtype_struct<T: ?Sized + Serialize>(
         self,
-        _: &'static str,
+        name: &'static str,
         v: &T,
     ) -> Result<(), Self::Error> {
+        if name == "$serde_json::private::RawValue" {
+            return Err(EventNumError(
+                "serde_json::RawValue is not supported in remote events".into(),
+            ));
+        }
         v.serialize(self)
     }
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
@@ -687,11 +694,19 @@ fn serialize_event<Ev: Serialize>(event: &Ev) -> Result<String, RemoteError> {
             message: e.0,
             payload: String::new(),
         })?;
-    serde_json::to_string(event).map_err(|e| RemoteError::Decode {
+    let json = serde_json::to_string(event).map_err(|e| RemoteError::Decode {
         target: "event",
         message: e.to_string(),
         payload: String::new(),
-    })
+    })?;
+    if json.bytes().any(|b| b == b'\n' || b == b'\r') {
+        return Err(RemoteError::Decode {
+            target: "event",
+            message: "serialized event contains unescaped line breaks".into(),
+            payload: String::new(),
+        });
+    }
+    Ok(json)
 }
 
 /// Handle to a running out-of-process `spectre-worker/v1` child process.

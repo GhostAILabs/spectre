@@ -128,6 +128,7 @@ class TestWorkerProtocol(unittest.TestCase):
             ("nan", {"n": float("nan")}, r"non-finite"),
             ("inf", {"n": float("inf")}, r"non-finite"),
             ("unsafe_int", {"n": 2**53}, r"safe-integer"),
+            ("unsafe_int_float", {"n": float(2**53)}, r"safe-integer"),
             ("tuple", (1, 2), r"tuple"),
             ("set", {1, 2}, r"set"),
             ("non_str_key", {1: "a"}, r"str dict keys"),
