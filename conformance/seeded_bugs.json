@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "description": "Canonical cross-language seeded-bug catalog proving Spectre's verifier catches known-broken machines with the exact expected ViolationKind across Rust, Python, and TypeScript.",
+  "bugs": [
+    {
+      "id": "invariant_breach_direct",
+      "category": "invariant",
+      "description": "Wallet balance drops below zero on an unchecked overdraw transition.",
+      "expected": {
+        "violation_kind": "invariant",
+        "rule": "non_negative_balance",
+        "min_trace_len": 1
+      }
+    },
+    {
+      "id": "invariant_breach_deep",
+      "category": "invariant",
+      "description": "Multi-stage pipeline exhausts credits only after 4 sequential transitions.",
+      "expected": {
+        "violation_kind": "invariant",
+        "rule": "credits_non_negative",
+        "min_trace_len": 4
+      }
+    },
+    {
+      "id": "unreachable_target",
+      "category": "reachability",
+      "description": "Target phase 'archived' can never be reached from the initial state.",
+      "expected": {
+        "violation_kind": "reachability",
+        "rule": "target_archived",
+        "min_trace_len": 0
+      }
+    },
+    {
+      "id": "deadlock_stuck_phase",
+      "category": "reachability",
+      "description": "Non-terminal phase 'stuck' has zero enabled transitions and cannot reach terminal 'done'.",
+      "expected": {
+        "violation_kind": "reachability",
+        "rule": "can_always_reach_terminal",
+        "min_trace_len": 2
+      }
+    },
+    {
+      "id": "transition_rule_breach",
+      "category": "post",
+      "description": "Buggy rollback transition decreases the monotonic version counter between prev and next.",
+      "expected": {
+        "violation_kind": "post",
+        "rule": "version_monotonic",
+        "min_trace_len": 2
+      }
+    },
+    {
+      "id": "pre_condition_breach",
+      "category": "pre",
+      "description": "Destructive delete_account event is enabled before authentication.",
+      "expected": {
+        "violation_kind": "pre",
+        "rule": "delete_requires_auth",
+        "min_trace_len": 1
+      }
+    },
+    {
+      "id": "phase_rule_breach",
+      "category": "invariant",
+      "description": "Phase-scoped invariant in_phase('paid') fails when an order transitions to 'paid' with amount == 0.",
+      "expected": {
+        "violation_kind": "invariant",
+        "rule": "paid_requires_positive_amount",
+        "min_trace_len": 1
+      }
+    },
+    {
+      "id": "bounded_starvation_failure",
+      "category": "reachability",
+      "description": "Worker enters an inescapable retry spin loop that never reaches terminal progress 'done'.",
+      "expected": {
+        "violation_kind": "reachability",
+        "rule": "progress_done",
+        "min_trace_len": 1
+      }
+    },
+    {
+      "id": "custom_state_key_bug_still_caught",
+      "category": "invariant",
+      "description": "State corruption hidden behind an incrementing auxiliary tick field is still caught when state_key projects the semantic state.",
+      "expected": {
+        "violation_kind": "invariant",
+        "rule": "not_corrupted",
+        "min_trace_len": 3
+      }
+    }
+  ]
+}

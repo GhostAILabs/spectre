@@ -4,6 +4,8 @@
 
 Every supported capability below is verified in CI by each language's native compiler and test runner against the shared vectors in [`conformance/spec.json`](../conformance/spec.json).
 
+Known-broken machines are also verified across Rust, Python, and TypeScript against the canonical seeded-bug catalog in [`conformance/seeded_bugs.json`](../conformance/seeded_bugs.json).
+
 Unsupported capabilities must be explicitly declared in [`conformance/unsupported.json`](../conformance/unsupported.json); runners fail closed on both unexpected failures and stale unsupported entries.
 
 | Capability | Vectors | Rust | Python | TypeScript | Description |

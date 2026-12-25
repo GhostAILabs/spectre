@@ -6,6 +6,8 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ### Added
 
+- **Cross-language seeded-bug test suite (`conformance/seeded_bugs.json`)**:
+  - Add a canonical catalog of 9 named known-broken machines covering every `ViolationKind` (`invariant`, `pre`, `post`, `reachability`), deep multi-step breaches, deadlocks, phase-scoped rules, spin-loop starvation, and custom `state_key` projection, verified identically across Rust (`crates/spectre/tests/seeded_bugs.rs`), TypeScript (`bindings/typescript/tests/seeded_bugs.test.ts`), and Python (`bindings/python/tests/test_seeded_bugs.py`), plus a Rust `System` duplicate-delivery test under `util::network::flaky()`.
 - **Cross-language worker RPC (`spectre-worker/v1`)**:
   - Rust (`interop` feature): add `spectre::interop::{Worker, Remote, RemoteState, RemoteError}` (Layer 1) to spawn out-of-process workers over NDJSON stdio with memoized transitions, per-RPC timeouts, bounded frames, fail-closed transport poisoning, and direct `#[derive(Machine)]` composition.
   - TypeScript (`spectre-fsm/worker`): add `serve()` with strict canonical JSON wire validation, `console` → `stderr` redirection, and zero internal imports.
