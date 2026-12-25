@@ -324,6 +324,50 @@ fn replay_violation_reports_initial_state_and_full_trajectory() {
 }
 
 #[test]
+fn replay_violation_honors_assumptions_in_steps() {
+    let init = VaultState {
+        phase: VaultPhase::Locked,
+        balance: 0,
+        failed_attempts: 0,
+    };
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: true,
+    };
+    // `Deposit(6)` would change the balance, but the assumption filters it out of the model.
+    let rules = vault_rules(&ctx).assume("no_deposit_of_six", |_s, ev| {
+        !matches!(ev, VaultEvent::Deposit(6))
+    });
+    let proof = Proof::with_ctx(init.clone(), ctx, vault_events, rules);
+    let trace = [
+        VaultEvent::Unlock,
+        VaultEvent::Deposit(6),
+        VaultEvent::Deposit(4),
+        VaultEvent::Deposit(7),
+    ];
+
+    let err = proof.replay(&trace).unwrap_err();
+    assert_eq!(err.rule, "balance_bounded");
+    assert_eq!(err.trace, trace);
+    assert_eq!(err.state.balance, 11, "6 was assumed away: 4 + 7");
+    assert_eq!(err.initial_state(), &init);
+
+    // One step per trace event; the assumed-away event does not advance state.
+    assert_eq!(err.steps.len(), 4);
+    assert_eq!(err.steps[1].event, VaultEvent::Deposit(6));
+    assert_eq!(err.steps[1].prev_state, err.steps[0].next_state);
+    assert_eq!(err.steps[1].next_state, err.steps[1].prev_state);
+    assert_eq!(err.steps[1].next_state.balance, 0);
+    assert_eq!(err.steps[2].prev_state.balance, 0);
+    assert_eq!(err.steps[2].next_state.balance, 4);
+    // The failing step reports the true state at failure.
+    assert_eq!(err.steps[3].prev_state.balance, 4);
+    assert_eq!(err.steps[3].next_state, *err.state);
+    let numbers: Vec<usize> = err.steps.iter().map(|s| s.step).collect();
+    assert_eq!(numbers, [1, 2, 3, 4]);
+}
+
+#[test]
 #[should_panic(expected = "verification failed with violation")]
 fn verify_assert_ok_panics_on_violation() {
     let init = VaultState {
