@@ -57,6 +57,9 @@ jobs:
         run: cargo test -p spectre-fsm
 
       - name: Test full workspace (--all-features, incl. conformance & api_surface)
+        env:
+          SPECTRE_REQUIRE_NODE: "1"
+          SPECTRE_REQUIRE_PYTHON: "1"
         run: cargo test --workspace --all-features
 
       - name: Install Z3 and run SMT differential soundness tests (Z3 + cvc5)

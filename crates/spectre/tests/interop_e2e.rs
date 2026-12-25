@@ -369,7 +369,13 @@ fn fail_closed_poisoning_timeout_unknown_unbound_and_unsafe_int() {
 
     let float_edge: Remote<serde_json::Value, f64, serde_json::Value> =
         worker.machine("edge_cases").unwrap();
-    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0_f64] {
+    for bad in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.0_f64,
+        9_007_199_254_740_992.0_f64,
+    ] {
         assert!(
             matches!(
                 float_edge.try_step(&init, &bad),

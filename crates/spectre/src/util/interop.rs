@@ -229,14 +229,31 @@ impl WorkerInner {
         req_json: &str,
     ) -> Result<T, RemoteError> {
         let timeout = self.timeout.lock().map(|d| *d).unwrap_or(DEFAULT_TIMEOUT);
-        let Some(deadline) = Instant::now().checked_add(timeout) else {
-            return Err(self.worker_err(op, "timeout deadline is not representable".into()));
-        };
         let mut guard = self.transport.lock().unwrap_or_else(|e| e.into_inner());
 
         if let Some(reason) = &guard.poisoned {
             return Err(self.worker_err(op, format!("worker transport poisoned: {reason}")));
         }
+
+        match guard.rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {}
+            Ok(Ok(Some(_))) => {
+                let msg = guard.poison("worker emitted unsolicited stdout frame".into());
+                return Err(self.worker_err(op, msg));
+            }
+            Ok(Ok(None)) | Err(mpsc::TryRecvError::Disconnected) => {
+                let msg = guard.poison("worker closed stdout unexpectedly (EOF)".into());
+                return Err(self.worker_err(op, msg));
+            }
+            Ok(Err(err)) => {
+                let msg = guard.poison(err);
+                return Err(self.worker_err(op, msg));
+            }
+        }
+
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return Err(self.worker_err(op, "timeout deadline is not representable".into()));
+        };
 
         let send_ok = guard
             .write_tx
@@ -443,6 +460,11 @@ impl StrictEventValidator {
         if !v.is_finite() {
             return Err(EventNumError(format!(
                 "non-finite float ({v}) is not valid JSON"
+            )));
+        }
+        if v.fract() == 0.0 && v.abs() > MAX_SAFE_JSON_INT as f64 {
+            return Err(EventNumError(format!(
+                "integral float {v} exceeds JSON safe-integer bounds (±{MAX_SAFE_JSON_INT})"
             )));
         }
         if v == 0.0 && v.is_sign_negative() {

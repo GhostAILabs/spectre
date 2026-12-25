@@ -139,14 +139,18 @@ function createLineHandler(machines) {
           if (out === undefined) {
             throw new TypeError("transition() returned undefined; return null to reject or [nextState, effects]");
           }
-          if (!Array.isArray(out) || out.length !== 2 || !Array.isArray(out[1])) {
-            throw new TypeError("transition() must return null or [nextState, effectsArray]");
+          if (!Array.isArray(out) || (out.length !== 1 && out.length !== 2)) {
+            throw new TypeError("transition() must return null, [nextState], or [nextState, effectsArray]");
+          }
+          const rawEffects = out.length === 1 || out[1] === undefined ? [] : out[1];
+          if (!Array.isArray(rawEffects)) {
+            throw new TypeError("transition() effects must be an array");
           }
           const stateJson = canonicalJson(out[0]);
           const normalized = JSON.parse(stateJson);
           const phase = String(machine._phase(normalized));
           const terminal = typeof machine._terminal === "function" ? Boolean(machine._terminal(normalized)) : false;
-          const effectsJson = canonicalJson(out[1]);
+          const effectsJson = canonicalJson(rawEffects);
           return `{"ok":true,"result":{"state":${stateJson},"phase":${JSON.stringify(phase)},"terminal":${terminal},"effects":${effectsJson}}}`;
         }
         case "crash": {

@@ -184,6 +184,22 @@ describe("spectre-worker/v1 (TypeScript)", () => {
     const forgot: any = handler({ op: "step", machine: "m", state: null, event: "forget" });
     expect(forgot.ok).toBe(false);
     expect(forgot.error).toMatch(/undefined/i);
+
+    const omittedFx = new Machine({
+      init: { n: 0 },
+      phase: () => "ready",
+      transition: (s: any) => [{ n: s.n + 1 }] as any,
+    });
+    const omittedResp: any = createWorkerHandler({ m: omittedFx })({
+      op: "step",
+      machine: "m",
+      state: { n: 0 },
+      event: "inc",
+    });
+    expect(omittedResp).toEqual({
+      ok: true,
+      result: { state: { n: 1 }, phase: "ready", terminal: false, effects: [] },
+    });
   });
 
   test("computes phase and terminal on normalized sorted-key wire state", () => {
