@@ -14,17 +14,31 @@ A state-machine library for writing production services and testing them with te
 
 ## Simple Example
 
-**Viewers can read, but only editors can write.** This rule from the [access-control example](examples/rust/access_controls/access_controls.rs) checks that a viewer’s session never emits `WriteOk`:
+**The bug.** Viewers can read, but only editors can write. Here’s a broken version of the [access-control example](examples/rust/access_controls/access_controls.rs):
+
+```rust
+use SessionState::{Viewer, Editor};
+use SessionEvent::{Read, Write};
+use SessionEffect::{ReadOk, WriteOk};
+
+match (s, ev) {
+    (Viewer | Editor, Read)  => Some((*s, vec![ReadOk])),
+    (Viewer | Editor, Write) => Some((*s, vec![WriteOk])),
+    // ...
+}
+```
+
+**The rule.** A viewer’s session must never emit `WriteOk`:
 
 ```rust
 let rules = RuleSet::<AccessControlMachine>::new()
     .forbid_effect_in(SessionPhase::Viewer, "viewers never emit WriteOk", |fx| {
-        *fx == Fx::WriteOk
+        *fx == SessionEffect::WriteOk
     });
-Proof::new(S::SignedOut, events, rules).verify(10_000).assert_ok();
+Proof::new(SessionState::SignedOut, events, rules).verify(10_000).assert_ok();
 ```
 
-**The bug.** Suppose `Write` accepts the same roles as `Read`. You supply the possible events. Spectre finds the sequence:
+**The counterexample:**
 
 ```text
 verification failed with violation:
@@ -36,14 +50,14 @@ FAIL [post] viewers never emit WriteOk: viewers never emit WriteOk
   note: 2 states explored, bounded
 ```
 
-**The fix.** The `diff` shows `Viewer` before and after `Write`. The role is correct, but the handler still returned `WriteOk`. Restrict the `Write` arm to editors:
+**The fix.** The `diff` shows `Viewer` before and after `Write`. The role is correct. The `Write` arm is too permissive:
 
 ```diff
-- (S::Viewer | S::Editor, Ev::Write) => Some((*s, vec![Fx::WriteOk])),
-+ (S::Editor, Ev::Write) => Some((*s, vec![Fx::WriteOk])),
+- (Viewer | Editor, Write) => Some((*s, vec![WriteOk])),
++ (Editor, Write) => Some((*s, vec![WriteOk])),
 ```
 
-Run the fixed test from the repository root. To reproduce the failure, swap the `+` line for the `-` line above.
+Run the fixed test from the repository root:
 
 ```sh
 cargo test -p spectre-examples --bin access-controls verify_access_controls
