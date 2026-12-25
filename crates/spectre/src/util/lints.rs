@@ -26,10 +26,14 @@ impl<M: Machine> RuleSet<M> {
     /// Add a lint hook warning if BFS discovered non-terminal dead-end states with no
     /// progress transitions (zero events or only self-loops).
     #[must_use]
-    pub fn warn_dead_ends(mut self) -> Self {
-        self.enable_dead_ends_check();
+    pub fn warn_dead_ends(self) -> Self {
         self.lint("warn_dead_ends", |report| {
-            if report.dead_end_states == 0 {
+            if report.is_fuzz_only() {
+                Err(
+                    "warn_dead_ends skipped in fuzz mode (dead-end detection requires BFS)"
+                        .to_owned(),
+                )
+            } else if report.dead_end_states == 0 {
                 Ok(())
             } else {
                 Err(format!(

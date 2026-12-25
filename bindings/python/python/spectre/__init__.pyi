@@ -559,7 +559,7 @@ class Machine(Generic[S, E, Fx, Ctx, Phase]):
 
 
 class LockOrderReport:
-    """Result returned by `util.concurrency.check_lock_order`."""
+    """Result returned by `check_lock_order`."""
 
     @property
     def ok(self) -> bool: ...
@@ -574,6 +574,22 @@ class LockOrderReport:
     def is_exhaustive(self) -> bool: ...
 
     def __str__(self) -> str: ...
+
+
+def check_lock_order(
+    init: S,
+    transition: TransitionFn[S, Any] | None = None,
+    events: Callable[[S], Iterable[E]] | None = None,
+    phase: Callable[[S], Phase] | None = None,
+    held: Callable[[S, E], Iterable[str]] | None = None,
+    requested: Callable[[S, E], Iterable[str]] | None = None,
+    *,
+    transitions: PhaseTransitions[S, Any, Phase] | None = None,
+    terminal: Callable[[S], bool] | None = None,
+    max_states: int = 10_000,
+) -> LockOrderReport:
+    """Verify resource acquisition order is acyclic and report exploration completeness."""
+    ...
 
 
 class BuiltIn:
@@ -885,31 +901,10 @@ class _UtilNetwork:
     def chaos() -> Network: ...
 
 
-class _UtilConcurrency:
-    """Concurrency verification utilities."""
-
-    @staticmethod
-    def check_lock_order(
-        init: S,
-        transition: TransitionFn[S, Any] | None = None,
-        events: Callable[[S], Iterable[E]] | None = None,
-        phase: Callable[[S], Phase] | None = None,
-        held: Callable[[S, E], Iterable[str]] | None = None,
-        requested: Callable[[S, E], Iterable[str]] | None = None,
-        *,
-        transitions: PhaseTransitions[S, Any, Phase] | None = None,
-        terminal: Callable[[S], bool] | None = None,
-        max_states: int = 10_000,
-    ) -> LockOrderReport:
-        """Verify resource acquisition order is acyclic and report exploration completeness."""
-        ...
-
-
 class util:
     """Utility helpers and preset configurations."""
 
     network: type[_UtilNetwork]
-    concurrency: type[_UtilConcurrency]
 
 
 class System(Machine[dict[str, Any], tuple[Any, ...], tuple[str, Any], None, str]):

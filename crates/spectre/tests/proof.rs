@@ -1,6 +1,6 @@
 #![cfg(feature = "verify")]
 
-use spectre::util::ensure;
+use spectre::verify::rules::ensure;
 use spectre::verify::{Proof, ReplayOutcome, RuleSet, VerifyResultExt, ViolationKind};
 use spectre::{HasPhase, Machine};
 

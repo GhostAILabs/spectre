@@ -2281,14 +2281,7 @@ const {
 } = createSmtModule({ getNative, Machine });
 
 const { createSystemModule } = require("./system.js");
-const { Network, System, util: systemUtil } = createSystemModule({ Machine, canonicalize });
-
-const util = Object.freeze({
-  network: systemUtil.network,
-  concurrency: Object.freeze({
-    checkLockOrder,
-  }),
-});
+const { Network, System, util } = createSystemModule({ Machine, canonicalize });
 
 module.exports = {
   Machine,
@@ -2296,6 +2289,7 @@ module.exports = {
   Network,
   System,
   util,
+  checkLockOrder,
   SmtProof,
   SmtProofBuilder,
   SmtReport,

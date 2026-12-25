@@ -2,7 +2,7 @@ use std::cell::Cell;
 
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
-use spectre::util::concurrency::check_lock_order as spectre_check_lock_order;
+use spectre::concurrency::check_lock_order as spectre_check_lock_order;
 
 use crate::convert::{
     ACTIVE_CTX, ContextGuard, InternedVal, PyMachine, PyVerifyContext, ensure_callable,

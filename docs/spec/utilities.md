@@ -50,7 +50,7 @@ An effect-only loop can therefore be a dead end without its event being dead.
 
 ## Lock order
 
-`spectre::util::concurrency::check_lock_order(init, ctx, events, held, requested, max_states)` (`util.concurrency.check_lock_order` in Python, `util.concurrency.checkLockOrder` in TypeScript) returns a `LockOrderReport<R>` with the graph, optional cycle, `states_explored`, and `exhaustive`. For each reachable `(state, event)` explored by BFS, it adds an edge from every lock returned by `held(state, event)` to every lock returned by `requested(state, event)`.
+`spectre::concurrency::check_lock_order(init, ctx, events, held, requested, max_states)` returns a `LockOrderReport<R>` with the graph, optional cycle, `states_explored`, and `exhaustive`. For each reachable `(state, event)` explored by BFS, it adds an edge from every lock returned by `held(state, event)` to every lock returned by `requested(state, event)`.
 
 Check both `report.is_ok()` (equivalent to `report.cycle.is_none()`) and `report.is_exhaustive()` before relying on an acyclic result.
 

@@ -1,8 +1,8 @@
 #![cfg(feature = "verify")]
 
 use spectre::graph::{DEFAULT_MAX_STATES, PhaseGraph};
-use spectre::util::ensure;
 use spectre::verify::engine::{self, shrink_trace, verify as verify_from_seeds};
+use spectre::verify::rules::ensure;
 use spectre::verify::{
     Mode, Proof, RuleSet, VerifyConfig, VerifyReport, VerifyResult, VerifyResultExt, ViolationKind,
 };

@@ -1,4 +1,4 @@
-use spectre::util::concurrency::{LockOrderReport, check_lock_order};
+use spectre::concurrency::{LockOrderReport, check_lock_order};
 use spectre::{HasPhase, Machine};
 
 // Ordered lock pool with LOCK_COUNT locks stored as a bitmask.

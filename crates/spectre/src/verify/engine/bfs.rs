@@ -805,6 +805,7 @@ where
         assumptions: rules.assumption_names(),
         lints,
         violation: None,
+        fuzz_only: false,
     };
     let diag = RunDiagnostics {
         phase_rule_hits: local_phase_hits,

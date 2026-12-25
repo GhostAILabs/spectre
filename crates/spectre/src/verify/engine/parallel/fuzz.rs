@@ -78,6 +78,7 @@ where
                 assumptions: rules.assumption_names(),
                 lints: Vec::new(),
                 violation: None,
+                fuzz_only: true,
             },
             phases,
             RunDiagnostics {
@@ -143,6 +144,7 @@ where
             assumptions: rules.assumption_names(),
             lints: Vec::new(),
             violation: None,
+            fuzz_only: true,
         };
         return Ok((
             report,
@@ -316,6 +318,7 @@ where
         assumptions: rules.assumption_names(),
         lints: Vec::new(),
         violation: None,
+        fuzz_only: true,
     };
     Ok((report, phases, diag))
 }

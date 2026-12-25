@@ -272,6 +272,7 @@ where
         assumptions: rules.assumption_names(),
         lints: Vec::new(),
         violation: None,
+        fuzz_only: true,
     };
     let diag = RunDiagnostics {
         phase_rule_hits: local_phase_hits,

@@ -26,6 +26,8 @@ use crate::{HasPhase, Machine, MachinePhase};
 use super::engine::fxhash::FxHashMap;
 use super::report::{LintWarning, VerifyReport, Violation, ViolationKind};
 
+pub use crate::util::rules::ensure;
+
 /// Outcome returned by a [`RuleSet`] invariant, pre-condition, or post-condition closure.
 ///
 /// Implemented for:
@@ -230,7 +232,6 @@ pub struct RuleSet<M: Machine> {
     pub(crate) lints: Vec<LintRule<M>>,
     pub(crate) phase_rule_triggers: Vec<(Cow<'static, str>, PhaseRuleTrigger<MachinePhase<M>>)>,
     pub(crate) check_vacuous_rules: bool,
-    pub(crate) check_dead_ends: bool,
     pub(crate) event_formatter: Option<EventFormatter<M>>,
 }
 
@@ -270,7 +271,6 @@ impl<M: Machine> RuleSet<M> {
             lints: Vec::new(),
             phase_rule_triggers: Vec::new(),
             check_vacuous_rules: false,
-            check_dead_ends: false,
             event_formatter: None,
         }
     }
@@ -282,11 +282,6 @@ impl<M: Machine> RuleSet<M> {
         trigger: PhaseRuleTrigger<MachinePhase<M>>,
     ) {
         self.phase_rule_triggers.push((name, trigger));
-    }
-
-    /// Enable non-terminal dead-end tracking for built-in `warn_dead_ends` lint.
-    pub(crate) fn enable_dead_ends_check(&mut self) {
-        self.check_dead_ends = true;
     }
 
     /// Enable vacuous phase-rule tracking for built-in `warn_vacuous_rules` lint.
@@ -323,12 +318,6 @@ impl<M: Machine> RuleSet<M> {
     #[inline]
     pub(crate) fn has_liveness_targets(&self) -> bool {
         !self.liveness_targets.is_empty()
-    }
-
-    /// Returns `true` when [`Self::warn_dead_ends`] is enabled on this `RuleSet`.
-    #[inline]
-    pub(crate) fn checks_dead_ends(&self) -> bool {
-        self.check_dead_ends
     }
 
     /// Returns `true` when vacuous-rule tracking is active for this `RuleSet`.

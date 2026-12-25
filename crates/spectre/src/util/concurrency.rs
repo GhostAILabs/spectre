@@ -393,7 +393,7 @@ where
 ///
 /// ```
 /// use spectre::{HasPhase, Machine};
-/// use spectre::util::concurrency::check_lock_order;
+/// use spectre::concurrency::check_lock_order;
 ///
 /// #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 /// enum LockState { Free, HoldA, HoldAB }

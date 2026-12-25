@@ -536,6 +536,18 @@ export type LockOrderResult<Resource> =
       isExhaustive: boolean;
     };
 
+export function checkLockOrder<
+  S,
+  E,
+  Fx = unknown,
+  Resource = string,
+  Ctx = undefined,
+  Phase = unknown,
+  PhaseKey = never,
+>(
+  options: CheckLockOrderOptions<S, E, Fx, Resource, Ctx, Phase, PhaseKey>
+): LockOrderResult<Resource>;
+
 // ---------------------------------------------------------------------------
 // SMT Symbolic Inductive Safety Prover (`spectre::smt`)
 // ---------------------------------------------------------------------------
@@ -782,25 +794,9 @@ export interface UtilNetwork {
   chaos(): Network;
 }
 
-/** Concurrency verification utilities. */
-export interface UtilConcurrency {
-  checkLockOrder<
-    S,
-    E,
-    Fx = unknown,
-    Resource = string,
-    Ctx = undefined,
-    Phase = unknown,
-    PhaseKey = never,
-  >(
-    options: CheckLockOrderOptions<S, E, Fx, Resource, Ctx, Phase, PhaseKey>
-  ): LockOrderResult<Resource>;
-}
-
 /** Utility helpers and preset configurations. */
 export declare const util: {
   readonly network: UtilNetwork;
-  readonly concurrency: UtilConcurrency;
 };
 
 /** Per-node snapshot inside a `SystemState`. */

@@ -458,6 +458,8 @@ pub struct VerifyReport<M: Machine> {
     pub lints: Vec<LintWarning>,
     /// Optional counterexample when constructed from a failed verification result.
     pub violation: Option<Violation<M>>,
+    /// Internal flag set when verification ran in fuzz-only mode (no BFS pass).
+    pub(crate) fuzz_only: bool,
 }
 
 impl<M: Machine> Default for VerifyReport<M> {
@@ -476,6 +478,7 @@ impl<M: Machine> Default for VerifyReport<M> {
             assumptions: Vec::new(),
             lints: Vec::new(),
             violation: None,
+            fuzz_only: false,
         }
     }
 }
@@ -496,6 +499,7 @@ impl<M: Machine> Clone for VerifyReport<M> {
             assumptions: self.assumptions.clone(),
             lints: self.lints.clone(),
             violation: self.violation.clone(),
+            fuzz_only: self.fuzz_only,
         }
     }
 }
@@ -565,6 +569,12 @@ impl<M: Machine> VerifyReport<M> {
     #[must_use]
     pub const fn is_ok(&self) -> bool {
         self.violation.is_none() && self.states_explored > 0
+    }
+
+    /// Returns `true` when verification ran in fuzz-only mode (no BFS pass).
+    #[must_use]
+    pub(crate) const fn is_fuzz_only(&self) -> bool {
+        self.fuzz_only
     }
 
     /// Returns `true` when one or more advisory lint warnings were recorded.

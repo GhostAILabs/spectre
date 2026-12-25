@@ -523,6 +523,7 @@ fn finalize_inline_prefix_bfs<M: Machine>(
             assumptions: rules.assumption_names(),
             lints: Vec::new(),
             violation: None,
+            fuzz_only: false,
         },
         prefix.phases,
         RunDiagnostics {
@@ -727,6 +728,7 @@ fn merge_parallel_outputs_and_finalize<M: Machine>(
         assumptions: rules.assumption_names(),
         lints: Vec::new(),
         violation: None,
+        fuzz_only: false,
     };
     Ok((report, prefix.phases, diag))
 }

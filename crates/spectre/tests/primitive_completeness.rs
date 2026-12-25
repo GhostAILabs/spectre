@@ -6,11 +6,11 @@
 //!    machines (pass + counterexample + multiple targets + parallel wide frontier).
 //! 3. Parallel-safe BFS stat trackers (`count_transitions`, `track_max`) determinism across
 //!    single-threaded and parallel BFS, `.lint(...)` visibility, and JSON/pretty formatting.
-//! 4. Clean resolution of `spectre::util::concurrency::check_lock_order`.
+//! 4. Clean resolution of `spectre::verify::rules::concurrency::check_lock_order_report`.
 
-use spectre::util::concurrency::{Cycle, LockOrderReport, check_lock_order};
-use spectre::util::ensure;
+use spectre::concurrency::{Cycle, LockOrderReport, check_lock_order};
 use spectre::verify::engine;
+use spectre::verify::rules::ensure;
 use spectre::verify::{Mode, RuleSet, VerifyConfig, VerifyResult, ViolationKind};
 use spectre::{HasPhase, Machine, MachinePhase, Phase};
 
@@ -853,7 +853,7 @@ fn stat_trackers_are_deterministic_across_seq_parallel_keyed_and_visible_to_lint
 }
 
 // ============================================================================
-// 4. `spectre::util::concurrency` Resolution Verification
+// 4. `spectre::verify::rules::concurrency` Re-export Verification
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

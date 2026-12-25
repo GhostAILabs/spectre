@@ -22,7 +22,7 @@ from ._native import (
     VerifyReport,
     Violation,
     Z3,
-    check_lock_order as _native_check_lock_order,
+    check_lock_order,
 )
 from ._smt_types import (
     Bool as _SmtBool,
@@ -559,15 +559,6 @@ class Actor:
         return self.run().__await__()
 
 
-class _UtilConcurrency:
-    """Concurrency verification utilities."""
-
-    check_lock_order = staticmethod(_native_check_lock_order)
-
-
-util.concurrency = _UtilConcurrency
-
-
 __all__ = [
     "Actor",
     "AsyncioDriver",
@@ -595,6 +586,7 @@ __all__ = [
     "Violation",
     "ViolationKind",
     "Z3",
+    "check_lock_order",
     "smt",
     "util",
 ]

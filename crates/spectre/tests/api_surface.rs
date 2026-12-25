@@ -10,8 +10,8 @@ use core::task::{Context, Poll, Waker};
 
 use std::collections::VecDeque;
 
+use spectre::concurrency::check_lock_order;
 use spectre::driver::fn_driver;
-use spectre::util::concurrency::check_lock_order;
 use spectre::verify::engine::verify_parallel;
 use spectre::verify::{Proof, RuleSet, VerifyConfig, VerifyResultExt};
 use spectre::{Actor, Machine, Phase};
