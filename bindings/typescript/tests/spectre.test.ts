@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import * as spectre from "../index";
 import { checkLockOrder, Machine } from "../index";
 
@@ -2503,6 +2504,86 @@ describe("state identity soundness", () => {
     // Hidden element vs. a real hole at the same index.
     const holes = run(["a", "hole"], (s) => (1 in s ? "full" : "hole"));
     expect(holes.lints.map((w) => w.rule)).toContain("state_key_soundness");
+  });
+
+  test("stateKey class states: nested Map / Set from another realm keep their contents", () => {
+    // Seeded bug: members were walked only for `instanceof Map` / `Set`, which a
+    // collection created in another realm fails, so its entries were dropped and
+    // states differing only inside it were interned as one.
+    const foreign = (kind: "Map" | "Set", ev: string): any =>
+      vm.runInNewContext(
+        kind === "Map" ? "(ev) => new Map([['k', { tag: ev }]])" : "(ev) => new Set([ev])"
+      )(ev);
+    class Holder {
+      constructor(readonly n: number, readonly coll: any) {}
+    }
+    expect(foreign("Map", "a") instanceof Map).toBe(false);
+    for (const kind of ["Map", "Set"] as const) {
+      const read = (s: Holder): string =>
+        kind === "Map" ? s.coll.get("k").tag : [...s.coll][0];
+      const rep = new Machine<Holder, string>({
+        init: new Holder(0, foreign(kind, "a")),
+        transition: (s, ev) => (s.n < 3 ? [new Holder(s.n + 1, foreign(kind, ev)), []] : null),
+        events: ["a", "b"],
+        phase: read,
+        stateKey: (s) => s.n,
+      }).verify(100);
+      expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
+    }
+  });
+
+  test("stateKey class states: Symbol.toStringTag cannot hide internal state", () => {
+    // Seeded bug: "has hidden state" was read off `Object.prototype.toString`, so a
+    // WeakMap / Promise / Error tagged as `Object` lost its identity and two states
+    // holding different ones merged.
+    const KEY = {};
+    const disguised = (ev: string): any => {
+      const wm = new WeakMap([[KEY, ev]]);
+      Object.defineProperty(wm, Symbol.toStringTag, { value: "Object" });
+      return wm;
+    };
+    expect(Object.prototype.toString.call(disguised("a"))).toBe("[object Object]");
+    class Holder {
+      constructor(readonly n: number, readonly wm: WeakMap<object, string>) {}
+    }
+    const rep = new Machine<Holder, string>({
+      init: new Holder(0, disguised("a")),
+      transition: (s, ev) => (s.n < 3 ? [new Holder(s.n + 1, disguised(ev)), []] : null),
+      events: ["a", "b"],
+      phase: (s) => s.wm.get(KEY)!,
+      stateKey: (s) => s.n,
+    }).verify(100);
+    expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
+  });
+
+  test("stateKey class states: shared nested objects are described once", () => {
+    // Seeded bug: every route to a shared member re-described it, so a layered DAG
+    // cost 2^depth walks (and a key of that size). 60 layers would never finish.
+    class Layer {
+      left: Layer | null;
+      right: Layer | null;
+      constructor(next: Layer | null, readonly n: number) {
+        this.left = next;
+        this.right = next;
+      }
+    }
+    const dag = (n: number): Layer => {
+      let layer = new Layer(null, n);
+      for (let i = 0; i < 60; i++) layer = new Layer(layer, n);
+      return layer;
+    };
+    const rep = new Machine<Layer, string>({
+      init: dag(0),
+      // `same` rebuilds an equal DAG: still the same state, not progress.
+      transition: (s, ev) =>
+        ev === "same" ? [dag(s.n), []] : s.n < 3 ? [dag(s.n + 1), []] : null,
+      events: ["inc", "same"],
+      phase: () => "p",
+      stateKey: (s) => s.n,
+    }).verify(100);
+    expect(rep.exhaustive).toBe(true);
+    expect(rep.statesExplored).toBe(4);
+    expect(rep.lints.map((w) => w.rule)).not.toContain("state_key_soundness");
   });
 
   test("stateKey class states: cyclic states are interned without overflowing", () => {

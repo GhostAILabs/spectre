@@ -2,6 +2,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { types: utilTypes } = require("node:util");
 
 let _nativeCache = null;
 
@@ -331,22 +332,29 @@ function refId(value) {
   return id;
 }
 
-/** False when following own enumerable properties / Map / Set members revisits an ancestor. */
-function isAcyclic(value, path) {
+/**
+ * False when following own enumerable properties / Map / Set members revisits an
+ * ancestor. `acyclic` collects the objects already proven cycle-free: such an object
+ * cannot reach any of its ancestors either (that would be a cycle through itself), so
+ * the answer holds on every later path and shared sub-objects are walked once.
+ */
+function isAcyclic(value, path, acyclic) {
   if (typeof value !== "object" || value === null) return true;
+  if (acyclic.has(value)) return true;
   if (path.has(value)) return false;
   path.add(value);
   let ok = true;
-  if (value instanceof Map) {
-    for (const [k, v] of value) {
-      if (!isAcyclic(k, path) || !isAcyclic(v, path)) {
+  // Brand checks, not `instanceof`: a Map / Set from another realm has members too.
+  if (utilTypes.isMap(value)) {
+    for (const [k, v] of MAP_ENTRIES.call(value)) {
+      if (!isAcyclic(k, path, acyclic) || !isAcyclic(v, path, acyclic)) {
         ok = false;
         break;
       }
     }
-  } else if (value instanceof Set) {
-    for (const v of value) {
-      if (!isAcyclic(v, path)) {
+  } else if (utilTypes.isSet(value)) {
+    for (const v of SET_VALUES.call(value)) {
+      if (!isAcyclic(v, path, acyclic)) {
         ok = false;
         break;
       }
@@ -354,14 +362,32 @@ function isAcyclic(value, path) {
   }
   if (ok) {
     for (const k of Object.keys(value)) {
-      if (!isAcyclic(value[k], path)) {
+      if (!isAcyclic(value[k], path, acyclic)) {
         ok = false;
         break;
       }
     }
   }
   path.delete(value);
+  if (ok) acyclic.add(value);
   return ok;
+}
+
+// The intrinsic iterators read the internal slots directly, so they work on a Map /
+// Set from any realm and ignore an overridden `entries` / `Symbol.iterator`.
+const MAP_ENTRIES = Map.prototype.entries;
+const SET_VALUES = Set.prototype.values;
+
+/** Per-walk bookkeeping shared by `opaqueShape` and `memberShape`. */
+function newShapeWalk(shapeIds = new Map()) {
+  return {
+    shapeIds, // full nested shape -> short id; outlives the walk when passed in
+    path: [], // enclosing objects, outermost first
+    onPath: new Set(), // same objects, for `isAcyclic`
+    acyclic: new Set(), // objects proven cycle-free during this walk
+    memo: new Map(), // finished shapes that do not depend on the path
+    backRefs: 0, // `#back` references emitted so far
+  };
 }
 
 /**
@@ -380,24 +406,28 @@ function isAcyclic(value, path) {
  * Promise, Error, ...). A reference back to an enclosing object is recorded as its
  * depth, so cycles terminate and equal cyclic structures get equal shapes.
  */
-function opaqueShape(value, path = []) {
-  path.push(value);
+function opaqueShape(value, walk = newShapeWalk()) {
+  walk.path.push(value);
+  walk.onPath.add(value);
   const isArray = Array.isArray(value);
   let out = isArray ? `[${value.length}]{` : "{";
-  if (value instanceof Map) {
-    for (const [k, v] of value) out += `${memberShape(k, path)}=>${memberShape(v, path)},`;
+  if (utilTypes.isMap(value)) {
+    for (const [k, v] of MAP_ENTRIES.call(value)) {
+      out += `${memberShape(k, walk)}=>${memberShape(v, walk)},`;
+    }
     out += "|";
-  } else if (value instanceof Set) {
-    for (const v of value) out += `${memberShape(v, path)},`;
+  } else if (utilTypes.isSet(value)) {
+    for (const v of SET_VALUES.call(value)) out += `${memberShape(v, walk)},`;
     out += "|";
   }
   for (const k of Reflect.ownKeys(value)) {
     const isElement = isArray && typeof k === "string" && isArrayIndexKey(k);
     if (!isElement && !Object.prototype.propertyIsEnumerable.call(value, k)) continue;
     const name = typeof k === "symbol" ? `#sym(${refId(k)})` : JSON.stringify(k);
-    out += `${name}:${memberShape(value[k], path)},`;
+    out += `${name}:${memberShape(value[k], walk)},`;
   }
-  path.pop();
+  walk.path.pop();
+  walk.onPath.delete(value);
   return out + "}";
 }
 
@@ -408,13 +438,73 @@ const VISIBLE_OBJECT_TAGS = new Set([
   "[object Set]",
 ]);
 
-function memberShape(v, path) {
+/**
+ * True when `v` may keep state in internal slots that no property shows, i.e. it is
+ * anything but a plain object / class instance / Array / Map / Set. The brand checks
+ * read the internal slots themselves, so a `Symbol.toStringTag` cannot disguise a
+ * WeakMap, Promise, Error, ... as a plain object. The tag is still consulted for
+ * exotic objects that have no brand check (WeakRef, Intl.*, ...): there it can only
+ * be missing or wrong in the safe direction for an object that does not lie.
+ */
+function hasHiddenState(v) {
+  if (Array.isArray(v) && !utilTypes.isProxy(v)) return false;
+  if (utilTypes.isMap(v) || utilTypes.isSet(v)) return false;
+  return (
+    utilTypes.isProxy(v) ||
+    utilTypes.isWeakMap(v) ||
+    utilTypes.isWeakSet(v) ||
+    utilTypes.isPromise(v) ||
+    utilTypes.isNativeError(v) ||
+    utilTypes.isDate(v) ||
+    utilTypes.isRegExp(v) ||
+    utilTypes.isAnyArrayBuffer(v) ||
+    utilTypes.isArrayBufferView(v) ||
+    utilTypes.isBoxedPrimitive(v) ||
+    utilTypes.isGeneratorObject(v) ||
+    utilTypes.isMapIterator(v) ||
+    utilTypes.isSetIterator(v) ||
+    utilTypes.isArgumentsObject(v) ||
+    utilTypes.isModuleNamespaceObject(v) ||
+    utilTypes.isExternal(v) ||
+    !VISIBLE_OBJECT_TAGS.has(Object.prototype.toString.call(v))
+  );
+}
+
+function memberShape(v, walk) {
   const t = typeof v;
   if (t === "function" || t === "symbol") return `#ref(${refId(v)})`;
   if (t !== "object" || v === null) return canonicalize(v);
-  const depth = path.indexOf(v);
-  if (depth !== -1) return `#back(${depth})`;
-  if (isAcyclic(v, new Set(path))) {
+  const depth = walk.path.indexOf(v);
+  if (depth !== -1) {
+    walk.backRefs++;
+    return `#back(${depth})`;
+  }
+  // A shape with no `#back` reference in it does not depend on where it was reached
+  // from, so an object shared by several members (a DAG) is described once instead
+  // of once per route to it.
+  const known = walk.memo.get(v);
+  if (known !== undefined) return known;
+  const backRefsBefore = walk.backRefs;
+  let shape = describeMember(v, walk);
+  if (walk.backRefs === backRefsBefore) {
+    // Stand in a short id for the full text, so a shape repeated along many routes
+    // does not make the enclosing key grow exponentially either. Equal text gets an
+    // equal id, so equal-but-separate objects still describe the same.
+    if (shape.startsWith("#obj(")) {
+      let id = walk.shapeIds.get(shape);
+      if (id === undefined) {
+        id = walk.shapeIds.size + 1;
+        walk.shapeIds.set(shape, id);
+      }
+      shape = `#shape(${id})`;
+    }
+    walk.memo.set(v, shape);
+  }
+  return shape;
+}
+
+function describeMember(v, walk) {
+  if (isAcyclic(v, walk.onPath, walk.acyclic)) {
     try {
       return canonicalize(v);
     } catch (err) {
@@ -423,12 +513,8 @@ function memberShape(v, path) {
   }
   const proto = Object.getPrototypeOf(v);
   const protoPart = proto === null ? 0 : refId(proto);
-  // Anything but a plain object / class instance / Array / Map / Set may keep state in
-  // internal slots that no property shows, so it also keeps its own identity.
-  const hidden = VISIBLE_OBJECT_TAGS.has(Object.prototype.toString.call(v))
-    ? ""
-    : `#ref(${refId(v)})`;
-  return `#obj(${protoPart},${hidden}${opaqueShape(v, path)})`;
+  const hidden = hasHiddenState(v) ? `#ref(${refId(v)})` : "";
+  return `#obj(${protoPart},${hidden}${opaqueShape(v, walk)})`;
 }
 const PREVIEW_RUNNER_ID = Symbol("spectre.previewRunnerId");
 let nextRunnerId = 1;
@@ -451,6 +537,7 @@ function createInterner(opaqueKeyFn = null) {
   const byRef = opaqueKeyFn !== null ? new WeakMap() : null;
   const opaqueIds = opaqueKeyFn !== null ? new Set() : null;
   const protoIds = opaqueKeyFn !== null ? new WeakMap() : null;
+  const shapeIds = opaqueKeyFn !== null ? new Map() : null;
   let nextProtoId = 1;
   const opaqueKey = (value) => {
     const proto = Object.getPrototypeOf(value);
@@ -463,7 +550,7 @@ function createInterner(opaqueKeyFn = null) {
       }
     }
     const userKey = canonicalize(opaqueKeyFn(value));
-    return `#keyed(${protoId},${userKey},${opaqueShape(value)})`;
+    return `#keyed(${protoId},${userKey},${opaqueShape(value, newShapeWalk(shapeIds))})`;
   };
   const internOpaque = (value) => {
     const key = opaqueKey(value);

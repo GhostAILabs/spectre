@@ -2383,16 +2383,24 @@ class TestEnvelopeKeyRegressions(unittest.TestCase):
 
         # Seeded bug: slots were read from `__slots__`, which is an exhausted iterator
         # here, so the filled `extra` slot went unseen and distinct messages merged.
-        class IterSlotted(Msg):
-            __slots__ = iter(("extra",))
+        # The class is itself a dataclass with only `object` above it, so nothing but
+        # the slot scan can notice `extra`.
+        @dataclasses.dataclass
+        class IterSlotted:
+            __slots__ = iter(("kind", "extra"))
+            kind: str
 
-            def __init__(self, kind: str, extra: int) -> None:
-                super().__init__(kind)
-                self.extra = extra
-
-        self.assertEqual(
-            self._dedup_keys(IterSlotted("m", 1), IterSlotted("m", 2)), [None, None]
-        )
+        self.assertFalse(isinstance(IterSlotted.__slots__, (tuple, list, str)))
+        self.assertEqual(list(IterSlotted.__slots__), [])
+        i1, i2 = IterSlotted("m"), IterSlotted("m")
+        # Only declared fields are set: the slot scan finds nothing extra, so they merge.
+        slot_keys = self._dedup_keys(i1, i2)
+        self.assertIsNotNone(slot_keys[0])
+        self.assertEqual(slot_keys[0], slot_keys[1])
+        i2.extra = 2  # type: ignore[attr-defined]
+        self.assertEqual(self._dedup_keys(i1, i2), [slot_keys[0], None])
+        i1.extra = 1  # type: ignore[attr-defined]
+        self.assertEqual(self._dedup_keys(i1, i2), [None, None])
 
         l1, l2 = ListBacked("m"), ListBacked("m")
         l2.append(1)
