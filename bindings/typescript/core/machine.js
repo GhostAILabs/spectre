@@ -187,7 +187,9 @@ function canonicalize(value) {
   if (Array.isArray(value)) {
     const len = value.length;
     if (len === 0) return "[]";
-    if (len === 1) return `[${canonicalize(value[0])}]`;
+    // Sparse holes (`[ , ]`) are distinct from explicit `[undefined]`.
+    const item = (i) => (i in value ? canonicalize(value[i]) : "#hole");
+    if (len === 1) return `[${item(0)}]`;
     if (len === 2) {
       const a = value[0];
       const b = value[1];
@@ -201,12 +203,12 @@ function canonicalize(value) {
       ) {
         return `[${a},${b}]`;
       }
-      return `[${canonicalize(a)},${canonicalize(b)}]`;
+      return `[${item(0)},${item(1)}]`;
     }
     let out = "[";
     for (let i = 0; i < len; i++) {
       if (i > 0) out += ",";
-      out += canonicalize(value[i]);
+      out += item(i);
     }
     return out + "]";
   }
@@ -1130,7 +1132,7 @@ class Actor {
         : undefined;
     this._ctx = this._machine ? this._machine._ctx : options.ctx;
     this._historyLimit = historyLimit;
-    this._checkRules = options.checkRules !== false;
+    this._checkRules = options.checkRules === true;
     this._history = [];
     this._actorId = nextRunnerId++;
     this._revision = 0;
@@ -2168,7 +2170,7 @@ class Machine {
   }
 
   replay(trace) {
-    const a = this.actor();
+    const a = this.actor({ checkRules: true });
     const effects = [];
     for (const event of trace) {
       const outcome = a.step(event);

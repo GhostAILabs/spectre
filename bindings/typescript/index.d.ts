@@ -278,6 +278,7 @@ export type MachineOptions<
 export interface ActorOptions<S = unknown> {
   init?: S;
   historyLimit?: number;
+  /** Check the machine's safety rules on every step. Default `false`: like Rust, an actor only runs transitions. */
   checkRules?: boolean;
   maxEffectSteps?: number;
 }

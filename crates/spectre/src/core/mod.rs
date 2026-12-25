@@ -9,6 +9,7 @@
 
 pub mod driver;
 pub mod machine;
+pub(crate) mod sampling;
 pub mod system;
 
 #[cfg(feature = "smt")]

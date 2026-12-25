@@ -604,6 +604,22 @@ class TestSpectrePy(unittest.TestCase):
         ):
             bounded_report.assert_ok()
 
+        # A zero-budget run explored nothing, so even the bounded assertion must reject it
+        # (matching Rust `assert_ok_bounded()`), while pure fuzz with the same budget passes.
+        zero_model = spectre.Machine(
+            {"n": 0},
+            transition=lambda s, _ev: ({"n": s["n"] + 1}, []),
+            events=lambda _s: ["inc"],
+            phase=lambda s: s["n"],
+        )
+        zero_report = zero_model.verify(0)
+        self.assertEqual(zero_report.states_explored, 0)
+        for kwargs in ({}, {"exhaustive": False, "allow_lints": True}):
+            with self.assertRaisesRegex(AssertionError, "explored 0 states"):
+                zero_report.assert_ok(**kwargs)
+        fuzzed = zero_model.verify(0, fuzz=spectre.FuzzOptions(iterations=4, max_steps=4, rng_seed=1))
+        self.assertIs(fuzzed.assert_ok(exhaustive=False, allow_lints=True), fuzzed)
+
         # Failing report raises AssertionError with formatted violation trace and seed_index.
         fail_report = (
             spectre.Machine(
@@ -717,10 +733,11 @@ class TestSpectrePy(unittest.TestCase):
         # Invalid initial state fails immediately
         with self.assertRaisesRegex(AssertionError, r"FAIL \[invariant\] refunded_le_captured"):
             buggy_model.actor(
-                init={"status": "captured", "amount": 100, "captured": 10, "refunded": 20}
+                init={"status": "captured", "amount": 100, "captured": 10, "refunded": 20},
+                check_rules=True,
             )
 
-        actor = buggy_model.actor()
+        actor = buggy_model.actor(check_rules=True)
         self.assertIsInstance(actor, spectre.Actor)
         self.assertEqual(actor.phase, "pending")
         self.assertEqual(actor.trace, [])
@@ -800,7 +817,7 @@ class TestSpectrePy(unittest.TestCase):
         self.assertEqual(bounded.trace, ["inc", "dec"])
 
         # Transactional preview -> commit / rollback + validate
-        tx = model.actor(init={"count": 5})
+        tx = model.actor(init={"count": 5}, check_rules=True)
         prev = tx.state
         p1 = tx.preview("inc")
         self.assertTrue(p1.accepted)
@@ -880,8 +897,8 @@ class TestSpectrePy(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, r"FAIL \[invariant\] non_negative"):
             tx.validate({"count": -1})
 
-        # check_rules=False skips invariant checks
-        unchecked = model.actor(check_rules=False)
+        # Like Rust, an actor skips rule checks unless asked: check_rules defaults to False
+        unchecked = model.actor()
         nxt_bad, _ = unchecked.preview("bad")
         self.assertEqual(nxt_bad, {"count": -1})
         out_bad = unchecked.step("bad")
@@ -1066,7 +1083,7 @@ class TestTransitionNoneRejection(unittest.TestCase):
         self.assertEqual(rep_fail.violation.kind, "post")
         self.assertEqual(rep_fail.violation.rule, "must_handle_ignored")
         with self.assertRaises(AssertionError):
-            strict.actor().step("ignored")
+            strict.actor(check_rules=True).step("ignored")
 
     def test_empty_exploration_lint_without_state_key(self) -> None:
         empty_model = spectre.Machine(
@@ -1703,7 +1720,7 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(rust_bfs_fail.transitions_explored, 0)
 
         # Actor also skips `post_accepted` on rejected `None` steps and enforces it on accepted steps.
-        actor = fail_model.actor()
+        actor = fail_model.actor(check_rules=True)
         rej = actor.step("rejected")
         self.assertFalse(rej.accepted)
         acc = actor.step("accept")
@@ -1739,7 +1756,7 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
             def handle(self, _fx: Any) -> None:
                 return None
 
-        actor = machine.actor(RecoverDriver())
+        actor = machine.actor(RecoverDriver(), check_rules=True)
         with self.assertRaisesRegex(AssertionError, r"FAIL \[pre\] no_bad"):
             await actor.run()
         self.assertEqual(actor.pending_events, [])

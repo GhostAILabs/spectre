@@ -25,6 +25,22 @@ impl<M: Machine> RuleSet<M> {
 
     /// Add a lint hook warning if BFS discovered non-terminal dead-end states with no
     /// progress transitions (zero events or only self-loops).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+    /// # use count::*;
+    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+    /// use spectre::verify::{Proof, RuleSet};
+    ///
+    /// // With increments of 2 only, `N(2)` is non-terminal yet cannot move.
+    /// let rules = RuleSet::<Count>::new().warn_dead_ends();
+    /// let report = Proof::new(N(0), |_| vec![2], rules).verify(100).unwrap();
+    ///
+    /// assert_eq!(report.dead_end_states, 1);
+    /// assert_eq!(report.lints[0].rule, "warn_dead_ends");
+    /// ```
     #[must_use]
     pub fn warn_dead_ends(self) -> Self {
         self.lint("warn_dead_ends", |report| {

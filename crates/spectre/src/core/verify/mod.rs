@@ -14,7 +14,8 @@
 //! - [`Mode::Fuzz`] runs deterministic random-walk fuzzing directly.
 //!
 //! Counterexamples are automatically minimized with [`engine::shrink_trace`] and
-//! can be asserted ergonomically with [`assert_verified!`].
+//! can be asserted ergonomically with [`VerifyResultExt::assert_ok`] /
+//! [`VerifyResultExt::assert_ok_bounded`].
 
 pub mod engine;
 mod proof;
@@ -35,8 +36,8 @@ pub(crate) type SeededRunResult<M> = Result<
     (usize, Box<Violation<M>>),
 >;
 
-pub use crate::{StepOutcome, assert_verified};
-pub use proof::{KeyedProof, Proof, ReplayOutcome};
+pub use crate::StepOutcome;
+pub use proof::{Proof, ReplayOutcome};
 pub use report::{
     FuzzRepro, LintWarning, TraceStep, VerifyReport, VerifyResultExt, Violation, ViolationKind,
 };
@@ -51,7 +52,7 @@ pub const DEFAULT_FUZZ_MAX_STEPS: usize = 64;
 /// Default deterministic PRNG seed used by [`Mode::Auto`] fallback.
 pub const DEFAULT_FUZZ_SEED: u64 = 0x5EED_C0DE;
 
-/// Search strategy for [`Proof::verify`] and [`engine::verify`].
+/// Search strategy for [`Proof::verify`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -61,11 +62,13 @@ pub enum Mode {
     #[default]
     Auto,
     /// Breadth-first search only up to `max_states` unique states (no fuzzing).
+    #[non_exhaustive]
     Exhaustive {
         /// Maximum number of unique states to explore via BFS.
         max_states: usize,
     },
     /// Deterministic random-walk fuzzing only (skips BFS; for huge state spaces).
+    #[non_exhaustive]
     Fuzz {
         /// Number of random-walk iterations to execute.
         iterations: usize,
@@ -76,7 +79,7 @@ pub enum Mode {
     },
 }
 
-/// Configuration for [`Proof::verify`] and [`engine::verify`].
+/// Configuration for [`Proof::verify`].
 ///
 /// # Example
 ///
@@ -84,14 +87,14 @@ pub enum Mode {
 /// use spectre::verify::{Mode, VerifyConfig};
 ///
 /// let bfs = VerifyConfig::exhaustive(10_000).with_max_depth(32);
-/// assert_eq!(bfs.mode, Mode::Exhaustive { max_states: 10_000 });
+/// assert!(matches!(bfs.mode, Mode::Exhaustive { max_states: 10_000, .. }));
 /// assert_eq!(bfs.max_depth, Some(32));
 ///
 /// let fuzz = VerifyConfig::fuzz(500, 64, 0xDEAD_BEEF);
-/// assert_eq!(
+/// assert!(matches!(
 ///     fuzz.mode,
-///     Mode::Fuzz { iterations: 500, max_steps: 64, rng_seed: 0xDEAD_BEEF }
-/// );
+///     Mode::Fuzz { iterations: 500, max_steps: 64, rng_seed: 0xDEAD_BEEF, .. }
+/// ));
 /// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -111,9 +114,12 @@ impl From<Mode> for VerifyConfig {
     }
 }
 
+/// A plain `usize` is an exhaustive BFS state cap. Unlike [`VerifyConfig::exhaustive`], the
+/// conversion never panics: a cap of `0` explores nothing and yields a non-exhaustive report
+/// with zero states, which `assert_ok()` rejects.
 impl From<usize> for VerifyConfig {
     fn from(max_states: usize) -> Self {
-        Self::exhaustive(max_states)
+        Mode::Exhaustive { max_states }.into()
     }
 }
 

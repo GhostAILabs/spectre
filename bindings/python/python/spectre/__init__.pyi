@@ -258,7 +258,7 @@ class Actor(Generic[S, E, Fx]):
         *,
         init: S | None = None,
         history_limit: int = 1024,
-        check_rules: bool = True,
+        check_rules: bool = False,
         max_effect_steps: int = 1000,
     ) -> None: ...
 
@@ -270,7 +270,7 @@ class Actor(Generic[S, E, Fx]):
         driver: Driver[S, E, Fx] | None,
         *,
         history_limit: int = 1024,
-        check_rules: bool = True,
+        check_rules: bool = False,
         max_effect_steps: int = 1000,
     ) -> None: ...
 
@@ -285,7 +285,7 @@ class Actor(Generic[S, E, Fx]):
         phase: Callable[[S], Any] | None = None,
         terminal: Callable[[S], bool] | None = None,
         history_limit: int = 1024,
-        check_rules: bool = True,
+        check_rules: bool = False,
         max_effect_steps: int = 1000,
     ) -> None: ...
 
@@ -538,7 +538,7 @@ class Machine(Generic[S, E, Fx, Ctx, Phase]):
         *,
         init: S | None = None,
         history_limit: int = 1024,
-        check_rules: bool = True,
+        check_rules: bool = False,
         max_effect_steps: int = 1000,
     ) -> Actor[S, E, Fx]: ...
 

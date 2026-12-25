@@ -266,7 +266,7 @@ fn expand_derive_smt_state(input: DeriveInput) -> syn::Result<TokenStream2> {
     for field in &named.named {
         let f = field.ident.as_ref().expect("named field");
         let (name, ty) = (f.to_string(), &field.ty);
-        schema.push(quote! { ::spectre::smt::SmtFieldSpec { name: ::std::string::String::from(#name), bounds: <#ty as ::spectre::smt::SmtField>::smt_bounds() } });
+        schema.push(quote! { ::spectre::smt::SmtFieldSpec::new(#name, <#ty as ::spectre::smt::SmtField>::smt_bounds()) });
         concrete
             .push(quote! { (#name, <#ty as ::spectre::smt::SmtField>::smt_concrete(&self.#f)) });
         sym_inits.push(quote! { #f: <#ty as ::spectre::smt::SmtField>::smt_sym(#name) });
@@ -279,7 +279,7 @@ fn expand_derive_smt_state(input: DeriveInput) -> syn::Result<TokenStream2> {
             fn field_schema() -> ::std::vec::Vec<::spectre::smt::SmtFieldSpec> { ::std::vec![#(#schema),*] }
             fn extract_concrete(&self) -> ::std::vec::Vec<(&'static str, i128)> { ::std::vec![#(#concrete),*] }
             fn symbolic() -> Self { Self { #(#sym_inits,)* } }
-            fn extract_symbolic(&self) -> ::std::vec::Vec<(&'static str, ::spectre::smt::__internal::SymInt)> { ::std::vec![#(#sym_ex),*] }
+            fn extract_symbolic(&self) -> ::std::vec::Vec<(&'static str, ::spectre::__private::SymInt)> { ::std::vec![#(#sym_ex),*] }
         }
     })
 }
@@ -308,7 +308,7 @@ fn expand_derive_smt_event(input: DeriveInput) -> syn::Result<TokenStream2> {
                 for field in &named.named {
                     let f = field.ident.as_ref().expect("named field");
                     let (p, ty) = (format!("__smt_ev_{vname}__{f}"), &field.ty);
-                    params.push(quote! { ::spectre::smt::SmtFieldSpec { name: ::std::string::String::from(#p), bounds: <#ty as ::spectre::smt::SmtField>::smt_bounds() } });
+                    params.push(quote! { ::spectre::smt::SmtFieldSpec::new(#p, <#ty as ::spectre::smt::SmtField>::smt_bounds()) });
                     inits.push(quote! { #f: <#ty as ::spectre::smt::SmtField>::smt_sym(#p) });
                 }
                 quote! { Self::#v { #(#inits,)* } }
@@ -316,13 +316,13 @@ fn expand_derive_smt_event(input: DeriveInput) -> syn::Result<TokenStream2> {
             Fields::Unnamed(unnamed) => {
                 for (i, field) in unnamed.unnamed.iter().enumerate() {
                     let (p, ty) = (format!("__smt_ev_{vname}__{i}"), &field.ty);
-                    params.push(quote! { ::spectre::smt::SmtFieldSpec { name: ::std::string::String::from(#p), bounds: <#ty as ::spectre::smt::SmtField>::smt_bounds() } });
+                    params.push(quote! { ::spectre::smt::SmtFieldSpec::new(#p, <#ty as ::spectre::smt::SmtField>::smt_bounds()) });
                     inits.push(quote! { <#ty as ::spectre::smt::SmtField>::smt_sym(#p) });
                 }
                 quote! { Self::#v(#(#inits),*) }
             }
         };
-        items.push(quote! { ::spectre::smt::SymbolicEvent { name: ::std::string::String::from(#vname), params: ::std::vec![#(#params),*], event: #event } });
+        items.push(quote! { ::spectre::smt::SymbolicEvent::new(#vname, ::std::vec![#(#params),*], #event) });
     }
     let ident = &input.ident;
     let (ig, tg, wc) = input.generics.split_for_impl();
@@ -333,8 +333,8 @@ fn expand_derive_smt_event(input: DeriveInput) -> syn::Result<TokenStream2> {
     })
 }
 
-/// Derives a heterogeneous [`spectre::Machine`] wrapper from an enum whose variants
-/// each wrap a [`spectre::Machine`] type.
+/// Derives a heterogeneous `spectre::Machine` wrapper from an enum whose variants
+/// each wrap a `spectre::Machine` type.
 ///
 /// For an enum `Service { Client(ClientMachine), Order(OrderMachine), Ledger(LedgerMachine) }`,
 /// this generates:

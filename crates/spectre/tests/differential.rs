@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use spectre::verify::engine::verify_parallel;
 use spectre::verify::{LintWarning, Proof, RuleSet, VerifyConfig, ViolationKind};
 use spectre::{HasPhase, Machine};
 
@@ -565,8 +564,7 @@ fn verify_and_compare(case_idx: usize, spec: &MachineSpec) {
     let model_key = Proof::with_ctx(init, spec.clone(), events.clone(), build_rules(spec));
     let res_key = model_key.state_key(|s| *s).verify(cfg);
 
-    let rules_par = build_rules(spec);
-    let res_par = verify_parallel(core::slice::from_ref(&init), spec, &rules_par, &events, cfg);
+    let res_par = model_seq.verify_parallel(cfg);
 
     match oracle {
         Ok(expected) => {

@@ -1,10 +1,12 @@
 //! PyO3 bindings for [`spectre::smt`] symbolic inductive safety prover.
 
+use std::time::Duration;
+
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyAssertionError, PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyIterator, PyString};
-use spectre::smt::__internal::{RawSmtProof as SmtProof, SymBool, SymInt};
+use spectre::__private::{RawSmtProof as SmtProof, SymBool, SymInt};
 use spectre::smt::backend::{BuiltIn, Cvc5, SmtBackend, Z3};
 use spectre::smt::{SmtConfig, SmtOutcome, SmtReport};
 
@@ -780,9 +782,11 @@ impl PyZ3 {
     #[staticmethod]
     fn ensure_installed(py: Python<'_>) -> PyResult<Self> {
         let inner = py
-            .detach(Z3::ensure_installed)
-            .map_err(PyRuntimeError::new_err)?;
-        Ok(Self { inner })
+            .detach(|| spectre_smt_install::ensure_z3(Z3::cached_binary_path()))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(Self {
+            inner: Z3::with_binary(inner),
+        })
     }
 
     #[getter]
@@ -834,9 +838,11 @@ impl PyCvc5 {
     #[staticmethod]
     fn ensure_installed(py: Python<'_>) -> PyResult<Self> {
         let inner = py
-            .detach(Cvc5::ensure_installed)
-            .map_err(PyRuntimeError::new_err)?;
-        Ok(Self { inner })
+            .detach(|| spectre_smt_install::ensure_cvc5(Cvc5::cached_binary_path()))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(Self {
+            inner: Cvc5::with_binary(inner),
+        })
     }
 
     #[getter]
@@ -889,7 +895,7 @@ impl PySmtConfig {
 impl PySmtConfig {
     fn to_rust(&self) -> SmtConfig {
         SmtConfig::default()
-            .with_timeout_ms(self.timeout_ms)
+            .with_timeout(Duration::from_millis(self.timeout_ms))
             .with_heuristic_probes(self.heuristic_probes)
             .with_rng_seed(self.rng_seed)
     }
@@ -954,7 +960,7 @@ impl PySmtReport {
     fn phase(&self) -> Option<String> {
         match &self.inner.outcome {
             SmtOutcome::Counterexample { phase, .. } | SmtOutcome::Unknown { phase, .. } => {
-                Some(phase.clone())
+                Some(phase.to_string())
             }
             SmtOutcome::Vacuous { .. } => Some("init".to_string()),
             _ => None,
@@ -1250,7 +1256,7 @@ impl PySmtProof {
         let resolved = resolve_backend(backend)?;
         let mut cfg = config.map(|c| c.to_rust()).unwrap_or_default();
         if let Some(t) = timeout_ms {
-            cfg = cfg.with_timeout_ms(t);
+            cfg = cfg.with_timeout(Duration::from_millis(t));
         }
         if let Some(p) = heuristic_probes {
             cfg = cfg.with_heuristic_probes(p);

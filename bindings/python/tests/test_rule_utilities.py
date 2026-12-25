@@ -283,7 +283,7 @@ class TestRuleUtilities(unittest.TestCase):
         self.assertEqual(rep_mixed.violation.trace, ["Start", "EmitMixed"])
 
         # 4. Works on actor() as well
-        actor = m_mixed.actor()
+        actor = m_mixed.actor(check_rules=True)
         actor.step("Start")
         actor.step("EmitAllowed")
         with self.assertRaisesRegex(AssertionError, "no_forbidden_in_active"):
@@ -492,7 +492,7 @@ class TestRuleUtilities(unittest.TestCase):
 
         # Actor path
         with self.assertRaises(TypeError):
-            m_fast.actor()
+            m_fast.actor(check_rules=True)
 
     def test_terminal_immutable(self) -> None:
         # 1. Clean terminal passes
@@ -530,7 +530,7 @@ class TestRuleUtilities(unittest.TestCase):
         self.assertEqual(rep_mut.violation.trace, ["Finish", "PokeDone"])
 
         # Actor also enforces terminal_immutable
-        r = m_mut.actor()
+        r = m_mut.actor(check_rules=True)
         r.step("Finish")
         with self.assertRaisesRegex(AssertionError, "terminal_immutable"):
             r.step("PokeDone")
@@ -560,7 +560,7 @@ class TestRuleUtilities(unittest.TestCase):
         self.assertEqual(rep_bad.violation.trace, ["EmitAllowed"])
 
         # Actor enforces effect_requires
-        r = m_bad.actor()
+        r = m_bad.actor(check_rules=True)
         with self.assertRaisesRegex(AssertionError, "allowed_only_in_active"):
             r.step("EmitAllowed")
 

@@ -594,8 +594,6 @@ mod reconcile_tests {
             10,
         );
         assert_eq!(*driver.ctx(), 10);
-        *driver.ctx_mut() = 5;
-        assert_eq!(*driver.ctx(), 5);
         assert_eq!(driver.phase(), ReplicaPhase::Scaling);
 
         let cluster_pods = Cell::new(0u32);

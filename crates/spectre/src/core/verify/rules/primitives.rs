@@ -178,6 +178,24 @@ impl<M: Machine> RuleSet<M> {
     /// # Panics
     ///
     /// Panics if a state maximum tracker with the same `name` has already been registered.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+    /// # use count::*;
+    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+    /// use spectre::VerifyResultExt;
+    /// use spectre::verify::{Proof, RuleSet};
+    ///
+    /// let rules = RuleSet::<Count>::new()
+    ///     .count_transitions("finishing", |_, _, next, _| next.0 == 3)
+    ///     .track_max("highest", |s| u64::from(s.0));
+    /// let report = Proof::new(N(0), |_| vec![1, 2], rules).verify(100).assert_ok();
+    ///
+    /// assert_eq!(report.counters["finishing"], 2); // 1 -> 3 and 2 -> 3
+    /// assert_eq!(report.maxima["highest"], 3);
+    /// ```
     #[must_use]
     pub fn track_max<F>(mut self, name: impl Into<Cow<'static, str>>, metric: F) -> Self
     where

@@ -7,8 +7,7 @@
 use spectre::verify::engine;
 use spectre::verify::rules::ensure;
 use spectre::verify::{
-    FuzzRepro, LintWarning, RuleSet, TraceStep, VerifyConfig, VerifyReport, VerifyResult,
-    ViolationKind,
+    LintWarning, RuleSet, TraceStep, VerifyConfig, VerifyReport, VerifyResult, ViolationKind,
 };
 use spectre::{HasPhase, Machine, MachinePhase, Phase};
 
@@ -286,12 +285,8 @@ fn format_pretty_compact_and_json_on_invariant_postcondition_and_fuzz_failures()
         )
     );
     assert_eq!(
-        violation.fuzz_repro,
-        Some(FuzzRepro {
-            runs: 200,
-            max_steps: 32,
-            seed: 0xDEAD_BEEF,
-        })
+        violation.fuzz_repro.map(|r| (r.runs, r.max_steps, r.seed)),
+        Some((200, 32, 0xDEAD_BEEF))
     );
 
     let fail_report = VerifyReport::from_result(fuzz_res);

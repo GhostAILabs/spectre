@@ -11,7 +11,8 @@ use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyModule, PySet,
     PyString, PyTuple,
 };
-use spectre::system::{Network as SpectreNetwork, SystemEventKind, select_weighted_event};
+use spectre::__private::select_weighted_event;
+use spectre::system::{Network as SpectreNetwork, SystemEventKind};
 use spectre::{HasPhase, Machine};
 
 /// Fast non-cryptographic hasher for canonical state keys (same multiply-xor as FxHash).

@@ -1,6 +1,31 @@
 use core::hash::Hash;
 
 /// Projects a state value onto a coarse, hashable phase and identifies terminal states.
+///
+/// # Example
+///
+/// ```
+/// use spectre::HasPhase;
+///
+/// enum Job { Running { attempt: u32 }, Done }
+///
+/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// enum JobPhase { Running, Done }
+///
+/// impl HasPhase for Job {
+///     type Phase = JobPhase;
+///     fn phase(&self) -> JobPhase {
+///         match self {
+///             Job::Running { .. } => JobPhase::Running,
+///             Job::Done => JobPhase::Done,
+///         }
+///     }
+///     fn is_terminal(&self) -> bool { matches!(self, Job::Done) }
+/// }
+///
+/// assert_eq!(Job::Running { attempt: 3 }.phase(), JobPhase::Running);
+/// assert!(Job::Done.is_terminal());
+/// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not implement `spectre::HasPhase`",
     label = "machine states must project to a coarse phase",
@@ -27,6 +52,39 @@ pub type MachinePhase<M> = <<M as Machine>::State as HasPhase>::Phase;
 /// Transitions take `(&State, &Event, &Ctx)` and return `Option<(NextState, Vec<Effect>)>`:
 /// `Some((next_state, effects))` when the event is accepted, or `None` when the event is
 /// rejected / ignored in the current state (no state change and no effects).
+///
+/// # Example
+///
+/// ```
+/// use spectre::{HasPhase, Machine};
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// enum Light { Off, On }
+///
+/// impl HasPhase for Light {
+///     type Phase = Self;
+///     fn phase(&self) -> Self { *self }
+/// }
+///
+/// struct Switch;
+/// impl Machine for Switch {
+///     type State = Light;
+///     type Event = bool; // requested power
+///     type Effect = &'static str;
+///     type Ctx = ();
+///
+///     fn transition(s: &Light, on: &bool, _: &()) -> Option<(Light, Vec<&'static str>)> {
+///         match (s, on) {
+///             (Light::Off, true) => Some((Light::On, vec!["click"])),
+///             (Light::On, false) => Some((Light::Off, vec![])),
+///             _ => None, // already in the requested position
+///         }
+///     }
+/// }
+///
+/// assert_eq!(Switch::transition(&Light::Off, &true, &()), Some((Light::On, vec!["click"])));
+/// assert_eq!(Switch::transition(&Light::On, &true, &()), None);
+/// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not implement `spectre::Machine`",
     label = "expected a type implementing `spectre::Machine`",

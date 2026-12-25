@@ -13,12 +13,24 @@ use super::expr::{SymBool, SymInt};
 use super::proof::{SmtConfig, SmtProof, SmtReport};
 
 /// Metadata for a single symbolic state field or event parameter.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmtFieldSpec {
     /// Variable name in the generated [`SmtProof`].
     pub name: String,
     /// Inclusive integer domain bounds `(lo, hi)`, or `None` for unbounded `Int`.
     pub bounds: Option<(i128, i128)>,
+}
+
+impl SmtFieldSpec {
+    /// Declare the variable `name` over `bounds` (`None` for unbounded `Int`).
+    #[must_use]
+    pub fn new(name: impl Into<String>, bounds: Option<(i128, i128)>) -> Self {
+        Self {
+            name: name.into(),
+            bounds,
+        }
+    }
 }
 
 /// Trait implemented by fieldless unit enums usable inside [`Enum<T>`].
@@ -71,6 +83,7 @@ pub trait SmtState: Sized {
 }
 
 /// Symbolic template for one event variant, produced by [`SmtEvent::symbolic_events`].
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct SymbolicEvent<E> {
     /// Transition name (typically the enum variant name).
@@ -79,6 +92,18 @@ pub struct SymbolicEvent<E> {
     pub params: Vec<SmtFieldSpec>,
     /// Event instance populated with symbolic payload placeholders.
     pub event: E,
+}
+
+impl<E> SymbolicEvent<E> {
+    /// Template for the transition `name` taking `params`, with `event` holding their placeholders.
+    #[must_use]
+    pub fn new(name: impl Into<String>, params: Vec<SmtFieldSpec>, event: E) -> Self {
+        Self {
+            name: name.into(),
+            params,
+            event,
+        }
+    }
 }
 
 /// Trait implemented by machine event enums usable with [`SmtProof::for_machine`].
@@ -170,6 +195,12 @@ impl PartialEq for BoolRepr {
 
 /// Dual-mode boolean (`bool` concretely; `{0, 1}` boolean formula symbolically).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// # Panics
+///
+/// The derived `PartialEq` and `Hash` impls compare / hash concrete values only and
+/// panic on symbolic ones. In code that may run symbolically, use `.eq()` / `.ne()`
+/// or check [`as_concrete`](Self::as_concrete) first.
 pub struct Bool(BoolRepr);
 
 impl Bool {
@@ -545,6 +576,12 @@ macro_rules! define_smt_int {
     ($(#[$meta:meta])* pub struct $Name:ident($Prim:ty, bounds = $bounds:expr, signed = $signed:tt);) => {
         $(#[$meta])*
         #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        ///
+        /// # Panics
+        ///
+        /// The derived `PartialEq` and `Hash` impls compare / hash concrete values only and
+        /// panic on symbolic ones. In code that may run symbolically, use `.eq()` / `.ne()`
+        /// or check [`as_concrete`](Self::as_concrete) first.
         pub struct $Name(IntVal<$Prim>);
 
         impl $Name {
@@ -683,6 +720,12 @@ impl<T: PartialEq> PartialEq for EnumRepr<T> {
 
 /// Dual-mode unit enum (`T` concretely; integer discriminant `0..T::COUNT` symbolically).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// # Panics
+///
+/// The derived `PartialEq` and `Hash` impls compare / hash concrete values only and
+/// panic on symbolic ones. In code that may run symbolically, use `.eq()` / `.ne()`
+/// or check [`as_concrete`](Self::as_concrete) first.
 pub struct Enum<T: SmtEnum>(EnumRepr<T>);
 
 impl<T: SmtEnum> Enum<T> {

@@ -4,7 +4,7 @@ use spectre::graph::{DEFAULT_MAX_STATES, PhaseGraph};
 use spectre::verify::engine::{self, shrink_trace, verify as verify_from_seeds};
 use spectre::verify::rules::ensure;
 use spectre::verify::{
-    Mode, Proof, RuleSet, VerifyConfig, VerifyReport, VerifyResult, VerifyResultExt, ViolationKind,
+    Proof, RuleSet, VerifyConfig, VerifyReport, VerifyResult, VerifyResultExt, ViolationKind,
 };
 use spectre::{HasPhase, Machine, MachinePhase};
 
@@ -219,11 +219,7 @@ fn fuzz_is_deterministic_and_finds_bug() {
         max_balance: 10,
         allow_bug: false,
     };
-    let cfg = VerifyConfig::from(Mode::Fuzz {
-        iterations: 300,
-        max_steps: 20,
-        rng_seed: 42,
-    });
+    let cfg = VerifyConfig::fuzz(300, 20, 42);
     let r1 = verify(
         &init_vault(),
         &valid_ctx,
@@ -359,7 +355,7 @@ fn unified_verify_mode_config() {
     )
     .expect("auto fallback should pass valid vault");
     assert!(!auto_fallback.exhaustive);
-    assert!(auto_fallback.states_explored > 2);
+    assert!(auto_fallback.transitions_explored > capped_bfs.transitions_explored);
 
     // Mode::Fuzz runs seeded fuzzing deterministically
     let cfg = VerifyConfig::fuzz(150, 20, 0x1234_5678);
@@ -692,95 +688,6 @@ fn verify_from_seeds_preserves_failing_seed_index() {
     .expect_err("single-seed verify must fail");
     assert_eq!(single_fail.seed_index, 0);
     assert!(!single_fail.to_string().contains("seed #"));
-}
-
-#[test]
-fn assert_verified_macro_passing_and_panicking_cases() {
-    let valid_ctx = VaultCtx {
-        max_balance: 10,
-        allow_bug: false,
-    };
-    let init = init_vault();
-    let rules = vault_rules(&valid_ctx);
-
-    // Passing forms return VerifyReport.
-    let r1 = spectre::assert_verified!(verify(
-        &init,
-        &valid_ctx,
-        &rules,
-        vault_events,
-        VerifyConfig::exhaustive(5_000),
-    ));
-    assert!(r1.exhaustive);
-
-    let r2 = spectre::verify::assert_verified!(
-        verify(
-            &init,
-            &valid_ctx,
-            &rules,
-            vault_events,
-            VerifyConfig::exhaustive(5_000),
-        ),
-        exhaustive
-    );
-    assert_eq!(r1, r2);
-
-    // Truncated exploration passes non-exhaustive form, panics on `exhaustive` form.
-    let bounded = verify(
-        &init,
-        &valid_ctx,
-        &rules,
-        vault_events,
-        VerifyConfig::exhaustive(2),
-    );
-    let r_bounded = spectre::assert_verified!(bounded);
-    assert!(!r_bounded.exhaustive);
-
-    let truncated_panic = std::panic::catch_unwind(|| {
-        spectre::assert_verified!(
-            verify(
-                &init,
-                &valid_ctx,
-                &vault_rules(&valid_ctx),
-                vault_events,
-                VerifyConfig::exhaustive(2),
-            ),
-            exhaustive
-        );
-    })
-    .expect_err("truncated exploration must panic when `exhaustive` is required");
-    let truncated_msg = truncated_panic
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .unwrap_or("");
-    assert!(
-        truncated_msg.contains("Spectre: exhaustive verification required"),
-        "unexpected truncation panic message: {truncated_msg}"
-    );
-
-    // Failing exploration panics with Violation Display or rich render_failure replay.
-    let buggy_ctx = VaultCtx {
-        max_balance: 10,
-        allow_bug: true,
-    };
-    let basic_panic = std::panic::catch_unwind(|| {
-        spectre::assert_verified!(verify(
-            &init,
-            &buggy_ctx,
-            &vault_rules(&buggy_ctx),
-            vault_events,
-            VerifyConfig::exhaustive(500),
-        ));
-    })
-    .expect_err("violation must panic");
-    let basic_msg = basic_panic
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .unwrap_or("");
-    assert!(
-        basic_msg.contains("FAIL [invariant] balance_bounded:"),
-        "unexpected basic panic message: {basic_msg}"
-    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

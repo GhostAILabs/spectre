@@ -14,7 +14,6 @@
 
 use spectre::prelude::*;
 use spectre::util::network as net_presets;
-use spectre::verify::Mode;
 
 // ============================================================================
 // 1. Dynamic 3-Node Raft Cluster (Split-Brain + Durable Crash Recovery)
@@ -861,11 +860,7 @@ fn weighted_fuzz_sampling_obeys_fault_rates_instead_of_uniform_flat_vec() {
         });
 
     let report = System::proof(init, ctx, [("n1", KvEvent::Write)], rules)
-        .verify(Mode::Fuzz {
-            iterations: 400,
-            max_steps: 25,
-            rng_seed: 42,
-        })
+        .verify(VerifyConfig::fuzz(400, 25, 42))
         .assert_ok_bounded();
 
     let faults = *report.counters.get("fault_steps").unwrap_or(&0);
@@ -888,27 +883,27 @@ fn weighted_fuzz_sampling_obeys_fault_rates_instead_of_uniform_flat_vec() {
 fn network_presets_have_expected_values() {
     let clean = net_presets::clean();
     assert_eq!(clean, Network::new());
-    assert_eq!(clean.drop_rate, 0.0);
-    assert_eq!(clean.duplicate_rate, 0.0);
-    assert!(!clean.reorder);
-    assert_eq!(clean.crash_rate, 0.0);
-    assert_eq!(clean.partition_rate, 0.0);
-    assert_eq!(clean.max_in_flight, 8);
-    assert_eq!(clean.max_faults, None);
+    assert_eq!(clean.drop_rate(), 0.0);
+    assert_eq!(clean.duplicate_rate(), 0.0);
+    assert!(!clean.reorder_enabled());
+    assert_eq!(clean.crash_rate(), 0.0);
+    assert_eq!(clean.partition_rate(), 0.0);
+    assert_eq!(clean.in_flight_limit(), 8);
+    assert_eq!(clean.fault_limit(), None);
 
     let flaky = net_presets::flaky();
-    assert_eq!(flaky.drop_rate, 0.05);
-    assert_eq!(flaky.duplicate_rate, 0.02);
-    assert!(flaky.reorder);
-    assert_eq!(flaky.crash_rate, 0.0);
-    assert_eq!(flaky.partition_rate, 0.0);
+    assert_eq!(flaky.drop_rate(), 0.05);
+    assert_eq!(flaky.duplicate_rate(), 0.02);
+    assert!(flaky.reorder_enabled());
+    assert_eq!(flaky.crash_rate(), 0.0);
+    assert_eq!(flaky.partition_rate(), 0.0);
 
     let chaos = net_presets::chaos();
-    assert_eq!(chaos.drop_rate, 0.05);
-    assert_eq!(chaos.duplicate_rate, 0.02);
-    assert!(chaos.reorder);
-    assert_eq!(chaos.crash_rate, 0.01);
-    assert_eq!(chaos.partition_rate, 0.02);
+    assert_eq!(chaos.drop_rate(), 0.05);
+    assert_eq!(chaos.duplicate_rate(), 0.02);
+    assert!(chaos.reorder_enabled());
+    assert_eq!(chaos.crash_rate(), 0.01);
+    assert_eq!(chaos.partition_rate(), 0.02);
 }
 
 #[test]

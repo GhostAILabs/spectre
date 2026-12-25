@@ -1,13 +1,14 @@
 #![cfg(all(feature = "smt", feature = "derive"))]
 
 use std::process::Command;
+use std::time::Duration;
 
 use spectre::smt::backend::{
     BuiltIn, Cvc5, Z3, solve_via_incremental_smtlib_command, solve_via_smtlib_command,
 };
 use spectre::smt::{
     self, Bool, Enum, I32, I64, Int, SmtBackend, SmtConfig, SmtEnum, SmtEvent, SmtOutcome,
-    SmtProof, SmtReport, SmtState, Step, Symbolic, U32, U64,
+    SmtPhase, SmtProof, SmtReport, SmtState, Step, Symbolic, U32, U64,
 };
 use spectre::{HasPhase, Machine};
 
@@ -136,7 +137,7 @@ fn catches_subtle_billion_scale_off_by_one_bug() {
             values,
             ..
         } => {
-            assert_eq!(phase, "step:Submit");
+            assert_eq!(*phase, SmtPhase::Step("Submit".to_string()));
             assert_eq!(invariant, "within_cap");
             assert_eq!(values.get("orders"), Some(&1_000_000_000));
         }
@@ -162,7 +163,7 @@ fn catches_base_case_violation() {
             values,
             ..
         } => {
-            assert_eq!(phase, "base");
+            assert_eq!(*phase, SmtPhase::Base);
             assert_eq!(invariant, "small_cap");
             assert_eq!(values.get("orders"), Some(&500));
         }
@@ -548,7 +549,7 @@ fn custom_smt_backend_and_missing_binary_return_unknown_cleanly() {
 
     let missing_z3 = builder.verify_with(
         &Z3::with_binary("nonexistent-z3-binary-xyz"),
-        SmtConfig::default().with_timeout_ms(2_000),
+        SmtConfig::default().with_timeout(Duration::from_secs(2)),
     );
     assert!(missing_z3.is_unknown());
 
@@ -601,7 +602,7 @@ fn fake_external_solver_unsat_and_incremental_session() {
         .invariant("conservation", |s| (&s.available + &s.reserved).eq(100))
         .verify_with(
             &FakeIncrementalBackend(script.to_string_lossy().into_owned()),
-            SmtConfig::default().with_timeout_ms(2_000),
+            SmtConfig::default().with_timeout(Duration::from_secs(2)),
         );
 
     let _ = fs::remove_dir_all(&dir);

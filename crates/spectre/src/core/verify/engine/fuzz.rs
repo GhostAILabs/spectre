@@ -65,12 +65,34 @@ pub(crate) fn iteration_seed(base_seed: u64, iteration: usize) -> u64 {
 
 pub(crate) type FuzzIterationResult<M> = Result<(usize, usize, usize), (usize, Box<Violation<M>>)>;
 
+/// Mutable per-worker fuzzing accumulators threaded through [`run_fuzz_iteration`].
+pub(crate) struct FuzzAcc<M: Machine> {
+    pub(crate) phases: FxHashSet<MachinePhase<M>>,
+    pub(crate) trace: Vec<M::Event>,
+    pub(crate) dead_events: FxHashMap<String, bool>,
+    pub(crate) phase_hits: Vec<bool>,
+    pub(crate) counters: Vec<u64>,
+    pub(crate) maxima: Vec<u64>,
+}
+
+impl<M: Machine> FuzzAcc<M> {
+    pub(crate) fn new(rules: &RuleSet<M>, phases: FxHashSet<MachinePhase<M>>) -> Self {
+        Self {
+            phases,
+            trace: Vec::new(),
+            dead_events: FxHashMap::default(),
+            phase_hits: rules.init_phase_hits(),
+            counters: vec![0u64; rules.transition_counters.len()],
+            maxima: vec![0u64; rules.state_maxima.len()],
+        }
+    }
+}
+
 /// Execute a single deterministic fuzzing iteration `iter_idx`.
 ///
 /// Returns `Ok((states_explored, transitions_explored, max_branching))` or
 /// `Err((seed_idx, violation))`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_fuzz_iteration<M, F>(
     seeds: &[M::State],
     ctx: &M::Ctx,
@@ -78,17 +100,20 @@ pub(crate) fn run_fuzz_iteration<M, F>(
     events: &F,
     config: FuzzOptions,
     iter_idx: usize,
-    phases: &mut FxHashSet<MachinePhase<M>>,
-    trace: &mut Vec<M::Event>,
-    local_dead_events: &mut FxHashMap<String, bool>,
-    local_phase_hits: &mut [bool],
-    local_counters: &mut [u64],
-    local_maxima: &mut [u64],
+    acc: &mut FuzzAcc<M>,
 ) -> FuzzIterationResult<M>
 where
     M: Machine,
     F: Fn(&M::State) -> Vec<M::Event>,
 {
+    let FuzzAcc {
+        phases,
+        trace,
+        dead_events: local_dead_events,
+        phase_hits: local_phase_hits,
+        counters: local_counters,
+        maxima: local_maxima,
+    } = acc;
     let mut rng = SplitMix64::new(iteration_seed(config.rng_seed, iter_idx));
     let seed_idx = iter_idx % seeds.len();
     let mut state = seeds[seed_idx].clone();
@@ -181,23 +206,12 @@ pub(crate) fn verify_fuzz_seeds<M, F>(
     rules: &RuleSet<M>,
     events: F,
     config: FuzzOptions,
-    mut phases: FxHashSet<MachinePhase<M>>,
+    phases: FxHashSet<MachinePhase<M>>,
 ) -> SeededRunResult<M>
 where
     M: Machine,
     F: Fn(&M::State) -> Vec<M::Event>,
 {
-    if seeds.is_empty() {
-        return Ok((
-            VerifyReport {
-                fuzz_only: true,
-                ..VerifyReport::default()
-            },
-            phases,
-            RunDiagnostics::default(),
-        ));
-    }
-
     for (seed_idx, seed) in seeds.iter().enumerate() {
         if let Err(mut violation) = rules.check_invariants(seed) {
             violation.seed_index = seed_idx;
@@ -212,51 +226,35 @@ where
         }
     }
 
-    let mut local_counters = vec![0u64; rules.transition_counters.len()];
-    let mut local_maxima = vec![0u64; rules.state_maxima.len()];
-    let mut local_phase_hits = rules.init_phase_hits();
+    let mut acc = FuzzAcc::new(rules, phases);
     let track_maxima = rules.has_state_maxima();
     let track_vacuity = rules.tracks_vacuity();
     for seed in seeds {
-        phases.insert(HasPhase::phase(seed));
+        acc.phases.insert(HasPhase::phase(seed));
         if track_maxima {
-            rules.record_state_maxima(&mut local_maxima, seed);
+            rules.record_state_maxima(&mut acc.maxima, seed);
         }
         if track_vacuity {
-            rules.record_state_vacuity(&mut local_phase_hits, seed);
+            rules.record_state_vacuity(&mut acc.phase_hits, seed);
         }
     }
 
-    let mut trace: Vec<M::Event> = Vec::with_capacity(config.max_steps);
     let mut local_states = 0usize;
     let mut transitions_explored = 0usize;
     let mut max_branching = 0usize;
-    let mut local_dead_events: FxHashMap<String, bool> = FxHashMap::default();
 
     for iter_idx in 0..config.iterations {
-        let (st, tr, mb) = match run_fuzz_iteration(
-            seeds,
-            ctx,
-            rules,
-            &events,
-            config,
-            iter_idx,
-            &mut phases,
-            &mut trace,
-            &mut local_dead_events,
-            &mut local_phase_hits,
-            &mut local_counters,
-            &mut local_maxima,
-        ) {
-            Ok(stats) => stats,
-            Err((seed_idx, mut violation)) => {
-                violation.states_explored += seeds.len() + local_states;
-                violation.transitions_explored += transitions_explored;
-                violation.reached_phases = phases.into_iter().collect();
-                violation.phases_reached = violation.reached_phases.len();
-                return Err((seed_idx, violation));
-            }
-        };
+        let (st, tr, mb) =
+            match run_fuzz_iteration(seeds, ctx, rules, &events, config, iter_idx, &mut acc) {
+                Ok(stats) => stats,
+                Err((seed_idx, mut violation)) => {
+                    violation.states_explored += seeds.len() + local_states;
+                    violation.transitions_explored += transitions_explored;
+                    violation.reached_phases = acc.phases.into_iter().collect();
+                    violation.phases_reached = violation.reached_phases.len();
+                    return Err((seed_idx, violation));
+                }
+            };
         local_states += st;
         transitions_explored += tr;
         if mb > max_branching {
@@ -264,7 +262,7 @@ where
         }
     }
 
-    let reached_phases: Vec<MachinePhase<M>> = phases.iter().cloned().collect();
+    let reached_phases: Vec<MachinePhase<M>> = acc.phases.iter().cloned().collect();
     let report = VerifyReport {
         states_explored: seeds.len() + local_states,
         transitions_explored,
@@ -274,16 +272,16 @@ where
         reached_phases,
         dead_end_states: 0,
         max_branching,
-        counters: rules.build_counters_map(&local_counters),
-        maxima: rules.build_maxima_map(&local_maxima),
+        counters: rules.build_counters_map(&acc.counters),
+        maxima: rules.build_maxima_map(&acc.maxima),
         assumptions: rules.assumption_names(),
         lints: Vec::new(),
         violation: None,
         fuzz_only: true,
     };
     let diag = RunDiagnostics {
-        phase_rule_hits: local_phase_hits,
-        dead_events: local_dead_events,
+        phase_rule_hits: acc.phase_hits,
+        dead_events: acc.dead_events,
     };
-    Ok((report, phases, diag))
+    Ok((report, acc.phases, diag))
 }

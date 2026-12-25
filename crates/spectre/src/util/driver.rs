@@ -19,6 +19,30 @@ pub struct FnDriver<NextEv, HandleFx> {
 }
 
 /// Constructs a [`FnDriver`] from an async event source closure and an async effect handler closure.
+///
+/// # Example
+///
+/// ```
+/// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+/// # use count::*;
+/// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+/// use spectre::Actor;
+/// use spectre::driver::fn_driver;
+///
+/// let mut events = vec![1, 2].into_iter();
+/// let driver = fn_driver(
+///     move |_state: &N| {
+///         let next = events.next();
+///         async move { next }
+///     },
+///     |_effect: u8| async { Ok::<_, std::io::Error>(Vec::<u8>::new()) },
+/// );
+/// let mut actor = Actor::<Count, _>::new(N(0), (), driver);
+///
+/// // Any executor works; `Actor` never spawns on its own.
+/// let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+/// assert_eq!(rt.block_on(actor.run()).unwrap(), &N(3));
+/// ```
 pub fn fn_driver<NextEv, HandleFx>(
     next_event: NextEv,
     handle_effect: HandleFx,
@@ -52,6 +76,7 @@ where
 }
 
 /// Outcome of a single [`ReconcileDriver::reconcile_once`] cycle.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconcileOutcome {
     /// Nothing to do: the machine is already terminal or `observe` returned `None`.
@@ -70,6 +95,31 @@ pub enum ReconcileOutcome {
 ///
 /// Wraps a standalone [`Actor`] and adds a bounded `observe` / `handle_effect` loop with
 /// `max_effect_steps` protection against runaway effect cycles.
+///
+/// # Example
+///
+/// ```
+/// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+/// # use count::*;
+/// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+/// use spectre::driver::ReconcileDriver;
+///
+/// let mut driver = ReconcileDriver::<Count>::new(N(0), ());
+/// let mut applied = Vec::new();
+/// // Observe drift from the desired `N(3)`, take one verified step, act on its effect.
+/// let rounds = driver
+///     .reconcile_until_idle(
+///         10,
+///         |s| (s.0 < 3).then_some(1),
+///         |effect| {
+///             applied.push(effect);
+///             None
+///         },
+///     )
+///     .unwrap();
+/// assert_eq!((rounds, driver.state()), (3, &N(3)));
+/// assert_eq!(applied, [1, 2, 3]);
+/// ```
 pub struct ReconcileDriver<M: Machine> {
     actor: Actor<M>,
     max_effect_steps: usize,
@@ -100,6 +150,21 @@ impl<M: Machine> ReconcileDriver<M> {
 
     /// Configures the maximum number of effect-triggered follow-up events permitted
     /// within a single reconciliation cycle.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+    /// # use count::*;
+    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+    /// use spectre::DriverError;
+    /// use spectre::driver::ReconcileDriver;
+    ///
+    /// let mut driver = ReconcileDriver::<Count>::new(N(0), ()).with_max_effect_steps(4);
+    /// // A handler that answers every effect with another event never settles.
+    /// let err = driver.reconcile_once(|_| Some(0), |_| Some(0)).unwrap_err();
+    /// assert_eq!(err, DriverError::MaxEffectStepsExceeded { max_steps: 4 });
+    /// ```
     pub fn with_max_effect_steps(mut self, max_effect_steps: usize) -> Self {
         self.max_effect_steps = max_effect_steps;
         self.actor = self.actor.with_max_effect_steps(max_effect_steps);
@@ -114,11 +179,6 @@ impl<M: Machine> ReconcileDriver<M> {
     /// Returns a reference to the machine context.
     pub fn ctx(&self) -> &M::Ctx {
         self.actor.ctx()
-    }
-
-    /// Returns a mutable reference to the machine context.
-    pub fn ctx_mut(&mut self) -> &mut M::Ctx {
-        self.actor.ctx_mut()
     }
 
     /// Returns the coarse phase projection of the current state.
@@ -145,6 +205,23 @@ impl<M: Machine> ReconcileDriver<M> {
     /// State advances *before* effects execute; if `max_effect_steps` is exceeded,
     /// remaining follow-up events are halted and `Err(DriverError::MaxEffectStepsExceeded)`
     /// is returned with the driver in the post-transition state.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+    /// # use count::*;
+    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+    /// use spectre::driver::{ReconcileDriver, ReconcileOutcome};
+    ///
+    /// let mut driver = ReconcileDriver::<Count>::new(N(0), ());
+    /// // The handler answers the first effect with one follow-up event.
+    /// let outcome = driver.reconcile_once(|_| Some(1), |effect| (effect == 1).then_some(2)).unwrap();
+    /// assert_eq!(outcome, ReconcileOutcome::Reconciled { transitions: 2, effects_handled: 2 });
+    ///
+    /// // `N(3)` is terminal, so `observe` is not even consulted.
+    /// assert_eq!(driver.reconcile_once(|_| Some(1), |_| None).unwrap(), ReconcileOutcome::Idle);
+    /// ```
     pub fn reconcile_once(
         &mut self,
         observe: impl FnOnce(&M::State) -> Option<M::Event>,

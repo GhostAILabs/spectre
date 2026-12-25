@@ -160,7 +160,7 @@ fn state_key_terminates_exhaustively_with_unbounded_payload_and_id() {
     );
     assert_eq!(report.phases_reached, 4);
 
-    // KeyedProof::graph deduplicates via state_key without turbofish
+    // A keyed `Proof::graph` deduplicates via state_key without turbofish
     let graph = model.graph();
     assert_eq!(graph.initial, UploadPhase::Idle);
     assert_eq!(graph.phases.len(), 4);

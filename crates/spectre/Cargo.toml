@@ -9,7 +9,7 @@ readme = "../../README.md"
 description = "State machine library with formal verification guarantees."
 keywords = ["state-machine", "fsm", "verification", "formal-methods", "testing"]
 categories = ["development-tools::testing", "algorithms"]
-exclude = ["tests/conformance_spec.rs", "tests/readme_quickstart.rs"]
+exclude = ["tests/conformance_spec.rs", "tests/readme_quickstart.rs", "tests/smt_differential.rs"]
 
 [lib]
 name = "spectre"
@@ -23,8 +23,10 @@ smt = ["verify"]
 [dependencies]
 spectre-macros = { version = "0.0.1-alpha.3", path = "../spectre-macros", optional = true }
 
-[dev-dependencies]
-tokio = { version = "1", features = ["sync", "macros", "rt"] }
-
 [package.metadata.docs.rs]
 all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["sync", "macros", "rt"] }
+spectre-smt-install = { path = "../spectre-smt-install" }
