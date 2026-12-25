@@ -1,71 +1,137 @@
 # Contributing to Spectre
 
-Found a confusing trace or a machine that takes too long to verify? Start with
-the smallest example that shows the problem. A failing test or a docs fix is
-a welcome first contribution.
+## Philosophy
 
-From the repository root, run `cargo test` for a quick check. To exercise the
-verifier and examples too, run `cargo test --workspace --all-features`.
-See [local checks](#local-checks) for the full pre-commit commands.
+We believe in **complete software**: once the core components do their job well,
+they should rarely change. Spectre is the human-facing API for agentic software
+development. Frequent API changes make it harder for people to read, review and
+trust the models their agents produce.
 
-## Where to work
+Thus, we prefer the following types of changes:
 
-Paths in this table are relative to `crates/spectre/src/`.
+| Change type | Examples |
+| --- | --- |
+| Performance | Explore more states per second or use less memory. |
+| Bug fixes | Fix a verifier that reports an incomplete search as a pass. |
+| Mathematical formalism | Define the model precisely or state the assumptions behind a guarantee. |
+| Ergonomics | Make a counterexample easier to read or a check easier to write. |
+
+### Keeping changes small
+
+- **Compose first.** Before adding a primitive, explain what existing ones can't express.
+
+- **Keep one canonical API.** During alpha, remove the old design and migrate
+  callers in the same PR. Skip compatibility aliases.
+
+- **Keep the diff focused.** Share logic across small modules. Update existing
+  examples and docs in place.
+
+- **Discuss API changes first.** Open an issue or discussion with one
+  language-independent example.
+
+## AI-assisted contributions
+
+AI tools are welcome. You own every line of the PR. Read and understand the
+change, cut unrelated edits, run the [local checks](#local-checks) yourself and
+explain why the change is needed. We'll close drive-by AI submissions that the
+contributor hasn't reviewed.
+
+## Pull requests
+
+Use the [PR template](.github/pull_request_template.md) to show the problem and
+what changes. A short failing trace and its corrected output often say more than
+a long description. For performance work, run `./scripts/bench.sh` before and
+after on the same machine and include the workload and results.
+
+Add a regression test for changed behavior. For shared behavior, update the
+[conformance cases](conformance/spec.json) exercised by Rust, Python and
+TypeScript. Keep examples and documented guarantees in sync. List the checks
+you ran and explain any omissions.
+
+## Developer guide
+
+### Where to work
+
+Start with the smallest test that reproduces the problem. If it affects all
+three languages, look for a [shared test case](conformance/spec.json) to extend.
+
+**Rust** · Paths relative to [crates/spectre/src/](crates/spectre/src/).
 
 | Area | Files |
 | --- | --- |
 | Public API and machine traits | `lib.rs`, `machine.rs` |
-| Running a machine | `driver/{mod,actor,closure,reconcile,tokio}.rs` |
-| Verification API and results | `verify/{mod,verifier,report}.rs` |
-| Rules and diagnostics | `verify/rules/{mod,primitives,derived,lints}.rs`, `fmt_util.rs` |
-| Exploration and shrinking | `verify/engine/{mod,bfs,fuzz,shrink,fxhash}.rs`, `verify/engine/parallel/` |
+| Drivers and actors | `driver/` |
+| Multi-machine systems, networks and presets | `system.rs`, `util.rs` |
+| Verification API and results | `verify/mod.rs`, `verify/proof.rs`, `verify/report.rs` |
+| Rules and diagnostics | `verify/rules/`, `fmt_util.rs` |
+| Exploration and shrinking | `verify/engine/`, including `verify/engine/parallel/` |
 | Phase graphs and concurrency | `graph.rs`, `concurrency.rs` |
-| Symbolic proofs | `smt/{mod,backend,expr,proof,probe,interval,smtlib}.rs` |
+| Symbolic proofs and dual-mode types | `smt/proof.rs`, `smt/backend.rs`, `smt/types.rs` |
 
-| Elsewhere in the repository | Path |
-| --- | --- |
-| Core crate and integration tests | `crates/spectre/` |
-| Procedural macros | `crates/spectre-macros/` |
-| Python package and native binding | `bindings/python/python/spectre/`, `bindings/python/src/` |
-| TypeScript native binding, wrapper and types | `bindings/typescript/{src/lib.rs,index.js,index.d.ts}` |
-| Runnable models | `examples/{rust,python,typescript}/` |
-| Benchmarks and guides | `benches/`, [docs/](docs/README.md) |
+**Bindings** · File names are relative to the linked package.
 
-## One API, three languages
+| Package | Public API and types | SMT and systems | Native code |
+| --- | --- | --- | --- |
+| [Python](bindings/python/python/spectre/) | `__init__.py`, `__init__.pyi` | `_smt_types.py`, `_system.py` | [Rust](bindings/python/src/) |
+| [TypeScript](bindings/typescript/) | `index.js`, `index.d.ts` | `smt_types.js`, `system.js` | [Rust](bindings/typescript/src/) |
 
-Rust defines `Machine`, `Driver` and `Actor` for execution. Check `RuleSet`
-with `Proof::new(...).verify(...).assert_ok()`. Mirror it idiomatically in Python
-(`.verify(...).assert_ok()`) and TypeScript (`.verify(...).assertOk()`). Convert
-inputs at the boundary and call Rust immediately. Never reimplement verification,
-shrinking or diagnostic formatting in Python or JavaScript.
+[Rust tests](crates/spectre/tests/) · [Macros](crates/spectre-macros/) ·
+[Examples](examples/) · [Benchmarks](benches/) · [Docs](docs/README.md)
 
-| Adding a rule? | What to do |
-| --- | --- |
-| Layer 1: derived helper (start here) | Compose the Layer 0 primitives in `verify/rules/derived.rs`. Prove equivalence with a test in `crates/spectre/tests/primitive_completeness.rs`. |
-| Layer 0: primitive | Explain why the existing primitives cannot express the check. Change `verify/rules/primitives.rs` and update [the primitive reference](docs/spec/primitives.md). |
+### One API, three languages
 
-## Design constraints
+Rust owns verification, shrinking and diagnostic formatting. Keep the bindings
+thin: convert inputs at the boundary and call Rust. Match the behavior, not the
+spelling: Rust and Python use `.verify(...).assert_ok()`, TypeScript uses
+`.verify(...).assertOk()`.
 
-- Keep the core compatible with Rust 1.85 (MSRV). Preserve `#![forbid(unsafe_code)]`
-  and `#![deny(missing_docs)]`. Document new public items where you define them.
-- Don't hide a `tokio::spawn` inside the runtime or charge for disabled checks.
-- Keep the core free of external dependencies with `--no-default-features`,
-  both alone and with `--features smt`. Cargo's default enables `derive`.
-- State what the model covers, the bounds explored and what remains unproved.
-  A passing bounded check is not a proof about every execution. See [guarantees](docs/spec/guarantees.md).
-- Generate example README diagrams with `PhaseGraph::to_mermaid()`; tests compare
-  the Mermaid blocks to its output. `crates/spectre/tests/readme_quickstart.rs`
-  compiles and runs the root README quickstart.
+Ship shared changes in all supported languages in the same PR.
 
-## Local checks
+| If you change… | Update | What CI checks |
+| --- | --- | --- |
+| A shared API name | [API manifest](conformance/api_surface.json) and bindings | The [parity lint](scripts/check_api_parity.py) looks for listed names in Rust, Python stubs and TypeScript declarations. |
+| Shared behavior | [Conformance cases](conformance/spec.json) | All three suites run the same cases against their implementations. |
 
-Run all three blocks from the repository root before committing. Use stable Rust
-with `rustfmt` and `clippy`, plus `rustup toolchain install 1.85` for the MSRV
-check. The bindings need Python 3.9+ with development headers, Bun and Node.js.
-The copy commands assume Linux and Cargo's default target directories. Rebuild
-and copy each native module after Rust changes to avoid testing an old binary.
+#### Adding a rule
 
-### Rust
+Start with a **Layer 1 helper**. For example, `never(name, pred)` is just
+`invariant(name, |state| !pred(state))`. Add the helper in
+[derived.rs](crates/spectre/src/verify/rules/derived.rs) and test equivalence in
+[primitive_completeness.rs](crates/spectre/tests/primitive_completeness.rs).
+
+Only propose a **Layer 0 primitive** if you can show what composition can't
+express. Update [primitives.rs](crates/spectre/src/verify/rules/primitives.rs)
+and the [primitive reference](docs/spec/primitives.md) together.
+
+### Design constraints
+
+- **Fail closed.** `.assert_ok()` must fail on violations, incomplete searches
+  and lint warnings. State the model, bounds and [limits of the guarantee](docs/spec/guarantees.md).
+
+- **Keep the runtime predictable.** No hidden `tokio::spawn` or cost for disabled checks.
+
+- **Keep the core dependency-free** with `--no-default-features`, both alone
+  and with `--features smt`. Defaults enable `derive`.
+
+- **Support Rust 1.85** (MSRV). Preserve `#![forbid(unsafe_code)]` and
+  `#![deny(missing_docs)]`. Document public items where they're defined.
+
+### Local checks
+
+From the repository root, check API parity without building the bindings:
+
+```bash
+python3 scripts/check_api_parity.py
+```
+
+Before committing, run all three blocks below from the repository root.
+Rebuild the native modules after Rust changes to avoid testing stale binaries.
+See [CI](.github/workflows/ci.yml) for the full platform and solver matrix.
+
+<details>
+<summary>Rust · formatting, Clippy, MSRV and tests</summary>
+
+Use stable Rust with `rustfmt` and `clippy`, plus `rustup toolchain install 1.85`.
 
 ```bash
 cargo +1.85 check --workspace --all-features
@@ -77,46 +143,55 @@ cargo test -p spectre-fsm
 cargo test --workspace --all-features
 ```
 
-### Python
+</details>
+
+<details>
+<summary>Python · native build, Pyright, tests and examples</summary>
+
+These commands assume Linux, Cargo's default target directory, Python 3.12
+with development headers and Node.js with npm.
 
 ```bash
 (
   set -e
-  cargo fmt --manifest-path bindings/python/Cargo.toml -- --check
-  cargo clippy --manifest-path bindings/python/Cargo.toml -- -D warnings
-  cargo build --manifest-path bindings/python/Cargo.toml
-  cp bindings/python/target/debug/lib_native.so bindings/python/python/spectre/_native.so
-  export PYTHONPATH=bindings/python/python
-  python3 -m unittest discover -s bindings/python/tests -v
-  for name in concurrent_payments access_controls http_server; do
-    python3 "examples/python/$name/$name.py"
+  cd bindings/python
+  cargo fmt -- --check
+  cargo clippy -- -D warnings
+  cargo build
+  cp target/debug/lib_native.so python/spectre/_native.so
+  export PYTHONPATH="$PWD/python"
+  npx --yes pyright --pythonversion 3.12 python/spectre/__init__.pyi tests/typecheck_sample.py
+  python3 -m unittest discover -s tests -v
+  python3 tests/typecheck_sample.py
+  for name in concurrent_payments access_controls http_server inventory_management multi_service_world; do
+    python3 "../../examples/python/$name/$name.py"
   done
 )
 ```
 
-### TypeScript (Bun and Node)
+</details>
+
+<details>
+<summary>TypeScript · native build, type checks, Bun tests, examples and Node smoke test</summary>
+
+Install Bun and Node.js with npm. `npx` supplies the TypeScript version used in CI.
 
 ```bash
 (
   set -e
-  cargo fmt --manifest-path bindings/typescript/Cargo.toml -- --check
-  cargo clippy --manifest-path bindings/typescript/Cargo.toml -- -D warnings
-  cargo build --manifest-path bindings/typescript/Cargo.toml
-  cp bindings/typescript/target/debug/libspectre_js.so bindings/typescript/spectre_js.node
-  (cd bindings/typescript && bun test)
-  for name in concurrent_payments access_controls http_server; do
-    bun run "examples/typescript/$name/$name.ts"
+  cd bindings/typescript
+  cargo fmt -- --check
+  cargo clippy -- -D warnings
+  bun run build
+  npx --yes -p typescript@5.8 -c 'bunx tsc --noEmit'
+  bun test
+  for name in concurrent_payments access_controls http_server inventory_management multi_service_world; do
+    bun run "../../examples/typescript/$name/$name.ts"
   done
-  node -e 'const {Machine} = require("./bindings/typescript");
-    new Machine({init: 0, transition: (s, e) => [s + e, []],
-      events: s => s < 2 ? [1] : [], phase: String}).verify(100).assertOk()'
+  node -e 'const { Machine } = require(".");
+    new Machine({ init: 0, transition: (s, e) => [s + e, []],
+      events: s => s < 2 ? [1] : [], phase: String }).verify(100).assertOk()'
 )
 ```
 
-## PR checklist
-
-- [ ] Describe the problem and show the change with a before-and-after example.
-- [ ] Add a regression test for behavior changes. For shared behavior, update the conformance tests in [Rust](crates/spectre/tests/conformance.rs), [Python](bindings/python/tests/test_conformance.py) and [TypeScript](bindings/typescript/tests/conformance.test.ts).
-- [ ] Keep bindings, examples and documented guarantees in sync.
-- [ ] List the checks you ran and flag any you skipped.
-- [ ] For performance changes, run `./scripts/bench.sh` before and after on the same machine. Include the workload and results.
+</details>
