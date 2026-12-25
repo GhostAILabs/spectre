@@ -52,7 +52,10 @@ you ran and explain any omissions.
 
 ### Where to work
 
-Rust paths below are relative to [crates/spectre/src/](crates/spectre/src/).
+Start with the smallest test that reproduces the problem. If it affects all
+three languages, look for a [shared test case](conformance/spec.json) to extend.
+
+**Rust** · Paths relative to [crates/spectre/src/](crates/spectre/src/).
 
 | Area | Files |
 | --- | --- |
@@ -65,13 +68,15 @@ Rust paths below are relative to [crates/spectre/src/](crates/spectre/src/).
 | Phase graphs and concurrency | `graph.rs`, `concurrency.rs` |
 | Symbolic proofs and dual-mode types | `smt/proof.rs`, `smt/backend.rs`, `smt/types.rs` |
 
-| Elsewhere | Paths from the repository root |
-| --- | --- |
-| Rust integration tests and macros | `crates/spectre/tests/`, `crates/spectre-macros/` |
-| Python native binding, package and stubs | `bindings/python/src/`, `bindings/python/python/spectre/{__init__.py,__init__.pyi,_smt_types.py,_system.py}` |
-| TypeScript native binding, wrapper and declarations | `bindings/typescript/src/`, `bindings/typescript/{index.js,index.d.ts,smt_types.js,system.js}` |
-| Cross-language contracts | `conformance/spec.json`, `conformance/api_surface.json`, `scripts/check_api_parity.py` |
-| Models, benchmarks and guides | `examples/{rust,python,typescript}/`, `benches/`, [docs/](docs/README.md) |
+**Bindings** · File names are relative to the linked package.
+
+| Package | Public API and types | SMT and systems | Native code |
+| --- | --- | --- | --- |
+| [Python](bindings/python/python/spectre/) | `__init__.py`, `__init__.pyi` | `_smt_types.py`, `_system.py` | [Rust](bindings/python/src/) |
+| [TypeScript](bindings/typescript/) | `index.js`, `index.d.ts` | `smt_types.js`, `system.js` | [Rust](bindings/typescript/src/) |
+
+[Rust tests](crates/spectre/tests/) · [Macros](crates/spectre-macros/) ·
+[Examples](examples/) · [Benchmarks](benches/) · [Docs](docs/README.md)
 
 ### One API, three languages
 
@@ -80,37 +85,53 @@ thin: convert inputs at the boundary and call Rust. Match the behavior, not the
 spelling: Rust and Python use `.verify(...).assert_ok()`, TypeScript uses
 `.verify(...).assertOk()`.
 
-Ship shared API changes in all supported languages in the same PR. CI runs the
-[parity lint](scripts/check_api_parity.py) against the [API manifest](conformance/api_surface.json)
-to catch missing names in Rust, Python stubs and TypeScript declarations.
-The [shared test cases](conformance/spec.json) check behavior across languages.
+Ship shared changes in all supported languages in the same PR.
 
-- **Layer 1: derived helper.** Start here. Compose existing primitives in
-  `verify/rules/derived.rs` and test equivalence in
-  [primitive_completeness.rs](crates/spectre/tests/primitive_completeness.rs).
-- **Layer 0: primitive.** Explain why composition can't express the check before
-  changing `verify/rules/primitives.rs`. Update the
-  [primitive reference](docs/spec/primitives.md).
+| If you change… | Update | What CI checks |
+| --- | --- | --- |
+| A shared API name | [API manifest](conformance/api_surface.json) and bindings | The [parity lint](scripts/check_api_parity.py) looks for listed names in Rust, Python stubs and TypeScript declarations. |
+| Shared behavior | [Conformance cases](conformance/spec.json) | All three suites run the same cases against their implementations. |
+
+#### Adding a rule
+
+Start with a **Layer 1 helper**. For example, `never(name, pred)` is just
+`invariant(name, |state| !pred(state))`. Add the helper in
+[derived.rs](crates/spectre/src/verify/rules/derived.rs) and test equivalence in
+[primitive_completeness.rs](crates/spectre/tests/primitive_completeness.rs).
+
+Only propose a **Layer 0 primitive** if you can show what composition can't
+express. Update [primitives.rs](crates/spectre/src/verify/rules/primitives.rs)
+and the [primitive reference](docs/spec/primitives.md) together.
 
 ### Design constraints
 
-- Keep Rust 1.85 support (MSRV), `#![forbid(unsafe_code)]` and
+- **Fail closed.** `.assert_ok()` must fail on violations, incomplete searches
+  and lint warnings. State the model, bounds and [limits of the guarantee](docs/spec/guarantees.md).
+
+- **Keep the runtime predictable.** No hidden `tokio::spawn` or cost for disabled checks.
+
+- **Keep the core dependency-free** with `--no-default-features`, both alone
+  and with `--features smt`. Defaults enable `derive`.
+
+- **Support Rust 1.85** (MSRV). Preserve `#![forbid(unsafe_code)]` and
   `#![deny(missing_docs)]`. Document public items where they're defined.
-- Keep the core free of external dependencies with `--no-default-features`,
-  both alone and with `--features smt`. Defaults enable `derive`.
-- No hidden `tokio::spawn` in the runtime and no cost for disabled checks.
-- **Fail closed.** Never report an incomplete search as a pass. Preserve
-  `.assert_ok()` failures for violations, incomplete searches and lint warnings.
-  State the model, bounds and [limits of the guarantee](docs/spec/guarantees.md).
 
 ### Local checks
 
-Run these blocks from the repository root. Use stable Rust with `rustfmt` and
-`clippy`, plus `rustup toolchain install 1.85`. The binding commands assume
-Linux, Cargo's default target directories, Python 3.12 with development headers,
-Node.js with npm and Bun. Rebuild native modules after Rust changes.
+From the repository root, check API parity without building the bindings:
 
-#### Rust
+```bash
+python3 scripts/check_api_parity.py
+```
+
+Before committing, run all three blocks below from the repository root.
+Rebuild the native modules after Rust changes to avoid testing stale binaries.
+See [CI](.github/workflows/ci.yml) for the full platform and solver matrix.
+
+<details>
+<summary>Rust · formatting, Clippy, MSRV and tests</summary>
+
+Use stable Rust with `rustfmt` and `clippy`, plus `rustup toolchain install 1.85`.
 
 ```bash
 cargo +1.85 check --workspace --all-features
@@ -122,26 +143,38 @@ cargo test -p spectre-fsm
 cargo test --workspace --all-features
 ```
 
-#### Python
+</details>
+
+<details>
+<summary>Python · native build, Pyright, tests and examples</summary>
+
+These commands assume Linux, Cargo's default target directory, Python 3.12
+with development headers and Node.js with npm.
 
 ```bash
 (
   set -e
-  cargo fmt --manifest-path bindings/python/Cargo.toml -- --check
-  cargo clippy --manifest-path bindings/python/Cargo.toml -- -D warnings
-  cargo build --manifest-path bindings/python/Cargo.toml
-  cp bindings/python/target/debug/lib_native.so bindings/python/python/spectre/_native.so
-  export PYTHONPATH=bindings/python/python
-  npx --yes pyright --pythonversion 3.12 bindings/python/python/spectre/__init__.pyi bindings/python/tests/typecheck_sample.py
-  python3 -m unittest discover -s bindings/python/tests -v
-  python3 bindings/python/tests/typecheck_sample.py
+  cd bindings/python
+  cargo fmt -- --check
+  cargo clippy -- -D warnings
+  cargo build
+  cp target/debug/lib_native.so python/spectre/_native.so
+  export PYTHONPATH="$PWD/python"
+  npx --yes pyright --pythonversion 3.12 python/spectre/__init__.pyi tests/typecheck_sample.py
+  python3 -m unittest discover -s tests -v
+  python3 tests/typecheck_sample.py
+  for name in concurrent_payments access_controls http_server inventory_management multi_service_world; do
+    python3 "../../examples/python/$name/$name.py"
+  done
 )
 ```
 
-#### TypeScript
+</details>
 
-Use the same TypeScript version as CI: `npx` puts the compiler on the path for
-`bunx` without adding a project dependency.
+<details>
+<summary>TypeScript · native build, type checks, Bun tests, examples and Node smoke test</summary>
+
+Install Bun and Node.js with npm. `npx` supplies the TypeScript version used in CI.
 
 ```bash
 (
@@ -152,11 +185,13 @@ Use the same TypeScript version as CI: `npx` puts the compiler on the path for
   bun run build
   npx --yes -p typescript@5.8 -c 'bunx tsc --noEmit'
   bun test
+  for name in concurrent_payments access_controls http_server inventory_management multi_service_world; do
+    bun run "../../examples/typescript/$name/$name.ts"
+  done
+  node -e 'const { Machine } = require(".");
+    new Machine({ init: 0, transition: (s, e) => [s + e, []],
+      events: s => s < 2 ? [1] : [], phase: String }).verify(100).assertOk()'
 )
 ```
 
-#### API parity
-
-```bash
-python3 scripts/check_api_parity.py
-```
+</details>
