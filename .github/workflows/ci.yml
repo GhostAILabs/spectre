@@ -167,7 +167,7 @@ jobs:
               ("bindings/typescript/Cargo.lock", "spectre-js"),
           ):
               locked = {p["name"]: p["version"] for p in tomllib.loads(Path(lock_path).read_text())["package"]}
-              for name in (binding, "spectre-fsm", "spectre-macros"):
+              for name in (binding, "spectre-fsm", "spectre-macros", "spectre-smt-install"):
                   assert locked.get(name) == ws_ver, f"{lock_path} is stale: {name}={locked.get(name)} != {ws_ver}"
           print(f"Manifest versions synced: rust/ts={ws_ver}, python={py_ver}")
           PY

@@ -89,7 +89,7 @@ jobs:
               ("bindings/typescript/Cargo.lock", "spectre-js"),
           ):
               locked = {p["name"]: p["version"] for p in load_toml(lock_path)["package"]}
-              for name in (binding, "spectre-fsm", "spectre-macros"):
+              for name in (binding, "spectre-fsm", "spectre-macros", "spectre-smt-install"):
                   if locked.get(name) != spectre_ver:
                       errors.append(f"{lock_path} is stale: {name}={locked.get(name)} vs Cargo={spectre_ver}")
           if npm_ver != spectre_ver:
@@ -543,32 +543,38 @@ jobs:
           CARGO_VERSION: ${{ needs.preflight.outputs.cargo_version }}
           NPM_TAG: ${{ needs.preflight.outputs.npm_tag }}
         run: |
+          # `latest` (and the prerelease channel tag, e.g. `alpha`) must only ever move
+          # forward, so compare against the current `latest` first. A failed lookup
+          # fails the job instead of being mistaken for "not the newest release".
+          CURRENT_LATEST="$(npm view spectre-fsm dist-tags.latest)"
+          SEMVER="$(npm root -g)/npm/node_modules/semver"
+          IS_NEWEST="$(node -e 'const [s, v, l] = process.argv.slice(1); console.log(require(s).gte(v, l))' "${SEMVER}" "${CARGO_VERSION}" "${CURRENT_LATEST}")"
+          echo "current latest: ${CURRENT_LATEST}; ${CARGO_VERSION} is newest: ${IS_NEWEST}"
+
           if [ "$(npm view "spectre-fsm@${CARGO_VERSION}" version 2>/dev/null || true)" = "${CARGO_VERSION}" ]; then
-            echo "spectre-fsm@${CARGO_VERSION} is already published on npm; skipping."
-          else
-            # Always publish as `latest` so a bare `npm install spectre-fsm` resolves to
-            # this release; prereleases also get their channel tag below.
+            echo "spectre-fsm@${CARGO_VERSION} is already published on npm; skipping publish."
+          elif [ "${IS_NEWEST}" = "true" ]; then
+            # Publish as `latest` so a bare `npm install spectre-fsm` resolves to this release.
             npm publish --access public --tag latest
-            PUBLISHED_NOW=1
+          else
+            # Backfilling a release older than `latest`: keep it off the moving tags.
+            npm publish --access public --tag backfill
           fi
-          if [ "${NPM_TAG}" = "latest" ]; then
+
+          if [ "${IS_NEWEST}" != "true" ]; then
+            echo "${CARGO_VERSION} is older than latest (${CURRENT_LATEST}); leaving dist-tags unchanged."
             exit 0
           fi
-          # Also point the prerelease channel tag (e.g. `alpha`) at this version. Only do
-          # so while `latest` is this version, so re-running an older release tag cannot
-          # move the channel backwards. Retries cover registry propagation after publish.
-          for i in $(seq 1 12); do
-            LATEST="$(npm view spectre-fsm dist-tags.latest 2>/dev/null || true)"
-            if [ "${LATEST}" = "${CARGO_VERSION}" ]; then
-              npm dist-tag add "spectre-fsm@${CARGO_VERSION}" "${NPM_TAG}"
-              exit 0
-            fi
-            if [ "${PUBLISHED_NOW:-}" != "1" ]; then
-              echo "latest is ${LATEST:-unknown}, not ${CARGO_VERSION}; leaving the ${NPM_TAG} dist-tag unchanged."
-              exit 0
-            fi
-            echo "Waiting for latest to become ${CARGO_VERSION} (${i}/12)..."
-            sleep 5
+          # Point `latest` and the channel tag at this version. Idempotent, so a re-run
+          # repairs missing tags; retries cover registry propagation after publish.
+          for TAG in latest "${NPM_TAG}"; do
+            for i in $(seq 1 12); do
+              if npm dist-tag add "spectre-fsm@${CARGO_VERSION}" "${TAG}"; then
+                continue 2
+              fi
+              echo "Could not set dist-tag ${TAG} (${i}/12); retrying..."
+              sleep 5
+            done
+            echo "Could not point dist-tag ${TAG} at ${CARGO_VERSION}; re-run this job." >&2
+            exit 1
           done
-          echo "Published ${CARGO_VERSION} but could not move the ${NPM_TAG} dist-tag; re-run this job." >&2
-          exit 1
