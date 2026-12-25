@@ -399,9 +399,13 @@ fn rust_verifies_python_worker_end_to_end() {
     if !has_tool("python3", "SPECTRE_REQUIRE_PYTHON") {
         return;
     }
-    let py_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bindings/python/python");
+    let worker_py = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../bindings/python/python/spectre/worker.py");
     let script = r#"
-from spectre.worker import serve
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("spectre_worker", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
 class Counter:
     init = {"n": 0, "_hidden": 0}
     def phase(self, s): return "done" if s["n"] >= 2 else "counting"
@@ -411,10 +415,10 @@ class Counter:
         if e == "inc" and s["n"] < 2:
             return ({"n": s["n"] + 1, "_hidden": s["_hidden"] + 1}, [s["n"] + 1])
         return None
-serve({"counter": {"machine": Counter(), "on_crash": lambda s: {"n": s["n"], "_hidden": 0}}})
+mod.serve({"counter": {"machine": Counter(), "on_crash": lambda s: {"n": s["n"], "_hidden": 0}}})
 "#;
     let mut cmd = Command::new("python3");
-    cmd.arg("-c").arg(script).env("PYTHONPATH", &py_root);
+    cmd.arg("-c").arg(script).arg(&worker_py);
     let worker = Worker::spawn_command(&mut cmd).expect("spawn python3 worker");
 
     #[derive(Clone, Debug, Deserialize)]
