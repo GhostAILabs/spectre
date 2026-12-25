@@ -1,11 +1,38 @@
 # Contributing to Spectre
 
-## Philosophy & what a good change looks like
+## Philosophy
 
-Spectre aims to stay **complete, small, and compact**. Prefer bug fixes,
-performance improvements, clearer counterexamples and small, composable helpers
-over new core concepts. If a helper can express the check, we don't need another
-public noun.
+We believe in **complete software**: once the core components do their job well,
+they should rarely change. Spectre is the human-facing API for agentic software
+development. Frequent API changes make it harder for people to read, review and
+trust the models their agents produce.
+
+### What a good change looks like
+
+We prefer four kinds of changes:
+
+- **Performance** — explore more states in the same time or use less memory.
+- **Bug fixes** — correct behavior that contradicts the model or its guarantees.
+- **Mathematical formalism** — define the model precisely and spell out the
+  assumptions behind its guarantees.
+- **Ergonomics** — make counterexamples clearer or common checks easier to write.
+
+The codebase reflects this distinction between a stable core and utilities
+built on top of it. For example, in `crates/spectre/src/`:
+
+```text
+Core components
+  machine.rs                  Machine trait
+  system.rs                   System and Network
+  verify/rules/primitives.rs  Rule primitives
+
+Utility components
+  verify/rules/derived.rs     Composable rule helpers
+  util.rs                     Network presets
+```
+
+If a helper can express a check, add it alongside the other helpers rather than
+introducing a new primitive.
 
 - **Keep one canonical way to do each thing.** When replacing a bad design,
   delete the old one and migrate its callers. Don't keep aliases or layer a
