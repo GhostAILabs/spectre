@@ -4,6 +4,8 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ## [Unreleased]
 
+## [0.0.1-alpha.4] - 2026-12-25
+
 ### Changed
 
 - **`liveness` renamed to `reachability`** (breaking, all languages): `can_always_reach` proves that a target stays reachable (`AG EF`), not fair liveness (`AF`), so the names now say so. `ViolationKind::Liveness` is `ViolationKind::Reachability`; the violation kind string in reports, JSON, Python and TypeScript is `"reachability"` (failure lines read `FAIL [reachability] ...`); the conformance capability `bfs.liveness` is `bfs.reachability`. `can_always_reach` / `canAlwaysReach` keep their names.
@@ -33,6 +35,7 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 - **`state_key` soundness check** compares events and effects with `PartialEq` instead of `Debug` output; a keyed `Proof::verify` now requires `Event: PartialEq` and `Effect: PartialEq` rather than `Debug`.
 - **SMT installer**: downloads time out after 300s, the install lock is only released by its owner and is refreshed while an install runs (a live install is never reclaimed as stale), cache paths are made absolute and must be UTF-8, and `Z3::default()` / `Cvc5::default()` no longer spawn `--version` subprocesses.
 - **TypeScript**: sparse array holes and explicit `undefined` elements no longer share a canonical state encoding.
+- **Release pipeline**: npm releases also move the `latest` dist-tag, so a bare `npm install spectre-fsm` no longer resolves to `0.0.1-alpha.2`; no registry publishes until every wheel and native addon has built; CI and the release preflight reject binding `Cargo.toml` / `Cargo.lock` versions that drift from the workspace.
 
 ### Added
 

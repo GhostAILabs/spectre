@@ -3,14 +3,14 @@
 Write a state machine in Python and check its event sequences with the Rust verifier in the same process. For Python 3.9+, install `spectre-fsm` and import `spectre`.
 
 ```sh
-pip install spectre-fsm==0.0.1a3
+pip install spectre-fsm==0.0.1a4
 ```
 
 Prebuilt wheels target Linux (x64 & arm64, glibc & Alpine/musl), macOS (arm64), and Windows (x64). To build from source, install Rust and run `python -m pip install ./bindings/python` from the repository root in a virtual environment.
 
 ## Check a retry limit
 
-The example targets [the current checkout](https://github.com/GhostAILabs/spectre/blob/main/docs/getting-started.md#install), which may be ahead of PyPI. A job can retry twice. Once it finishes, another retry must leave it unchanged.
+A job can retry twice. Once it finishes, another retry must leave it unchanged.
 
 ```python
 import spectre

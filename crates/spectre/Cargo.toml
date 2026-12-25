@@ -21,7 +21,7 @@ verify = []
 smt = ["verify"]
 
 [dependencies]
-spectre-macros = { version = "0.0.1-alpha.3", path = "../spectre-macros", optional = true }
+spectre-macros = { version = "0.0.1-alpha.4", path = "../spectre-macros", optional = true }
 
 [package.metadata.docs.rs]
 all-features = true

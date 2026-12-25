@@ -152,12 +152,23 @@ jobs:
           ts_ver = json.loads(Path("bindings/typescript/package.json").read_text())["version"]
           py_ver = tomllib.loads(Path("bindings/python/pyproject.toml").read_text())["project"]["version"]
           expected_py = semver_to_pep440(ws_ver)
+          py_crate_ver = resolve_cargo_version("bindings/python/Cargo.toml", ws_ver)
+          ts_crate_ver = resolve_cargo_version("bindings/typescript/Cargo.toml", ws_ver)
 
           assert spectre_ver == ws_ver, f"crates/spectre version {spectre_ver} != {ws_ver}"
           assert macros_ver == ws_ver, f"crates/spectre-macros version {macros_ver} != {ws_ver}"
           assert macros_dep_ver == ws_ver, f"spectre-macros dep version {macros_dep_ver} != {ws_ver}"
           assert ts_ver == ws_ver, f"bindings/typescript version {ts_ver} != {ws_ver}"
           assert py_ver == expected_py, f"bindings/python version {py_ver} != {expected_py}"
+          assert py_crate_ver == ws_ver, f"bindings/python/Cargo.toml version {py_crate_ver} != {ws_ver}"
+          assert ts_crate_ver == ws_ver, f"bindings/typescript/Cargo.toml version {ts_crate_ver} != {ws_ver}"
+          for lock_path, binding in (
+              ("bindings/python/Cargo.lock", "spectre-py"),
+              ("bindings/typescript/Cargo.lock", "spectre-js"),
+          ):
+              locked = {p["name"]: p["version"] for p in tomllib.loads(Path(lock_path).read_text())["package"]}
+              for name in (binding, "spectre-fsm", "spectre-macros", "spectre-smt-install"):
+                  assert locked.get(name) == ws_ver, f"{lock_path} is stale: {name}={locked.get(name)} != {ws_ver}"
           print(f"Manifest versions synced: rust/ts={ws_ver}, python={py_ver}")
           PY
 

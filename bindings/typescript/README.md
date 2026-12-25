@@ -3,14 +3,14 @@
 Define a state machine in TypeScript, step through it in JavaScript and check its event sequences with the Rust verifier. Install `spectre-fsm` for Node.js or Bun.
 
 ```sh
-npm install spectre-fsm@alpha
+npm install spectre-fsm@0.0.1-alpha.4
 ```
 
 `Machine`, `Actor` and `machine.replay(trace)` run in JavaScript. `verify()`, `graph()` and `checkLockOrder()` require the native Rust addon. Prebuilt addons ship for Linux (x64 & arm64, glibc & Alpine/musl), macOS (arm64), and Windows (x64). To build from source, install Rust and Node.js, then run `npm run build:release` in `bindings/typescript` in a repository checkout.
 
 ## Check a retry limit
 
-The example uses `Machine` from [the current checkout](https://github.com/GhostAILabs/spectre/blob/main/docs/getting-started.md#install), not the older npm alpha. A job can retry twice. Once it finishes, another retry must leave it unchanged.
+A job can retry twice. Once it finishes, another retry must leave it unchanged.
 
 ```ts
 import { Machine } from "spectre-fsm";

@@ -4,17 +4,17 @@ A queue can deliver `send` twice. The first delivery should request a notificati
 
 ## Install
 
-Choose one language. These are the registry commands for released packages:
+Choose one language. These commands install the `0.0.1-alpha.4` release:
 
 | Language | Command | Import |
 | --- | --- | --- |
-| Rust 1.85+ | `cargo add spectre-fsm` (add `--features verify` for proofs) | `spectre` |
-| Python 3.9+ | `pip install spectre-fsm` | `spectre` |
-| TypeScript | `npm install spectre-fsm` | `spectre-fsm` |
+| Rust 1.85+ | `cargo add spectre-fsm@0.0.1-alpha.4 --features verify` | `spectre` |
+| Python 3.9+ | `python -m pip install spectre-fsm==0.0.1a4` | `spectre` |
+| TypeScript | `npm install spectre-fsm@0.0.1-alpha.4` | `spectre-fsm` |
 
-**Use a checkout for this guide.** The registry versions lag `main`: for example, Rust `0.0.1-alpha.3` doesn't export `Proof`. For that prerelease Cargo requires `cargo add spectre-fsm@0.0.1-alpha.3 --features verify`. Don't mix registry and checkout installs.
+Cargo only selects a prerelease when the version is spelled out, so keep the `@0.0.1-alpha.4` pin.
 
-Clone the [repository](https://github.com/GhostAILabs/spectre) and set `SPECTRE` to its absolute path. From a separate application directory, use the matching command instead:
+To track `main` instead, use a checkout. Don't mix registry and checkout installs. Clone the [repository](https://github.com/GhostAILabs/spectre) and set `SPECTRE` to its absolute path. From a separate application directory, use the matching command instead:
 
 - Rust: in a new Cargo binary project, run `cargo add --path "$SPECTRE/crates/spectre" --features verify`.
 - Python: in a virtual environment, run `python -m pip install "$SPECTRE/bindings/python"`.

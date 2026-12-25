@@ -9,6 +9,16 @@ on:
 permissions:
   contents: read
 
+# One release run at a time across all refs: the npm publish step reads `latest` and
+# then moves dist-tags, so overlapping runs could leave an older release on top.
+# This is workflow-level on purpose. GitHub keeps only one pending entry per group,
+# so a job-level group could drop a waiting npm publish after the same release had
+# already reached crates.io and PyPI. Here a displaced run is cancelled before any
+# of its jobs start, so it publishes nowhere and can simply be re-run.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -55,6 +65,8 @@ jobs:
           spectre_ver = resolve_cargo_version("crates/spectre/Cargo.toml")
           macros_ver = resolve_cargo_version("crates/spectre-macros/Cargo.toml")
           spectre_macros_dep = load_toml("crates/spectre/Cargo.toml")["dependencies"]["spectre-macros"]["version"]
+          py_crate_ver = resolve_cargo_version("bindings/python/Cargo.toml")
+          ts_crate_ver = resolve_cargo_version("bindings/typescript/Cargo.toml")
           py_ver = load_toml("bindings/python/pyproject.toml")["project"]["version"]
           npm_ver = json.loads(Path("bindings/typescript/package.json").read_text(encoding="utf-8"))["version"]
 
@@ -70,14 +82,26 @@ jobs:
 
           print(f"crates/spectre:        {spectre_ver}")
           print(f"crates/spectre-macros: {macros_ver} (dep in spectre: {spectre_macros_dep})")
-          print(f"bindings/python:       {py_ver}")
-          print(f"bindings/typescript:   {npm_ver}")
+          print(f"bindings/python:       {py_ver} (Cargo.toml: {py_crate_ver})")
+          print(f"bindings/typescript:   {npm_ver} (Cargo.toml: {ts_crate_ver})")
 
           errors = []
           if spectre_ver != macros_ver:
               errors.append(f"Cargo version mismatch: spectre={spectre_ver} vs spectre-macros={macros_ver}")
           if spectre_macros_dep != macros_ver:
               errors.append(f"spectre-macros dep mismatch: {spectre_macros_dep} vs {macros_ver}")
+          if py_crate_ver != spectre_ver:
+              errors.append(f"bindings/python/Cargo.toml version mismatch: {py_crate_ver} vs Cargo={spectre_ver}")
+          if ts_crate_ver != spectre_ver:
+              errors.append(f"bindings/typescript/Cargo.toml version mismatch: {ts_crate_ver} vs Cargo={spectre_ver}")
+          for lock_path, binding in (
+              ("bindings/python/Cargo.lock", "spectre-py"),
+              ("bindings/typescript/Cargo.lock", "spectre-js"),
+          ):
+              locked = {p["name"]: p["version"] for p in load_toml(lock_path)["package"]}
+              for name in (binding, "spectre-fsm", "spectre-macros", "spectre-smt-install"):
+                  if locked.get(name) != spectre_ver:
+                      errors.append(f"{lock_path} is stale: {name}={locked.get(name)} vs Cargo={spectre_ver}")
           if npm_ver != spectre_ver:
               errors.append(f"npm version mismatch: package.json={npm_ver} vs Cargo={spectre_ver}")
           expected_py = semver_to_pep440(spectre_ver)
@@ -164,7 +188,9 @@ jobs:
 
   publish-crates:
     name: Publish to crates.io
-    needs: [preflight, verify]
+    # Publish only after every artifact build succeeded, so a failed wheel or addon
+    # build cannot leave one registry released and the others missing.
+    needs: [preflight, verify, build-pypi, build-npm-native]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -354,7 +380,9 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [preflight, build-pypi]
+    # Publish only after every artifact build succeeded, so a failed wheel or addon
+    # build cannot leave one registry released and the others missing.
+    needs: [preflight, verify, build-pypi, build-npm-native]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -480,7 +508,9 @@ jobs:
 
   publish-npm:
     name: Publish to npm
-    needs: [preflight, build-npm-native]
+    # Publish only after every artifact build succeeded, so a failed wheel or addon
+    # build cannot leave one registry released and the others missing.
+    needs: [preflight, verify, build-pypi, build-npm-native]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -523,8 +553,38 @@ jobs:
           CARGO_VERSION: ${{ needs.preflight.outputs.cargo_version }}
           NPM_TAG: ${{ needs.preflight.outputs.npm_tag }}
         run: |
+          # `latest` (and the prerelease channel tag, e.g. `alpha`) must only ever move
+          # forward, so compare against the current `latest` first. A failed lookup
+          # fails the job instead of being mistaken for "not the newest release".
+          CURRENT_LATEST="$(npm view spectre-fsm dist-tags.latest)"
+          SEMVER="$(npm root -g)/npm/node_modules/semver"
+          IS_NEWEST="$(node -e 'const [s, v, l] = process.argv.slice(1); console.log(require(s).gte(v, l))' "${SEMVER}" "${CARGO_VERSION}" "${CURRENT_LATEST}")"
+          echo "current latest: ${CURRENT_LATEST}; ${CARGO_VERSION} is newest: ${IS_NEWEST}"
+
           if [ "$(npm view "spectre-fsm@${CARGO_VERSION}" version 2>/dev/null || true)" = "${CARGO_VERSION}" ]; then
-            echo "spectre-fsm@${CARGO_VERSION} is already published on npm; skipping."
+            echo "spectre-fsm@${CARGO_VERSION} is already published on npm; skipping publish."
+          elif [ "${IS_NEWEST}" = "true" ]; then
+            # Publish as `latest` so a bare `npm install spectre-fsm` resolves to this release.
+            npm publish --access public --tag latest
           else
-            npm publish --access public --tag "${NPM_TAG}"
+            # Backfilling a release older than `latest`: keep it off the moving tags.
+            npm publish --access public --tag backfill
           fi
+
+          if [ "${IS_NEWEST}" != "true" ]; then
+            echo "${CARGO_VERSION} is older than latest (${CURRENT_LATEST}); leaving dist-tags unchanged."
+            exit 0
+          fi
+          # Point `latest` and the channel tag at this version. Idempotent, so a re-run
+          # repairs missing tags; retries cover registry propagation after publish.
+          for TAG in latest "${NPM_TAG}"; do
+            for i in $(seq 1 12); do
+              if npm dist-tag add "spectre-fsm@${CARGO_VERSION}" "${TAG}"; then
+                continue 2
+              fi
+              echo "Could not set dist-tag ${TAG} (${i}/12); retrying..."
+              sleep 5
+            done
+            echo "Could not point dist-tag ${TAG} at ${CARGO_VERSION}; re-run this job." >&2
+            exit 1
+          done
