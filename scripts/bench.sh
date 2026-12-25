@@ -18,11 +18,15 @@ done
 # Load only these release artifacts, without replacing local development addons.
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-mkdir -p "$stage/spectre"
+mkdir -p "$stage/spectre/core" "$stage/spectre/util" "$stage/core" "$stage/util"
 cp bindings/python/python/spectre/*.py "$stage/spectre/"
+cp bindings/python/python/spectre/core/*.py "$stage/spectre/core/"
+cp bindings/python/python/spectre/util/*.py "$stage/spectre/util/"
 cp "$target/release/lib_native.$ext" "$stage/spectre/_native.so"
 cp "$target/release/libspectre_js.$ext" "$stage/spectre_js.node"
-cp bindings/typescript/*.js bindings/typescript/bench.ts "$stage/"
+cp bindings/typescript/index.js bindings/typescript/bench.ts "$stage/"
+cp bindings/typescript/core/*.js "$stage/core/"
+cp bindings/typescript/util/*.js "$stage/util/"
 python_seconds=$(PYTHONPATH="$stage" python3 bindings/python/bench.py)
 bun_seconds=$(bun run "$stage/bench.ts")
 cargo run --quiet --release -p spectre-bench --bin bench -- "$@" --bindings "$python_seconds" "$bun_seconds"
