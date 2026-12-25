@@ -383,7 +383,10 @@ where
         init: &M::State,
         trace: &[M::Event],
     ) -> Result<ReplayOutcome<M>, Box<Violation<M>>> {
-        let (state, effects) = self.rules.replay(init, trace, &self.ctx)?;
+        let mut effects = Vec::new();
+        let state = self
+            .rules
+            .replay(init, trace, &self.ctx, |fx| effects.extend(fx))?;
         Ok(ReplayOutcome { state, effects })
     }
 }
