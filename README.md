@@ -2,11 +2,13 @@
 
 [![CI](https://github.com/GhostAILabs/spectre/actions/workflows/ci.yml/badge.svg)](https://github.com/GhostAILabs/spectre/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/spectre-fsm.svg?include_prereleases)](https://crates.io/crates/spectre-fsm) [![PyPI](https://img.shields.io/pypi/v/spectre-fsm.svg?include_prereleases)](https://pypi.org/project/spectre-fsm/) [![npm](https://img.shields.io/npm/v/spectre-fsm/alpha.svg)](https://www.npmjs.com/package/spectre-fsm) [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-A state-machine library for writing production services and testing them with techniques inspired by formal verification.
+A state-machine library for writing production services and verifying the same code you ship.
+
+Define the guarantees you care about and let agents iterate on the implementation.
 
 | Spectre is | Spectre isn't |
 | --- | --- |
-| A library for testing the same state machine you run in production. | A separate modeling language or a distributed actor framework. |
+| One state machine shared by production and verification. | A separate model that can drift from the implementation. |
 | A verifier that traces failures back to the events that caused them. | A replacement for unit, integration, or end-to-end tests. |
 | A tool for proving properties of your state machine. | A general-purpose theorem prover. |
 
@@ -78,22 +80,28 @@ test tests::verify_access_controls ... ok
 
 ## Core primitives
 
-| Task | API |
+### Write your service
+
+| Primitive | Responsibility |
 | --- | --- |
-| Define transitions | `Machine` returns the next state and effects without I/O. |
-| Run a service | Call `step` on an `Actor` or attach a `Driver` for I/O and `.await` the actor. |
-| Check rules | `Proof` checks invariants, postconditions, and effects with BFS, parallel BFS, or deterministic fuzzing. Use BFS for liveness (`can_always_reach`). |
-| Test multiple services | `System` connects machines over a `Network` that can drop, duplicate, or reorder messages, crash nodes, or partition links. |
-| Prove numeric bounds | `SmtProof::for_machine` uses the same transitions with dual-mode `smt::*` types and `BuiltIn`, `Z3`, or `Cvc5`. |
+| `Machine` | Defines how events change state and which effects to request. |
+| `Driver` | Supplies events and performs I/O. |
+| `Actor` | Runs the machine one event at a time or asynchronously with a driver. |
 
-<details>
-<summary>Rust features and network settings</summary>
+### Test your service
 
-- Omit `--features verify` if you only need to run the state machine. Use `--features smt` for both verification and symbolic proofs.
-- Use `#[derive(Machine)]` on an enum to combine different machine types in one `System`.
-- Start with `util::network::{clean, flaky, chaos}` or set drop, duplicate, crash, and partition rates in `0.0..=1.0`. Reordering is a toggle. Positive rates enable faults in BFS and weight them in fuzzing.
+| Primitive | Responsibility |
+| --- | --- |
+| `RuleSet` | Defines what must always hold, what must never happen, and which states must remain reachable. |
+| `Proof` | Explores possible event sequences and reports counterexamples. |
+| `SmtProof` | Proves properties of the same machine without enumerating every state. |
 
-</details>
+### Test multiple services together
+
+| Primitive | Responsibility |
+| --- | --- |
+| `System` | Composes multiple machines into a single testable system. |
+| `Network` | Simulates message delivery, loss, duplication, reordering, crashes, and partitions. |
 
 [Verification guarantees](docs/spec/guarantees.md) · [API reference](docs/spec/primitives.md#core-primitives)
 
