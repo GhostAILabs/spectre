@@ -186,31 +186,49 @@ function canonicalize(value) {
   }
   if (Array.isArray(value)) {
     const len = value.length;
-    if (len === 0) return "[]";
-    // Sparse holes (`[ , ]`) are distinct from explicit `[undefined]`.
-    const item = (i) => (i in value ? canonicalize(value[i]) : "#hole");
-    if (len === 1) return `[${item(0)}]`;
-    if (len === 2) {
-      const a = value[0];
-      const b = value[1];
-      if (
-        typeof a === "number" &&
-        typeof b === "number" &&
-        Number.isFinite(a) &&
-        Number.isFinite(b) &&
-        !Object.is(a, -0) &&
-        !Object.is(b, -0)
-      ) {
-        return `[${a},${b}]`;
+    // Own enumerable string keys beyond the indices (`arr.tag = 1`) are part of the
+    // value: `Object.keys` lists present indices first, so any surplus is expando state.
+    const keys = Object.keys(value);
+    let present = len;
+    let out;
+    if (
+      len === 2 &&
+      keys.length === 2 &&
+      typeof value[0] === "number" &&
+      typeof value[1] === "number" &&
+      Number.isFinite(value[0]) &&
+      Number.isFinite(value[1]) &&
+      !Object.is(value[0], -0) &&
+      !Object.is(value[1], -0)
+    ) {
+      out = `[${value[0]},${value[1]}]`;
+    } else {
+      out = "[";
+      for (let i = 0; i < len; i++) {
+        if (i > 0) out += ",";
+        if (i in value) {
+          out += canonicalize(value[i]);
+        } else {
+          // Sparse holes (`[ , ]`) are distinct from explicit `[undefined]`.
+          out += "#hole";
+          present--;
+        }
       }
-      return `[${item(0)},${item(1)}]`;
+      out += "]";
     }
-    let out = "[";
-    for (let i = 0; i < len; i++) {
-      if (i > 0) out += ",";
-      out += item(i);
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      throw new TypeError(
+        "symbol-keyed properties cannot be safely canonicalized; use string keys or a custom stateKey"
+      );
     }
-    return out + "]";
+    if (keys.length === present) return out;
+    let props = "";
+    for (let i = present; i < keys.length; i++) {
+      if (i > present) props += ",";
+      const k = keys[i];
+      props += `${JSON.stringify(k)}:${canonicalize(value[k])}`;
+    }
+    return `#array(${out},{${props}})`;
   }
   if (value instanceof Date) {
     const ts = value.getTime();
@@ -230,7 +248,9 @@ function canonicalize(value) {
     return `#map([${entries.join(",")}])`;
   }
   if (value instanceof RegExp) {
-    return `#regexp(${JSON.stringify(value.source)},${JSON.stringify(value.flags)})`;
+    // `lastIndex` is observable state: it decides where the next `exec`/`test` of a
+    // global or sticky pattern resumes.
+    return `#regexp(${JSON.stringify(value.source)},${JSON.stringify(value.flags)},${canonicalize(value.lastIndex)})`;
   }
   if (ArrayBuffer.isView(value)) {
     const bytes = new Uint8Array(
@@ -273,7 +293,9 @@ function canonicalize(value) {
       );
     }
     const keys = Object.keys(value);
-    let out = "{";
+    // `Object.create(null)` has no inherited members (`toString`, `hasOwnProperty`, ...),
+    // so it behaves differently from a `{}` with the same own keys.
+    let out = proto === null ? "#nullproto{" : "{";
     for (let i = 0; i < keys.length; i++) {
       if (i > 0) out += ",";
       const k = keys[i];
@@ -288,7 +310,31 @@ const EMPTY_ARRAY = [];
 const PREVIEW_RUNNER_ID = Symbol("spectre.previewRunnerId");
 let nextRunnerId = 1;
 
-function createInterner() {
+/**
+ * `identityFallback` is for concrete states of a machine with a custom `stateKey`:
+ * values that cannot be canonicalized structurally (class instances, symbol-keyed
+ * objects) are interned by object identity instead of throwing. Identity never merges
+ * two distinct objects, so it cannot hide a state; deduplication of such states is
+ * left entirely to the user's `stateKey`.
+ */
+function createInterner(identityFallback = false) {
+  const byRef = identityFallback ? new WeakMap() : null;
+  const opaqueIds = identityFallback ? new Set() : null;
+  const internByRef = (value) => {
+    let id = byRef.get(value);
+    if (id === undefined) {
+      id = byId.length;
+      byRef.set(value, id);
+      opaqueIds.add(id);
+      byId.push(value);
+      const ctorName =
+        value.constructor && value.constructor.name
+          ? value.constructor.name
+          : "Object";
+      keysById.push(`#ref(${ctorName}#${id})`);
+    }
+    return id;
+  };
   const byKey = new Map();
   const byStr = new Map();
   const smallIntIds = new Int32Array(256).fill(-1);
@@ -323,7 +369,19 @@ function createInterner() {
         }
         return id;
       }
-      const key = canonicalize(value);
+      let key;
+      if (byRef !== null && t === "object" && value !== null) {
+        const known = byRef.get(value);
+        if (known !== undefined) return known;
+        try {
+          key = canonicalize(value);
+        } catch (err) {
+          if (!(err instanceof TypeError)) throw err;
+          return internByRef(value);
+        }
+      } else {
+        key = canonicalize(value);
+      }
       let id = byKey.get(key);
       if (id === undefined) {
         id = byId.length;
@@ -332,6 +390,10 @@ function createInterner() {
         keysById.push(key);
       }
       return id;
+    },
+    /** True when `id` was interned by identity rather than by structural key. */
+    isOpaque(id) {
+      return opaqueIds !== null && opaqueIds.has(id);
     },
     internKey(key, value) {
       let id = byKey.get(key);
@@ -478,7 +540,8 @@ function buildMachineBridge(opts, callerName = "Machine") {
   }
   const userTransition = resolveTransition(opts, callerName);
   const ctx = opts.ctx;
-  const states = createInterner();
+  const hasStateKey = typeof opts.stateKey === "function";
+  const states = createInterner(hasStateKey);
   const events = createInterner();
   const effects = createInterner();
   const phases = createInterner();
@@ -502,6 +565,20 @@ function buildMachineBridge(opts, callerName = "Machine") {
 
   const rawPhaseFn = resolvePhaseFn(opts.phase);
 
+  // In-place mutation detection: snapshot the state before the user transition and
+  // compare afterwards. Identity-interned states have no structural key, so they are
+  // compared through the user's `stateKey` projection instead.
+  const snapshotBefore = (stateId, state) => {
+    if (typeof state !== "object" || state === null) return null;
+    return states.isOpaque(stateId)
+      ? canonicalize(opts.stateKey(state))
+      : states.keyOf(stateId);
+  };
+  const snapshotAfter = (stateId, state) =>
+    states.isOpaque(stateId)
+      ? canonicalize(opts.stateKey(state))
+      : canonicalize(state);
+
   const getPhaseId = (stateId) => {
     let pId = statePhases[stateId];
     if (pId === undefined) {
@@ -522,12 +599,9 @@ function buildMachineBridge(opts, callerName = "Machine") {
   const transition = (stateId, eventId) => {
     const state = states.get(stateId);
     const event = events.get(eventId);
-    const beforeKey =
-      typeof state === "object" && state !== null
-        ? states.keyOf(stateId)
-        : null;
+    const beforeKey = snapshotBefore(stateId, state);
     const res = userTransition(state, event, ctx);
-    if (beforeKey !== null && canonicalize(state) !== beforeKey) {
+    if (beforeKey !== null && snapshotAfter(stateId, state) !== beforeKey) {
       throw new TypeError(
         "transition mutated input state in place; return a new state instead"
       );
@@ -680,10 +754,7 @@ function buildMachineBridge(opts, callerName = "Machine") {
     for (let i = 0; i < batchLen; i++) {
       const stateId = stateIds[i];
       const state = states.get(stateId);
-      const beforeKey =
-        typeof state === "object" && state !== null
-          ? states.keyOf(stateId)
-          : null;
+      const beforeKey = snapshotBefore(stateId, state);
       const evList = userEvents(state);
       if (!Array.isArray(evList)) {
         throw new TypeError("events(state) must return an array");
@@ -726,7 +797,7 @@ function buildMachineBridge(opts, callerName = "Machine") {
           }
         }
         const res = userTransition(state, ev, ctx);
-        if (beforeKey !== null && canonicalize(state) !== beforeKey) {
+        if (beforeKey !== null && snapshotAfter(stateId, state) !== beforeKey) {
           throw new TypeError(
             "transition mutated input state in place; return a new state instead"
           );

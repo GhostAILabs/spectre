@@ -201,7 +201,8 @@ describe("spectre-fsm", () => {
 
     expect(r1.ok).toBe(true);
     expect(r1.exhaustive).toBe(false);
-    expect(r1.statesExplored).toBeGreaterThan(3);
+    // Unique BFS states only (Rust `Mode::Auto` parity); fuzz steps show up as transitions.
+    expect(r1.statesExplored).toBe(cappedBfs.statesExplored);
     expect(r1.transitionsExplored).toBeGreaterThan(20);
     expect(r1.statesExplored).toBe(r2.statesExplored);
     expect(r1.transitionsExplored).toBe(r2.transitionsExplored);
@@ -2052,5 +2053,343 @@ describe("spectre-fsm", () => {
     expect(blockedRep.ok).toBe(false);
     expect(blockedRep.assumptions).toEqual(["no_finish", "below_cap"]);
     expect(blockedRep.violation?.kind).toBe("reachability");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// State identity: values that differ observably must never share one state
+// ---------------------------------------------------------------------------
+
+describe("state identity soundness", () => {
+  test("RegExp.lastIndex is part of state identity", () => {
+    // Seeded bug: each `scan` advances a sticky regex over the input. The states
+    // differ only in `lastIndex`, so ignoring it merges them all into the initial
+    // state and the scanner never appears to reach offset 3.
+    const model = new Machine<{ re: RegExp }, string>({
+      init: { re: /a/y },
+      transition: (s, ev) => {
+        if (ev !== "scan") return null;
+        const re = new RegExp(s.re.source, s.re.flags);
+        re.lastIndex = s.re.lastIndex;
+        return re.test("aaa") ? [{ re }, []] : null;
+      },
+      events: ["scan"],
+      phase: () => "scanning",
+    }).invariant("never_consumes_whole_input", (s) => s.re.lastIndex < 3);
+
+    const rep = model.verify(100);
+    expect(rep.ok).toBe(false);
+    expect(rep.violation?.rule).toBe("never_consumes_whole_input");
+    expect(rep.violation?.trace).toEqual(["scan", "scan", "scan"]);
+
+    const unconstrained = new Machine<{ re: RegExp }, string>({
+      init: { re: /a/y },
+      transition: (s, ev) => {
+        if (ev !== "scan") return null;
+        const re = new RegExp(s.re.source, s.re.flags);
+        re.lastIndex = s.re.lastIndex;
+        return re.test("aaa") ? [{ re }, []] : null;
+      },
+      events: ["scan"],
+      phase: () => "scanning",
+    });
+    expect(unconstrained.verify(100).assertOk().statesExplored).toBe(4);
+  });
+
+  test("in-place RegExp.lastIndex mutation is detected", () => {
+    const model = new Machine<{ re: RegExp }, string>({
+      init: { re: /a/g },
+      transition: (s) => {
+        s.re.test("aaa"); // advances lastIndex on the input state
+        return null;
+      },
+      events: ["scan"],
+      phase: () => "p",
+    });
+    expect(() => model.verify(100)).toThrow(/mutated input state in place/);
+  });
+
+  test("null-prototype objects are distinct from plain objects", () => {
+    // Seeded bug: `render` crashes only on a bag without inherited members
+    // (`"toString" in bag` is true for `{}` and false for `Object.create(null)`).
+    // If the stripped bag is merged with the initial `{}` it is never expanded, so
+    // the crash that is only reachable from it stays hidden.
+    type Bag = Record<string, number>;
+    type St = { bag: Bag; crashed: boolean };
+    const model = new Machine<St, string>({
+      init: { bag: {}, crashed: false },
+      transition: (s, ev) => {
+        if (s.crashed) return null;
+        const inherits = "toString" in s.bag;
+        if (ev === "strip" && inherits) {
+          return [{ bag: Object.create(null) as Bag, crashed: false }, []];
+        }
+        if (ev === "render" && !inherits) {
+          return [{ bag: s.bag, crashed: true }, []];
+        }
+        return null;
+      },
+      events: ["strip", "render"],
+      phase: (s) => (s.crashed ? "crashed" : "running"),
+    }).invariant("render_never_crashes", (s) => !s.crashed);
+
+    const rep = model.verify(100);
+    expect(rep.ok).toBe(false);
+    expect(rep.violation?.rule).toBe("render_never_crashes");
+    expect(rep.violation?.trace).toEqual(["strip", "render"]);
+
+    // Null-prototype objects with equal contents are still one state.
+    const mk = (n: number): Bag => Object.assign(Object.create(null), { n });
+    const counter = new Machine<Bag, string>({
+      init: mk(0),
+      transition: (s) => [mk((s.n + 1) % 3), []],
+      events: ["tick"],
+      phase: () => "p",
+    });
+    const ok = counter.verify(100).assertOk();
+    expect(ok.exhaustive).toBe(true);
+    expect(ok.statesExplored).toBe(3);
+  });
+
+  test("array expando properties are part of state identity", () => {
+    // Seeded bug: the only thing that changes is a non-index own property on the
+    // array. Dropping it makes every state look like the initial one.
+    type Tagged = number[] & { budget?: number };
+    const tagged = (budget: number): Tagged => Object.assign([1, 2], { budget });
+    const model = new Machine<Tagged, string>({
+      init: tagged(2),
+      transition: (s, ev) =>
+        ev === "spend" && (s.budget ?? 0) > 0 ? [tagged(s.budget! - 1), []] : null,
+      events: ["spend"],
+      phase: () => "p",
+    }).invariant("budget_never_exhausted", (s) => (s.budget ?? 0) > 0);
+
+    const rep = model.verify(100);
+    expect(rep.ok).toBe(false);
+    expect(rep.violation?.rule).toBe("budget_never_exhausted");
+    expect(rep.violation?.trace).toEqual(["spend", "spend"]);
+
+    // Shapes that must stay distinct from each other and from a bare array.
+    const shapes: unknown[] = [
+      [1, 2],
+      Object.assign([1, 2], { budget: 1 }),
+      Object.assign([1, 2], { budget: undefined }),
+      Object.assign([1, 2], { other: 1 }),
+      Object.assign([] as number[], { budget: 1 }),
+      Object.assign([, 2] as number[], { budget: 1 }),
+      Object.assign(["budget", 1], {}),
+      { budget: 1 },
+    ];
+    const explorer = new Machine<{ i: number; v: unknown }, string>({
+      init: { i: 0, v: shapes[0] },
+      // Each shape is reached through its own event from the initial state.
+      transition: (s, ev) =>
+        s.i === 0 ? [{ i: 1, v: shapes[Number(ev)] }, []] : null,
+      events: (s) => (s.i === 0 ? shapes.map((_, idx) => String(idx)) : []),
+      phase: (s) => (s.i === 0 ? "start" : "picked"),
+    });
+    expect(explorer.verify(100).assertOk().statesExplored).toBe(1 + shapes.length);
+
+    // Symbol-keyed array properties cannot be keyed, so they fail closed.
+    const symModel = new Machine<number[], string>({
+      init: Object.assign([1], { [Symbol("s")]: 1 }),
+      transition: () => null,
+      events: ["noop"],
+    });
+    expect(() => symModel.verify(100)).toThrow(/symbol-keyed properties/);
+  });
+
+  test("stateKey makes custom class states verifiable", () => {
+    class Account {
+      #balance: number;
+      constructor(balance: number) {
+        this.#balance = balance;
+      }
+      get balance(): number {
+        return this.#balance;
+      }
+      withdraw(n: number): Account {
+        return new Account(this.#balance - n);
+      }
+    }
+
+    const build = () =>
+      new Machine<Account, string>({
+        init: new Account(3),
+        transition: (s, ev) => (ev === "withdraw" ? [s.withdraw(1), []] : null),
+        events: (s) => (s.balance > -2 ? ["withdraw"] : []),
+        phase: (s) => (s.balance >= 0 ? "solvent" : "overdrawn"),
+        stateKey: (s) => s.balance,
+      });
+
+    // Seeded bug: the #private balance goes negative after four withdrawals.
+    const rep = build()
+      .invariant("never_overdrawn", (s) => s.balance >= 0)
+      .verify(100);
+    expect(rep.ok).toBe(false);
+    expect(rep.violation?.rule).toBe("never_overdrawn");
+    expect(rep.violation?.trace).toEqual([
+      "withdraw",
+      "withdraw",
+      "withdraw",
+      "withdraw",
+    ]);
+
+    // Without the invariant: `stateKey` drives deduplication (3, 2, 1, 0, -1, -2).
+    const ok = build().verify(100).assertOk();
+    expect(ok.exhaustive).toBe(true);
+    expect(ok.statesExplored).toBe(6);
+
+    // Explicit seeds, graph extraction, and the Auto fuzz fallback all intern
+    // concrete class states too.
+    const seeded = build().verify({ seeds: [new Account(1), new Account(0)] });
+    expect(seeded.ok).toBe(true);
+    expect(seeded.statesExplored).toBe(4);
+    expect(build().graph(100).phases.sort()).toEqual(["overdrawn", "solvent"]);
+    const fuzzed = build()
+      .invariant("never_overdrawn", (s) => s.balance >= 0)
+      .verify({ maxStates: 2, fuzz: { iterations: 20, maxSteps: 16, rngSeed: 7 } });
+    expect(fuzzed.ok).toBe(false);
+    expect(fuzzed.violation?.rule).toBe("never_overdrawn");
+
+    // Revisiting equal-keyed instances terminates: a cycle of fresh objects is
+    // collapsed by `stateKey`, not by object identity.
+    class Light {
+      constructor(readonly on: boolean) {}
+    }
+    const cyclic = new Machine<Light, string>({
+      init: new Light(false),
+      transition: (s) => [new Light(!s.on), []],
+      events: ["toggle"],
+      phase: (s) => (s.on ? "on" : "off"),
+      stateKey: (s) => s.on,
+    });
+    const cyc = cyclic.verify(100).assertOk();
+    expect(cyc.exhaustive).toBe(true);
+    expect(cyc.statesExplored).toBe(2);
+  });
+
+  test("stateKey on custom class states still detects in-place mutation", () => {
+    class Counter {
+      constructor(public n: number) {}
+    }
+    const model = new Machine<Counter, string>({
+      init: new Counter(0),
+      transition: (s) => {
+        if (s.n >= 3) return null;
+        s.n += 1;
+        return [s, []];
+      },
+      events: ["inc"],
+      phase: () => "p",
+      stateKey: (s) => s.n,
+    });
+    expect(() => model.verify(100)).toThrow(/mutated input state in place/);
+  });
+
+  test("custom class states without stateKey are still rejected", () => {
+    class Plain {
+      constructor(public n: number) {}
+    }
+    const model = new Machine<Plain, string>({
+      init: new Plain(0),
+      transition: () => null,
+      events: ["noop"],
+    });
+    expect(() => model.verify(100)).toThrow(/custom class instance/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Auto mode (BFS + fuzz fallback) report parity with Rust `Mode::Auto`
+// ---------------------------------------------------------------------------
+
+describe("Auto mode report parity", () => {
+  const FUZZ = { iterations: 20, maxSteps: 64, rngSeed: 1 };
+  const counter = (extra: { stateKey?: (s: number) => unknown } = {}) =>
+    new Machine<number, string>({
+      init: 0,
+      transition: (s) => (s < 50 ? [s + 1, []] : null),
+      events: ["inc"],
+      phase: () => "p",
+      ...extra,
+    });
+  // Fast batched path and Rust BFS path (forced by `stateKey`).
+  const variants: Array<[string, { stateKey?: (s: number) => unknown }]> = [
+    ["batched BFS", {}],
+    ["keyed BFS", { stateKey: (s) => s }],
+  ];
+
+  for (const [label, extra] of variants) {
+    test(`statesExplored counts unique BFS states only (${label})`, () => {
+      const bfs = counter(extra).verify({ maxStates: 5, fuzz: false });
+      const auto = counter(extra).verify({ maxStates: 5, fuzz: FUZZ });
+      expect(auto.ok).toBe(true);
+      expect(auto.exhaustive).toBe(false);
+      expect(bfs.statesExplored).toBe(5);
+      // Fuzz walks revisit states: they add transitions, not unique states.
+      expect(auto.statesExplored).toBe(bfs.statesExplored);
+      expect(auto.transitionsExplored).toBeGreaterThan(bfs.transitionsExplored);
+    });
+
+    test(`fuzz violation reports unique BFS states only (${label})`, () => {
+      const rep = counter(extra)
+        .invariant("below_40", (s) => s < 40)
+        .verify({ maxStates: 5, fuzz: FUZZ });
+      expect(rep.ok).toBe(false);
+      expect(rep.violation?.rule).toBe("below_40");
+      expect(rep.statesExplored).toBe(5);
+      expect(rep.transitionsExplored).toBeGreaterThan(5);
+    });
+  }
+
+  test("BFS-only lints survive the fuzz fallback", () => {
+    // `stateKey` drops the flag that decides the phase, which BFS flags as an
+    // unsound abstraction. The fuzz fallback never uses `stateKey`, so it cannot
+    // re-derive the warning: it has to be carried over from the BFS phase.
+    const build = () =>
+      new Machine<[number, string], string>({
+        init: [0, "x"],
+        transition: (s, ev) => (s[0] < 50 ? [[s[0] + 1, ev], []] : null),
+        events: ["x", "y"],
+        phase: (s) => s[1],
+        stateKey: (s) => s[0],
+      });
+
+    const bfs = build().verify({ maxStates: 5, fuzz: false });
+    expect(bfs.exhaustive).toBe(false);
+    const bfsLints = bfs.lints.map((w) => `${w.rule}: ${w.message}`);
+    expect(bfs.lints.map((w) => w.rule)).toContain("state_key_soundness");
+
+    const auto = build().verify({ maxStates: 5, fuzz: FUZZ });
+    expect(auto.ok).toBe(true);
+    expect(auto.exhaustive).toBe(false);
+    const autoLints = auto.lints.map((w) => `${w.rule}: ${w.message}`);
+    for (const lint of bfsLints) {
+      expect(autoLints).toContain(lint);
+    }
+    // Merging must not report the same warning twice.
+    expect(new Set(autoLints).size).toBe(autoLints.length);
+  });
+
+  test("merge keeps union semantics for run-wide lints", () => {
+    // `onEnter("late")` only fires at depth 30, beyond the BFS cap but within fuzz
+    // reach: BFS alone calls the rule vacuous, the combined run must not.
+    const build = () =>
+      new Machine<number, string>({
+        init: 0,
+        transition: (s) => (s < 50 ? [s + 1, []] : null),
+        events: ["inc"],
+        phase: (s) => (s >= 30 ? "late" : "early"),
+        stateKey: (s) => s,
+      })
+        .onEnter("late", "enter_late", () => true)
+        .warnVacuousRules();
+
+    const bfs = build().verify({ maxStates: 5, fuzz: false });
+    expect(bfs.lints.map((w) => w.rule)).toContain("vacuous_rule");
+    const auto = build().verify({ maxStates: 5, fuzz: FUZZ });
+    expect(auto.ok).toBe(true);
+    expect(auto.lints.map((w) => w.rule)).not.toContain("vacuous_rule");
   });
 });

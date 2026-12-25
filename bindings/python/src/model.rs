@@ -482,6 +482,60 @@ fn run_batched_bfs_py(
     Ok(Ok(report))
 }
 
+/// Merge the lints of an Auto run's BFS phase with those of its fuzz fallback.
+///
+/// The Rust engine lints the combined report once; the bindings run the two phases as
+/// separate engine calls, so each phase arrives with its own lint list. BFS-only
+/// diagnostics (e.g. `state_key_soundness`) must survive the merge, lints both phases
+/// emit are reported once, and "never happened" lints are kept only when neither
+/// phase saw the thing happen.
+fn merge_auto_lints(
+    bfs_lints: Vec<SpectreLintWarning>,
+    fuzz_lints: Vec<SpectreLintWarning>,
+    bfs_max_branching: usize,
+    fuzz_max_branching: usize,
+) -> Vec<SpectreLintWarning> {
+    let mut fuzz_lints: Vec<Option<SpectreLintWarning>> =
+        fuzz_lints.into_iter().map(Some).collect();
+    let mut take_fuzz = |pred: &dyn Fn(&SpectreLintWarning) -> bool| -> Option<SpectreLintWarning> {
+        fuzz_lints
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(pred))
+            .and_then(Option::take)
+    };
+    let mut merged = Vec::new();
+    for lint in bfs_lints {
+        match lint.rule.as_str() {
+            // Valid for the combined run only if the fuzz phase agrees: a phase rule
+            // hit (or a transition taken) in either phase clears the warning.
+            "vacuous_rule" | "empty_exploration" => {
+                if take_fuzz(&|w| *w == lint).is_some() {
+                    merged.push(lint);
+                }
+            }
+            // Report the phase that observed the larger branching factor.
+            "high_branching" => match take_fuzz(&|w| w.rule == "high_branching") {
+                Some(fuzz_hb) if fuzz_max_branching > bfs_max_branching => merged.push(fuzz_hb),
+                _ => merged.push(lint),
+            },
+            // Each phase tracks dead events separately; the fuzz phase's view is kept
+            // when it has one (appended below).
+            "dead_events" => {}
+            _ => {
+                let _ = take_fuzz(&|w| *w == lint);
+                merged.push(lint);
+            }
+        }
+    }
+    merged.extend(
+        fuzz_lints
+            .into_iter()
+            .flatten()
+            .filter(|w| w.rule != "vacuous_rule" && w.rule != "empty_exploration"),
+    );
+    merged
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_impl(
     py: Python<'_>,
@@ -725,29 +779,19 @@ fn verify_impl(
                     &events_cb,
                     VerifyConfig::fuzz(f.iterations, f.max_steps, f.rng_seed),
                 )
-                .map(|mut fuzz_report| {
+                .map(|fuzz_report| {
                     let union_phases = ACTIVE_CTX.with(|slot| {
                         slot.borrow()
                             .as_ref()
                             .map_or(bfs_report.phases_reached, |c| c.observed_phases.len())
                     });
                     let max_branching = bfs_report.max_branching.max(fuzz_report.max_branching);
-                    if bfs_report.max_branching > fuzz_report.max_branching
-                        && let Some(bfs_hb) = bfs_report
-                            .lints
-                            .into_iter()
-                            .find(|w| w.rule == "high_branching")
-                    {
-                        if let Some(existing) = fuzz_report
-                            .lints
-                            .iter_mut()
-                            .find(|w| w.rule == "high_branching")
-                        {
-                            *existing = bfs_hb;
-                        } else {
-                            fuzz_report.lints.push(bfs_hb);
-                        }
-                    }
+                    let lints = merge_auto_lints(
+                        bfs_report.lints,
+                        fuzz_report.lints,
+                        bfs_report.max_branching,
+                        fuzz_report.max_branching,
+                    );
                     let mut counters = bfs_report.counters;
                     for (k, v) in fuzz_report.counters {
                         *counters.entry(k).or_insert(0) += v;
@@ -760,18 +804,20 @@ fn verify_impl(
                             .or_insert(v);
                     }
                     let mut combined = SpectreVerifyReport::default();
-                    combined.states_explored =
-                        bfs_report.states_explored + fuzz_report.states_explored;
+                    // Unique BFS states only: fuzz walks revisit states, so their step
+                    // count is reported via `transitions_explored` instead.
+                    combined.states_explored = bfs_report.states_explored;
                     combined.transitions_explored =
                         bfs_report.transitions_explored + fuzz_report.transitions_explored;
                     combined.phases_reached = union_phases;
                     combined.exhaustive = false;
+                    combined.used_state_key = bfs_report.used_state_key;
                     combined.dead_end_states = bfs_report.dead_end_states;
                     combined.max_branching = max_branching;
                     combined.counters = counters;
                     combined.maxima = maxima;
                     combined.assumptions = bfs_report.assumptions;
-                    combined.lints = fuzz_report.lints;
+                    combined.lints = lints;
                     combined
                 })
                 .map_err(|mut violation| {
@@ -781,7 +827,7 @@ fn verify_impl(
                             merged_phases.push(*p);
                         }
                     }
-                    violation.states_explored += bfs_report.states_explored;
+                    violation.states_explored = bfs_report.states_explored;
                     violation.transitions_explored += bfs_report.transitions_explored;
                     violation.phases_reached = merged_phases.len();
                     violation.reached_phases = merged_phases;
@@ -873,8 +919,9 @@ fn verify_impl(
             let result = fuzz_res
                 .map(|fuzz_report| {
                     let mut combined = SpectreVerifyReport::default();
-                    combined.states_explored =
-                        bfs_report.states_explored + fuzz_report.states_explored;
+                    // Unique BFS states only: fuzz walks revisit states, so their step
+                    // count is reported via `transitions_explored` instead.
+                    combined.states_explored = bfs_report.states_explored;
                     combined.transitions_explored =
                         bfs_report.transitions_explored + fuzz_report.transitions_explored;
                     combined.phases_reached = union_phases;
@@ -883,7 +930,12 @@ fn verify_impl(
                     combined.max_branching =
                         bfs_report.max_branching.max(fuzz_report.max_branching);
                     combined.assumptions = bfs_report.assumptions;
-                    combined.lints = fuzz_report.lints;
+                    combined.lints = merge_auto_lints(
+                        bfs_report.lints,
+                        fuzz_report.lints,
+                        bfs_report.max_branching,
+                        fuzz_report.max_branching,
+                    );
                     combined
                 })
                 .map_err(|mut violation| {
@@ -893,7 +945,7 @@ fn verify_impl(
                             merged_phases.push(*p);
                         }
                     }
-                    violation.states_explored += bfs_report.states_explored;
+                    violation.states_explored = bfs_report.states_explored;
                     violation.transitions_explored += bfs_report.transitions_explored;
                     violation.phases_reached = merged_phases.len();
                     violation.reached_phases = merged_phases;

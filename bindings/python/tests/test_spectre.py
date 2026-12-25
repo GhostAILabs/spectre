@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from dataclasses import dataclass, field
 import spectre
 
 
@@ -209,7 +210,9 @@ class TestSpectrePy(unittest.TestCase):
         f2 = model.verify(2, fuzz=spectre.FuzzOptions(iterations=150, max_steps=16, rng_seed=42))
         self.assertTrue(f1.ok)
         self.assertFalse(f1.exhaustive)
-        self.assertGreater(f1.states_explored, 2)
+        # Auto mode reports unique BFS states only; fuzz steps show up as transitions.
+        self.assertEqual(f1.states_explored, 2)
+        self.assertGreater(f1.transitions_explored, capped_bfs.transitions_explored)
         self.assertEqual(f1.states_explored, f2.states_explored)
         self.assertEqual(f1.transitions_explored, f2.transitions_explored)
         self.assertIsNone(f1.violation)
@@ -1922,6 +1925,213 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(blocked_rep.violation)
         assert blocked_rep.violation is not None
         self.assertEqual(blocked_rep.violation.kind, "reachability")
+
+
+@dataclass(frozen=True)
+class _HiddenSeqMsg:
+    """Two instances with different `seq` share one `repr`."""
+
+    kind: str
+    seq: int = field(repr=False)
+
+
+class _ReprCollidingPayload:
+    """Opaque payload: `repr` says nothing about `seq`."""
+
+    def __init__(self, seq: int) -> None:
+        self.seq = seq
+
+    def __repr__(self) -> str:
+        return "Payload()"
+
+
+class TestSystemEnvelopeIdentity(unittest.TestCase):
+    @staticmethod
+    def _two_message_system(network: spectre.Network) -> spectre.System:
+        def send(state: str, event: str):
+            if state == "idle" and event == "go":
+                return ("sent", [_HiddenSeqMsg("m", 1), _HiddenSeqMsg("m", 2)])
+            return None
+
+        sender = spectre.Machine(
+            init="idle", transition=send, events=["go"], phase=lambda s: s
+        )
+        receiver = spectre.Machine(
+            init=(),
+            transition=lambda state, msg: (state + (msg.seq,), []),
+            events=[],
+            phase=lambda s: len(s),
+        )
+        return (
+            spectre.System(network=network)
+            .node("a", sender)
+            .node("b", receiver)
+            .route("a", lambda fx: [("b", fx)])
+            .external("a", ["go"])
+        )
+
+    def test_reorder_explores_both_orders_of_dataclasses_with_hidden_fields(self) -> None:
+        # Seeded bug: only the reordered delivery (seq 2 before seq 1) breaks the
+        # invariant. Keying envelopes by `repr` made the two messages look identical,
+        # so the second delivery order was never generated and this passed.
+        system = self._two_message_system(spectre.Network(reorder=True)).invariant(
+            "delivered_in_order",
+            lambda s: s["nodes"]["b"]["state"] != (2, 1),
+        )
+        rep = system.verify(1000)
+        self.assertFalse(rep.ok)
+        assert rep.violation is not None
+        self.assertEqual(rep.violation.rule, "delivered_in_order")
+
+        # Both complete delivery orders are reachable.
+        finals: set[tuple[int, ...]] = set()
+        probe = self._two_message_system(spectre.Network(reorder=True)).invariant(
+            "record",
+            lambda s: finals.add(s["nodes"]["b"]["state"]) or True,
+        )
+        probe.verify(1000).assert_ok()
+        self.assertIn((1, 2), finals)
+        self.assertIn((2, 1), finals)
+
+    def test_drop_and_duplicate_distinguish_dataclasses_with_hidden_fields(self) -> None:
+        # Seeded bugs: losing seq 2 while seq 1 is still in flight, and duplicating
+        # seq 2, are faults on the *second* envelope. With `repr` keys it looked like a
+        # copy of the first, so neither fault was ever generated.
+        def in_flight(s) -> list[int]:
+            return sorted(env["event"].seq for env in s["network"])
+
+        dropped = self._two_message_system(
+            spectre.Network(reorder=True, drop_rate=0.5).max_faults(1)
+        ).invariant(
+            "seq_2_not_dropped_first",
+            lambda s: not (s["nodes"]["b"]["state"] == () and in_flight(s) == [1]),
+        )
+        rep = dropped.verify(1000)
+        self.assertFalse(rep.ok)
+        assert rep.violation is not None
+        self.assertEqual(rep.violation.rule, "seq_2_not_dropped_first")
+
+        duplicated = self._two_message_system(
+            spectre.Network(reorder=True, duplicate_rate=0.5).max_faults(1)
+        ).invariant("seq_2_not_duplicated", lambda s: in_flight(s) != [1, 2, 2])
+        rep = duplicated.verify(1000)
+        self.assertFalse(rep.ok)
+        assert rep.violation is not None
+        self.assertEqual(rep.violation.rule, "seq_2_not_duplicated")
+
+    def test_identical_structural_envelopes_are_still_deduplicated(self) -> None:
+        from spectre.core.system import _envelope_dedup_keys, _is_duplicate_of_previous
+
+        same = [
+            {"from": "a", "to": "b", "event": _HiddenSeqMsg("m", 1)},
+            {"from": "a", "to": "b", "event": _HiddenSeqMsg("m", 1)},
+            {"from": "a", "to": "b", "event": _HiddenSeqMsg("m", 2)},
+        ]
+        keys = _envelope_dedup_keys(same)
+        self.assertTrue(_is_duplicate_of_previous(keys, 1))
+        self.assertFalse(_is_duplicate_of_previous(keys, 2))
+
+    def test_opaque_payloads_are_never_deduplicated(self) -> None:
+        from spectre.core.system import _envelope_dedup_keys, _is_duplicate_of_previous
+
+        # `repr` is identical, but nothing guarantees the objects are interchangeable
+        # (also when nested inside a structural container).
+        for wrap in (lambda p: p, lambda p: ("wrapped", [p])):
+            envs = [
+                {"from": "a", "to": "b", "event": wrap(_ReprCollidingPayload(1))},
+                {"from": "a", "to": "b", "event": wrap(_ReprCollidingPayload(2))},
+            ]
+            keys = _envelope_dedup_keys(envs)
+            self.assertFalse(_is_duplicate_of_previous(keys, 1))
+
+
+class TestAutoModeReportParity(unittest.TestCase):
+    """`verify(n, fuzz=...)` must merge BFS + fuzz reports the way Rust `Mode::Auto` does."""
+
+    FUZZ = spectre.FuzzOptions(iterations=20, max_steps=64, rng_seed=1)
+
+    @staticmethod
+    def _counter(**kwargs) -> spectre.Machine:
+        return spectre.Machine(
+            init=0,
+            transition=lambda s, _e: (s + 1, []) if s < 50 else None,
+            events=["inc"],
+            phase=lambda _s: "p",
+            **kwargs,
+        )
+
+    def test_states_explored_counts_unique_bfs_states_only(self) -> None:
+        # Fast batched path and Rust BFS path (forced by `state_key`).
+        for kwargs in ({}, {"state_key": lambda s: s}):
+            with self.subTest(kwargs=sorted(kwargs)):
+                bfs = self._counter(**kwargs).verify(5, fuzz=False)
+                auto = self._counter(**kwargs).verify(5, fuzz=self.FUZZ)
+                self.assertTrue(auto.ok)
+                self.assertFalse(auto.exhaustive)
+                self.assertEqual(bfs.states_explored, 5)
+                # Fuzz walks revisit states: they add transitions, not unique states.
+                self.assertEqual(auto.states_explored, bfs.states_explored)
+                self.assertGreater(auto.transitions_explored, bfs.transitions_explored)
+
+    def test_fuzz_violation_reports_unique_bfs_states_only(self) -> None:
+        for kwargs in ({}, {"state_key": lambda s: s}):
+            with self.subTest(kwargs=sorted(kwargs)):
+                model = self._counter(**kwargs).invariant("below_40", lambda s: s < 40)
+                rep = model.verify(5, fuzz=self.FUZZ)
+                self.assertFalse(rep.ok)
+                assert rep.violation is not None
+                self.assertEqual(rep.violation.rule, "below_40")
+                self.assertEqual(rep.states_explored, 5)
+                self.assertGreater(rep.transitions_explored, 5)
+
+    def test_bfs_only_lints_survive_fuzz_fallback(self) -> None:
+        # `state_key` drops the flag that decides the phase, which BFS flags as an
+        # unsound abstraction. The fuzz fallback never uses `state_key`, so it cannot
+        # re-derive the warning: it has to be carried over from the BFS phase.
+        def build() -> spectre.Machine:
+            return spectre.Machine(
+                init=(0, "x"),
+                transition=lambda s, e: ((s[0] + 1, e), []) if s[0] < 50 else None,
+                events=["x", "y"],
+                phase=lambda s: s[1],
+                state_key=lambda s: s[0],
+            )
+
+        bfs = build().verify(5, fuzz=False)
+        self.assertFalse(bfs.exhaustive)
+        bfs_lints = [(w.rule, w.message) for w in bfs.lints]
+        self.assertIn("state_key_soundness", [rule for rule, _ in bfs_lints])
+
+        auto = build().verify(5, fuzz=self.FUZZ)
+        self.assertTrue(auto.ok)
+        self.assertFalse(auto.exhaustive)
+        auto_lints = [(w.rule, w.message) for w in auto.lints]
+        for lint in bfs_lints:
+            self.assertIn(lint, auto_lints)
+        # Merging must not report the same warning twice.
+        self.assertEqual(len(auto_lints), len(set(auto_lints)))
+
+    def test_auto_merge_keeps_union_semantics_for_run_wide_lints(self) -> None:
+        # `on_enter("late")` only fires at depth 30, beyond the BFS cap but within
+        # fuzz reach: BFS alone calls the rule vacuous, the combined run must not.
+        def build() -> spectre.Machine:
+            return (
+                spectre.Machine(
+                    init=0,
+                    transition=lambda s, _e: (s + 1, []) if s < 50 else None,
+                    events=["inc"],
+                    phase=lambda s: "late" if s >= 30 else "early",
+                    state_key=lambda s: s,
+                )
+                .on_enter("late", "enter_late", lambda *_args: True)
+                .warn_vacuous_rules()
+            )
+
+        bfs = build().verify(5, fuzz=False)
+        self.assertIn("vacuous_rule", [w.rule for w in bfs.lints])
+        auto = build().verify(5, fuzz=self.FUZZ)
+        self.assertTrue(auto.ok)
+        self.assertNotIn("vacuous_rule", [w.rule for w in auto.lints])
 
 
 if __name__ == "__main__":
