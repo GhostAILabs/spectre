@@ -332,47 +332,6 @@ function refId(value) {
   return id;
 }
 
-/**
- * False when following own enumerable properties / Map / Set members revisits an
- * ancestor. `acyclic` collects the objects already proven cycle-free: such an object
- * cannot reach any of its ancestors either (that would be a cycle through itself), so
- * the answer holds on every later path and shared sub-objects are walked once.
- */
-function isAcyclic(value, path, acyclic) {
-  if (typeof value !== "object" || value === null) return true;
-  if (acyclic.has(value)) return true;
-  if (path.has(value)) return false;
-  path.add(value);
-  let ok = true;
-  // Brand checks, not `instanceof`: a Map / Set from another realm has members too.
-  if (utilTypes.isMap(value)) {
-    for (const [k, v] of MAP_ENTRIES.call(value)) {
-      if (!isAcyclic(k, path, acyclic) || !isAcyclic(v, path, acyclic)) {
-        ok = false;
-        break;
-      }
-    }
-  } else if (utilTypes.isSet(value)) {
-    for (const v of SET_VALUES.call(value)) {
-      if (!isAcyclic(v, path, acyclic)) {
-        ok = false;
-        break;
-      }
-    }
-  }
-  if (ok) {
-    for (const k of Object.keys(value)) {
-      if (!isAcyclic(value[k], path, acyclic)) {
-        ok = false;
-        break;
-      }
-    }
-  }
-  path.delete(value);
-  if (ok) acyclic.add(value);
-  return ok;
-}
-
 // The intrinsic iterators read the internal slots directly, so they work on a Map /
 // Set from any realm and ignore an overridden `entries` / `Symbol.iterator`.
 const MAP_ENTRIES = Map.prototype.entries;
@@ -382,9 +341,7 @@ const SET_VALUES = Set.prototype.values;
 function newShapeWalk(shapeIds = new Map()) {
   return {
     shapeIds, // full nested shape -> short id; outlives the walk when passed in
-    path: [], // enclosing objects, outermost first
-    onPath: new Set(), // same objects, for `isAcyclic`
-    acyclic: new Set(), // objects proven cycle-free during this walk
+    active: new Map(), // enclosing objects -> depth, outermost is 0
     memo: new Map(), // finished shapes that do not depend on the path
     backRefs: 0, // `#back` references emitted so far
   };
@@ -398,17 +355,18 @@ function newShapeWalk(shapeIds = new Map()) {
  * so skipping them would merge arrays that differ only there (or confuse one with a
  * hole). Walking own keys rather than `0..length` keeps sparse arrays cheap.
  *
- * A member is keyed structurally when it canonicalizes. Otherwise it is described the
+ * Every object member (plain object, array, Map, Set, class instance) is described the
  * same way, recursively, together with its prototype's identity, so changing a public
  * field of a nested class instance changes the shape, and a fresh but equal nested
- * instance does not. Reference identity is used only where nothing visible describes
- * the value: functions, symbols, and objects with hidden internal state (WeakMap,
- * Promise, Error, ...). A reference back to an enclosing object is recorded as its
- * depth, so cycles terminate and equal cyclic structures get equal shapes.
+ * instance does not. This one walk is also the only cycle check and the only place
+ * shared members are cached, so the two cannot disagree about what a value contains.
+ * Reference identity is used only where nothing visible describes the value:
+ * functions, symbols, and objects with hidden internal state (WeakMap, Promise,
+ * Error, ...). A reference back to an enclosing object is recorded as its depth, so
+ * cycles terminate and equal cyclic structures get equal shapes.
  */
 function opaqueShape(value, walk = newShapeWalk()) {
-  walk.path.push(value);
-  walk.onPath.add(value);
+  walk.active.set(value, walk.active.size);
   const isArray = Array.isArray(value);
   let out = isArray ? `[${value.length}]{` : "{";
   if (utilTypes.isMap(value)) {
@@ -426,8 +384,7 @@ function opaqueShape(value, walk = newShapeWalk()) {
     const name = typeof k === "symbol" ? `#sym(${refId(k)})` : JSON.stringify(k);
     out += `${name}:${memberShape(value[k], walk)},`;
   }
-  walk.path.pop();
-  walk.onPath.delete(value);
+  walk.active.delete(value);
   return out + "}";
 }
 
@@ -474,8 +431,8 @@ function memberShape(v, walk) {
   const t = typeof v;
   if (t === "function" || t === "symbol") return `#ref(${refId(v)})`;
   if (t !== "object" || v === null) return canonicalize(v);
-  const depth = walk.path.indexOf(v);
-  if (depth !== -1) {
+  const depth = walk.active.get(v);
+  if (depth !== undefined) {
     walk.backRefs++;
     return `#back(${depth})`;
   }
@@ -504,7 +461,15 @@ function memberShape(v, walk) {
 }
 
 function describeMember(v, walk) {
-  if (isAcyclic(v, walk.onPath, walk.acyclic)) {
+  // Only values whose canonical form is a self-contained leaf (it never recurses into
+  // arbitrary members) are canonicalized. Everything else goes through `opaqueShape`,
+  // which handles cycles, caches shared members, and sees own properties of Map / Set.
+  if (
+    utilTypes.isDate(v) ||
+    utilTypes.isRegExp(v) ||
+    utilTypes.isArrayBufferView(v) ||
+    (SmtValue && v instanceof SmtValue)
+  ) {
     try {
       return canonicalize(v);
     } catch (err) {

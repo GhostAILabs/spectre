@@ -2607,6 +2607,79 @@ describe("state identity soundness", () => {
     expect(rep.statesExplored).toBe(4);
   });
 
+  test("stateKey class states: a cycle through a non-enumerable array element terminates", () => {
+    // Seeded bug: a separate cycle check skipped non-enumerable indices, called the
+    // array acyclic, and then serialized it without bound.
+    class Holder {
+      list: unknown[] = [0];
+      constructor(readonly n: number) {
+        Object.defineProperty(this.list, 0, { value: this.list, enumerable: false });
+      }
+    }
+    const rep = new Machine<Holder, string>({
+      init: new Holder(0),
+      transition: (s) => (s.n < 3 ? [new Holder(s.n + 1), []] : null),
+      events: ["inc"],
+      phase: () => "p",
+      stateKey: (s) => s.n,
+    }).verify(100);
+    expect(rep.exhaustive).toBe(true);
+    expect(rep.statesExplored).toBe(4);
+  });
+
+  test("stateKey class states: shared nested plain objects are described once", () => {
+    // Seeded bug: plain members were serialized with no cache for shared nodes, so
+    // a layered plain-object DAG cost 2^depth. 60 layers would never finish.
+    type Layer = { left: Layer | null; right: Layer | null; n: number };
+    const dag = (n: number): Layer => {
+      let layer: Layer = { left: null, right: null, n };
+      for (let i = 0; i < 60; i++) layer = { left: layer, right: layer, n };
+      return layer;
+    };
+    class Holder {
+      constructor(readonly n: number, readonly dag: Layer) {}
+    }
+    const rep = new Machine<Holder, string>({
+      init: new Holder(0, dag(0)),
+      transition: (s, ev) =>
+        ev === "same"
+          ? [new Holder(s.n, dag(s.n)), []]
+          : s.n < 3
+            ? [new Holder(s.n + 1, dag(s.n + 1)), []]
+            : null,
+      events: ["inc", "same"],
+      phase: () => "p",
+      stateKey: (s) => s.n,
+    }).verify(100);
+    expect(rep.exhaustive).toBe(true);
+    expect(rep.statesExplored).toBe(4);
+    expect(rep.lints.map((w) => w.rule)).not.toContain("state_key_soundness");
+  });
+
+  test("stateKey class states: own properties of a nested Map / Set are part of the shape", () => {
+    // Seeded bug: nested Map / Set members were keyed by their entries alone, so
+    // states differing only in a property set on the collection were interned as one.
+    const sym = Symbol("tag");
+    const tagged = (kind: string, key: string | symbol, ev: string): any =>
+      Object.assign(kind === "Map" ? new Map([["k", 1]]) : new Set([1]), { [key]: ev });
+    class Holder {
+      constructor(readonly n: number, readonly coll: any) {}
+    }
+    for (const kind of ["Map", "Set"]) {
+      for (const key of ["tag", sym]) {
+        const rep = new Machine<Holder, string>({
+          init: new Holder(0, tagged(kind, key, "a")),
+          transition: (s, ev) =>
+            s.n < 3 ? [new Holder(s.n + 1, tagged(kind, key, ev)), []] : null,
+          events: ["a", "b"],
+          phase: (s) => s.coll[key],
+          stateKey: (s) => s.n,
+        }).verify(100);
+        expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
+      }
+    }
+  });
+
   test("custom class states without stateKey are still rejected", () => {
     class Plain {
       constructor(public n: number) {}
