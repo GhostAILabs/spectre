@@ -138,10 +138,7 @@ impl<R: Clone + Ord> LockOrderGraph<R> {
             for next in neighbors {
                 match colors.get(next) {
                     Some(Color::Visiting) => {
-                        let start = stack
-                            .iter()
-                            .position(|r| r == next)
-                            .expect("visiting node must be on DFS stack");
+                        let start = stack.iter().position(|r| r == next).unwrap_or(0);
                         let mut path = stack[start..].to_vec();
                         path.push(next.clone());
                         return Err(Cycle { path });

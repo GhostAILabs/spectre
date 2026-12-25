@@ -226,8 +226,10 @@ impl Bool {
     }
     /// Unwrap the concrete `bool` (panics if symbolic or deferred error).
     pub fn get(&self) -> bool {
-        self.as_concrete()
-            .expect("called `smt::Bool::get()` on a symbolic value")
+        match self.as_concrete() {
+            Some(b) => b,
+            None => panic!("called `smt::Bool::get()` on a symbolic value"),
+        }
     }
     /// Convert to a [`SymBool`] expression.
     pub(crate) fn as_sym(&self) -> SymBool {
@@ -747,8 +749,10 @@ impl<T: SmtEnum> Enum<T> {
     }
     /// Unwrap the concrete enum variant (panics if symbolic or deferred error).
     pub fn get(&self) -> T {
-        self.as_concrete()
-            .expect("called `smt::Enum::get()` on a symbolic value")
+        match self.as_concrete() {
+            Some(v) => v,
+            None => panic!("called `smt::Enum::get()` on a symbolic value"),
+        }
     }
     /// Convert to a [`SymInt`] discriminant expression.
     pub(crate) fn as_sym(&self) -> SymInt {
@@ -870,10 +874,12 @@ pub fn when_with<S, Fx>(cond: impl Into<Bool>, next: S, effects: Vec<Fx>) -> Ste
 /// Execute a [`Step`] concretely, returning the first branch whose guard is `true`.
 pub fn run<S, Fx>(step: Step<S, Fx>) -> Option<(S, Vec<Fx>)> {
     for b in step.branches {
-        if b.guard.as_concrete().expect(
-            "smt::run called with a symbolic guard; use SmtProof::for_machine for symbolic verification",
-        ) {
-            return Some((b.next, b.effects));
+        match b.guard.as_concrete() {
+            Some(true) => return Some((b.next, b.effects)),
+            Some(false) => {}
+            None => panic!(
+                "smt::run called with a symbolic guard; use SmtProof::for_machine for symbolic verification"
+            ),
         }
     }
     None

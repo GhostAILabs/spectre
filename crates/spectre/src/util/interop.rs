@@ -888,10 +888,16 @@ impl Worker {
                 available: self.inner.machines.clone(),
             });
         }
+        let machine_json = serde_json::to_string(name).map_err(|e| RemoteError::Decode {
+            target: "machine",
+            message: e.to_string(),
+            payload: String::new(),
+        })?;
         Ok(Remote {
             inner: Some(Arc::new(RemoteInner {
                 worker: Arc::clone(&self.inner),
                 machine: name.to_owned(),
+                machine_json,
                 step_cache: Mutex::new(HashMap::new()),
                 crash_cache: Mutex::new(HashMap::new()),
             })),
@@ -908,6 +914,7 @@ type RemoteMarker<V, Ev, Fx> = PhantomData<fn() -> (V, Ev, Fx)>;
 struct RemoteInner {
     worker: Arc<WorkerInner>,
     machine: String,
+    machine_json: String,
     step_cache: Mutex<HashMap<StepCacheKey, StepCacheVal>>,
     crash_cache: Mutex<HashMap<Arc<str>, CachedWireState>>,
 }
@@ -963,7 +970,7 @@ impl<V, Ev, Fx> Remote<V, Ev, Fx> {
         V: DeserializeOwned,
     {
         let inner = self.require_bound("init")?;
-        let m = serde_json::to_string(&inner.machine).expect("string JSON");
+        let m = &inner.machine_json;
         let wire: WireState = inner
             .worker
             .call("init", &format!(r#"{{"op":"init","machine":{m}}}"#))?;
@@ -988,7 +995,7 @@ impl<V, Ev, Fx> Remote<V, Ev, Fx> {
         {
             return decode_step_hit(hit);
         }
-        let m = serde_json::to_string(&inner.machine).expect("string JSON");
+        let m = &inner.machine_json;
         let req = format!(
             r#"{{"op":"step","machine":{m},"state":{},"event":{}}}"#,
             key.0, key.1
@@ -1024,7 +1031,7 @@ impl<V, Ev, Fx> Remote<V, Ev, Fx> {
         {
             return hit.decode();
         }
-        let m = serde_json::to_string(&inner.machine).expect("string JSON");
+        let m = &inner.machine_json;
         let req = format!(r#"{{"op":"crash","machine":{m},"state":{}}}"#, state.raw);
         let wire: WireState = inner.worker.call("crash", &req)?;
         let cached = CachedWireState::from_wire(&wire.state, wire.phase, wire.terminal);

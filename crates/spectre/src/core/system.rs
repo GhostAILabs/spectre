@@ -794,7 +794,7 @@ where
                     return None;
                 }
                 let mut next = state.clone();
-                next.nodes.get_mut(to).expect("node verified present").state = next_node_state;
+                next.nodes.get_mut(to)?.state = next_node_state;
                 next.network.extend(routed);
                 if ctx.network.reorder {
                     canonicalize_network(&mut next.network);
@@ -828,10 +828,7 @@ where
                     }
                     let mut next = state.clone();
                     let delivered = next.network.remove(*idx);
-                    next.nodes
-                        .get_mut(&delivered.to)
-                        .expect("destination node verified present")
-                        .state = next_node_state;
+                    next.nodes.get_mut(&delivered.to)?.state = next_node_state;
                     next.network.extend(routed);
                     if ctx.network.reorder {
                         canonicalize_network(&mut next.network);
@@ -886,7 +883,7 @@ where
                     return None;
                 }
                 let mut next = state.clone();
-                let target = next.nodes.get_mut(id).expect("node verified present");
+                let target = next.nodes.get_mut(id)?;
                 target.alive = false;
                 if let Some(on_crash) = &ctx.on_crash {
                     target.state = on_crash(&node.state);
@@ -903,7 +900,7 @@ where
                     return None;
                 }
                 let mut next = state.clone();
-                next.nodes.get_mut(id).expect("node verified present").alive = true;
+                next.nodes.get_mut(id)?.alive = true;
                 Some((next, Vec::new()))
             }
             SystemEvent::Partition(a, b) => {
