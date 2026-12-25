@@ -231,7 +231,7 @@ where
     ///
     /// During verification and phase-graph extraction, visited states are deduplicated by
     /// `state_key(&state)` instead of hashing the full `M::State`, while transitions, rules,
-    /// liveness checks, and counterexample shrinking still run on the full `M::State`.
+    /// reachability checks, and counterexample shrinking still run on the full `M::State`.
     ///
     /// # Example
     ///

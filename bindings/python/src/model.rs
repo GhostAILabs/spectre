@@ -64,7 +64,7 @@ fn parse_violation_kind_py(kind: &str) -> ViolationKind {
     match kind {
         "pre" | "pre_condition" => ViolationKind::PreCondition,
         "post" | "post_condition" => ViolationKind::PostCondition,
-        "liveness" => ViolationKind::Liveness,
+        "reachability" => ViolationKind::Reachability,
         _ => ViolationKind::Invariant,
     }
 }
@@ -643,7 +643,7 @@ fn verify_impl(
         );
     }
 
-    // Delegate phase-scoped rules, liveness, and stat trackers directly into Rust's `RuleSet` + `verify_from_seeds`.
+    // Delegate phase-scoped rules, reachability, and stat trackers directly into Rust's `RuleSet` + `verify_from_seeds`.
     if use_rust_bfs {
         if max_states == 0 {
             let mut report = SpectreVerifyReport::default();

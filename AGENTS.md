@@ -10,7 +10,7 @@
 | Unbounded symbolic proof | `SmtProof`, `SmtReport`, `SymInt`, `SymBool` | `SmtProof`, `SmtReport`, `SymInt`, `SymBool` | `SmtProof`, `SmtReport`, `SymInt`, `SymBool` |
 | Report assertions | `.assert_ok()`, `.assert_ok_bounded()` | `.assert_ok(exhaustive=...)` | `.assertOk({ exhaustive })` |
 | Canonical report fields | `transitions_explored`, `phases_reached`, `assumptions` | `transitions_explored`, `phases_reached`, `assumptions` | `transitionsExplored`, `phasesReached`, `assumptions` |
-| `ViolationKind` strings | `"invariant"`, `"pre"`, `"post"`, `"liveness"` | `"invariant"`, `"pre"`, `"post"`, `"liveness"` | `"invariant"`, `"pre"`, `"post"`, `"liveness"` |
+| `ViolationKind` strings | `"invariant"`, `"pre"`, `"post"`, `"reachability"` | `"invariant"`, `"pre"`, `"post"`, `"reachability"` | `"invariant"`, `"pre"`, `"post"`, `"reachability"` |
 
 Locked by `conformance/api_surface.json` and `python3 scripts/check_api_parity.py` in CI. Never reintroduce retired terms (`MachineRunner`, `SmtVerifier`, `assert_proved`, `AsyncioDriver.dispatch`, `Actor.start`, `verify::Runner`, `transitions_checked`, `phases_covered`).
 

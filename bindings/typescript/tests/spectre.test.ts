@@ -1965,7 +1965,7 @@ describe("spectre-fsm", () => {
     expect(rb.pendingEvents).toEqual([]);
   });
 
-  test("assume skips out-of-bounds events, records report.assumptions, and respects liveness & fuzzing", () => {
+  test("assume skips out-of-bounds events, records report.assumptions, and respects reachability & fuzzing", () => {
     type Meter = { level: number; done: boolean };
     type MeterEvent = { type: "add"; delta: number } | { type: "finish" };
 
@@ -2051,6 +2051,6 @@ describe("spectre-fsm", () => {
     const blockedRep = blocked.verify(100);
     expect(blockedRep.ok).toBe(false);
     expect(blockedRep.assumptions).toEqual(["no_finish", "below_cap"]);
-    expect(blockedRep.violation?.kind).toBe("liveness");
+    expect(blockedRep.violation?.kind).toBe("reachability");
   });
 });

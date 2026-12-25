@@ -14,7 +14,7 @@ Unsupported capabilities must be explicitly declared in [`conformance/unsupporte
 | `bfs.phase_transitions` | 2 | Supported | Supported | Supported | Allowed/disallowed phase transition postconditions (allow_phase_transitions) |
 | `bfs.bounded_assert` | 2 | Supported | Supported | Supported | Bounded BFS (max_depth / max_states) with fail-closed assert_ok vs bounded assert |
 | `bfs.terminal_immutable` | 1 | Supported | Supported | Supported | Terminal state immutability postcondition (terminal_immutable) |
-| `bfs.liveness` | 1 | Supported | Supported | Supported | Liveness reachability check (can_always_reach_terminal) |
+| `bfs.reachability` | 1 | Supported | Supported | Supported | Reachability check (`AG EF`, not fair liveness; can_always_reach_terminal) |
 | `system.clean` | 1 | Supported | Supported | Supported | Multi-machine System verification over a clean Network |
 | `system.fault_duplicate` | 1 | Supported | Supported | Supported | Network message duplication fault injection with max_faults |
 | `system.reorder_dedup` | 2 | Supported | Supported | Supported | Network reorder(true) canonical sorted-bag state deduplication |

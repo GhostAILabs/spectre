@@ -304,7 +304,7 @@ impl<M: Machine> RuleSet<M> {
     ///
     /// // With increments of 2 only, `N(2)` is stuck short of the terminal `N(3)`.
     /// let violation = Proof::new(N(0), |_| vec![2], rules()).verify(100).unwrap_err();
-    /// assert_eq!(violation.kind, ViolationKind::Liveness);
+    /// assert_eq!(violation.kind, ViolationKind::Reachability);
     /// ```
     #[must_use]
     pub fn can_always_reach_terminal(self) -> Self {

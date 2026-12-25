@@ -3,11 +3,12 @@ use crate::Machine;
 use super::super::super::report::Violation;
 use super::super::super::rules::RuleSet;
 use super::super::bfs::{
-    BfsNode, compute_can_reach, make_liveness_violation, reconstruct_trace_to_node, replay_state,
+    BfsNode, compute_can_reach, make_reachability_violation, reconstruct_trace_to_node,
+    replay_state,
 };
 use super::{NodeRef, ShardedNode, ShardedParent, reconstruct_sharded_trace_to_node};
 
-pub(super) struct ShardedLivenessGraph<'a, M: Machine> {
+pub(super) struct ShardedReachabilityGraph<'a, M: Machine> {
     pub(super) prefix_nodes: &'a [BfsNode<M::Event>],
     pub(super) rev_edges: Vec<Vec<usize>>,
     pub(super) prefix_targets: Vec<Vec<usize>>,
@@ -16,13 +17,13 @@ pub(super) struct ShardedLivenessGraph<'a, M: Machine> {
     pub(super) all_targets: &'a [Vec<Vec<usize>>],
 }
 
-pub(super) fn check_sharded_liveness<M: Machine>(
+pub(super) fn check_sharded_reachability<M: Machine>(
     seeds: &[M::State],
     ctx: &M::Ctx,
     rules: &RuleSet<M>,
-    graph: ShardedLivenessGraph<'_, M>,
+    graph: ShardedReachabilityGraph<'_, M>,
 ) -> Result<(), (usize, Box<Violation<M>>)> {
-    let ShardedLivenessGraph {
+    let ShardedReachabilityGraph {
         prefix_nodes,
         mut rev_edges,
         mut prefix_targets,
@@ -67,7 +68,7 @@ pub(super) fn check_sharded_liveness<M: Machine>(
         }
     }
 
-    for (t_idx, (rule_name, _)) in rules.liveness_targets.iter().enumerate() {
+    for (t_idx, (rule_name, _)) in rules.reachability_targets.iter().enumerate() {
         let mut target_gids = core::mem::take(&mut prefix_targets[t_idx]);
         for (shard_id, shard_targets) in all_targets.iter().enumerate() {
             for &local_idx in &shard_targets[t_idx] {
@@ -96,7 +97,7 @@ pub(super) fn check_sharded_liveness<M: Machine>(
             let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
             return Err((
                 seed_idx,
-                make_liveness_violation(rule_name, seed_idx, trace, bad_state),
+                make_reachability_violation(rule_name, seed_idx, trace, bad_state),
             ));
         }
     }

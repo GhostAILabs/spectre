@@ -35,7 +35,7 @@
     "invariant",
     "pre",
     "post",
-    "liveness"
+    "reachability"
   ],
   "verify_report_fields": [
     "states_explored",

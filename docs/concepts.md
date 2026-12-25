@@ -29,10 +29,12 @@ The optional [spectre-macros](../crates/spectre-macros/) crate is Layer 1 Rust s
 
 | Result | What follows | What remains open |
 | --- | --- | --- |
-| [Exhaustive BFS](verification.md) with a sound state key | Safety rules hold for every modeled reachable state and generated, permitted step. Requested reachability targets have routes from every reachable state. | Omitted seeds, events, interleavings and behavior excluded by assumptions. A scheduler need not take an available route. |
-| Bounded BFS or fuzzing without a violation | The steps examined passed. | Unexplored paths and graph-wide reachability. |
-| [SMT](smt.md) `Proved` | Initial conditions establish the invariants and symbolic steps preserve them under the assumptions. | Progress, unmodeled behavior and any discrepancy between the symbolic and concrete steps. |
+| [Exhaustive BFS](verification.md) with a sound state key | Safety rules hold for every modeled reachable state and generated, permitted step. Requested reachability targets have routes from every reachable state. | Omitted seeds, events, interleavings and behavior excluded by assumptions. Fairness and temporal properties: a scheduler need not take an available route. |
+| Bounded BFS or fuzzing without a violation | The steps examined passed. | Unexplored paths, graph-wide reachability, fairness and temporal properties. |
+| [SMT](smt.md) `Proved` | Initial conditions establish the invariants and symbolic steps preserve them under the assumptions. | Progress, fairness, temporal properties, unmodeled behavior and any discrepancy between the symbolic and concrete steps. |
 | [Exhaustive acyclic lock order](systems.md#lock-order) | Modeled lock acquisitions cannot form a circular wait. | Other waits, starvation and failure to release a lock. |
+
+**No fairness, no temporal properties.** Every row above is a safety or graph-reachability result. Spectre has no fairness assumptions and does not check temporal properties such as "every request is eventually served" (`AF`) or "this happens infinitely often". `can_always_reach` proves that an exit exists from every reachable state (`AG EF`), not that any execution takes it: a scheduler that picks `Retry` forever satisfies it. To rule out starvation, turn it into a safety property with a [bounded-wait counter](verification.md#bounded-starvation).
 
 These conclusions depend on deterministic callbacks, fixed context and state that carries every fact the next decision needs. A proof that the machine requests one charge says nothing about how many times the driver submits it.
 

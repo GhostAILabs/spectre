@@ -317,7 +317,7 @@ class TestRuleUtilities(unittest.TestCase):
         rep_trap = m_trap.verify(1_000)
         self.assertFalse(rep_trap.ok)
         assert rep_trap.violation is not None
-        self.assertEqual(rep_trap.violation.kind, "liveness")
+        self.assertEqual(rep_trap.violation.kind, "reachability")
         self.assertEqual(rep_trap.violation.rule, "reach_done")
         self.assertEqual(rep_trap.violation.trace, ["Trap"])
 
@@ -362,7 +362,7 @@ class TestRuleUtilities(unittest.TestCase):
         rep_cycle_fail = m_cycle_fail.verify(1_000)
         self.assertFalse(rep_cycle_fail.ok)
         assert rep_cycle_fail.violation is not None
-        self.assertEqual(rep_cycle_fail.violation.kind, "liveness")
+        self.assertEqual(rep_cycle_fail.violation.kind, "reachability")
         self.assertEqual(rep_cycle_fail.violation.rule, "return_idle")
         self.assertEqual(rep_cycle_fail.violation.trace, ["Work", "Leak"])
 

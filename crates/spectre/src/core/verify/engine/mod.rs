@@ -102,7 +102,7 @@ fn dispatch_verify_mode<M: Machine>(
             fuzz_only: matches!(config.mode, Mode::Fuzz { .. }),
             ..VerifyReport::default()
         };
-        // Still lint: no rule was triggered and liveness was not checked.
+        // Still lint: no rule was triggered and reachability was not checked.
         rules.run_lints(&mut report, &Default::default());
         return Ok(report);
     }
@@ -238,7 +238,7 @@ where
     let transitions_explored = violation.transitions_explored;
     let phases_reached = violation.phases_reached;
     let reached_phases = violation.reached_phases.clone();
-    let mut shrunk = if violation.kind == ViolationKind::Liveness {
+    let mut shrunk = if violation.kind == ViolationKind::Reachability {
         violation
     } else {
         shrink_trace_with_events(rules, seed, &violation.trace, ctx, events)
@@ -298,7 +298,7 @@ where
 /// Verify a [`Machine`] starting from one or more initial `seeds`, deduplicating
 /// visited BFS states by `state_key(&state)` instead of hashing the full `M::State`.
 ///
-/// Transitions, [`RuleSet`] checks (invariants, phase-scoped rules, liveness), and
+/// Transitions, [`RuleSet`] checks (invariants, phase-scoped rules, reachability), and
 /// counterexample shrinking still operate on the full `M::State`. Only abstract
 /// fields that do not affect verified transitions or rules.
 #[doc(hidden)]

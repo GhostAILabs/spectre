@@ -1,5 +1,5 @@
 mod fuzz;
-mod liveness;
+mod reachability;
 mod worker;
 
 use core::hash::{Hash, Hasher};
@@ -13,12 +13,12 @@ use super::super::SeededRunResult;
 use super::super::report::{FuzzRepro, VerifyReport, Violation, ViolationKind};
 use super::super::rules::{RuleSet, RunDiagnostics};
 use super::bfs::{
-    BfsConfig, BfsNode, VisitedTable, find_non_reaching_state, make_liveness_violation,
+    BfsConfig, BfsNode, VisitedTable, find_non_reaching_state, make_reachability_violation,
     reconstruct_trace, reconstruct_trace_to_node, replay_state,
 };
 use super::fxhash::{FxHashMap, FxHashSet, FxHasher};
 
-use liveness::{ShardedLivenessGraph, check_sharded_liveness};
+use reachability::{ShardedReachabilityGraph, check_sharded_reachability};
 use worker::{BfsWorkerOutput, ParallelSharedState, WaveBarrier, run_parallel_worker};
 
 pub(crate) use fuzz::verify_fuzz_parallel_seeds;
@@ -59,7 +59,7 @@ struct ShardedNode<E> {
 }
 
 /// Canonical node identifier across the inline prefix arena and sharded worker arenas,
-/// used only when liveness checking is enabled.
+/// used only when reachability checking is enabled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NodeRef {
     Prefix(usize),
@@ -175,7 +175,7 @@ impl<M: Machine> RawViolation<M> {
 }
 
 struct TrackingFlags {
-    check_liveness: bool,
+    check_reachability: bool,
     track_dead_events: bool,
     track_vacuity: bool,
     track_counters: bool,
@@ -185,7 +185,7 @@ struct TrackingFlags {
 impl TrackingFlags {
     fn from_rules<M: Machine>(rules: &RuleSet<M>) -> Self {
         Self {
-            check_liveness: rules.has_liveness_targets(),
+            check_reachability: rules.has_reachability_targets(),
             track_dead_events: rules.tracks_dead_events(),
             track_vacuity: rules.tracks_vacuity(),
             track_counters: rules.has_transition_counters(),
@@ -243,15 +243,15 @@ where
 
     let initial_cap = config.max_states.min(4096);
     let mut visited: VisitedTable<M::State, usize> =
-        VisitedTable::with_capacity(initial_cap, flags.check_liveness);
+        VisitedTable::with_capacity(initial_cap, flags.check_reachability);
     let mut phases: FxHashSet<MachinePhase<M>> = FxHashSet::default();
     let mut nodes: Vec<BfsNode<M::Event>> = Vec::with_capacity(initial_cap.min(1024));
-    let mut rev_edges: Vec<Vec<usize>> = if flags.check_liveness {
+    let mut rev_edges: Vec<Vec<usize>> = if flags.check_reachability {
         Vec::with_capacity(initial_cap.min(1024))
     } else {
         Vec::new()
     };
-    let mut targets: Vec<Vec<usize>> = vec![Vec::new(); rules.liveness_targets.len()];
+    let mut targets: Vec<Vec<usize>> = vec![Vec::new(); rules.reachability_targets.len()];
     let mut frontier: Vec<(usize, M::State)> = Vec::with_capacity(initial_cap.min(512));
     let mut exhaustive = true;
 
@@ -285,7 +285,7 @@ where
                             parent: None,
                         });
                         rev_edges.push(Vec::new());
-                        for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
+                        for (t_idx, (_, pred)) in rules.reachability_targets.iter().enumerate() {
                             if pred(seed) {
                                 targets[t_idx].push(node_idx);
                             }
@@ -438,7 +438,8 @@ where
                                 parent: Some((node_idx, event)),
                             });
                             rev_edges.push(vec![node_idx]);
-                            for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
+                            for (t_idx, (_, pred)) in rules.reachability_targets.iter().enumerate()
+                            {
                                 if pred(&next) {
                                     targets[t_idx].push(next_idx);
                                 }
@@ -485,10 +486,10 @@ fn finalize_inline_prefix_bfs<M: Machine>(
     ctx: &M::Ctx,
     rules: &RuleSet<M>,
     prefix: PrefixBfsState<M>,
-    check_liveness: bool,
+    check_reachability: bool,
 ) -> SeededRunResult<M> {
-    if check_liveness && prefix.exhaustive {
-        for (t_idx, (rule_name, _)) in rules.liveness_targets.iter().enumerate() {
+    if check_reachability && prefix.exhaustive {
+        for (t_idx, (rule_name, _)) in rules.reachability_targets.iter().enumerate() {
             if let Some(bad_idx) = find_non_reaching_state(
                 prefix.nodes.len(),
                 &prefix.rev_edges,
@@ -497,7 +498,8 @@ fn finalize_inline_prefix_bfs<M: Machine>(
                 let seed_idx = prefix.nodes[bad_idx].seed_idx;
                 let trace = reconstruct_trace_to_node(&prefix.nodes, bad_idx);
                 let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
-                let mut violation = make_liveness_violation(rule_name, seed_idx, trace, bad_state);
+                let mut violation =
+                    make_reachability_violation(rule_name, seed_idx, trace, bad_state);
                 violation.states_explored = prefix.states_explored;
                 violation.transitions_explored = prefix.transitions_explored;
                 violation.reached_phases = prefix.phases.into_iter().collect();
@@ -542,13 +544,13 @@ fn partition_prefix_into_shards<M: Machine>(
     prefix_nodes: &[BfsNode<M::Event>],
     workers: usize,
     shard_cap: usize,
-    check_liveness: bool,
+    check_reachability: bool,
 ) -> ShardedPrefix<M::State>
 where
     M::State: Hash,
 {
     let mut visited_shards: Vec<VisitedTable<M::State, NodeRef>> = (0..workers)
-        .map(|_| VisitedTable::with_capacity(shard_cap, check_liveness))
+        .map(|_| VisitedTable::with_capacity(shard_cap, check_reachability))
         .collect();
     match visited {
         VisitedTable::Set(set) => {
@@ -623,7 +625,7 @@ struct MergeContext<'a, M: Machine> {
     seeds: &'a [M::State],
     ctx: &'a M::Ctx,
     rules: &'a RuleSet<M>,
-    check_liveness: bool,
+    check_reachability: bool,
     is_exhaustive: bool,
 }
 
@@ -636,7 +638,7 @@ fn merge_parallel_outputs_and_finalize<M: Machine>(
         seeds,
         ctx,
         rules,
-        check_liveness,
+        check_reachability,
         is_exhaustive,
     } = *merge;
 
@@ -644,18 +646,18 @@ fn merge_parallel_outputs_and_finalize<M: Machine>(
         phase_rule_hits: prefix.phase_hits,
         dead_events: prefix.dead_events,
     };
-    let collect_liveness_graph = check_liveness && is_exhaustive;
-    let mut all_nodes: Vec<Vec<ShardedNode<M::Event>>> = if collect_liveness_graph {
+    let collect_reachability_graph = check_reachability && is_exhaustive;
+    let mut all_nodes: Vec<Vec<ShardedNode<M::Event>>> = if collect_reachability_graph {
         Vec::with_capacity(outputs.len())
     } else {
         Vec::new()
     };
-    let mut all_edges: Vec<Vec<(usize, usize, NodeRef)>> = if collect_liveness_graph {
+    let mut all_edges: Vec<Vec<(usize, usize, NodeRef)>> = if collect_reachability_graph {
         Vec::with_capacity(outputs.len())
     } else {
         Vec::new()
     };
-    let mut all_targets: Vec<Vec<Vec<usize>>> = if collect_liveness_graph {
+    let mut all_targets: Vec<Vec<Vec<usize>>> = if collect_reachability_graph {
         Vec::with_capacity(outputs.len())
     } else {
         Vec::new()
@@ -684,19 +686,19 @@ fn merge_parallel_outputs_and_finalize<M: Machine>(
             dead_events: out.dead_events,
         });
         prefix.phases.extend(out.phases);
-        if collect_liveness_graph {
+        if collect_reachability_graph {
             all_nodes.push(out.nodes);
             all_edges.push(out.edges);
             all_targets.push(out.target_nodes);
         }
     }
 
-    if collect_liveness_graph {
-        if let Err((seed_idx, mut violation)) = check_sharded_liveness(
+    if collect_reachability_graph {
+        if let Err((seed_idx, mut violation)) = check_sharded_reachability(
             seeds,
             ctx,
             rules,
-            ShardedLivenessGraph {
+            ShardedReachabilityGraph {
                 prefix_nodes: &prefix.nodes,
                 rev_edges: prefix.rev_edges,
                 prefix_targets: prefix.targets,
@@ -779,7 +781,7 @@ where
     })?;
 
     if prefix.frontier.is_empty() {
-        return finalize_inline_prefix_bfs(seeds, ctx, rules, prefix, flags.check_liveness);
+        return finalize_inline_prefix_bfs(seeds, ctx, rules, prefix, flags.check_reachability);
     }
 
     // Frontier reached PARALLEL_MIN_FRONTIER: hand off to sharded parallel BFS.
@@ -793,7 +795,7 @@ where
 
     let visited = core::mem::replace(
         &mut prefix.visited,
-        VisitedTable::with_capacity(0, flags.check_liveness),
+        VisitedTable::with_capacity(0, flags.check_reachability),
     );
     let frontier = core::mem::take(&mut prefix.frontier);
     let (visited_shards, frontier_shards) = partition_prefix_into_shards::<M>(
@@ -802,7 +804,7 @@ where
         &prefix.nodes,
         workers,
         shard_cap,
-        flags.check_liveness,
+        flags.check_reachability,
     );
 
     let shared = ParallelSharedState {
@@ -868,7 +870,7 @@ where
             seeds,
             ctx,
             rules,
-            check_liveness: flags.check_liveness,
+            check_reachability: flags.check_reachability,
             is_exhaustive,
         },
         prefix,

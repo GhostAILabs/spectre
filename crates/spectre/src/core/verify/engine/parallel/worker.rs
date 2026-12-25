@@ -209,7 +209,7 @@ impl<M: Machine> WorkerLocalState<M> {
             phases: FxHashSet::default(),
             nodes,
             edges: Vec::new(),
-            target_nodes: vec![Vec::new(); rules.liveness_targets.len()],
+            target_nodes: vec![Vec::new(); rules.reachability_targets.len()],
             frontier,
             outboxes: (0..workers).map(|_| Vec::new()).collect(),
             incoming: Vec::new(),
@@ -537,7 +537,7 @@ fn deduplicate_worker_inbox<M, F>(
         for (parent_shard, parent_idx, seed_idx, event, next) in local.local_new.drain(..) {
             let next_idx = local.nodes.len();
             if matches!(local.visited, VisitedTable::Map(_)) {
-                for (t_idx, (_, pred)) in shared.rules.liveness_targets.iter().enumerate() {
+                for (t_idx, (_, pred)) in shared.rules.reachability_targets.iter().enumerate() {
                     if pred(&next) {
                         local.target_nodes[t_idx].push(next_idx);
                     }

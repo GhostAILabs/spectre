@@ -91,8 +91,8 @@ pub(crate) type PostConditionFn<M> = Box<
         + Sync,
 >;
 
-/// Boxed closure type for a generalized liveness target predicate.
-pub(crate) type LivenessTargetFn<M> = Box<dyn Fn(&<M as Machine>::State) -> bool + Send + Sync>;
+/// Boxed closure type for a generalized reachability target predicate.
+pub(crate) type ReachabilityTargetFn<M> = Box<dyn Fn(&<M as Machine>::State) -> bool + Send + Sync>;
 
 /// Boxed closure type for a transition counter predicate.
 pub(crate) type TransitionCounterFn<M> = Box<
@@ -184,7 +184,7 @@ impl RunDiagnostics {
     }
 }
 
-/// Collection of invariants, pre-conditions, post-conditions, liveness properties,
+/// Collection of invariants, pre-conditions, post-conditions, reachability properties,
 /// stat trackers, and lint hooks for a [`Machine`].
 ///
 /// Rule closures are `Send + Sync`, so the same `RuleSet` works with both
@@ -230,7 +230,7 @@ pub struct RuleSet<M: Machine> {
     pub(crate) invariants: Vec<Invariant<M>>,
     pub(crate) pre_conditions: Vec<PreCondition<M>>,
     pub(crate) post_conditions: Vec<PostCondition<M>>,
-    pub(crate) liveness_targets: Vec<(Cow<'static, str>, LivenessTargetFn<M>)>,
+    pub(crate) reachability_targets: Vec<(Cow<'static, str>, ReachabilityTargetFn<M>)>,
     pub(crate) transition_counters: Vec<(Cow<'static, str>, TransitionCounterFn<M>)>,
     pub(crate) state_maxima: Vec<(Cow<'static, str>, StateMetricFn<M>)>,
     pub(crate) lints: Vec<LintRule<M>>,
@@ -246,7 +246,7 @@ impl<M: Machine> fmt::Debug for RuleSet<M> {
             .field("invariants", &self.invariants.len())
             .field("pre_conditions", &self.pre_conditions.len())
             .field("post_conditions", &self.post_conditions.len())
-            .field("liveness_targets", &self.liveness_targets.len())
+            .field("reachability_targets", &self.reachability_targets.len())
             .field("transition_counters", &self.transition_counters.len())
             .field("state_maxima", &self.state_maxima.len())
             .field("lints", &self.lints.len())
@@ -269,7 +269,7 @@ impl<M: Machine> RuleSet<M> {
             invariants: Vec::new(),
             pre_conditions: Vec::new(),
             post_conditions: Vec::new(),
-            liveness_targets: Vec::new(),
+            reachability_targets: Vec::new(),
             transition_counters: Vec::new(),
             state_maxima: Vec::new(),
             lints: Vec::new(),
@@ -318,10 +318,10 @@ impl<M: Machine> RuleSet<M> {
             .collect()
     }
 
-    /// Returns `true` when at least one liveness target is registered.
+    /// Returns `true` when at least one reachability target is registered.
     #[inline]
-    pub(crate) fn has_liveness_targets(&self) -> bool {
-        !self.liveness_targets.is_empty()
+    pub(crate) fn has_reachability_targets(&self) -> bool {
+        !self.reachability_targets.is_empty()
     }
 
     /// Returns `true` when vacuous-rule tracking is active for this `RuleSet`.
@@ -471,17 +471,17 @@ impl<M: Machine> RuleSet<M> {
         if report.violation.is_some() {
             return;
         }
-        let liveness_skipped = !self.liveness_targets.is_empty() && !report.exhaustive;
+        let reachability_skipped = !self.reachability_targets.is_empty() && !report.exhaustive;
         if self.lints.is_empty()
-            && !liveness_skipped
+            && !reachability_skipped
             && !self.check_vacuous_rules
             && self.event_formatter.is_none()
         {
             return;
         }
         let mut warnings = Vec::new();
-        if liveness_skipped {
-            for (name, _) in &self.liveness_targets {
+        if reachability_skipped {
+            for (name, _) in &self.reachability_targets {
                 warnings.push(LintWarning {
                     rule: name.clone().into_owned(),
                     message: "skipped because exploration was not exhaustive".to_owned(),

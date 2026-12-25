@@ -2,7 +2,7 @@
 
 //! Rigorous tests verifying:
 //! 1. Exact pass/fail equivalence between every Layer 1 utility rule and its Layer 0 expansion.
-//! 2. Generalized `can_always_reach` liveness on both terminating and cyclic (non-terminating)
+//! 2. Generalized `can_always_reach` reachability on both terminating and cyclic (non-terminating)
 //!    machines (pass + counterexample + multiple targets + parallel wide frontier).
 //! 3. Parallel-safe BFS stat trackers (`count_transitions`, `track_max`) determinism across
 //!    single-threaded and parallel BFS, `.lint(...)` visibility, and JSON/pretty formatting.
@@ -611,7 +611,7 @@ fn can_always_reach_on_cyclic_non_terminating_machine_seq_and_parallel() {
     .expect_err("parallel stuck cycle must fail can_always_reach");
 
     for (label, err) in [("seq", &seq_err), ("par", &par_err)] {
-        assert_eq!(err.kind, ViolationKind::Liveness, "{label}");
+        assert_eq!(err.kind, ViolationKind::Reachability, "{label}");
         assert_eq!(err.rule, "can_return_to_idle", "{label}");
         assert!(
             err.message.contains("can_return_to_idle"),
@@ -626,7 +626,7 @@ fn can_always_reach_on_cyclic_non_terminating_machine_seq_and_parallel() {
         assert!(!err.trace.is_empty(), "{label}: trace should reach Stuck");
     }
 
-    // Non-exhaustive bounded run emits advisory lint warnings for each custom liveness target.
+    // Non-exhaustive bounded run emits advisory lint warnings for each custom reachability target.
     let bounded = verify(
         &DaemonState::Idle,
         &clean_ctx,
@@ -634,7 +634,7 @@ fn can_always_reach_on_cyclic_non_terminating_machine_seq_and_parallel() {
         |s| daemon_events(s, clean_ctx.fanout),
         VerifyConfig::exhaustive(10),
     )
-    .expect("bounded run should not falsely fail liveness");
+    .expect("bounded run should not falsely fail reachability");
     assert!(!bounded.exhaustive);
     assert_eq!(bounded.lints.len(), 2);
     assert_eq!(bounded.lints[0].rule, "can_return_to_idle");
@@ -656,7 +656,7 @@ fn can_always_reach_on_terminating_machine_with_multiple_targets() {
         VerifyConfig::exhaustive(500),
     )
     .expect_err("second target reach_done_with_value_0 must fail");
-    assert_eq!(err.kind, ViolationKind::Liveness);
+    assert_eq!(err.kind, ViolationKind::Reachability);
     assert_eq!(err.rule, "reach_done_with_value_0");
 
     // Passing when only requiring reach_done:

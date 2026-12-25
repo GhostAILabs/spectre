@@ -42,7 +42,7 @@ from .util.concurrency import LockOrderReport, PhaseGraph, check_lock_order
 
 RuleResult = Union[bool, str]
 TransitionFn = Callable[..., Union[tuple[Any, Iterable[Any]], None]]
-ViolationKind = Literal["invariant", "pre", "post", "liveness"]
+ViolationKind = Literal["invariant", "pre", "post", "reachability"]
 SmtStatus = Literal["proved", "counterexample", "vacuous", "unknown"]
 
 

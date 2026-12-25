@@ -8,7 +8,7 @@
     "bfs.phase_transitions": "Allowed/disallowed phase transition postconditions (allow_phase_transitions)",
     "bfs.bounded_assert": "Bounded BFS (max_depth / max_states) with fail-closed assert_ok vs bounded assert",
     "bfs.terminal_immutable": "Terminal state immutability postcondition (terminal_immutable)",
-    "bfs.liveness": "Liveness reachability check (can_always_reach_terminal)",
+    "bfs.reachability": "Reachability check (`AG EF`, not fair liveness; can_always_reach_terminal)",
     "system.clean": "Multi-machine System verification over a clean Network",
     "system.fault_duplicate": "Network message duplication fault injection with max_faults",
     "system.reorder_dedup": "Network reorder(true) canonical sorted-bag state deduplication",
@@ -268,7 +268,7 @@
     },
     {
       "id": "can_always_reach_terminal_fail",
-      "capability": "bfs.liveness",
+      "capability": "bfs.reachability",
       "description": "can_always_reach_terminal catches non-terminal dead-end states with no path to terminal.",
       "machine": {
         "limit": 2,
@@ -294,7 +294,7 @@
         "exhaustive": false,
         "states_explored": null,
         "dead_end_states": null,
-        "violation_kind": "liveness",
+        "violation_kind": "reachability",
         "rule": "can_always_reach_terminal",
         "trace": ["inc", "stall"],
         "assumptions": []

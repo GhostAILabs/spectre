@@ -82,7 +82,7 @@ export type PostConditionFn<S, E, Fx, NextS = S> = (
   effects: Fx[]
 ) => RuleResult;
 
-export type ViolationKind = "invariant" | "pre" | "post" | "liveness";
+export type ViolationKind = "invariant" | "pre" | "post" | "reachability";
 
 export interface TraceStep<S = unknown, E = unknown, Fx = unknown> {
   step: number;
