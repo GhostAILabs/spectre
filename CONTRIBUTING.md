@@ -61,11 +61,12 @@ three languages, look for a [shared test case](conformance/spec.json) to extend.
 | --- | --- |
 | Public API and machine traits | `lib.rs`, `machine.rs` |
 | Drivers and actors | `driver/` |
-| Multi-machine systems, networks and presets | `system.rs`, `util.rs` |
+| Multi-machine systems and networks | `system.rs` |
 | Verification API and results | `verify/mod.rs`, `verify/proof.rs`, `verify/report.rs` |
-| Rules and diagnostics | `verify/rules/`, `fmt_util.rs` |
+| Core Layer 0 rules and formatting | `verify/rules/`, `fmt_util.rs` |
 | Exploration and shrinking | `verify/engine/`, including `verify/engine/parallel/` |
-| Phase graphs and concurrency | `graph.rs`, `concurrency.rs` |
+| Phase graphs | `graph.rs` |
+| Utilities (derived rules, lints, network presets, lock order) | `util/` (`rules.rs`, `lints.rs`, `network.rs`, `concurrency.rs`) |
 | Symbolic proofs and dual-mode types | `smt/proof.rs`, `smt/backend.rs`, `smt/types.rs` |
 
 **Bindings** · File names are relative to the linked package.
@@ -96,7 +97,7 @@ Ship shared changes in all supported languages in the same PR.
 
 Start with a **Layer 1 helper**. For example, `never(name, pred)` is just
 `invariant(name, |state| !pred(state))`. Add the helper in
-[derived.rs](crates/spectre/src/verify/rules/derived.rs) and test equivalence in
+[util/rules.rs](crates/spectre/src/util/rules.rs) and test equivalence in
 [primitive_completeness.rs](crates/spectre/tests/primitive_completeness.rs).
 
 Only propose a **Layer 0 primitive** if you can show what composition can't

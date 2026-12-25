@@ -1,6 +1,6 @@
 #![cfg(feature = "verify")]
 
-use spectre::concurrency::{LockOrderGraph, LockOrderReport, check_lock_order};
+use spectre::util::concurrency::{LockOrderGraph, LockOrderReport, check_lock_order};
 use spectre::{HasPhase, Machine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

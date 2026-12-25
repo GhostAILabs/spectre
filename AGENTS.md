@@ -20,15 +20,16 @@ Never edit `README.md` or `CONTRIBUTING.md` unless the user explicitly requests 
 ## Architecture
 
 - Keep `machine.rs` and `driver/` small. Gate Tokio integration behind `tokio`,
-  `verify/`, `graph.rs` and `concurrency.rs` behind `verify`, and `smt/` behind `smt`.
+  `verify/`, `graph.rs`, and `util/{rules,lints,concurrency}.rs` behind `verify`,
+  and `smt/` behind `smt`.
 - No `unsafe`, hidden `tokio::spawn` or overhead for disabled checks. Keep
   `--no-default-features` dependency-free with and without `--features smt`.
 - Rust defines `Machine`, `Driver` and `Actor`. Check `RuleSet` with `Proof::new(...).verify(...).assert_ok()`.
   Mirror the API in Python and TypeScript (`.verify(...).assertOk()` in TypeScript).
   Delegate verification, shrinking and diagnostic formatting to Rust. Test parity
   in the shared conformance suite.
-- Build Layer 1 helpers in `crates/spectre/src/verify/rules/derived.rs` from the
-  Layer 0 primitives in `primitives.rs`. Add equivalence tests in
+- Build Layer 1 helpers in `crates/spectre/src/util/rules.rs` from the
+  Layer 0 primitives in `crates/spectre/src/verify/rules/primitives.rs`. Add equivalence tests in
   `crates/spectre/tests/primitive_completeness.rs`. Justify any new primitive
   and update `docs/spec/primitives.md`.
 - Keep proof claims within the model and explored bounds. Preserve the example

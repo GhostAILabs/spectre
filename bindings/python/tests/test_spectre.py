@@ -349,7 +349,7 @@ class TestSpectrePy(unittest.TestCase):
     def test_check_lock_order_acyclic_and_cyclic(self):
         # Acyclic: both workers acquire Accounts -> Ledger
         events_ok, trans_ok, held_ok, req_ok = make_lock_machine(reverse_w2=False)
-        report_ok = spectre.check_lock_order(
+        report_ok = spectre.util.concurrency.check_lock_order(
             make_lock_init(),
             trans_ok,
             events_ok,
@@ -364,7 +364,7 @@ class TestSpectrePy(unittest.TestCase):
         self.assertTrue(report_ok.is_exhaustive)
 
         # Truncated BFS reports is_exhaustive=False
-        report_trunc = spectre.check_lock_order(
+        report_trunc = spectre.util.concurrency.check_lock_order(
             make_lock_init(),
             trans_ok,
             events_ok,
@@ -380,7 +380,7 @@ class TestSpectrePy(unittest.TestCase):
 
         # Cyclic: w1 acquires Accounts -> Ledger, w2 acquires Ledger -> Accounts
         events_bad, trans_bad, held_bad, req_bad = make_lock_machine(reverse_w2=True)
-        report_bad = spectre.check_lock_order(
+        report_bad = spectre.util.concurrency.check_lock_order(
             make_lock_init(),
             trans_bad,
             events_bad,

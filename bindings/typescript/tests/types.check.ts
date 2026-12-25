@@ -15,7 +15,6 @@ import {
   SmtReport,
   System,
   Z3,
-  checkLockOrder,
   smt,
   util,
   type Driver,
@@ -414,7 +413,7 @@ type Expect<T extends true> = T;
   );
 
   // @ts-expect-error omitting required non-undefined ctx on checkLockOrder
-  checkLockOrder<number, string, never, string, { limit: number }>({
+  util.concurrency.checkLockOrder<number, string, never, string, { limit: number }>({
     init: 0,
     events: () => ["A"],
     transition: (s, _ev, ctx) => (s < ctx.limit ? [s + 1, []] : null),
@@ -460,7 +459,7 @@ type Expect<T extends true> = T;
   );
   type _ActorState = Expect<Equal<typeof actor.state, number>>;
 
-  const lockRes = checkLockOrder({
+  const lockRes = util.concurrency.checkLockOrder({
     init: { held: [] as string[] },
     events: () => ["A", "B"] as const,
     transition: (s, ev) => [{ held: [...s.held, ev] }, []],

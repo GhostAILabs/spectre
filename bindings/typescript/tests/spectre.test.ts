@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import * as spectre from "../index";
-import { checkLockOrder, Machine } from "../index";
+import { Machine, util } from "../index";
 
 // ---------------------------------------------------------------------------
 // Realistic Payment State Machine
@@ -105,7 +105,7 @@ const PAYMENT_EVENTS: PaymentEvent[] = [
 ];
 
 describe("spectre-fsm", () => {
-  test("public exports are strictly minimal (Machine, Actor, checkLockOrder, and SMT prover)", () => {
+  test("public exports are strictly minimal (core nouns, util, and SMT prover)", () => {
     const exportedKeys = Object.keys(spectre)
       .filter((k) => k !== "default")
       .sort();
@@ -121,7 +121,6 @@ describe("spectre-fsm", () => {
       "SmtReport",
       "System",
       "Z3",
-      "checkLockOrder",
       "smt",
       "util",
     ]);
@@ -391,7 +390,7 @@ describe("spectre-fsm", () => {
     const requested = (_s: WorkerState, e: LockEvent): Lock[] =>
       e.op === "Acquire" ? [e.lock] : [];
 
-    const acyclic = checkLockOrder<WorkerState, LockEvent, never, Lock>({
+    const acyclic = util.concurrency.checkLockOrder<WorkerState, LockEvent, never, Lock>({
       init: { w1: [], w2: [] },
       transition,
       events: (s) => {
@@ -424,7 +423,7 @@ describe("spectre-fsm", () => {
       ]);
     }
 
-    const truncated = checkLockOrder<WorkerState, LockEvent, never, Lock>({
+    const truncated = util.concurrency.checkLockOrder<WorkerState, LockEvent, never, Lock>({
       init: { w1: [], w2: [] },
       transition,
       events: (s) => {
@@ -449,7 +448,7 @@ describe("spectre-fsm", () => {
     expect(truncated.statesExplored).toBe(2);
     expect(truncated.isExhaustive).toBe(false);
 
-    const cyclic = checkLockOrder<WorkerState, LockEvent, never, Lock>({
+    const cyclic = util.concurrency.checkLockOrder<WorkerState, LockEvent, never, Lock>({
       init: { w1: [], w2: [] },
       transition,
       events: (s) => {

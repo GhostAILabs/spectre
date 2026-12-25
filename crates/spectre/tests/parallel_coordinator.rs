@@ -1,8 +1,8 @@
 #![cfg(feature = "verify")]
 
-use spectre::concurrency::check_lock_order;
+use spectre::util::concurrency::check_lock_order;
+use spectre::util::ensure;
 use spectre::verify::engine::verify;
-use spectre::verify::rules::ensure;
 use spectre::verify::{RuleSet, VerifyConfig, ViolationKind};
 use spectre::{HasPhase, Machine};
 

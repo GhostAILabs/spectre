@@ -1,7 +1,7 @@
 #![cfg(feature = "verify")]
 
+use spectre::util::ensure;
 use spectre::verify::engine::{self, verify_parallel as verify_parallel_from_seeds};
-use spectre::verify::rules::ensure;
 use spectre::verify::{FuzzRepro, RuleSet, VerifyConfig, VerifyResult, ViolationKind};
 use spectre::{HasPhase, Machine, MachinePhase};
 

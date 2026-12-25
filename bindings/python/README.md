@@ -54,6 +54,6 @@ By default, the verifier preserves dictionary insertion order. `{"a": 1, "b": 2}
 - `machine.actor()` returns an `Actor`. `step(event)` returns a `StepOutcome` with `accepted`, `state` and `effects`. Use `post_accepted` instead of `post` to skip rejected events.
 - `await machine.actor(driver)` runs the same machine with a `Driver` that supplies events via `next_event(state)` and performs effects via `handle(effect)`.
 - `machine.graph()` extracts a `PhaseGraph` with `.to_mermaid()`, `.to_dot()`, and `.to_latex()`.
-- `spectre.check_lock_order` returns a `LockOrderReport` with `ok`, `cycle`, `states_explored` and `is_exhaustive`. Require both `ok` and `is_exhaustive` to rule out cycles in the model.
+- `spectre.util.concurrency.check_lock_order` returns a `LockOrderReport` with `ok`, `cycle`, `states_explored` and `is_exhaustive`. Require both `ok` and `is_exhaustive` to rule out cycles in the model.
 
 [Repository](https://github.com/GhostAILabs/spectre) · [Writing proofs](https://github.com/GhostAILabs/spectre/blob/main/docs/guide.md)

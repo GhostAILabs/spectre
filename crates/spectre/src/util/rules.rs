@@ -3,9 +3,14 @@
 use core::fmt;
 use std::borrow::Cow;
 
+use crate::verify::rules::{PhaseRuleTrigger, RuleOutcome, RuleSet};
 use crate::{HasPhase, Machine, MachinePhase};
 
-use super::{PhaseRuleTrigger, RuleOutcome, RuleSet, ensure};
+/// Returns `Ok(())` when `cond` is true, or `Err(msg)` otherwise.
+#[inline]
+pub fn ensure<E>(cond: bool, msg: E) -> Result<(), E> {
+    if cond { Ok(()) } else { Err(msg) }
+}
 
 impl<M: Machine> RuleSet<M> {
     /// Add a state invariant that fails whenever `pred(state)` returns `true`.
@@ -274,7 +279,7 @@ impl<M: Machine> RuleSet<M> {
     ///
     /// Checked via reverse-BFS after exhaustive BFS completes with no safety violation.
     /// When exploration is not exhaustive (bounded cap hit or fuzz mode), emits an
-    /// advisory [`super::LintWarning`] instead of a false failure.
+    /// advisory [`crate::verify::LintWarning`] instead of a false failure.
     #[must_use]
     pub fn can_always_reach_terminal(self) -> Self {
         self.can_always_reach("can_always_reach_terminal", |s| s.is_terminal())

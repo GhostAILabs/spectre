@@ -96,6 +96,9 @@
     "flaky",
     "chaos"
   ],
+  "util_concurrency_methods": [
+    "check_lock_order"
+  ],
   "rule_methods": [
     "assume",
     "invariant",

@@ -4,8 +4,8 @@
 //! `Phase::ALL`, `missing_phases`, and composable lint hooks (`lint`,
 //! `require_phases`, `warn_dead_ends`).
 
+use spectre::util::ensure;
 use spectre::verify::engine;
-use spectre::verify::rules::ensure;
 use spectre::verify::{
     FuzzRepro, LintWarning, RuleSet, TraceStep, VerifyConfig, VerifyReport, VerifyResult,
     ViolationKind,
