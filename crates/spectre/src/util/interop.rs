@@ -612,7 +612,12 @@ impl ser::Serializer for StrictEventValidator {
     fn serialize_map(self, _: Option<usize>) -> Result<Self, Self::Error> {
         Ok(self)
     }
-    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self, Self::Error> {
+    fn serialize_struct(self, name: &'static str, _: usize) -> Result<Self, Self::Error> {
+        if name == "$serde_json::private::RawValue" {
+            return Err(EventNumError(
+                "serde_json::RawValue is not supported in remote events".into(),
+            ));
+        }
         Ok(self)
     }
     fn serialize_struct_variant(

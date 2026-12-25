@@ -271,5 +271,13 @@ describe("spectre-worker/v1 (TypeScript)", () => {
     input.end();
 
     await expect(serving).rejects.toThrow("broken output pipe");
+
+    // Idle output error with no subsequent request still unblocks and rejects serve()
+    const idleIn = new PassThrough();
+    const idleOut = new PassThrough();
+    const idleErr = new PassThrough();
+    const idleServing = serve({ counter: counterMachine }, { input: idleIn, output: idleOut, stderr: idleErr });
+    queueMicrotask(() => idleOut.emit("error", new Error("idle pipe error")));
+    await expect(idleServing).rejects.toThrow("idle pipe error");
   });
 });

@@ -183,13 +183,13 @@ async function serve(machines, options = {}) {
   const prevConsole = globalThis.console;
   if (options.redirectConsole !== false) globalThis.console = new console.Console(stderr, stderr);
 
+  const rl = readline.createInterface({ input, crlfDelay: Infinity });
   let streamError = null;
   const onOutputError = (err) => {
-    streamError = err;
+    if (!streamError) streamError = err;
+    rl.close();
   };
   output.on("error", onOutputError);
-
-  const rl = readline.createInterface({ input, crlfDelay: Infinity });
   try {
     for await (const rawLine of rl) {
       const trimmed = rawLine.trim();
@@ -237,6 +237,7 @@ async function serve(machines, options = {}) {
         done();
       });
     }
+    if (streamError) throw streamError;
   } finally {
     output.off("error", onOutputError);
     rl.close();
