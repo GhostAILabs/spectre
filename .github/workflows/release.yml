@@ -55,6 +55,8 @@ jobs:
           spectre_ver = resolve_cargo_version("crates/spectre/Cargo.toml")
           macros_ver = resolve_cargo_version("crates/spectre-macros/Cargo.toml")
           spectre_macros_dep = load_toml("crates/spectre/Cargo.toml")["dependencies"]["spectre-macros"]["version"]
+          py_crate_ver = resolve_cargo_version("bindings/python/Cargo.toml")
+          ts_crate_ver = resolve_cargo_version("bindings/typescript/Cargo.toml")
           py_ver = load_toml("bindings/python/pyproject.toml")["project"]["version"]
           npm_ver = json.loads(Path("bindings/typescript/package.json").read_text(encoding="utf-8"))["version"]
 
@@ -70,14 +72,26 @@ jobs:
 
           print(f"crates/spectre:        {spectre_ver}")
           print(f"crates/spectre-macros: {macros_ver} (dep in spectre: {spectre_macros_dep})")
-          print(f"bindings/python:       {py_ver}")
-          print(f"bindings/typescript:   {npm_ver}")
+          print(f"bindings/python:       {py_ver} (Cargo.toml: {py_crate_ver})")
+          print(f"bindings/typescript:   {npm_ver} (Cargo.toml: {ts_crate_ver})")
 
           errors = []
           if spectre_ver != macros_ver:
               errors.append(f"Cargo version mismatch: spectre={spectre_ver} vs spectre-macros={macros_ver}")
           if spectre_macros_dep != macros_ver:
               errors.append(f"spectre-macros dep mismatch: {spectre_macros_dep} vs {macros_ver}")
+          if py_crate_ver != spectre_ver:
+              errors.append(f"bindings/python/Cargo.toml version mismatch: {py_crate_ver} vs Cargo={spectre_ver}")
+          if ts_crate_ver != spectre_ver:
+              errors.append(f"bindings/typescript/Cargo.toml version mismatch: {ts_crate_ver} vs Cargo={spectre_ver}")
+          for lock_path, binding in (
+              ("bindings/python/Cargo.lock", "spectre-py"),
+              ("bindings/typescript/Cargo.lock", "spectre-js"),
+          ):
+              locked = {p["name"]: p["version"] for p in load_toml(lock_path)["package"]}
+              for name in (binding, "spectre-fsm", "spectre-macros"):
+                  if locked.get(name) != spectre_ver:
+                      errors.append(f"{lock_path} is stale: {name}={locked.get(name)} vs Cargo={spectre_ver}")
           if npm_ver != spectre_ver:
               errors.append(f"npm version mismatch: package.json={npm_ver} vs Cargo={spectre_ver}")
           expected_py = semver_to_pep440(spectre_ver)
@@ -164,7 +178,9 @@ jobs:
 
   publish-crates:
     name: Publish to crates.io
-    needs: [preflight, verify]
+    # Publish only after every artifact build succeeded, so a failed wheel or addon
+    # build cannot leave one registry released and the others missing.
+    needs: [preflight, verify, build-pypi, build-npm-native]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -354,7 +370,9 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [preflight, build-pypi]
+    # Publish only after every artifact build succeeded, so a failed wheel or addon
+    # build cannot leave one registry released and the others missing.
+    needs: [preflight, verify, build-pypi, build-npm-native]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -480,7 +498,9 @@ jobs:
 
   publish-npm:
     name: Publish to npm
-    needs: [preflight, build-npm-native]
+    # Publish only after every artifact build succeeded, so a failed wheel or addon
+    # build cannot leave one registry released and the others missing.
+    needs: [preflight, verify, build-pypi, build-npm-native]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -526,5 +546,29 @@ jobs:
           if [ "$(npm view "spectre-fsm@${CARGO_VERSION}" version 2>/dev/null || true)" = "${CARGO_VERSION}" ]; then
             echo "spectre-fsm@${CARGO_VERSION} is already published on npm; skipping."
           else
-            npm publish --access public --tag "${NPM_TAG}"
+            # Always publish as `latest` so a bare `npm install spectre-fsm` resolves to
+            # this release; prereleases also get their channel tag below.
+            npm publish --access public --tag latest
+            PUBLISHED_NOW=1
           fi
+          if [ "${NPM_TAG}" = "latest" ]; then
+            exit 0
+          fi
+          # Also point the prerelease channel tag (e.g. `alpha`) at this version. Only do
+          # so while `latest` is this version, so re-running an older release tag cannot
+          # move the channel backwards. Retries cover registry propagation after publish.
+          for i in $(seq 1 12); do
+            LATEST="$(npm view spectre-fsm dist-tags.latest 2>/dev/null || true)"
+            if [ "${LATEST}" = "${CARGO_VERSION}" ]; then
+              npm dist-tag add "spectre-fsm@${CARGO_VERSION}" "${NPM_TAG}"
+              exit 0
+            fi
+            if [ "${PUBLISHED_NOW:-}" != "1" ]; then
+              echo "latest is ${LATEST:-unknown}, not ${CARGO_VERSION}; leaving the ${NPM_TAG} dist-tag unchanged."
+              exit 0
+            fi
+            echo "Waiting for latest to become ${CARGO_VERSION} (${i}/12)..."
+            sleep 5
+          done
+          echo "Published ${CARGO_VERSION} but could not move the ${NPM_TAG} dist-tag; re-run this job." >&2
+          exit 1

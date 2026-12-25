@@ -1,6 +1,6 @@
 # Spectre
 
-[![CI](https://github.com/GhostAILabs/spectre/actions/workflows/ci.yml/badge.svg)](https://github.com/GhostAILabs/spectre/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/spectre-fsm.svg?include_prereleases)](https://crates.io/crates/spectre-fsm) [![PyPI](https://img.shields.io/pypi/v/spectre-fsm.svg?include_prereleases)](https://pypi.org/project/spectre-fsm/) [![npm](https://img.shields.io/npm/v/spectre-fsm/alpha.svg)](https://www.npmjs.com/package/spectre-fsm) [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/GhostAILabs/spectre/actions/workflows/ci.yml/badge.svg)](https://github.com/GhostAILabs/spectre/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/spectre-fsm.svg?include_prereleases)](https://crates.io/crates/spectre-fsm) [![PyPI](https://img.shields.io/pypi/v/spectre-fsm.svg?include_prereleases)](https://pypi.org/project/spectre-fsm/) [![npm](https://img.shields.io/npm/v/spectre-fsm/alpha.svg)](https://www.npmjs.com/package/spectre-fsm) [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/GhostAILabs/spectre/blob/main/LICENSE)
 
 A state-machine library for writing production services and verifying the same code you ship.
 
@@ -12,13 +12,13 @@ Define the guarantees you care about and let agents iterate on the implementatio
 | A verifier that traces failures back to the events that caused them. | A replacement for unit, integration, or end-to-end tests. |
 | A tool for proving properties of your state machine. | A general-purpose theorem prover. |
 
-[Install](#install) · [Getting started](docs/getting-started.md) · [Examples](#more-examples) · [Docs](docs/README.md)
+[Install](#install) · [Getting started](https://github.com/GhostAILabs/spectre/blob/main/docs/getting-started.md) · [Examples](#more-examples) · [Docs](https://github.com/GhostAILabs/spectre/blob/main/docs/README.md)
 
 <a id="the-job-that-retried-three-times"></a>
 
 ## Simple Example
 
-In the [access-control example](examples/rust/access_controls/access_controls.rs), viewers and editors can both read, but only editors can write. Our goal is to prove that **a viewer can never get a write approved**.
+In the [access-control example](https://github.com/GhostAILabs/spectre/blob/main/examples/rust/access_controls/access_controls.rs), viewers and editors can both read, but only editors can write. Our goal is to prove that **a viewer can never get a write approved**.
 
 The machine signals approval with `WriteOk`. We forbid that effect for viewers and let Spectre explore the possible events from `SignedOut`:
 
@@ -72,13 +72,13 @@ test tests::verify_access_controls ... ok
 
 ## Install
 
-These commands install published alphas. **For the APIs and examples on `main`, use the [checkout instructions](docs/getting-started.md#install)**. Published versions may not yet include the same exports.
+These commands install the latest published alpha, `0.0.1-alpha.4`. To build from source instead, use the [checkout instructions](https://github.com/GhostAILabs/spectre/blob/main/docs/getting-started.md#install).
 
 | Language | Command |
 | --- | --- |
-| [Rust](docs/getting-started.md#rust) (1.85+) | `cargo add spectre-fsm@0.0.1-alpha.3 --features verify` |
-| [Python](bindings/python/README.md) | `python -m pip install spectre-fsm==0.0.1a3` |
-| [TypeScript](bindings/typescript/README.md) | `npm install spectre-fsm@alpha` |
+| [Rust](https://github.com/GhostAILabs/spectre/blob/main/docs/getting-started.md#rust) (1.85+) | `cargo add spectre-fsm@0.0.1-alpha.4 --features verify` |
+| [Python](https://github.com/GhostAILabs/spectre/blob/main/bindings/python/README.md) | `python -m pip install spectre-fsm==0.0.1a4` |
+| [TypeScript](https://github.com/GhostAILabs/spectre/blob/main/bindings/typescript/README.md) | `npm install spectre-fsm@0.0.1-alpha.4` |
 
 ## Core primitives
 
@@ -105,16 +105,16 @@ These commands install published alphas. **For the APIs and examples on `main`, 
 | `System` | Composes multiple machines into a single testable system. |
 | `Network` | Simulates message delivery, loss, duplication, reordering, crashes, and partitions. |
 
-[Verification guarantees](docs/concepts.md#what-a-passing-check-guarantees) · [Rule reference](docs/verification.md#rule-callbacks) · [Tutorials](docs/tutorials.md)
+[Verification guarantees](https://github.com/GhostAILabs/spectre/blob/main/docs/concepts.md#what-a-passing-check-guarantees) · [Rule reference](https://github.com/GhostAILabs/spectre/blob/main/docs/verification.md#rule-callbacks) · [Tutorials](https://github.com/GhostAILabs/spectre/blob/main/docs/tutorials.md)
 
 ## More Examples
 
 | Example | Rust | Python | TypeScript |
 | --- | --- | --- | --- |
-| Multi-Service World | [Rust](examples/rust/multi_service_world/multi_service_world.rs) | [Python](examples/python/multi_service_world/multi_service_world.py) | [TypeScript](examples/typescript/multi_service_world/multi_service_world.ts) |
-| Concurrent Payments (BFS + SMT) | [Rust (`smt`)](examples/rust/concurrent_payments/concurrent_payments.rs) | [Python](examples/python/concurrent_payments/concurrent_payments.py) | [TypeScript](examples/typescript/concurrent_payments/concurrent_payments.ts) |
-| Access Controls | [Rust](examples/rust/access_controls/access_controls.rs) | [Python](examples/python/access_controls/access_controls.py) | [TypeScript](examples/typescript/access_controls/access_controls.ts) |
-| HTTP Server | [Rust](examples/rust/http_server/http_server.rs) | [Python](examples/python/http_server/http_server.py) | [TypeScript](examples/typescript/http_server/http_server.ts) |
-| Inventory Management | [Rust (`smt`)](examples/rust/inventory_management/inventory_management.rs) | [Python](examples/python/inventory_management/inventory_management.py) | [TypeScript](examples/typescript/inventory_management/inventory_management.ts) |
+| Multi-Service World | [Rust](https://github.com/GhostAILabs/spectre/blob/main/examples/rust/multi_service_world/multi_service_world.rs) | [Python](https://github.com/GhostAILabs/spectre/blob/main/examples/python/multi_service_world/multi_service_world.py) | [TypeScript](https://github.com/GhostAILabs/spectre/blob/main/examples/typescript/multi_service_world/multi_service_world.ts) |
+| Concurrent Payments (BFS + SMT) | [Rust (`smt`)](https://github.com/GhostAILabs/spectre/blob/main/examples/rust/concurrent_payments/concurrent_payments.rs) | [Python](https://github.com/GhostAILabs/spectre/blob/main/examples/python/concurrent_payments/concurrent_payments.py) | [TypeScript](https://github.com/GhostAILabs/spectre/blob/main/examples/typescript/concurrent_payments/concurrent_payments.ts) |
+| Access Controls | [Rust](https://github.com/GhostAILabs/spectre/blob/main/examples/rust/access_controls/access_controls.rs) | [Python](https://github.com/GhostAILabs/spectre/blob/main/examples/python/access_controls/access_controls.py) | [TypeScript](https://github.com/GhostAILabs/spectre/blob/main/examples/typescript/access_controls/access_controls.ts) |
+| HTTP Server | [Rust](https://github.com/GhostAILabs/spectre/blob/main/examples/rust/http_server/http_server.rs) | [Python](https://github.com/GhostAILabs/spectre/blob/main/examples/python/http_server/http_server.py) | [TypeScript](https://github.com/GhostAILabs/spectre/blob/main/examples/typescript/http_server/http_server.ts) |
+| Inventory Management | [Rust (`smt`)](https://github.com/GhostAILabs/spectre/blob/main/examples/rust/inventory_management/inventory_management.rs) | [Python](https://github.com/GhostAILabs/spectre/blob/main/examples/python/inventory_management/inventory_management.py) | [TypeScript](https://github.com/GhostAILabs/spectre/blob/main/examples/typescript/inventory_management/inventory_management.ts) |
 
-[Apache-2.0 license](LICENSE)
+[Apache-2.0 license](https://github.com/GhostAILabs/spectre/blob/main/LICENSE)
