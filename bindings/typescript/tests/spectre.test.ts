@@ -2778,6 +2778,97 @@ describe("state identity soundness", () => {
     expect(run((ev) => ev).lints.map((w) => w.rule)).toContain("state_key_soundness");
   });
 
+  test("stateKey opaque typed arrays: elements count, and an overridden length hides nothing", () => {
+    // Seeded bugs: an opaque typed-array state was described without its elements,
+    // and its expandos were found by skipping `value.length` (overridable) keys.
+    class Sealed extends Uint8Array {
+      get buffer(): ArrayBuffer {
+        throw new TypeError("no structural key"); // forces opaque interning
+      }
+    }
+    const sealed = (n: number, flag: number) => Sealed.from([n, flag]);
+    const byElement = new Machine<Uint8Array, string>({
+      init: sealed(0, 0),
+      transition: (s, ev) => (s[0] < 3 ? [sealed(s[0] + 1, ev === "a" ? 0 : 1), []] : null),
+      events: ["a", "b"],
+      phase: (s) => s[1],
+      stateKey: (s) => s[0],
+    }).verify(100);
+    expect(byElement.lints.map((w) => w.rule)).toContain("state_key_soundness");
+
+    class Long extends Uint8Array {
+      get length() {
+        return 99;
+      }
+    }
+    class Holder {
+      constructor(readonly n: number, readonly member: any) {}
+    }
+    const tagged = (ev: string) => Object.assign(new Long(2), { tag: ev });
+    const byExpando = new Machine<Holder, string>({
+      init: new Holder(0, tagged("a")),
+      transition: (s, ev) => (s.n < 3 ? [new Holder(s.n + 1, tagged(ev)), []] : null),
+      events: ["a", "b"],
+      phase: (s) => s.member.tag,
+      stateKey: (s) => s.n,
+    }).verify(100);
+    expect(byExpando.lints.map((w) => w.rule)).toContain("state_key_soundness");
+  });
+
+  test("a self-referencing array state is opaque with stateKey and a TypeError without", () => {
+    // Seeded bug: `canonicalize` recursed into `s.self` until the stack overflowed.
+    const make = (n: number) => {
+      const s: any = [n];
+      s.self = s;
+      return s;
+    };
+    const opts = {
+      init: make(0),
+      transition: (s: any) => (s[0] < 3 ? [make(s[0] + 1), []] : null) as any,
+      events: ["inc"],
+    };
+    const rep = new Machine<any, string>({ ...opts, stateKey: (s) => s[0] }).verify(100);
+    expect(rep.exhaustive).toBe(true);
+    expect(rep.statesExplored).toBe(4);
+    expect(() => new Machine<any, string>(opts).verify(100)).toThrow(TypeError);
+    expect(() => new Machine<any, string>(opts).verify(100)).toThrow(/cyclic values/);
+    // Sharing without a cycle is still fine.
+    const shared = { a: 1 };
+    const dag = (n: number) => ({ n, l: shared, r: [shared, new Set([shared])] });
+    const acyclic = new Machine<any, string>({
+      init: dag(0),
+      transition: (s) => (s.n < 3 ? [dag(s.n + 1), []] : null),
+      events: ["inc"],
+    }).verify(100);
+    expect(acyclic.statesExplored).toBe(4);
+  });
+
+  test("smt.Enum variants with equal contents are distinct states", () => {
+    // Seeded bug: the enum was described by its variants and the selected value's
+    // contents, so selecting a different but equal-looking variant changed nothing.
+    const variants = [{ kind: "x" }, { kind: "x" }];
+    const pick = (i: number) => spectre.smt.Enum(variants[i], variants);
+    // Structural states (no stateKey): n = 0 with variant 0, then both variants.
+    const plain = new Machine<{ n: number; choice: any }, string>({
+      init: { n: 0, choice: pick(0) },
+      transition: (s, ev) =>
+        s.n < 3 ? [{ n: s.n + 1, choice: pick(ev === "a" ? 0 : 1) }, []] : null,
+      events: ["a", "b"],
+    }).verify(100);
+    expect(plain.statesExplored).toBe(7);
+    class Holder {
+      constructor(readonly n: number, readonly choice: any) {}
+    }
+    const rep = new Machine<Holder, string>({
+      init: new Holder(0, pick(0)),
+      transition: (s, ev) => (s.n < 3 ? [new Holder(s.n + 1, pick(ev === "a" ? 0 : 1)), []] : null),
+      events: ["a", "b"],
+      phase: (s) => variants.indexOf(s.choice.get()),
+      stateKey: (s) => s.n,
+    }).verify(100);
+    expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
+  });
+
   test("custom class states without stateKey are still rejected", () => {
     class Plain {
       constructor(public n: number) {}

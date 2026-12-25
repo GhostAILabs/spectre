@@ -167,7 +167,29 @@ function isArrayIndexKey(key) {
   return Number.isInteger(n) && n >= 0 && n < 4294967295 && String(n) === key;
 }
 
+const CYCLIC_VALUE_MESSAGE =
+  "cyclic values cannot be safely canonicalized; use acyclic data or provide a custom stateKey";
+
+/**
+ * Puts the container `value` on `path` (the containers enclosing it) before its
+ * members are serialized; the caller pops it afterwards. A container that is already
+ * there contains itself: that is a `TypeError` like every other value without a
+ * structural key, so a machine with a `stateKey` interns it as an opaque state
+ * instead of overflowing the stack. An error abandons the whole path, so nothing has
+ * to be unwound.
+ */
+function enterCanonical(value, path) {
+  if (path === undefined) return [value];
+  if (path.includes(value)) throw new TypeError(CYCLIC_VALUE_MESSAGE);
+  path.push(value);
+  return path;
+}
+
 function canonicalize(value) {
+  return canonicalizeAt(value, undefined);
+}
+
+function canonicalizeAt(value, path) {
   if (value === null) {
     return "null";
   }
@@ -199,6 +221,7 @@ function canonicalize(value) {
     // index is non-enumerable or inherited.
     const keys = Object.keys(value);
     let out;
+    let entered = false;
     if (
       len === 2 &&
       keys.length === 2 &&
@@ -211,11 +234,13 @@ function canonicalize(value) {
     ) {
       out = `[${value[0]},${value[1]}]`;
     } else {
+      path = enterCanonical(value, path);
+      entered = true;
       out = "[";
       for (let i = 0; i < len; i++) {
         if (i > 0) out += ",";
         if (i in value) {
-          out += canonicalize(value[i]);
+          out += canonicalizeAt(value[i], path);
         } else {
           // Sparse holes (`[ , ]`) are distinct from explicit `[undefined]`.
           out += "#hole";
@@ -230,13 +255,18 @@ function canonicalize(value) {
     }
     let firstExpando = keys.length;
     while (firstExpando > 0 && !isArrayIndexKey(keys[firstExpando - 1])) firstExpando--;
-    if (firstExpando === keys.length) return out;
+    if (firstExpando === keys.length) {
+      if (entered) path.pop();
+      return out;
+    }
+    if (!entered) path = enterCanonical(value, path);
     let props = "";
     for (let i = firstExpando; i < keys.length; i++) {
       if (i > firstExpando) props += ",";
       const k = keys[i];
-      props += `${JSON.stringify(k)}:${canonicalize(value[k])}`;
+      props += `${JSON.stringify(k)}:${canonicalizeAt(value[k], path)}`;
     }
+    path.pop();
     return `#array(${out},{${props}})`;
   }
   if (value instanceof Date) {
@@ -246,14 +276,18 @@ function canonicalize(value) {
       : `#date(${JSON.stringify(value.toISOString())})`;
   }
   if (value instanceof Set) {
-    const items = Array.from(value, canonicalize);
+    path = enterCanonical(value, path);
+    const items = Array.from(value, (v) => canonicalizeAt(v, path));
+    path.pop();
     return `#set([${items.join(",")}])`;
   }
   if (value instanceof Map) {
+    path = enterCanonical(value, path);
     const entries = Array.from(
       value.entries(),
-      ([k, v]) => `[${canonicalize(k)},${canonicalize(v)}]`
+      ([k, v]) => `[${canonicalizeAt(k, path)},${canonicalizeAt(v, path)}]`
     );
+    path.pop();
     return `#map([${entries.join(",")}])`;
   }
   if (value instanceof RegExp) {
@@ -277,7 +311,14 @@ function canonicalize(value) {
     if (SmtValue && value instanceof SmtValue) {
       const proto = Object.getPrototypeOf(value);
       if (proto === SmtEnumClass.prototype) {
-        return `#smt(Enum,${canonicalize(value.variants)},${canonicalize(value.get())})`;
+        // The selected variant's position is part of the value: variants are distinct
+        // by identity, so two of them may still serialize the same.
+        const current = value.get();
+        const index = value.variants.indexOf(current);
+        path = enterCanonical(value, path);
+        const out = `#smt(Enum,${canonicalizeAt(value.variants, path)},${index},${canonicalizeAt(current, path)})`;
+        path.pop();
+        return out;
       }
       if (
         proto === SmtBoolClass.prototype ||
@@ -305,11 +346,13 @@ function canonicalize(value) {
     // `Object.create(null)` has no inherited members (`toString`, `hasOwnProperty`, ...),
     // so it behaves differently from a `{}` with the same own keys.
     let out = proto === null ? "#nullproto{" : "{";
+    path = enterCanonical(value, path);
     for (let i = 0; i < keys.length; i++) {
       if (i > 0) out += ",";
       const k = keys[i];
-      out += `${JSON.stringify(k)}:${canonicalize(value[k])}`;
+      out += `${JSON.stringify(k)}:${canonicalizeAt(value[k], path)}`;
     }
+    path.pop();
     return out + "}";
   }
   throw new TypeError(`Unsupported value type in spectre canonicalize: ${t}`);
@@ -336,6 +379,12 @@ function refId(value) {
 // Set from any realm and ignore an overridden `entries` / `Symbol.iterator`.
 const MAP_ENTRIES = Map.prototype.entries;
 const SET_VALUES = Set.prototype.values;
+// Likewise for a typed array's element count: `length` is an accessor that a subclass
+// or an own property can override, the intrinsic getter reads the slot.
+const TYPED_ARRAY_LENGTH = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  "length"
+).get;
 
 /** Per-walk bookkeeping shared by `opaqueShape` and `memberShape`. */
 function newShapeWalk(shapeIds = new Map()) {
@@ -367,34 +416,45 @@ function newShapeWalk(shapeIds = new Map()) {
  * cycles terminate and equal cyclic structures get equal shapes. Every object is
  * described at most once per walk, whatever mix of sharing and cycles it sits in.
  *
- * `Date`, `RegExp` and `ArrayBufferView` members pass their built-in payload in as
- * `payload`; their own properties are walked like anyone else's (a typed array's
- * elements are already in the payload, so only its expandos are).
+ * A typed array's elements are written here too, read through its internal slots, so
+ * the shape is complete whether the array is the state itself or a member. `Date`,
+ * `RegExp` and `DataView` members add their built-in payload in `describeMember`;
+ * their own properties are walked like anyone else's.
  */
 function opaqueShape(value, walk = newShapeWalk()) {
   walk.active.set(value, walk.active.size);
-  const isArray = Array.isArray(value);
-  let out = isArray ? `[${value.length}]{` : "{";
-  if (utilTypes.isMap(value)) {
-    for (const [k, v] of MAP_ENTRIES.call(value)) {
-      out += `${memberShape(k, walk)}=>${memberShape(v, walk)},`;
+  try {
+    const isArray = Array.isArray(value);
+    let out = isArray ? `[${value.length}]{` : "{";
+    let keys = Reflect.ownKeys(value);
+    if (utilTypes.isMap(value)) {
+      for (const [k, v] of MAP_ENTRIES.call(value)) {
+        out += `${memberShape(k, walk)}=>${memberShape(v, walk)},`;
+      }
+      out += "|";
+    } else if (utilTypes.isSet(value)) {
+      for (const v of SET_VALUES.call(value)) out += `${memberShape(v, walk)},`;
+      out += "|";
+    } else if (utilTypes.isTypedArray(value)) {
+      // Elements are numbers or bigints, and an integer-indexed read cannot be
+      // intercepted. The element type is covered by the prototype's identity.
+      const length = TYPED_ARRAY_LENGTH.call(value);
+      for (let i = 0; i < length; i++) out += `${canonicalize(value[i])},`;
+      out += "|";
+      // Own keys list exactly those `length` indices first; the rest are expandos.
+      keys = keys.slice(length);
     }
-    out += "|";
-  } else if (utilTypes.isSet(value)) {
-    for (const v of SET_VALUES.call(value)) out += `${memberShape(v, walk)},`;
-    out += "|";
+    for (const k of keys) {
+      const isElement = isArray && typeof k === "string" && isArrayIndexKey(k);
+      if (!isElement && !Object.prototype.propertyIsEnumerable.call(value, k)) continue;
+      const name = typeof k === "symbol" ? `#sym(${refId(k)})` : JSON.stringify(k);
+      out += `${name}:${memberShape(value[k], walk)},`;
+    }
+    return out + "}";
+  } finally {
+    // Also on a throw: a caller that recovers must not see this object as enclosing.
+    walk.active.delete(value);
   }
-  let keys = Reflect.ownKeys(value);
-  // A typed array lists its `length` integer indices first; the payload has them.
-  if (utilTypes.isTypedArray(value)) keys = keys.slice(value.length);
-  for (const k of keys) {
-    const isElement = isArray && typeof k === "string" && isArrayIndexKey(k);
-    if (!isElement && !Object.prototype.propertyIsEnumerable.call(value, k)) continue;
-    const name = typeof k === "symbol" ? `#sym(${refId(k)})` : JSON.stringify(k);
-    out += `${name}:${memberShape(value[k], walk)},`;
-  }
-  walk.active.delete(value);
-  return out + "}";
 }
 
 const VISIBLE_OBJECT_TAGS = new Set([
@@ -486,25 +546,41 @@ function describeMember(v, walk) {
   // Everything that can goes through this walk, which handles cycles, caches shared
   // members, and sees own properties.
   if (SmtValue && v instanceof SmtValue) {
+    const isEnum = Object.getPrototypeOf(v) === SmtEnumClass.prototype;
+    // Only these two reads may fail and fall back to the generic description below
+    // (an unknown SmtValue subclass, a symbolic enum). Nothing has been walked yet at
+    // that point, so there is no half-recorded walk to recover from; an error from
+    // the walk itself propagates like one from any other member.
+    let value;
+    let described = true;
     try {
-      if (Object.getPrototypeOf(v) !== SmtEnumClass.prototype) {
-        return canonicalize(v); // Bool / Int fields: a primitive payload
-      }
-      // Variants may be objects, and those may be cyclic or shared.
-      const value = v.get(); // throws for a symbolic enum, before anything is walked
-      walk.active.set(v, walk.active.size);
-      const variants = memberShape(v.variants, walk);
-      const current = memberShape(value, walk);
-      walk.active.delete(v);
-      return `#smt(Enum,${variants},${current})`;
+      if (!isEnum) return canonicalize(v); // Bool / Int fields: a primitive payload
+      value = v.get();
     } catch (err) {
       if (!(err instanceof TypeError)) throw err;
+      described = false;
+    }
+    if (described) {
+      // Variants may be objects, and those may be cyclic or shared. They are distinct
+      // by identity but may describe the same, so the selected one's position counts.
+      const index = v.variants.indexOf(value);
+      walk.active.set(v, walk.active.size);
+      try {
+        const variants = memberShape(v.variants, walk);
+        const current = memberShape(value, walk);
+        return `#smt(Enum,${variants},${index},${current})`;
+      } finally {
+        walk.active.delete(v);
+      }
     }
   }
-  // The built-in payload of a Date / RegExp / typed array / DataView replaces its
-  // identity; its own properties are still described by `opaqueShape` below.
+  // The built-in payload of a Date / RegExp / DataView replaces its identity; its own
+  // properties are still described by `opaqueShape` below, which also writes a typed
+  // array's elements.
   let hidden = hasHiddenState(v) ? `#ref(${refId(v)})` : "";
-  if (utilTypes.isDate(v) || utilTypes.isRegExp(v) || utilTypes.isArrayBufferView(v)) {
+  if (utilTypes.isTypedArray(v)) {
+    hidden = "#typed";
+  } else if (utilTypes.isDate(v) || utilTypes.isRegExp(v) || utilTypes.isDataView(v)) {
     try {
       hidden = canonicalize(v);
     } catch (err) {
