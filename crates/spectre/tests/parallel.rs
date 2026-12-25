@@ -533,7 +533,7 @@ fn deterministic_parallel_fuzz_matches_sequential_violation_and_trace() {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum WideLivenessState {
+enum WideReachabilityState {
     Root,
     Branch(u16),
     CycleA,
@@ -542,36 +542,36 @@ enum WideLivenessState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WideLivenessEvent {
+enum WideReachabilityEvent {
     Fanout(u16),
     Finish,
     EnterCycle,
     Flip,
 }
 
-struct WideLivenessMachine;
+struct WideReachabilityMachine;
 
-impl HasPhase for WideLivenessState {
+impl HasPhase for WideReachabilityState {
     type Phase = u8;
 
     fn phase(&self) -> Self::Phase {
         match self {
-            WideLivenessState::Root => 0,
-            WideLivenessState::Branch(_) => 1,
-            WideLivenessState::CycleA => 2,
-            WideLivenessState::CycleB => 3,
-            WideLivenessState::Done => 4,
+            WideReachabilityState::Root => 0,
+            WideReachabilityState::Branch(_) => 1,
+            WideReachabilityState::CycleA => 2,
+            WideReachabilityState::CycleB => 3,
+            WideReachabilityState::Done => 4,
         }
     }
 
     fn is_terminal(&self) -> bool {
-        *self == WideLivenessState::Done
+        *self == WideReachabilityState::Done
     }
 }
 
-impl Machine for WideLivenessMachine {
-    type State = WideLivenessState;
-    type Event = WideLivenessEvent;
+impl Machine for WideReachabilityMachine {
+    type State = WideReachabilityState;
+    type Event = WideReachabilityEvent;
     type Effect = ();
     type Ctx = bool; // true => attach A <-> B livelock cycle behind a wide-frontier branch
 
@@ -581,91 +581,98 @@ impl Machine for WideLivenessMachine {
         inject_cycle: &Self::Ctx,
     ) -> Option<(Self::State, Vec<Self::Effect>)> {
         match (*state, *event) {
-            (WideLivenessState::Root, WideLivenessEvent::Fanout(i)) => {
-                Some((WideLivenessState::Branch(i), vec![]))
+            (WideReachabilityState::Root, WideReachabilityEvent::Fanout(i)) => {
+                Some((WideReachabilityState::Branch(i), vec![]))
             }
-            (WideLivenessState::Branch(_), WideLivenessEvent::Finish) => {
-                Some((WideLivenessState::Done, vec![]))
+            (WideReachabilityState::Branch(_), WideReachabilityEvent::Finish) => {
+                Some((WideReachabilityState::Done, vec![]))
             }
-            (WideLivenessState::Branch(150), WideLivenessEvent::EnterCycle) if *inject_cycle => {
-                Some((WideLivenessState::CycleA, vec![]))
+            (WideReachabilityState::Branch(150), WideReachabilityEvent::EnterCycle)
+                if *inject_cycle =>
+            {
+                Some((WideReachabilityState::CycleA, vec![]))
             }
-            (WideLivenessState::CycleA, WideLivenessEvent::Flip) => {
-                Some((WideLivenessState::CycleB, vec![]))
+            (WideReachabilityState::CycleA, WideReachabilityEvent::Flip) => {
+                Some((WideReachabilityState::CycleB, vec![]))
             }
-            (WideLivenessState::CycleB, WideLivenessEvent::Flip) => {
-                Some((WideLivenessState::CycleA, vec![]))
+            (WideReachabilityState::CycleB, WideReachabilityEvent::Flip) => {
+                Some((WideReachabilityState::CycleA, vec![]))
             }
             _ => None,
         }
     }
 }
 
-fn wide_liveness_events(state: &WideLivenessState) -> Vec<WideLivenessEvent> {
+fn wide_reachability_events(state: &WideReachabilityState) -> Vec<WideReachabilityEvent> {
     match state {
         // Fanout of 256 >= PARALLEL_MIN_FRONTIER (128) forces sharded parallel worker handoff.
-        WideLivenessState::Root => (0..256).map(WideLivenessEvent::Fanout).collect(),
-        WideLivenessState::Branch(150) => {
-            vec![WideLivenessEvent::Finish, WideLivenessEvent::EnterCycle]
+        WideReachabilityState::Root => (0..256).map(WideReachabilityEvent::Fanout).collect(),
+        WideReachabilityState::Branch(150) => {
+            vec![
+                WideReachabilityEvent::Finish,
+                WideReachabilityEvent::EnterCycle,
+            ]
         }
-        WideLivenessState::Branch(_) => vec![WideLivenessEvent::Finish],
-        WideLivenessState::CycleA | WideLivenessState::CycleB => vec![WideLivenessEvent::Flip],
-        WideLivenessState::Done => vec![],
+        WideReachabilityState::Branch(_) => vec![WideReachabilityEvent::Finish],
+        WideReachabilityState::CycleA | WideReachabilityState::CycleB => {
+            vec![WideReachabilityEvent::Flip]
+        }
+        WideReachabilityState::Done => vec![],
     }
 }
 
 #[test]
 fn parallel_bfs_can_always_reach_terminal_wide_frontier() {
-    let rules = RuleSet::<WideLivenessMachine>::new().can_always_reach_terminal();
+    let rules = RuleSet::<WideReachabilityMachine>::new().can_always_reach_terminal();
 
     // 1. Clean wide frontier: every state reaches Done.
     let seq_ok = verify(
-        &WideLivenessState::Root,
+        &WideReachabilityState::Root,
         &false,
         &rules,
-        wide_liveness_events,
+        wide_reachability_events,
         VerifyConfig::exhaustive(2_000),
     )
-    .expect("sequential wide liveness check must pass");
+    .expect("sequential wide reachability check must pass");
     let par_ok = verify_parallel(
-        &WideLivenessState::Root,
+        &WideReachabilityState::Root,
         &false,
         &rules,
-        wide_liveness_events,
+        wide_reachability_events,
         VerifyConfig::exhaustive(2_000),
     )
-    .expect("parallel wide liveness check must pass");
+    .expect("parallel wide reachability check must pass");
     assert_eq!(seq_ok, par_ok);
     assert!(par_ok.exhaustive);
     assert!(!par_ok.has_lints());
 
     // 2. Wide frontier with CycleA <-> CycleB discovered inside parallel workers.
     let seq_err = verify(
-        &WideLivenessState::Root,
+        &WideReachabilityState::Root,
         &true,
         &rules,
-        wide_liveness_events,
+        wide_reachability_events,
         VerifyConfig::exhaustive(2_000),
     )
     .expect_err("sequential BFS must catch wide livelock cycle");
     let par_err = verify_parallel(
-        &WideLivenessState::Root,
+        &WideReachabilityState::Root,
         &true,
         &rules,
-        wide_liveness_events,
+        wide_reachability_events,
         VerifyConfig::exhaustive(2_000),
     )
     .expect_err("parallel BFS must catch wide livelock cycle");
 
     for (label, err) in [("seq", &seq_err), ("par", &par_err)] {
-        assert_eq!(err.kind, ViolationKind::Liveness, "{label}");
+        assert_eq!(err.kind, ViolationKind::Reachability, "{label}");
         assert_eq!(err.rule, "can_always_reach_terminal", "{label}");
-        assert_eq!(*err.state, WideLivenessState::CycleA, "{label}");
+        assert_eq!(*err.state, WideReachabilityState::CycleA, "{label}");
         assert_eq!(
             err.trace,
             vec![
-                WideLivenessEvent::Fanout(150),
-                WideLivenessEvent::EnterCycle,
+                WideReachabilityEvent::Fanout(150),
+                WideReachabilityEvent::EnterCycle,
             ],
             "{label}"
         );
@@ -674,21 +681,21 @@ fn parallel_bfs_can_always_reach_terminal_wide_frontier() {
 
     // 3. Bounded wide frontier: non-exhaustive emits advisory lint in both seq and parallel.
     let seq_bounded = verify(
-        &WideLivenessState::Root,
+        &WideReachabilityState::Root,
         &true,
         &rules,
-        wide_liveness_events,
+        wide_reachability_events,
         VerifyConfig::exhaustive(200),
     )
-    .expect("bounded seq must not emit false liveness failure");
+    .expect("bounded seq must not emit false reachability failure");
     let par_bounded = verify_parallel(
-        &WideLivenessState::Root,
+        &WideReachabilityState::Root,
         &true,
         &rules,
-        wide_liveness_events,
+        wide_reachability_events,
         VerifyConfig::exhaustive(200),
     )
-    .expect("bounded par must not emit false liveness failure");
+    .expect("bounded par must not emit false reachability failure");
     assert!(!seq_bounded.exhaustive);
     assert!(!par_bounded.exhaustive);
     assert_eq!(seq_bounded.lints, par_bounded.lints);
@@ -824,24 +831,24 @@ fn parallel_bfs_exact_max_states_saturation_under_skewed_shard_load() {
         );
         assert_eq!(par.states_explored, EXACT_STATES, "leaf_tag={leaf_tag}");
 
-        // 2. Exact-budget run with liveness (Map visited table) must also be exhaustive and lint-free.
-        let liveness_rules = RuleSet::<SkewedShardMachine>::new().can_always_reach_terminal();
+        // 2. Exact-budget run with reachability (Map visited table) must also be exhaustive and lint-free.
+        let reachability_rules = RuleSet::<SkewedShardMachine>::new().can_always_reach_terminal();
         let seq_live = verify::<SkewedShardMachine, _>(
             &SkewedState::Root,
             &leaf_tag,
-            &liveness_rules,
+            &reachability_rules,
             skewed_events,
             cfg,
         )
-        .expect("sequential liveness BFS must pass at exact state budget");
+        .expect("sequential reachability BFS must pass at exact state budget");
         let par_live = verify_parallel::<SkewedShardMachine, _>(
             &SkewedState::Root,
             &leaf_tag,
-            &liveness_rules,
+            &reachability_rules,
             skewed_events,
             cfg,
         )
-        .expect("parallel liveness BFS must pass at exact state budget");
+        .expect("parallel reachability BFS must pass at exact state budget");
 
         assert_eq!(par_live, seq_live, "leaf_tag={leaf_tag}");
         assert!(par_live.exhaustive, "leaf_tag={leaf_tag}");

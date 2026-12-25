@@ -498,13 +498,13 @@ class TestCrossLanguageConformance(unittest.TestCase):
         live_report = livelock_model.verify(100)
         self.assertFalse(live_report.ok)
         self.assertIsNotNone(live_report.violation)
-        self.assertEqual(live_report.violation.kind, "liveness")
+        self.assertEqual(live_report.violation.kind, "reachability")
         self.assertEqual(live_report.violation.rule, "can_always_reach_terminal")
         self.assertGreater(len(live_report.violation.steps), 0)
         self.assertEqual(live_report.violation.trace, ["enter_cycle"])
         parsed_live = json.loads(live_report.format_json())
         self.assertFalse(parsed_live["ok"])
-        self.assertEqual(parsed_live["violation"]["kind"], "liveness")
+        self.assertEqual(parsed_live["violation"]["kind"], "reachability")
 
         # 3. Emitting advisory lint when exploration is bounded (max_states cap hit).
         bounded_report = (

@@ -52,7 +52,7 @@ struct MachineSpec {
     bad_invariant_state: Option<u16>,
     bad_pre: Option<(u16, u8)>,
     bad_post: Option<(u16, u8)>,
-    liveness_target: Option<Vec<bool>>,
+    reachability_target: Option<Vec<bool>>,
     warn_dead_ends: bool,
     max_depth: Option<usize>,
 }
@@ -96,7 +96,7 @@ struct OracleSummary {
     max_frontier: usize,
 }
 
-/// Independent ~40-line naive reference BFS + backward-BFS liveness oracle.
+/// Independent ~40-line naive reference BFS + backward-BFS reachability oracle.
 fn naive_oracle(spec: &MachineSpec) -> Result<OracleSummary, ViolationKind> {
     let init = spec.state(0);
     if spec.bad_invariant_state == Some(init.id) {
@@ -164,7 +164,7 @@ fn naive_oracle(spec: &MachineSpec) -> Result<OracleSummary, ViolationKind> {
         }
     }
     if exhaustive {
-        if let Some(targets) = &spec.liveness_target {
+        if let Some(targets) = &spec.reachability_target {
             let mut reach = vec![false; visited.len()];
             let mut bq = VecDeque::new();
             for (&id, &idx) in &visited {
@@ -182,7 +182,7 @@ fn naive_oracle(spec: &MachineSpec) -> Result<OracleSummary, ViolationKind> {
                 }
             }
             if reach.into_iter().any(|ok| !ok) {
-                return Err(ViolationKind::Liveness);
+                return Err(ViolationKind::Reachability);
             }
         }
     }
@@ -199,7 +199,7 @@ fn naive_oracle(spec: &MachineSpec) -> Result<OracleSummary, ViolationKind> {
             format!("{dead_ends} non-terminal dead-end state(s) with no progress transitions"),
         ));
     }
-    if !exhaustive && spec.liveness_target.is_some() {
+    if !exhaustive && spec.reachability_target.is_some() {
         lints.push(LintWarning::new(
             "live_target",
             "skipped because exploration was not exhaustive",
@@ -241,7 +241,7 @@ enum Scenario {
     FailInvariant,
     FailPre,
     FailPost,
-    FailLiveness,
+    FailReachability,
     DepthBounded,
 }
 
@@ -298,7 +298,7 @@ fn generate_spec(rng: &mut Rng, scenario: Scenario) -> MachineSpec {
         bad_invariant_state: None,
         bad_pre: None,
         bad_post: None,
-        liveness_target: None,
+        reachability_target: None,
         warn_dead_ends,
         max_depth: None,
     };
@@ -306,7 +306,7 @@ fn generate_spec(rng: &mut Rng, scenario: Scenario) -> MachineSpec {
     match scenario {
         Scenario::Passing => {
             if rng.chance(1, 2) {
-                // Guarantee liveness passes by marking every state as a target or marking a sink-free target set
+                // Guarantee reachability passes by marking every state as a target or marking a sink-free target set
                 // via the oracle's reachability check: simplest guaranteed-passing target is all states or
                 // state 0 when a back-edge exists; here we mark all states or a verified target subset.
                 let mut targets = vec![false; num_states];
@@ -316,8 +316,8 @@ fn generate_spec(rng: &mut Rng, scenario: Scenario) -> MachineSpec {
                 if !targets.iter().any(|&t| t) {
                     targets[0] = true;
                 }
-                spec.liveness_target = Some(targets);
-                // If random target happens to fail liveness, that's still a valid differential case!
+                spec.reachability_target = Some(targets);
+                // If random target happens to fail reachability, that's still a valid differential case!
             }
         }
         Scenario::FailInvariant => {
@@ -333,18 +333,18 @@ fn generate_spec(rng: &mut Rng, scenario: Scenario) -> MachineSpec {
             let e = rng.range(num_events) as u8;
             spec.bad_post = Some((s, e));
         }
-        Scenario::FailLiveness => {
-            // Pick at most 1 target state so liveness frequently fails (and if it passes, still valid!).
+        Scenario::FailReachability => {
+            // Pick at most 1 target state so reachability frequently fails (and if it passes, still valid!).
             let mut targets = vec![false; num_states];
             if rng.chance(1, 2) {
                 targets[rng.range(num_states)] = true;
             }
-            spec.liveness_target = Some(targets);
+            spec.reachability_target = Some(targets);
         }
         Scenario::DepthBounded => {
             spec.max_depth = Some(1 + rng.range(3));
             if rng.chance(1, 2) {
-                spec.liveness_target = Some(vec![false; num_states]);
+                spec.reachability_target = Some(vec![false; num_states]);
             }
         }
     }
@@ -441,7 +441,7 @@ fn generate_wide_spec(rng: &mut Rng, scenario: Scenario) -> MachineSpec {
         bad_invariant_state: None,
         bad_pre: None,
         bad_post: None,
-        liveness_target: None,
+        reachability_target: None,
         warn_dead_ends,
         max_depth: None,
     };
@@ -456,7 +456,7 @@ fn generate_wide_spec(rng: &mut Rng, scenario: Scenario) -> MachineSpec {
                 if !targets.iter().any(|&t| t) {
                     targets[0] = true;
                 }
-                spec.liveness_target = Some(targets);
+                spec.reachability_target = Some(targets);
             }
         }
         Scenario::FailInvariant => {
@@ -488,18 +488,18 @@ fn generate_wide_spec(rng: &mut Rng, scenario: Scenario) -> MachineSpec {
             let ev_id = spec.events_per_state[src][0].0;
             spec.bad_post = Some((src as u16, ev_id));
         }
-        Scenario::FailLiveness => {
+        Scenario::FailReachability => {
             let mut targets = vec![false; num_states];
             if rng.chance(1, 2) {
                 targets[rng.range(num_states)] = true;
             }
-            spec.liveness_target = Some(targets);
+            spec.reachability_target = Some(targets);
         }
         Scenario::DepthBounded => {
             // Depth 3 ensures depth-2 frontier (192 >= 128) hands off to parallel workers before bounding.
             spec.max_depth = Some(3);
             if rng.chance(1, 2) {
-                spec.liveness_target = Some(vec![false; num_states]);
+                spec.reachability_target = Some(vec![false; num_states]);
             }
         }
     }
@@ -535,7 +535,7 @@ fn build_rules(spec: &MachineSpec) -> RuleSet<RandMachine> {
             }
         });
 
-    if let Some(targets) = spec.liveness_target.clone() {
+    if let Some(targets) = spec.reachability_target.clone() {
         rules = rules.can_always_reach("live_target", move |s| targets[usize::from(s.id)]);
     }
 
@@ -609,7 +609,7 @@ fn verify_and_compare(case_idx: usize, spec: &MachineSpec) {
                 ViolationKind::Invariant => "inv_check",
                 ViolationKind::PreCondition => "pre_check",
                 ViolationKind::PostCondition => "post_check",
-                ViolationKind::Liveness => "live_target",
+                ViolationKind::Reachability => "live_target",
                 other => panic!("case #{case_idx}: unexpected violation kind {other:?}"),
             };
 
@@ -656,19 +656,19 @@ fn verify_and_compare(case_idx: usize, spec: &MachineSpec) {
                             "case #{case_idx} ({engine_name}): replayed violation rule mismatch"
                         );
                     }
-                    ViolationKind::Liveness => {
+                    ViolationKind::Reachability => {
                         let final_state = replay_model
                             .replay(&v.trace)
                             .unwrap_or_else(|err| {
                                 panic!(
-                                    "case #{case_idx} ({engine_name}): liveness counterexample trace {:?} failed replay: {err:?}",
+                                    "case #{case_idx} ({engine_name}): reachability counterexample trace {:?} failed replay: {err:?}",
                                     v.trace
                                 )
                             })
                             .state;
                         assert_eq!(
                             final_state, *v.state,
-                            "case #{case_idx} ({engine_name}): liveness replay final state mismatch"
+                            "case #{case_idx} ({engine_name}): reachability replay final state mismatch"
                         );
                         let sub_model = Proof::with_ctx(
                             final_state,
@@ -677,16 +677,16 @@ fn verify_and_compare(case_idx: usize, spec: &MachineSpec) {
                             build_rules(spec),
                         );
                         let sub_v = sub_model.verify(cfg).expect_err(&format!(
-                            "case #{case_idx} ({engine_name}): liveness counterexample state {final_state:?} unexpectedly passed verification"
+                            "case #{case_idx} ({engine_name}): reachability counterexample state {final_state:?} unexpectedly passed verification"
                         ));
                         assert_eq!(
                             sub_v.kind,
-                            ViolationKind::Liveness,
-                            "case #{case_idx} ({engine_name}): liveness counterexample state reproduced wrong violation kind"
+                            ViolationKind::Reachability,
+                            "case #{case_idx} ({engine_name}): reachability counterexample state reproduced wrong violation kind"
                         );
                         assert_eq!(
                             sub_v.rule, expected_rule,
-                            "case #{case_idx} ({engine_name}): liveness counterexample state reproduced wrong rule"
+                            "case #{case_idx} ({engine_name}): reachability counterexample state reproduced wrong rule"
                         );
                     }
                     other => panic!("case #{case_idx}: unexpected violation kind {other:?}"),
@@ -704,7 +704,7 @@ fn differential_100_random_machines_agree_across_all_engines() {
         (Scenario::FailInvariant, 12),
         (Scenario::FailPre, 12),
         (Scenario::FailPost, 12),
-        (Scenario::FailLiveness, 12),
+        (Scenario::FailReachability, 12),
         (Scenario::DepthBounded, 10),
     ];
     let wide_scenarios = [
@@ -712,7 +712,7 @@ fn differential_100_random_machines_agree_across_all_engines() {
         (Scenario::FailInvariant, 2),
         (Scenario::FailPre, 2),
         (Scenario::FailPost, 2),
-        (Scenario::FailLiveness, 2),
+        (Scenario::FailReachability, 2),
         (Scenario::DepthBounded, 2),
     ];
 
@@ -742,7 +742,7 @@ fn differential_100_random_machines_agree_across_all_engines() {
                 Err(ViolationKind::Invariant) => inv_count += 1,
                 Err(ViolationKind::PreCondition) => pre_count += 1,
                 Err(ViolationKind::PostCondition) => post_count += 1,
-                Err(ViolationKind::Liveness) => live_count += 1,
+                Err(ViolationKind::Reachability) => live_count += 1,
                 Err(other) => panic!("unexpected violation kind: {other:?}"),
             }
             verify_and_compare(case_idx, &spec);
@@ -772,7 +772,7 @@ fn differential_100_random_machines_agree_across_all_engines() {
                 Err(ViolationKind::Invariant) => inv_count += 1,
                 Err(ViolationKind::PreCondition) => pre_count += 1,
                 Err(ViolationKind::PostCondition) => post_count += 1,
-                Err(ViolationKind::Liveness) => live_count += 1,
+                Err(ViolationKind::Reachability) => live_count += 1,
                 Err(other) => panic!("unexpected violation kind: {other:?}"),
             }
             verify_and_compare(case_idx, &spec);
@@ -792,7 +792,7 @@ fn differential_100_random_machines_agree_across_all_engines() {
     assert!(inv_count > 0, "expected Invariant failure cases");
     assert!(pre_count > 0, "expected PreCondition failure cases");
     assert!(post_count > 0, "expected PostCondition failure cases");
-    assert!(live_count > 0, "expected Liveness failure cases");
+    assert!(live_count > 0, "expected Reachability failure cases");
     assert!(non_exhaustive_count > 0, "expected non-exhaustive cases");
     assert!(lint_count > 0, "expected cases with lints");
 }

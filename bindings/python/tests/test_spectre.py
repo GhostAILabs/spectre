@@ -1834,7 +1834,7 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await explicit, 1)
         self.assertEqual(explicit.trace, ["inc", "noop"])
 
-    def test_assume_filters_events_records_report_and_respects_liveness_and_fuzzing(self) -> None:
+    def test_assume_filters_events_records_report_and_respects_reachability_and_fuzzing(self) -> None:
         def transition(s: dict[str, Any], ev: tuple[str, int]) -> tuple[dict[str, Any], list[Any]] | None:
             if s["done"]:
                 return None
@@ -1921,7 +1921,7 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(blocked_rep.assumptions, ["no_finish", "below_cap"])
         self.assertIsNotNone(blocked_rep.violation)
         assert blocked_rep.violation is not None
-        self.assertEqual(blocked_rep.violation.kind, "liveness")
+        self.assertEqual(blocked_rep.violation.kind, "reachability")
 
 
 if __name__ == "__main__":

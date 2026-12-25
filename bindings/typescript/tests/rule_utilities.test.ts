@@ -304,7 +304,7 @@ describe("RuleSet utility wrappers on Machine", () => {
     }).canAlwaysReach("reach_done", (s) => s.phase === "Done");
     const repTrap = mTrap.verify({ maxStates: 1_000, fuzz: false });
     expect(repTrap.ok).toBe(false);
-    expect(repTrap.violation?.kind).toBe("liveness");
+    expect(repTrap.violation?.kind).toBe("reachability");
     expect(repTrap.violation?.rule).toBe("reach_done");
     expect(repTrap.violation?.trace).toEqual(["Trap"]);
 
@@ -337,7 +337,7 @@ describe("RuleSet utility wrappers on Machine", () => {
     }).canAlwaysReach("return_idle", (s) => s.phase === "Idle");
     const repCycleFail = mCycleFail.verify({ maxStates: 1_000, fuzz: false });
     expect(repCycleFail.ok).toBe(false);
-    expect(repCycleFail.violation?.kind).toBe("liveness");
+    expect(repCycleFail.violation?.kind).toBe("reachability");
     expect(repCycleFail.violation?.rule).toBe("return_idle");
     expect(repCycleFail.violation?.trace).toEqual(["Work", "Leak"]);
   });

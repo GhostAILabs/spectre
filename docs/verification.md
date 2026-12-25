@@ -67,6 +67,19 @@ Rules still see concrete steps. If `0 → 1 → 2` all share a key, `track_max` 
 
 `can_always_reach_terminal()` uses terminal states as targets. If `Retry` loops and `Cancel` exits, cancellation is possible even if the scheduler picks `Retry` forever.
 
+This is reachability (`AG EF`: from every reachable state, some path leads to a target), **not liveness**. Spectre has no fairness assumptions and checks no temporal properties, so it cannot prove that a target is *eventually* reached (`AF`). A failure reports kind `reachability`.
+
+### Bounded starvation
+
+To bound how long a *runnable* process can be passed over, check a safety property: **no runnable process is skipped more than N decisions in a row**. Count the wait in the state and let an invariant bound it. This says nothing about a process that is blocked forever or a system that has halted; pair it with `can_always_reach` or the dead-end checks for those.
+
+1. Add a counter per process, such as `waited: [u8; P]`. Increment it with `saturating_add` and keep `N < 255`; at `N = 255` a saturated `u8` can never exceed the bound and the invariant passes vacuously.
+2. On every scheduling decision, reset the chosen process's counter and increment the counter of every other process that was runnable. Reset the counter of a blocked process too, so the count covers one unbroken runnable stretch.
+3. Require the bound: `rules.invariant("bounded wait", |s| s.waited.iter().all(|w| *w <= N))`.
+4. Generate **every** choice the real scheduler could make, not only the fair ones, and run an exhaustive search.
+
+A pass means that no modeled schedule skips a runnable process more than `N` times in a row. A failure trace is a starving schedule. The search stops at the first violation, so the counters stay finite. Keep the counters in any `state_key`; dropping them merges states that differ in how long someone has waited. If the scheduler really is unfair (for example, strict priority), the check fails. That is the correct answer, not something to hide with `assume`.
+
 ## Derived helpers
 
 These [Rust helpers](../crates/spectre/src/util/verify/rules.rs) install ordinary rules. Choose by the observation that matters:

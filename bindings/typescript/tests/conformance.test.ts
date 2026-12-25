@@ -447,14 +447,14 @@ describe("diagnostics, formatters, and lints parity", () => {
     const liveReport = livelockModel.verify({ maxStates: 100, fuzz: false });
     expect(liveReport.ok).toBe(false);
     expect(liveReport.violation).toBeDefined();
-    expect(liveReport.violation?.kind).toBe("liveness");
+    expect(liveReport.violation?.kind).toBe("reachability");
     expect(liveReport.violation?.rule).toBe("can_always_reach_terminal");
     expect(liveReport.violation?.trace).toEqual(["enter_cycle"]);
     expect(liveReport.violation?.steps.length).toBeGreaterThan(0);
 
     const parsedLive = JSON.parse(liveReport.formatJson());
     expect(parsedLive.ok).toBe(false);
-    expect(parsedLive.violation.kind).toBe("liveness");
+    expect(parsedLive.violation.kind).toBe("reachability");
 
     const boundedReport = makeConformanceModel()
       .canAlwaysReachTerminal()

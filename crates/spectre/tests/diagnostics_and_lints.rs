@@ -595,7 +595,7 @@ fn can_always_reach_terminal_passes_catches_livelock_and_warns_when_non_exhausti
         ),
     ] {
         let violation = res.expect_err(&format!("{label}: must catch A <-> B livelock"));
-        assert_eq!(violation.kind, ViolationKind::Liveness, "{label}");
+        assert_eq!(violation.kind, ViolationKind::Reachability, "{label}");
         assert_eq!(violation.rule, "can_always_reach_terminal", "{label}");
         assert_eq!(
             violation.message, "state cannot reach any terminal state (livelock or dead-end cycle)",
@@ -609,17 +609,17 @@ fn can_always_reach_terminal_passes_catches_livelock_and_warns_when_non_exhausti
 
         let pretty = violation.format_pretty();
         assert!(
-            pretty.contains("FAIL [liveness] can_always_reach_terminal:"),
+            pretty.contains("FAIL [reachability] can_always_reach_terminal:"),
             "{label}: unexpected pretty:\n{pretty}"
         );
         let compact = violation.format_compact();
         assert!(
-            compact.starts_with("FAIL [liveness] can_always_reach_terminal:"),
+            compact.starts_with("FAIL [reachability] can_always_reach_terminal:"),
             "{label}: unexpected compact: {compact}"
         );
         let json = violation.format_json();
         assert!(
-            json.contains("\"kind\":\"liveness\""),
+            json.contains("\"kind\":\"reachability\""),
             "{label}: unexpected json: {json}"
         );
     }
@@ -632,7 +632,7 @@ fn can_always_reach_terminal_passes_catches_livelock_and_warns_when_non_exhausti
         livelock_events,
         VerifyConfig::exhaustive(2),
     )
-    .expect("bounded non-exhaustive BFS must not emit false liveness failure");
+    .expect("bounded non-exhaustive BFS must not emit false reachability failure");
     assert!(!bounded_report.exhaustive);
     assert_eq!(
         bounded_report.lints,
@@ -649,7 +649,7 @@ fn can_always_reach_terminal_passes_catches_livelock_and_warns_when_non_exhausti
         livelock_events,
         VerifyConfig::fuzz(20, 8, 0x1234),
     )
-    .expect("fuzz mode must not emit false liveness failure");
+    .expect("fuzz mode must not emit false reachability failure");
     assert!(!fuzz_report.exhaustive);
     assert_eq!(
         fuzz_report.lints,

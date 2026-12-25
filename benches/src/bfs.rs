@@ -155,8 +155,8 @@ pub(crate) fn grid<const N: usize>(side: u8, config: VerifyConfig) -> VerifyRepo
 }
 
 // Acyclic 2D workflow converging on a single absorbing terminal state (side-1, side-1).
-// Benchmarks forward exhaustive BFS combined with reverse-BFS liveness checking.
-pub(crate) const LIVENESS_SIDE: u8 = 100;
+// Benchmarks forward exhaustive BFS combined with reverse-BFS reachability checking.
+pub(crate) const REACHABILITY_SIDE: u8 = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PipelinePhase {
@@ -179,7 +179,7 @@ impl HasPhase for PipelineState {
     }
 
     fn is_terminal(&self) -> bool {
-        *self == PipelineState(LIVENESS_SIDE - 1, LIVENESS_SIDE - 1)
+        *self == PipelineState(REACHABILITY_SIDE - 1, REACHABILITY_SIDE - 1)
     }
 }
 
@@ -203,16 +203,16 @@ impl Machine for AcyclicPipeline {
     }
 }
 
-pub(crate) fn liveness_cycle_free() -> VerifyReport<AcyclicPipeline> {
+pub(crate) fn reachability_cycle_free() -> VerifyReport<AcyclicPipeline> {
     let rules = RuleSet::<AcyclicPipeline>::new().can_always_reach_terminal();
     verify::<AcyclicPipeline, _>(
         &[PipelineState(0, 0)],
-        &LIVENESS_SIDE,
+        &REACHABILITY_SIDE,
         &rules,
         |_| vec![0, 1],
         VerifyConfig::exhaustive(10_000),
     )
-    .unwrap_or_else(|_| panic!("liveness_cycle_free verification failed"))
+    .unwrap_or_else(|_| panic!("reachability_cycle_free verification failed"))
 }
 
 // ============================================================================

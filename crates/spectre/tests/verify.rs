@@ -1040,7 +1040,7 @@ fn failing_report_tracks_states_and_transitions_explored() {
 }
 
 #[test]
-fn assume_filters_events_records_report_and_respects_liveness_dead_ends_and_fuzzing() {
+fn assume_filters_events_records_report_and_respects_reachability_dead_ends_and_fuzzing() {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     struct Meter {
         level: i32,
@@ -1187,12 +1187,12 @@ fn assume_filters_events_records_report_and_respects_liveness_dead_ends_and_fuzz
             !matches!(ev, MeterEvent::Add(_)) || s.level < 2
         })
         .can_always_reach("can_finish", |s| s.done);
-    let liveness_err = Proof::new(init, events, blocked_finish_rules)
+    let reachability_err = Proof::new(init, events, blocked_finish_rules)
         .verify(100)
         .expect_err("assuming away Finish should cause can_always_reach(can_finish) to fail");
-    assert_eq!(liveness_err.kind, ViolationKind::Liveness);
-    assert_eq!(liveness_err.assumptions, vec!["no_finish", "below_cap"]);
-    let failed_report = VerifyReport::from_result(Err(liveness_err));
+    assert_eq!(reachability_err.kind, ViolationKind::Reachability);
+    assert_eq!(reachability_err.assumptions, vec!["no_finish", "below_cap"]);
+    let failed_report = VerifyReport::from_result(Err(reachability_err));
     assert_eq!(failed_report.assumptions, vec!["no_finish", "below_cap"]);
     assert!(
         failed_report

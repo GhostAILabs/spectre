@@ -495,7 +495,7 @@ fn violation_kind_str(kind: ViolationKind) -> &'static str {
         ViolationKind::Invariant => "invariant",
         ViolationKind::PreCondition => "pre",
         ViolationKind::PostCondition => "post",
-        ViolationKind::Liveness => "liveness",
+        ViolationKind::Reachability => "reachability",
         other => panic!("unexpected ViolationKind: {other:?}"),
     }
 }

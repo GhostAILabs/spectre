@@ -243,14 +243,14 @@ fn empty_seeds_assert_ok_has_clear_panic_message() {
 }
 
 #[test]
-fn empty_seeds_still_report_skipped_liveness_lint() {
+fn empty_seeds_still_report_skipped_reachability_lint() {
     let rules = RuleSet::<Job>::new().can_always_reach_terminal();
     let proof = Proof::new(Job::Running(0), job_events, rules);
     let report = proof.verify_from_seeds(&[], 100).unwrap();
     assert!(!report.exhaustive);
     assert!(
         report.has_lints(),
-        "an empty search must still say the liveness rule was not checked"
+        "an empty search must still say the reachability rule was not checked"
     );
 }
 
@@ -265,7 +265,7 @@ fn assert_ok_bounded_allows_non_exhaustive_fuzz_runs_and_bounded_lints() {
     assert!(report.states_explored > 0);
     assert!(
         report.has_lints(),
-        "bounded fuzz run with liveness rule emits advisory lint and must still pass assert_ok_bounded"
+        "bounded fuzz run with reachability rule emits advisory lint and must still pass assert_ok_bounded"
     );
 }
 

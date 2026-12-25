@@ -14,8 +14,8 @@ pub enum ViolationKind {
     PreCondition,
     /// A transition post-condition failed on `(prev, event, next, effects)`.
     PostCondition,
-    /// A liveness property failed (a reachable state could not reach the target predicate).
-    Liveness,
+    /// A reachability property failed (a reachable state could not reach the target predicate).
+    Reachability,
 }
 
 impl ViolationKind {
@@ -26,7 +26,7 @@ impl ViolationKind {
             Self::Invariant => "invariant",
             Self::PreCondition => "pre",
             Self::PostCondition => "post",
-            Self::Liveness => "liveness",
+            Self::Reachability => "reachability",
         }
     }
 }
@@ -218,7 +218,7 @@ pub struct FuzzRepro {
 /// ```
 #[non_exhaustive]
 pub struct Violation<M: Machine> {
-    /// Category of rule that failed (invariant, pre-condition, post-condition, or liveness).
+    /// Category of rule that failed (invariant, pre-condition, post-condition, or reachability).
     pub kind: ViolationKind,
     /// Name of the failing rule.
     pub rule: String,
@@ -863,7 +863,7 @@ pub trait VerifyResultExt<M: Machine> {
 
     /// Unwrap a bounded or fuzz verification result, panicking with [`VerifyReport::format_pretty`]
     /// on any violation or zero explored states, while permitting `!report.exhaustive` and
-    /// bounded-run advisory lints (such as skipped liveness checks).
+    /// bounded-run advisory lints (such as skipped reachability checks).
     ///
     /// Use this for [`super::Mode::Fuzz`] or [`super::Mode::Auto`] fallback runs where exhaustive
     /// BFS saturation is not expected. For exhaustive proofs, prefer [`Self::assert_ok`].

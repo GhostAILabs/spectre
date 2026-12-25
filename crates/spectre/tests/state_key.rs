@@ -218,7 +218,7 @@ fn state_key_catches_invariant_and_phase_scoped_violations() {
 }
 
 #[test]
-fn state_key_catches_liveness_violation() {
+fn state_key_catches_reachability_violation() {
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct StuckState {
         phase: UploadPhase,
@@ -277,7 +277,7 @@ fn state_key_catches_liveness_violation() {
     .verify(100)
     .expect_err("must detect livelock even with unbounded seq");
 
-    assert_eq!(err.kind, ViolationKind::Liveness);
+    assert_eq!(err.kind, ViolationKind::Reachability);
     assert_eq!(err.rule, "can_always_reach_terminal");
     assert_eq!(err.state.phase, UploadPhase::Receiving);
 }

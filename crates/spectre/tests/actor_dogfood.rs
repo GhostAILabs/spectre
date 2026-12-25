@@ -5,7 +5,7 @@
 //! Models the exact `Actor::run` / `drive_bounded_async` commit, effect-drain,
 //! follow-up, cancellation, error, `max_effect_steps`, and resume protocol as a
 //! Spectre [`Machine`] and exhaustively verifies its safety, work-conservation,
-//! and liveness guarantees using [`Proof::verify`].
+//! and reachability guarantees using [`Proof::verify`].
 
 use spectre::verify::{Proof, RuleSet, VerifyConfig, VerifyResultExt};
 use spectre::{HasPhase, Machine};

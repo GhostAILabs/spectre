@@ -122,7 +122,7 @@ impl<M: Machine> RuleSet<M> {
     }
 
     /// Require that every reachable state can reach at least one state satisfying
-    /// `target_pred` (Layer 0 liveness primitive).
+    /// `target_pred` (Layer 0 reachability primitive).
     ///
     /// Checks that reaching a target state remains possible from every reachable state
     /// (`AG EF`), not that every execution inevitably reaches it. A state already
@@ -138,7 +138,7 @@ impl<M: Machine> RuleSet<M> {
     where
         F: Fn(&M::State) -> bool + Send + Sync + 'static,
     {
-        self.liveness_targets
+        self.reachability_targets
             .push((name.into(), Box::new(target_pred)));
         self
     }

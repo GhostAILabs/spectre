@@ -17,7 +17,7 @@ use spectre::Machine;
 use spectre::verify::{VerifyConfig, VerifyReport};
 
 use crate::bfs::{
-    fuzz_stress, fuzz_stress_parallel, grid, grid_parallel, liveness_cycle_free, small_saga,
+    fuzz_stress, fuzz_stress_parallel, grid, grid_parallel, reachability_cycle_free, small_saga,
 };
 use crate::locks::{LOCK_STATES, LOCK_TRANSITIONS, lock_order};
 
@@ -122,12 +122,12 @@ fn main() {
         grid::<4>(18, VerifyConfig::exhaustive(104_976))
     });
     measure_verify(
-        "liveness_cycle_free",
+        "reachability_cycle_free",
         "BFS",
         10_000,
         19_800,
         true,
-        liveness_cycle_free,
+        reachability_cycle_free,
     );
 
     // 2. Parallel BFS
@@ -173,7 +173,7 @@ mod tests {
     use spectre::verify::{RuleSet, VerifyConfig, VerifyResultExt};
 
     use crate::bfs::{
-        AcyclicPipeline, Grid, LIVENESS_SIDE, Payment, PipelinePhase, fuzz_stress,
+        AcyclicPipeline, Grid, Payment, PipelinePhase, REACHABILITY_SIDE, fuzz_stress,
         fuzz_stress_parallel, payment_events, payment_rules,
     };
     use crate::locks::{LOCK_COUNT, LOCK_STATES, lock_order};
@@ -181,7 +181,7 @@ mod tests {
     use crate::smt::{smt_order_cap_off_by_one, smt_order_cap_valid};
 
     #[test]
-    fn dogfood_payment_saga_safety_and_liveness() {
+    fn dogfood_payment_saga_safety_and_reachability() {
         let rules = payment_rules();
         let report = verify::<Payment, _>(
             &[Payment::Pending],
@@ -196,13 +196,13 @@ mod tests {
     }
 
     #[test]
-    fn dogfood_acyclic_pipeline_liveness_and_phase_invariants() {
+    fn dogfood_acyclic_pipeline_reachability_and_phase_invariants() {
         let rules = RuleSet::<AcyclicPipeline>::new()
             .in_phase(
                 PipelinePhase::Done,
                 "done_at_corner",
                 |&PipelineState(x, y)| {
-                    if (x, y) == (LIVENESS_SIDE - 1, LIVENESS_SIDE - 1) {
+                    if (x, y) == (REACHABILITY_SIDE - 1, REACHABILITY_SIDE - 1) {
                         Ok(())
                     } else {
                         Err(format!("unexpected Done state ({x}, {y})"))
@@ -213,7 +213,7 @@ mod tests {
                 PipelinePhase::Running,
                 "running_in_bounds",
                 |&PipelineState(x, y)| {
-                    if x < LIVENESS_SIDE && y < LIVENESS_SIDE {
+                    if x < REACHABILITY_SIDE && y < REACHABILITY_SIDE {
                         Ok(())
                     } else {
                         Err(format!("out-of-bounds coordinate ({x}, {y})"))
@@ -225,7 +225,7 @@ mod tests {
 
         let report = verify::<AcyclicPipeline, _>(
             &[PipelineState(0, 0)],
-            &LIVENESS_SIDE,
+            &REACHABILITY_SIDE,
             &rules,
             |_| vec![0, 1],
             VerifyConfig::exhaustive(10_000),

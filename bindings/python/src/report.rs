@@ -17,7 +17,7 @@ fn violation_kind_str(kind: ViolationKind) -> &'static str {
         ViolationKind::Invariant => "invariant",
         ViolationKind::PreCondition => "pre",
         ViolationKind::PostCondition => "post",
-        ViolationKind::Liveness => "liveness",
+        ViolationKind::Reachability => "reachability",
         other => other.as_str(),
     }
 }
@@ -533,7 +533,7 @@ pub(crate) fn finalize_verify_result(
             )?;
 
             // Run post-verification lints on passing runs, preserving any lints
-            // already emitted by Rust's `RuleSet::run_lints` (e.g. skipped liveness).
+            // already emitted by Rust's `RuleSet::run_lints` (e.g. skipped reachability).
             let mut warnings: Vec<SpectreLintWarning> = report.lints;
             if let Some(expected) = require_phases {
                 let missing = {

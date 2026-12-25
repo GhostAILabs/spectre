@@ -21,7 +21,7 @@ PreConditionFn = Callable[[S, E], RuleResult]
 PostConditionFn = Callable[[S, E, S, list[Fx]], RuleResult]
 LintFn = Callable[[VerifyReport[S, E, Fx]], RuleResult]
 
-ViolationKind = Literal["invariant", "pre", "post", "liveness"]
+ViolationKind = Literal["invariant", "pre", "post", "reachability"]
 SmtStatus = Literal["proved", "counterexample", "vacuous", "unknown"]
 SmtBackendName = Literal["builtin", "built-in", "z3", "cvc5"]
 SmtBackend = SmtBackendName | BuiltIn | Z3 | Cvc5

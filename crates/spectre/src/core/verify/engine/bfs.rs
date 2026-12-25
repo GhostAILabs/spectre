@@ -98,7 +98,7 @@ pub(crate) fn find_non_reaching_state(
         .position(|ok| !ok)
 }
 
-pub(crate) fn make_liveness_violation<M: Machine>(
+pub(crate) fn make_reachability_violation<M: Machine>(
     rule: &str,
     seed_idx: usize,
     trace: Vec<M::Event>,
@@ -110,7 +110,7 @@ pub(crate) fn make_liveness_violation<M: Machine>(
         format!("state cannot reach any `{rule}` target state (livelock or dead-end cycle)")
     };
     Box::new(Violation {
-        kind: ViolationKind::Liveness,
+        kind: ViolationKind::Reachability,
         rule: rule.to_owned(),
         message,
         trace,
@@ -127,7 +127,7 @@ pub(crate) fn make_liveness_violation<M: Machine>(
     })
 }
 
-/// Zero-overhead visited table: uses a plain `FxHashSet` unless liveness checking
+/// Zero-overhead visited table: uses a plain `FxHashSet` unless reachability checking
 /// requires mapping each visited state to its node identifier.
 pub(crate) enum VisitedTable<S, Id> {
     Set(FxHashSet<S>),
@@ -153,7 +153,7 @@ impl<S, Id> VisitedTable<S, Id> {
 
 struct BfsState<M: Machine> {
     max_states: usize,
-    check_liveness: bool,
+    check_reachability: bool,
     track_maxima: bool,
     phases: FxHashSet<MachinePhase<M>>,
     nodes: Vec<BfsNode<M::Event>>,
@@ -166,21 +166,21 @@ struct BfsState<M: Machine> {
 
 impl<M: Machine> BfsState<M> {
     fn new(config: BfsConfig, rules: &RuleSet<M>) -> Self {
-        let check_liveness = rules.has_liveness_targets();
+        let check_reachability = rules.has_reachability_targets();
         let initial_cap = config.max_states.min(4096);
         Self {
             max_states: config.max_states,
-            check_liveness,
+            check_reachability,
             track_maxima: rules.has_state_maxima(),
             phases: FxHashSet::default(),
             nodes: Vec::with_capacity(initial_cap),
             queue: VecDeque::with_capacity(initial_cap.min(1024)),
-            rev_edges: if check_liveness {
+            rev_edges: if check_reachability {
                 Vec::with_capacity(initial_cap)
             } else {
                 Vec::new()
             },
-            target_nodes: vec![Vec::new(); rules.liveness_targets.len()],
+            target_nodes: vec![Vec::new(); rules.reachability_targets.len()],
             local_maxima: vec![0u64; rules.state_maxima.len()],
             exhaustive: true,
         }
@@ -198,12 +198,12 @@ impl<M: Machine> BfsState<M> {
         let idx = self.nodes.len();
         self.phases.insert(phase);
         self.nodes.push(node);
-        if self.check_liveness {
+        if self.check_reachability {
             self.rev_edges.push(match parent_rev_edge {
                 Some(parent) => vec![parent],
                 None => Vec::new(),
             });
-            for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
+            for (t_idx, (_, pred)) in rules.reachability_targets.iter().enumerate() {
                 if pred(&state) {
                     self.target_nodes[t_idx].push(idx);
                 }
@@ -245,9 +245,9 @@ impl<M: Machine> DirectDeduper<M>
 where
     M::State: Hash,
 {
-    fn new(initial_cap: usize, check_liveness: bool) -> Self {
+    fn new(initial_cap: usize, check_reachability: bool) -> Self {
         Self {
-            visited: VisitedTable::with_capacity(initial_cap, check_liveness),
+            visited: VisitedTable::with_capacity(initial_cap, check_reachability),
         }
     }
 }
@@ -382,7 +382,7 @@ struct KeyedDeduper<'a, M: Machine, F, K, KF> {
     visited: FxHashMap<K, usize>,
     node_reps: Vec<M::State>,
     node_target_masks: Vec<Vec<bool>>,
-    liveness_key_mismatches: Vec<bool>,
+    reachability_key_mismatches: Vec<bool>,
     phase_key_mismatch: bool,
     terminal_key_mismatch: bool,
     behavioral_mismatch_msg: Option<String>,
@@ -407,16 +407,16 @@ where
         events: &'a F,
         state_key: &'a KF,
     ) -> Self {
-        let check_liveness = rules.has_liveness_targets();
+        let check_reachability = rules.has_reachability_targets();
         Self {
             visited: FxHashMap::with_capacity_and_hasher(initial_cap, Default::default()),
             node_reps: Vec::with_capacity(initial_cap),
-            node_target_masks: if check_liveness {
+            node_target_masks: if check_reachability {
                 Vec::with_capacity(initial_cap)
             } else {
                 Vec::new()
             },
-            liveness_key_mismatches: vec![false; rules.liveness_targets.len()],
+            reachability_key_mismatches: vec![false; rules.reachability_targets.len()],
             phase_key_mismatch: false,
             terminal_key_mismatch: false,
             behavioral_mismatch_msg: None,
@@ -443,12 +443,12 @@ where
         if HasPhase::is_terminal(candidate) != HasPhase::is_terminal(rep) {
             self.terminal_key_mismatch = true;
         }
-        if rules.has_liveness_targets() {
-            for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
-                if !self.liveness_key_mismatches[t_idx]
+        if rules.has_reachability_targets() {
+            for (t_idx, (_, pred)) in rules.reachability_targets.iter().enumerate() {
+                if !self.reachability_key_mismatches[t_idx]
                     && pred(candidate) != self.node_target_masks[dst_idx][t_idx]
                 {
-                    self.liveness_key_mismatches[t_idx] = true;
+                    self.reachability_key_mismatches[t_idx] = true;
                 }
             }
         }
@@ -478,11 +478,11 @@ where
     }
 
     #[inline]
-    fn record_new_rep(&mut self, state: &M::State, rules: &RuleSet<M>, check_liveness: bool) {
+    fn record_new_rep(&mut self, state: &M::State, rules: &RuleSet<M>, check_reachability: bool) {
         self.node_reps.push(state.clone());
-        if check_liveness {
-            let mut mask = Vec::with_capacity(rules.liveness_targets.len());
-            for (_, pred) in &rules.liveness_targets {
+        if check_reachability {
+            let mut mask = Vec::with_capacity(rules.reachability_targets.len());
+            for (_, pred) in &rules.reachability_targets {
                 mask.push(pred(state));
             }
             self.node_target_masks.push(mask);
@@ -519,7 +519,7 @@ where
         } else if self.visited.len() < bfs.max_states {
             let node_idx = bfs.nodes.len();
             self.visited.insert(key, node_idx);
-            self.record_new_rep(seed, rules, bfs.check_liveness);
+            self.record_new_rep(seed, rules, bfs.check_reachability);
             bfs.push_new_node(
                 seed.clone(),
                 seed_phase,
@@ -554,7 +554,7 @@ where
         let next_key = (self.state_key)(&next);
         let next_phase = HasPhase::phase(&next);
         if let Some(&dst_idx) = self.visited.get(&next_key) {
-            if bfs.check_liveness && dst_idx != node_idx {
+            if bfs.check_reachability && dst_idx != node_idx {
                 bfs.rev_edges[dst_idx].push(node_idx);
             }
             let nodes = &bfs.nodes;
@@ -566,7 +566,7 @@ where
         } else if self.visited.len() < bfs.max_states {
             let next_idx = bfs.nodes.len();
             self.visited.insert(next_key, next_idx);
-            self.record_new_rep(&next, rules, bfs.check_liveness);
+            self.record_new_rep(&next, rules, bfs.check_reachability);
             bfs.push_new_node(
                 next,
                 next_phase,
@@ -605,12 +605,12 @@ where
                 message: msg,
             });
         }
-        for (t_idx, (rule_name, _)) in rules.liveness_targets.iter().enumerate() {
-            if self.liveness_key_mismatches[t_idx] {
+        for (t_idx, (rule_name, _)) in rules.reachability_targets.iter().enumerate() {
+            if self.reachability_key_mismatches[t_idx] {
                 lints.push(LintWarning {
                     rule: rule_name.clone().into_owned(),
                     message: format!(
-                        "state_key abstraction collided states that disagree on liveness target `{rule_name}`; liveness result may be unsound — refine state_key to preserve target predicate"
+                        "state_key abstraction collided states that disagree on reachability target `{rule_name}`; reachability result may be unsound — refine state_key to preserve target predicate"
                     ),
                 });
             }
@@ -748,15 +748,16 @@ where
         }
     }
 
-    if bfs.check_liveness && bfs.exhaustive {
-        for (t_idx, (rule_name, _)) in rules.liveness_targets.iter().enumerate() {
+    if bfs.check_reachability && bfs.exhaustive {
+        for (t_idx, (rule_name, _)) in rules.reachability_targets.iter().enumerate() {
             if let Some(bad_idx) =
                 find_non_reaching_state(bfs.nodes.len(), &bfs.rev_edges, &bfs.target_nodes[t_idx])
             {
                 let seed_idx = bfs.nodes[bad_idx].seed_idx;
                 let trace = reconstruct_trace_to_node(&bfs.nodes, bad_idx);
                 let bad_state = replay_state::<M>(&seeds[seed_idx], ctx, &trace);
-                let mut violation = make_liveness_violation(rule_name, seed_idx, trace, bad_state);
+                let mut violation =
+                    make_reachability_violation(rule_name, seed_idx, trace, bad_state);
                 violation.states_explored = states_explored;
                 violation.transitions_explored = transitions_explored;
                 violation.reached_phases = bfs.phases.into_iter().collect();
@@ -837,7 +838,10 @@ where
         return early;
     }
 
-    let deduper = DirectDeduper::new(config.max_states.min(4096), rules.has_liveness_targets());
+    let deduper = DirectDeduper::new(
+        config.max_states.min(4096),
+        rules.has_reachability_targets(),
+    );
     verify_bfs_core(seeds, ctx, rules, &events, config, deduper)
 }
 
@@ -924,7 +928,7 @@ where
 /// Multi-seed bounded BFS helper deduplicating visited states by `state_key(&state)`
 /// instead of hashing the full `M::State`.
 ///
-/// Transitions, rules, liveness checks, and counterexample trace reconstruction still
+/// Transitions, rules, reachability checks, and counterexample trace reconstruction still
 /// operate on the full `M::State`.
 pub(crate) fn verify_bfs_seeds_with_key<M, F, K, KF>(
     seeds: &[M::State],
