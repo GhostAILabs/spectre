@@ -1,0 +1,5 @@
+error: expected `name = <Ident>` in `#[phase(...)]`
+ --> tests/ui/phase_unknown_argument.rs:2:9
+  |
+2 | #[phase(rename = Stage)]
+  |         ^^^^^^
