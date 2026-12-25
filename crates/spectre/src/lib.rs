@@ -62,8 +62,8 @@
 //!
 //! # Verifying
 //!
-//! With the `verify` feature, [`verify::Proof`] explores every reachable state and checks
-//! each rule in a [`verify::RuleSet`]:
+//! With the `verify` feature, `verify::Proof` explores every reachable state and checks
+//! each rule in a `verify::RuleSet`:
 //!
 #![cfg_attr(feature = "verify", doc = "```")]
 #![cfg_attr(not(feature = "verify"), doc = "```ignore")]
