@@ -311,7 +311,7 @@ fn replay_violation_reports_initial_state_and_full_trajectory() {
     assert_eq!(pre.steps.len(), 2);
     assert_eq!(pre.steps[1].prev_state, pre.steps[1].next_state);
 
-    // `replay_from` and `KeyedProof::replay` report the seed they actually started from.
+    // `replay_from` and a keyed proof's `replay` report the seed they actually started from.
     let seed = VaultState {
         balance: 2,
         ..init.clone()
@@ -365,6 +365,100 @@ fn replay_violation_honors_assumptions_in_steps() {
     assert_eq!(err.steps[3].next_state, *err.state);
     let numbers: Vec<usize> = err.steps.iter().map(|s| s.step).collect();
     assert_eq!(numbers, [1, 2, 3, 4]);
+}
+
+#[test]
+fn check_trace_records_steps_and_initial_state_with_assumptions() {
+    let init = VaultState {
+        phase: VaultPhase::Locked,
+        balance: 0,
+        failed_attempts: 0,
+    };
+    let ctx = VaultCtx {
+        max_balance: 10,
+        allow_bug: true,
+    };
+    let rules = vault_rules(&ctx).assume("no_deposit_of_six", |_s, ev| {
+        !matches!(ev, VaultEvent::Deposit(6))
+    });
+    let trace = [
+        VaultEvent::Unlock,
+        VaultEvent::Deposit(6),
+        VaultEvent::Deposit(4),
+        VaultEvent::Deposit(7),
+        VaultEvent::Lock,
+    ];
+
+    let err = rules.check_trace(&init, &trace, &ctx).unwrap_err();
+    assert_eq!(err.rule, "balance_bounded");
+    assert_eq!(err.trace, trace[..4]);
+    assert_eq!(err.state.balance, 11, "6 was assumed away: 4 + 7");
+    // The starting state, not the violating one.
+    assert_eq!(err.initial_state(), &init);
+    assert_ne!(err.initial_state(), &*err.state);
+
+    // One step per checked event; the assumed-away event leaves the state unchanged.
+    let numbers: Vec<usize> = err.steps.iter().map(|s| s.step).collect();
+    assert_eq!(numbers, [1, 2, 3, 4]);
+    assert_eq!(err.steps[1].event, VaultEvent::Deposit(6));
+    assert_eq!(err.steps[1].prev_state, err.steps[1].next_state);
+    assert_eq!(err.steps[2].next_state.balance, 4);
+    assert_eq!(err.steps[3].next_state, *err.state);
+
+    // `Proof::replay_from` runs the same loop and reports the identical violation shape.
+    let proof = Proof::with_ctx(init.clone(), ctx, vault_events, rules);
+    let replayed = proof.replay(&trace).unwrap_err();
+    assert_eq!(replayed.trace, err.trace);
+    assert_eq!(replayed.steps.len(), err.steps.len());
+    assert_eq!(replayed.initial_state(), err.initial_state());
+
+    // A clean trace returns the final state, skipping the assumed-away event.
+    let ok = [VaultEvent::Unlock, VaultEvent::Deposit(6), VaultEvent::Lock];
+    let end = proof.replay(&ok).unwrap().state;
+    assert_eq!((end.phase, end.balance), (VaultPhase::Locked, 0));
+}
+
+#[test]
+fn graph_honors_assumptions_like_verify() {
+    let init = VaultState {
+        phase: VaultPhase::Locked,
+        balance: 0,
+        failed_attempts: 0,
+    };
+    let make = |assume_no_bad_pin: bool| {
+        let ctx = VaultCtx {
+            max_balance: 10,
+            allow_bug: false,
+        };
+        let mut rules = vault_rules(&ctx);
+        if assume_no_bad_pin {
+            rules = rules.assume("no_bad_pin", |_s, ev| !matches!(ev, VaultEvent::BadPin));
+        }
+        Proof::with_ctx(init.clone(), ctx, vault_events, rules)
+    };
+
+    // Without the assumption, bad pins drive the vault into `Alarm`.
+    let graph = make(false).graph();
+    assert!(graph.phases.contains(&VaultPhase::Alarm));
+
+    // With it, the graph matches what verification explores: no `Alarm`, no `BadPin` edge.
+    let proof = make(true);
+    let report = proof.verify(500).assert_ok();
+    assert!(!report.reached_phases.contains(&VaultPhase::Alarm));
+    let keyed = make(true).state_key(|s: &VaultState| s.clone());
+    for graph in [proof.graph(), proof.graph_bounded(500), keyed.graph()] {
+        assert_eq!(
+            graph.phases.iter().copied().collect::<Vec<_>>(),
+            [VaultPhase::Locked, VaultPhase::Unlocked]
+        );
+        assert!(graph.terminals.is_empty());
+        assert!(
+            graph
+                .edges
+                .values()
+                .all(|labels| labels.iter().all(|label| !label.contains("BadPin")))
+        );
+    }
 }
 
 #[test]

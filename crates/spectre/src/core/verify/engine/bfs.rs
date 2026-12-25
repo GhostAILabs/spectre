@@ -427,26 +427,23 @@ where
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     fn record_collision(
         &mut self,
         dst_idx: usize,
         candidate: &M::State,
         candidate_phase: &MachinePhase<M>,
-        candidate_terminal: bool,
         seed_idx: usize,
         rules: &RuleSet<M>,
-        check_liveness: bool,
         make_trace: impl FnOnce(M::Event) -> Vec<M::Event>,
     ) -> Result<(), (usize, Box<Violation<M>>)> {
         let rep = &self.node_reps[dst_idx];
         if *candidate_phase != HasPhase::phase(rep) {
             self.phase_key_mismatch = true;
         }
-        if candidate_terminal != HasPhase::is_terminal(rep) {
+        if HasPhase::is_terminal(candidate) != HasPhase::is_terminal(rep) {
             self.terminal_key_mismatch = true;
         }
-        if check_liveness {
+        if rules.has_liveness_targets() {
             for (t_idx, (_, pred)) in rules.liveness_targets.iter().enumerate() {
                 if !self.liveness_key_mismatches[t_idx]
                     && pred(candidate) != self.node_target_masks[dst_idx][t_idx]
@@ -517,18 +514,8 @@ where
         }
         let key = (self.state_key)(seed);
         let seed_phase = HasPhase::phase(seed);
-        let seed_terminal = HasPhase::is_terminal(seed);
         if let Some(&dst_idx) = self.visited.get(&key) {
-            self.record_collision(
-                dst_idx,
-                seed,
-                &seed_phase,
-                seed_terminal,
-                seed_idx,
-                rules,
-                bfs.check_liveness,
-                |ev| vec![ev],
-            )?;
+            self.record_collision(dst_idx, seed, &seed_phase, seed_idx, rules, |ev| vec![ev])?;
         } else if self.visited.len() < bfs.max_states {
             let node_idx = bfs.nodes.len();
             self.visited.insert(key, node_idx);
@@ -566,26 +553,16 @@ where
         }
         let next_key = (self.state_key)(&next);
         let next_phase = HasPhase::phase(&next);
-        let next_terminal = HasPhase::is_terminal(&next);
         if let Some(&dst_idx) = self.visited.get(&next_key) {
             if bfs.check_liveness && dst_idx != node_idx {
                 bfs.rev_edges[dst_idx].push(node_idx);
             }
             let nodes = &bfs.nodes;
-            self.record_collision(
-                dst_idx,
-                &next,
-                &next_phase,
-                next_terminal,
-                node_seed_idx,
-                rules,
-                bfs.check_liveness,
-                |ev| {
-                    let mut trace = reconstruct_trace(nodes, node_idx, event);
-                    trace.push(ev);
-                    trace
-                },
-            )?;
+            self.record_collision(dst_idx, &next, &next_phase, node_seed_idx, rules, |ev| {
+                let mut trace = reconstruct_trace(nodes, node_idx, event);
+                trace.push(ev);
+                trace
+            })?;
         } else if self.visited.len() < bfs.max_states {
             let next_idx = bfs.nodes.len();
             self.visited.insert(next_key, next_idx);

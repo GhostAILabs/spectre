@@ -604,6 +604,22 @@ class TestSpectrePy(unittest.TestCase):
         ):
             bounded_report.assert_ok()
 
+        # A zero-budget run explored nothing, so even the bounded assertion must reject it
+        # (matching Rust `assert_ok_bounded()`), while pure fuzz with the same budget passes.
+        zero_model = spectre.Machine(
+            {"n": 0},
+            transition=lambda s, _ev: ({"n": s["n"] + 1}, []),
+            events=lambda _s: ["inc"],
+            phase=lambda s: s["n"],
+        )
+        zero_report = zero_model.verify(0)
+        self.assertEqual(zero_report.states_explored, 0)
+        for kwargs in ({}, {"exhaustive": False, "allow_lints": True}):
+            with self.assertRaisesRegex(AssertionError, "explored 0 states"):
+                zero_report.assert_ok(**kwargs)
+        fuzzed = zero_model.verify(0, fuzz=spectre.FuzzOptions(iterations=4, max_steps=4, rng_seed=1))
+        self.assertIs(fuzzed.assert_ok(exhaustive=False, allow_lints=True), fuzzed)
+
         # Failing report raises AssertionError with formatted violation trace and seed_index.
         fail_report = (
             spectre.Machine(

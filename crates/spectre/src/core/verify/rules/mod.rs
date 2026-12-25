@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use crate::{HasPhase, Machine, MachinePhase};
 
 use super::engine::fxhash::FxHashMap;
-use super::report::{LintWarning, VerifyReport, Violation, ViolationKind};
+use super::report::{LintWarning, TraceStep, VerifyReport, Violation, ViolationKind};
 
 /// Returns `Ok(())` when `cond` is true, or `Err(msg)` otherwise.
 #[inline]
@@ -638,27 +638,66 @@ impl<M: Machine> RuleSet<M> {
 
     /// Replay `trace` from `init`, checking invariants and every step.
     ///
-    /// On failure, returns the [`Violation`] with the exact prefix trace that triggered it.
+    /// On failure, returns the [`Violation`] with the exact prefix trace that triggered it and
+    /// the checked trajectory in [`Violation::steps`].
     pub fn check_trace(
         &self,
         init: &M::State,
         trace: &[M::Event],
         ctx: &M::Ctx,
     ) -> Result<M::State, Box<Violation<M>>> {
+        self.replay(init, trace, ctx).map(|(state, _)| state)
+    }
+
+    /// The one checked replay loop behind [`RuleSet::check_trace`] and `Proof::replay_from`:
+    /// returns the final state and every emitted effect.
+    pub(crate) fn replay(
+        &self,
+        init: &M::State,
+        trace: &[M::Event],
+        ctx: &M::Ctx,
+    ) -> Result<StepOutput<M>, Box<Violation<M>>> {
         self.check_invariants(init)?;
-
         let mut state = init.clone();
+        let mut effects = Vec::new();
+        // Trajectory recorded from the checked replay itself, one entry per trace event, so
+        // events filtered by an assumption (or rejected by the machine) leave the state unchanged
+        // exactly as `check_step` saw it.
+        let mut steps: Vec<TraceStep<M>> = Vec::new();
         for (idx, event) in trace.iter().enumerate() {
-            match self.check_step(&state, event, ctx) {
-                Ok(Some((next, _))) => state = next,
-                Ok(None) => {}
-                Err(mut violation) => {
-                    violation.trace = trace[..=idx].to_vec();
-                    return Err(violation);
+            let (next, step_effects, violation) = match self.check_step(&state, event, ctx) {
+                Ok(out) => {
+                    let (next, step_effects) = out.unwrap_or_else(|| (state.clone(), Vec::new()));
+                    (next, step_effects, None)
                 }
+                // The failing event passed every assumption (rules only run after them), so
+                // re-applying it reproduces the transition that was checked. A blocked
+                // pre-condition never transitions.
+                Err(violation) => {
+                    let (next, step_effects) = if violation.kind == ViolationKind::PreCondition {
+                        None
+                    } else {
+                        M::transition(&state, event, ctx)
+                    }
+                    .unwrap_or_else(|| (state.clone(), Vec::new()));
+                    (next, step_effects, Some(violation))
+                }
+            };
+            steps.push(TraceStep::new(
+                idx + 1,
+                event.clone(),
+                state,
+                next.clone(),
+                step_effects.clone(),
+            ));
+            if let Some(mut violation) = violation {
+                violation.trace = trace[..=idx].to_vec();
+                violation.steps = steps;
+                return Err(violation);
             }
+            state = next;
+            effects.extend(step_effects);
         }
-
-        Ok(state)
+        Ok((state, effects))
     }
 }

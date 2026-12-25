@@ -7,7 +7,7 @@ use crate::{HasPhase, Machine, MachinePhase};
 use super::super::super::SeededRunResult;
 use super::super::super::report::{FuzzRepro, VerifyReport};
 use super::super::super::rules::{RuleSet, RunDiagnostics};
-use super::super::fuzz::{FuzzOptions, run_fuzz_iteration};
+use super::super::fuzz::{FuzzAcc, FuzzOptions, run_fuzz_iteration};
 use super::super::fxhash::{FxHashMap, FxHashSet};
 use super::{RawViolation, worker_count};
 
@@ -87,45 +87,31 @@ where
     let max_threads = worker_count();
 
     if config.iterations < PARALLEL_MIN_FUZZ_ITERS || max_threads <= 1 {
-        let mut trace: Vec<M::Event> = Vec::with_capacity(config.max_steps);
+        let mut acc = FuzzAcc::new(rules, phases);
+        acc.phase_hits = seed_phase_hits;
+        acc.maxima = seed_maxima;
         let mut local_states = 0usize;
         let mut local_transitions = 0usize;
         let mut local_max_branching = 0usize;
-        let mut local_dead_events: FxHashMap<String, bool> = FxHashMap::default();
-        let mut local_phase_hits = seed_phase_hits;
-        let mut local_counters = vec![0u64; rules.transition_counters.len()];
-        let mut local_maxima = seed_maxima;
         for iter_idx in 0..config.iterations {
-            let (st, tr, mb) = match run_fuzz_iteration(
-                seeds,
-                ctx,
-                rules,
-                events,
-                config,
-                iter_idx,
-                &mut phases,
-                &mut trace,
-                &mut local_dead_events,
-                &mut local_phase_hits,
-                &mut local_counters,
-                &mut local_maxima,
-            ) {
-                Ok(stats) => stats,
-                Err((seed_idx, mut violation)) => {
-                    violation.states_explored += seeds.len() + local_states;
-                    violation.transitions_explored += local_transitions;
-                    violation.reached_phases = phases.into_iter().collect();
-                    violation.phases_reached = violation.reached_phases.len();
-                    return Err((seed_idx, violation));
-                }
-            };
+            let (st, tr, mb) =
+                match run_fuzz_iteration(seeds, ctx, rules, events, config, iter_idx, &mut acc) {
+                    Ok(stats) => stats,
+                    Err((seed_idx, mut violation)) => {
+                        violation.states_explored += seeds.len() + local_states;
+                        violation.transitions_explored += local_transitions;
+                        violation.reached_phases = acc.phases.into_iter().collect();
+                        violation.phases_reached = violation.reached_phases.len();
+                        return Err((seed_idx, violation));
+                    }
+                };
             local_states += st;
             local_transitions += tr;
             if mb > local_max_branching {
                 local_max_branching = mb;
             }
         }
-        let reached_phases: Vec<MachinePhase<M>> = phases.iter().cloned().collect();
+        let reached_phases: Vec<MachinePhase<M>> = acc.phases.iter().cloned().collect();
         let report = VerifyReport {
             states_explored: seeds.len() + local_states,
             transitions_explored: local_transitions,
@@ -135,8 +121,8 @@ where
             reached_phases,
             dead_end_states: 0,
             max_branching: local_max_branching,
-            counters: rules.build_counters_map(&local_counters),
-            maxima: rules.build_maxima_map(&local_maxima),
+            counters: rules.build_counters_map(&acc.counters),
+            maxima: rules.build_maxima_map(&acc.maxima),
             assumptions: rules.assumption_names(),
             lints: Vec::new(),
             violation: None,
@@ -144,10 +130,10 @@ where
         };
         return Ok((
             report,
-            phases,
+            acc.phases,
             RunDiagnostics {
-                phase_rule_hits: local_phase_hits,
-                dead_events: local_dead_events,
+                phase_rule_hits: acc.phase_hits,
+                dead_events: acc.dead_events,
             },
         ));
     }
@@ -158,48 +144,22 @@ where
     let earliest_ref = &earliest_fail;
     let best_ref = &best_failure;
 
-    struct FuzzWorkerOutput<P> {
-        states: usize,
-        transitions: usize,
-        max_branching: usize,
-        counters: Vec<u64>,
-        maxima: Vec<u64>,
-        phases: FxHashSet<P>,
-        dead_events: FxHashMap<String, bool>,
-        phase_hits: Vec<bool>,
-    }
-
-    let worker_stats: Vec<FuzzWorkerOutput<MachinePhase<M>>> = thread::scope(|scope| {
+    // Per worker: `(states, transitions, max_branching, accumulators)`.
+    let worker_stats: Vec<(usize, usize, usize, FuzzAcc<M>)> = thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|worker_id| {
                 scope.spawn(move || {
-                    let mut local_phases: FxHashSet<MachinePhase<M>> = FxHashSet::default();
-                    let mut trace: Vec<M::Event> = Vec::with_capacity(config.max_steps);
+                    let mut acc = FuzzAcc::new(rules, FxHashSet::default());
                     let mut local_states = 0usize;
                     let mut local_transitions = 0usize;
                     let mut local_max_branching = 0usize;
-                    let mut local_dead_events: FxHashMap<String, bool> = FxHashMap::default();
-                    let mut local_phase_hits = rules.init_phase_hits();
-                    let mut local_counters = vec![0u64; rules.transition_counters.len()];
-                    let mut local_maxima = vec![0u64; rules.state_maxima.len()];
 
                     for iter_idx in (worker_id..config.iterations).step_by(workers) {
                         if iter_idx >= earliest_ref.load(Ordering::Acquire) {
                             break;
                         }
                         match run_fuzz_iteration(
-                            seeds,
-                            ctx,
-                            rules,
-                            events,
-                            config,
-                            iter_idx,
-                            &mut local_phases,
-                            &mut trace,
-                            &mut local_dead_events,
-                            &mut local_phase_hits,
-                            &mut local_counters,
-                            &mut local_maxima,
+                            seeds, ctx, rules, events, config, iter_idx, &mut acc,
                         ) {
                             Ok((st, tr, mb)) => {
                                 local_states += st;
@@ -230,16 +190,7 @@ where
                         }
                     }
 
-                    FuzzWorkerOutput {
-                        states: local_states,
-                        transitions: local_transitions,
-                        max_branching: local_max_branching,
-                        counters: local_counters,
-                        maxima: local_maxima,
-                        phases: local_phases,
-                        dead_events: local_dead_events,
-                        phase_hits: local_phase_hits,
-                    }
+                    (local_states, local_transitions, local_max_branching, acc)
                 })
             })
             .collect();
@@ -255,10 +206,10 @@ where
     {
         let mut states_explored = seeds.len();
         let mut transitions_explored = 0usize;
-        for out in worker_stats {
-            states_explored += out.states;
-            transitions_explored += out.transitions;
-            phases.extend(out.phases);
+        for (states, transitions, _, acc) in worker_stats {
+            states_explored += states;
+            transitions_explored += transitions;
+            phases.extend(acc.phases);
         }
         let mut violation = raw_violation.into_violation();
         violation.states_explored = states_explored;
@@ -278,24 +229,20 @@ where
         dead_events: FxHashMap::default(),
     };
 
-    for out in worker_stats {
-        states_explored += out.states;
-        transitions_explored += out.transitions;
-        if out.max_branching > max_branching {
-            max_branching = out.max_branching;
+    for (states, transitions, branching, acc) in worker_stats {
+        states_explored += states;
+        transitions_explored += transitions;
+        max_branching = max_branching.max(branching);
+        for (total, val) in total_counters.iter_mut().zip(acc.counters) {
+            *total += val;
         }
-        for (acc, val) in total_counters.iter_mut().zip(out.counters) {
-            *acc += val;
+        for (total, val) in total_maxima.iter_mut().zip(acc.maxima) {
+            *total = (*total).max(val);
         }
-        for (acc, val) in total_maxima.iter_mut().zip(out.maxima) {
-            if val > *acc {
-                *acc = val;
-            }
-        }
-        phases.extend(out.phases);
+        phases.extend(acc.phases);
         diag.merge(RunDiagnostics {
-            phase_rule_hits: out.phase_hits,
-            dead_events: out.dead_events,
+            phase_rule_hits: acc.phase_hits,
+            dead_events: acc.dead_events,
         });
     }
 

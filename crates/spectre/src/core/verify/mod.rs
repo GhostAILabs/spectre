@@ -37,7 +37,7 @@ pub(crate) type SeededRunResult<M> = Result<
 >;
 
 pub use crate::StepOutcome;
-pub use proof::{KeyedProof, Proof, ReplayOutcome};
+pub use proof::{Proof, ReplayOutcome};
 pub use report::{
     FuzzRepro, LintWarning, TraceStep, VerifyReport, VerifyResultExt, Violation, ViolationKind,
 };

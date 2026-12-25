@@ -1,6 +1,6 @@
 //! Low-level verification engine primitives and counterexample trace shrinking.
 //!
-//! [`super::Proof`] / [`super::KeyedProof`] are the one canonical verification API.
+//! [`super::Proof`] is the one canonical verification API.
 //! This module publicly exposes only the trace shrinkers (`shrink_trace`,
 //! `shrink_trace_with_events`); the multi-seed engine entry points are
 //! `#[doc(hidden)]` plumbing for the language bindings, exempt from semver.

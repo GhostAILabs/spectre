@@ -4,7 +4,7 @@ use core::hash::Hash;
 use crate::graph::{DEFAULT_MAX_STATES, PhaseGraph};
 use crate::{Machine, MachinePhase};
 
-use super::{RuleSet, TraceStep, VerifyConfig, VerifyResult, Violation, ViolationKind, engine};
+use super::{RuleSet, VerifyConfig, VerifyResult, Violation, engine};
 
 /// Output of a checked trace replay via [`Proof::replay`] or [`Proof::replay_from`].
 #[non_exhaustive]
@@ -92,14 +92,18 @@ where
 /// let report = proof.verify(100).assert_ok();
 /// assert_eq!(report.states_explored, 2);
 /// ```
-pub struct Proof<M: Machine, F> {
+///
+/// `KF` is the optional state-abstraction key attached by [`Proof::state_key`]; the default `()`
+/// deduplicates on the full `M::State`.
+pub struct Proof<M: Machine, F, KF = ()> {
     init: M::State,
     ctx: M::Ctx,
     events: F,
     rules: RuleSet<M>,
+    state_key: KF,
 }
 
-impl<M: Machine, F> fmt::Debug for Proof<M, F>
+impl<M: Machine, F, KF> fmt::Debug for Proof<M, F, KF>
 where
     M::State: fmt::Debug,
     M::Ctx: fmt::Debug,
@@ -122,12 +126,7 @@ where
     /// event generator, and rule set.
     #[must_use]
     pub fn new(init: M::State, events: F, rules: RuleSet<M>) -> Self {
-        Self {
-            init,
-            ctx: (),
-            events,
-            rules,
-        }
+        Self::with_ctx(init, (), events, rules)
     }
 }
 
@@ -145,6 +144,7 @@ where
             ctx,
             events,
             rules,
+            state_key: (),
         }
     }
 
@@ -157,13 +157,7 @@ where
     where
         M::State: Hash,
     {
-        engine::verify(
-            core::slice::from_ref(&self.init),
-            &self.ctx,
-            &self.rules,
-            &self.events,
-            config.into(),
-        )
+        self.verify_from_seeds(core::slice::from_ref(&self.init), config)
     }
 
     /// [`Proof::verify`] using the parallel BFS engine: the same checks and the same report.
@@ -230,7 +224,132 @@ where
         MachinePhase<M>: Ord + fmt::Debug,
         M::Event: fmt::Debug,
     {
-        PhaseGraph::from_machine::<M, _>(&self.init, &self.ctx, &self.events, max_states)
+        PhaseGraph::from_machine::<M, _>(&self.init, &self.ctx, self.assumed_events(), max_states)
+    }
+
+    /// Attach a state-abstraction projection function for BFS deduplication.
+    ///
+    /// During verification and phase-graph extraction, visited states are deduplicated by
+    /// `state_key(&state)` instead of hashing the full `M::State`, while transitions, rules,
+    /// liveness checks, and counterexample shrinking still run on the full `M::State`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+    /// # use count::*;
+    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+    /// use spectre::VerifyResultExt;
+    /// use spectre::verify::{Proof, RuleSet};
+    ///
+    /// // Deduplicate on "finished?" only: BFS keeps one representative state per key.
+    /// let report = Proof::new(N(0), |_| vec![3], RuleSet::<Count>::new())
+    ///     .state_key(|s| s.0 == 3)
+    ///     .verify(100)
+    ///     .assert_ok();
+    /// assert!(report.used_state_key);
+    /// assert_eq!(report.states_explored, 2);
+    /// ```
+    #[must_use]
+    pub fn state_key<K, KF>(self, state_key: KF) -> Proof<M, F, KF>
+    where
+        K: Eq + Hash,
+        KF: Fn(&M::State) -> K,
+    {
+        Proof {
+            init: self.init,
+            ctx: self.ctx,
+            events: self.events,
+            rules: self.rules,
+            state_key,
+        }
+    }
+}
+
+/// Verification and phase-graph extraction deduplicated by the attached [`Proof::state_key`].
+impl<M, F, K, KF> Proof<M, F, KF>
+where
+    M: Machine,
+    F: Fn(&M::State) -> Vec<M::Event>,
+    K: Eq + Hash,
+    KF: Fn(&M::State) -> K,
+{
+    /// Verify this keyed proof starting from its configured initial state.
+    ///
+    /// Accepts a plain `usize` (exhaustive BFS up to `max_states`), a [`Mode`](super::Mode),
+    /// or a full [`VerifyConfig`]. Chain `.assert_ok()` (via [`VerifyResultExt`](super::VerifyResultExt))
+    /// in tests to panic on any violation, non-exhaustive truncation, or lint warning.
+    pub fn verify(&self, config: impl Into<VerifyConfig>) -> VerifyResult<M>
+    where
+        M::Event: PartialEq,
+        M::Effect: PartialEq,
+    {
+        self.verify_from_seeds(core::slice::from_ref(&self.init), config)
+    }
+
+    /// Verify this keyed proof starting from one or more initial `seeds`.
+    pub fn verify_from_seeds(
+        &self,
+        seeds: &[M::State],
+        config: impl Into<VerifyConfig>,
+    ) -> VerifyResult<M>
+    where
+        M::Event: PartialEq,
+        M::Effect: PartialEq,
+    {
+        engine::verify_with_key(
+            seeds,
+            &self.ctx,
+            &self.rules,
+            &self.events,
+            config.into(),
+            &self.state_key,
+        )
+    }
+
+    /// Extract a [`PhaseGraph`] starting from this proof's initial state using the default
+    /// state cap, deduplicating visited states by `state_key`.
+    #[must_use]
+    pub fn graph(&self) -> PhaseGraph<MachinePhase<M>>
+    where
+        MachinePhase<M>: Ord + fmt::Debug,
+        M::Event: fmt::Debug,
+    {
+        self.graph_bounded(DEFAULT_MAX_STATES)
+    }
+
+    /// Extract a [`PhaseGraph`] starting from this proof's initial state, exploring at most
+    /// `max_states` abstract states deduplicated by `state_key`.
+    #[must_use]
+    pub fn graph_bounded(&self, max_states: usize) -> PhaseGraph<MachinePhase<M>>
+    where
+        MachinePhase<M>: Ord + fmt::Debug,
+        M::Event: fmt::Debug,
+    {
+        PhaseGraph::from_machine_with_key::<M, _, K, _>(
+            &self.init,
+            &self.ctx,
+            self.assumed_events(),
+            max_states,
+            &self.state_key,
+        )
+    }
+}
+
+/// Trace replay, shared by keyed and unkeyed proofs.
+impl<M, F, KF> Proof<M, F, KF>
+where
+    M: Machine,
+    F: Fn(&M::State) -> Vec<M::Event>,
+{
+    /// The event generator restricted to events every [`RuleSet::assume`] predicate admits,
+    /// matching what verification explores.
+    fn assumed_events(&self) -> impl Fn(&M::State) -> Vec<M::Event> + '_ {
+        |state| {
+            let mut events = (self.events)(state);
+            events.retain(|event| self.rules.check_assumptions(state, event));
+            events
+        }
     }
 
     /// Replay `trace` from this verifier's initial state, checking initial invariants and every
@@ -264,212 +383,7 @@ where
         init: &M::State,
         trace: &[M::Event],
     ) -> Result<ReplayOutcome<M>, Box<Violation<M>>> {
-        self.rules.check_invariants(init)?;
-        let mut state = init.clone();
-        let mut effects = Vec::new();
-        // Trajectory recorded from the checked replay itself, one entry per trace event, so
-        // events filtered by an assumption (or rejected by the machine) leave the state unchanged
-        // exactly as `check_step` saw it.
-        let mut steps: Vec<TraceStep<M>> = Vec::new();
-        for (idx, event) in trace.iter().enumerate() {
-            let step = idx + 1;
-            match self.rules.check_step(&state, event, &self.ctx) {
-                Ok(Some((next, step_effects))) => {
-                    steps.push(TraceStep::new(
-                        step,
-                        event.clone(),
-                        state,
-                        next.clone(),
-                        step_effects.clone(),
-                    ));
-                    state = next;
-                    effects.extend(step_effects);
-                }
-                Ok(None) => steps.push(TraceStep::new(
-                    step,
-                    event.clone(),
-                    state.clone(),
-                    state.clone(),
-                    Vec::new(),
-                )),
-                Err(mut violation) => {
-                    // The failing event passed every assumption (rules only run after them), so
-                    // re-applying it reproduces the transition that was checked. A blocked
-                    // pre-condition never transitions.
-                    let (next, step_effects) = if violation.kind == ViolationKind::PreCondition {
-                        None
-                    } else {
-                        M::transition(&state, event, &self.ctx)
-                    }
-                    .unwrap_or_else(|| (state.clone(), Vec::new()));
-                    steps.push(TraceStep::new(
-                        step,
-                        event.clone(),
-                        state,
-                        next,
-                        step_effects,
-                    ));
-                    violation.trace = trace[..=idx].to_vec();
-                    violation.steps = steps;
-                    return Err(violation);
-                }
-            }
-        }
+        let (state, effects) = self.rules.replay(init, trace, &self.ctx)?;
         Ok(ReplayOutcome { state, effects })
-    }
-
-    /// Attach a state-abstraction projection function for BFS deduplication.
-    ///
-    /// During verification and phase-graph extraction, visited states are deduplicated by
-    /// `state_key(&state)` instead of hashing the full `M::State`, while transitions, rules,
-    /// liveness checks, and counterexample shrinking still run on the full `M::State`.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
-    /// # use count::*;
-    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
-    /// use spectre::VerifyResultExt;
-    /// use spectre::verify::{Proof, RuleSet};
-    ///
-    /// // Deduplicate on "finished?" only: BFS keeps one representative state per key.
-    /// let report = Proof::new(N(0), |_| vec![3], RuleSet::<Count>::new())
-    ///     .state_key(|s| s.0 == 3)
-    ///     .verify(100)
-    ///     .assert_ok();
-    /// assert!(report.used_state_key);
-    /// assert_eq!(report.states_explored, 2);
-    /// ```
-    #[must_use]
-    pub fn state_key<K, KF>(self, state_key: KF) -> KeyedProof<M, F, KF>
-    where
-        K: Eq + Hash,
-        KF: Fn(&M::State) -> K,
-    {
-        KeyedProof {
-            proof: self,
-            state_key,
-        }
-    }
-}
-
-/// Reusable [`Proof`] paired with a state-abstraction projection function `state_key`.
-///
-/// Created via [`Proof::state_key`]. Deduplicates visited BFS states using `state_key(&state)`
-/// while running transitions, rules, liveness checks, and counterexample shrinking on the
-/// full `M::State`.
-pub struct KeyedProof<M: Machine, F, KF> {
-    proof: Proof<M, F>,
-    state_key: KF,
-}
-
-impl<M: Machine, F, KF> fmt::Debug for KeyedProof<M, F, KF>
-where
-    M::State: fmt::Debug,
-    M::Ctx: fmt::Debug,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeyedProof")
-            .field("proof", &self.proof)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<M, F, KF> KeyedProof<M, F, KF>
-where
-    M: Machine,
-    F: Fn(&M::State) -> Vec<M::Event>,
-{
-    /// Verify this keyed proof starting from its configured initial state.
-    ///
-    /// Accepts a plain `usize` (exhaustive BFS up to `max_states`), a [`Mode`](super::Mode),
-    /// or a full [`VerifyConfig`]. Chain `.assert_ok()` (via [`VerifyResultExt`](super::VerifyResultExt))
-    /// in tests to panic on any violation, non-exhaustive truncation, or lint warning.
-    pub fn verify<K>(&self, config: impl Into<VerifyConfig>) -> VerifyResult<M>
-    where
-        K: Eq + Hash,
-        KF: Fn(&M::State) -> K,
-        M::Event: PartialEq,
-        M::Effect: PartialEq,
-    {
-        engine::verify_with_key(
-            core::slice::from_ref(&self.proof.init),
-            &self.proof.ctx,
-            &self.proof.rules,
-            &self.proof.events,
-            config.into(),
-            &self.state_key,
-        )
-    }
-
-    /// Verify this keyed proof starting from one or more initial `seeds`.
-    pub fn verify_from_seeds<K>(
-        &self,
-        seeds: &[M::State],
-        config: impl Into<VerifyConfig>,
-    ) -> VerifyResult<M>
-    where
-        K: Eq + Hash,
-        KF: Fn(&M::State) -> K,
-        M::Event: PartialEq,
-        M::Effect: PartialEq,
-    {
-        engine::verify_with_key(
-            seeds,
-            &self.proof.ctx,
-            &self.proof.rules,
-            &self.proof.events,
-            config.into(),
-            &self.state_key,
-        )
-    }
-
-    /// Extract a [`PhaseGraph`] starting from this proof's initial state using the default
-    /// state cap, deduplicating visited states by `state_key`.
-    #[must_use]
-    pub fn graph<K>(&self) -> PhaseGraph<MachinePhase<M>>
-    where
-        K: Eq + Hash,
-        KF: Fn(&M::State) -> K,
-        MachinePhase<M>: Ord + fmt::Debug,
-        M::Event: fmt::Debug,
-    {
-        self.graph_bounded(DEFAULT_MAX_STATES)
-    }
-
-    /// Extract a [`PhaseGraph`] starting from this proof's initial state, exploring at most
-    /// `max_states` abstract states deduplicated by `state_key`.
-    #[must_use]
-    pub fn graph_bounded<K>(&self, max_states: usize) -> PhaseGraph<MachinePhase<M>>
-    where
-        K: Eq + Hash,
-        KF: Fn(&M::State) -> K,
-        MachinePhase<M>: Ord + fmt::Debug,
-        M::Event: fmt::Debug,
-    {
-        PhaseGraph::from_machine_with_key::<M, _, K, _>(
-            &self.proof.init,
-            &self.proof.ctx,
-            &self.proof.events,
-            max_states,
-            &self.state_key,
-        )
-    }
-
-    /// Replay `trace` from this proof's initial state, checking initial invariants and every
-    /// step's rules.
-    pub fn replay(&self, trace: &[M::Event]) -> Result<ReplayOutcome<M>, Box<Violation<M>>> {
-        self.proof.replay(trace)
-    }
-
-    /// Replay `trace` from an alternate initial state `init`, checking initial invariants and
-    /// every step's rules.
-    pub fn replay_from(
-        &self,
-        init: &M::State,
-        trace: &[M::Event],
-    ) -> Result<ReplayOutcome<M>, Box<Violation<M>>> {
-        self.proof.replay_from(init, trace)
     }
 }

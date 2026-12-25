@@ -1005,7 +1005,7 @@ where
             }
         }
     } else {
-        // Fallback when `steps` was not populated (e.g. direct `RuleSet::check_trace`).
+        // Fallback when `steps` was not populated (e.g. direct `RuleSet::check_step`).
         let last_idx = violation.trace.len() - 1;
         for (idx, event) in violation.trace.iter().enumerate() {
             let is_last = idx == last_idx;
