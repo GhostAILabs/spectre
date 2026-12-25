@@ -333,8 +333,8 @@ fn expand_derive_smt_event(input: DeriveInput) -> syn::Result<TokenStream2> {
     })
 }
 
-/// Derives a heterogeneous [`spectre::Machine`] wrapper from an enum whose variants
-/// each wrap a [`spectre::Machine`] type.
+/// Derives a heterogeneous `spectre::Machine` wrapper from an enum whose variants
+/// each wrap a `spectre::Machine` type.
 ///
 /// For an enum `Service { Client(ClientMachine), Order(OrderMachine), Ledger(LedgerMachine) }`,
 /// this generates:

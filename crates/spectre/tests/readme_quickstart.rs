@@ -1,105 +1,94 @@
 #![cfg(all(feature = "verify", feature = "derive"))]
 
-//! Compile- and run-tests the retry quickstart (`Proof::new(..).verify(..).assert_ok()`) and
-//! its documented counterexample output. It does not read `README.md`.
+//! Runs the access-control quickstart shown in the repository `README.md`: the buggy `Write`
+//! handler must reproduce the counterexample block printed there, and the fixed handler must pass.
+//! The full program is `examples/rust/access_controls/access_controls.rs`.
 
 use spectre::verify::{Proof, RuleSet, VerifyReport, VerifyResultExt};
 use spectre::{Machine, Phase};
 
-#[derive(Clone, Debug)]
-enum Event {
-    Retry,
-    Finish,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Phase)]
+#[phase(name = SessionPhase)]
+enum SessionState {
+    SignedOut,
+    Viewer,
+    Editor,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Phase)]
-enum Job {
-    Running(u8),
-    #[terminal]
-    Done,
+#[derive(Debug, Clone, Copy)]
+enum SessionEvent {
+    LoginViewer,
+    LoginEditor,
+    Read,
+    Write,
 }
 
-impl Machine for Job {
-    type State = Job;
-    type Event = Event;
-    type Effect = ();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionEffect {
+    ReadOk,
+    WriteOk,
+}
+
+use SessionEffect::{ReadOk, WriteOk};
+use SessionEvent::{LoginEditor, LoginViewer, Read, Write};
+use SessionState::{Editor, SignedOut, Viewer};
+
+/// `VIEWER_WRITES = true` is the README's buggy `Write` arm; `false` is its fix.
+struct AccessControlMachine<const VIEWER_WRITES: bool>;
+
+impl<const VIEWER_WRITES: bool> Machine for AccessControlMachine<VIEWER_WRITES> {
+    type State = SessionState;
+    type Event = SessionEvent;
+    type Effect = SessionEffect;
     type Ctx = ();
 
-    fn transition(s: &Job, e: &Event, _ctx: &()) -> Option<(Job, Vec<()>)> {
-        match (*s, e) {
-            (Job::Running(attempts), Event::Retry) if attempts < 2 => {
-                Some((Job::Running(attempts + 1), vec![]))
-            }
-            (_, Event::Finish) => Some((Job::Done, vec![])),
+    fn transition(
+        s: &SessionState,
+        ev: &SessionEvent,
+        _: &(),
+    ) -> Option<(SessionState, Vec<SessionEffect>)> {
+        match (s, ev) {
+            (SignedOut, LoginViewer) => Some((Viewer, vec![])),
+            (SignedOut, LoginEditor) => Some((Editor, vec![])),
+            (Viewer | Editor, Read) => Some((*s, vec![ReadOk])),
+            (Viewer, Write) if VIEWER_WRITES => Some((*s, vec![WriteOk])),
+            (Editor, Write) => Some((*s, vec![WriteOk])),
             _ => None,
         }
     }
 }
 
-#[test]
-fn readme_quickstart_compiles_and_passes() {
-    let rules = RuleSet::<Job>::new()
-        .invariant("retry_limit", |s| {
-            if matches!(s, Job::Running(3..)) {
-                Err("too many retries")
-            } else {
-                Ok(())
-            }
-        })
-        .terminal_immutable();
+fn events(_: &SessionState) -> Vec<SessionEvent> {
+    vec![LoginViewer, LoginEditor, Read, Write]
+}
 
-    let proof = Proof::new(
-        Job::Running(0),
-        |_| vec![Event::Retry, Event::Finish],
-        rules,
+type Events = fn(&SessionState) -> Vec<SessionEvent>;
+
+fn proof<const VIEWER_WRITES: bool>() -> Proof<AccessControlMachine<VIEWER_WRITES>, Events> {
+    let rules = RuleSet::<AccessControlMachine<VIEWER_WRITES>>::new().forbid_effect_in(
+        SessionPhase::Viewer,
+        "viewers never emit WriteOk",
+        |fx| *fx == SessionEffect::WriteOk,
     );
-    let report = proof.verify(100).assert_ok();
-    assert!(report.exhaustive);
-    assert!(!report.used_state_key);
-    assert_eq!(report.phases_reached, 2);
+    Proof::new(SessionState::SignedOut, events as Events, rules)
 }
 
 #[test]
-fn readme_quickstart_buggy_guard_matches_documented_counterexample() {
-    struct BuggyJob;
+fn readme_quickstart_fixed_handler_passes() {
+    let report = proof::<false>().verify(10_000).assert_ok();
+    assert_eq!(report.phases_reached, SessionPhase::ALL.len());
+}
 
-    impl Machine for BuggyJob {
-        type State = Job;
-        type Event = Event;
-        type Effect = ();
-        type Ctx = ();
-
-        fn transition(s: &Job, e: &Event, _ctx: &()) -> Option<(Job, Vec<()>)> {
-            match (*s, e) {
-                (Job::Running(attempts), Event::Retry) if attempts <= 2 => {
-                    Some((Job::Running(attempts + 1), vec![]))
-                }
-                (_, Event::Finish) => Some((Job::Done, vec![])),
-                _ => None,
-            }
-        }
-    }
-
-    let rules = RuleSet::<BuggyJob>::new()
-        .invariant("retry_limit", |s| {
-            if matches!(s, Job::Running(3..)) {
-                Err("too many retries")
-            } else {
-                Ok(())
-            }
-        })
-        .terminal_immutable();
-
-    let report = VerifyReport::from_result(
-        Proof::new(
-            Job::Running(0),
-            |_| vec![Event::Retry, Event::Finish],
-            rules,
-        )
-        .verify(100),
+#[test]
+fn readme_quickstart_buggy_handler_matches_documented_counterexample() {
+    let report = VerifyReport::from_result(proof::<true>().verify(10_000));
+    let documented = format!(
+        "```text\nverification failed with violation:\n{}\n```",
+        report.format_pretty().trim_end()
     );
-    assert!(!report.is_ok());
-    let pretty = report.format_pretty();
-    assert!(pretty.contains("FAIL [invariant] retry_limit: too many retries"));
-    assert!(pretty.contains("3. Retry -> Running(3) [phase: Running]  <-- violated `retry_limit`"));
+    let readme = include_str!("../../../README.md").replace("\r\n", "\n");
+    assert!(
+        readme.contains(&documented),
+        "README.md counterexample drifted from real verifier output:\n{documented}"
+    );
 }
