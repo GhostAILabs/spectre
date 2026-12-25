@@ -2,31 +2,31 @@
 
 ## Philosophy
 
-We believe in **complete software**: once the core components do their job well,
-they should rarely change. Spectre is the human-facing API for agentic software
-development. Frequent API changes make it harder for people to read, review and
-trust the models their agents produce.
+We believe in **complete software**. Once the core does its job well, it should
+rarely change.
 
-Thus, we prefer the following types of changes:
+Spectre is the human-facing API for agentic software development. A stable API
+helps people read, review and trust the models their agents produce.
 
-- **Performance** — explore more states in the same time or use less memory.
-- **Bug fixes** — correct behavior that contradicts the model or its guarantees.
-- **Mathematical formalism** — define the model precisely and spell out the
-  assumptions behind its guarantees.
-- **Ergonomics** — make counterexamples clearer or common checks easier to write.
+| Changes we prefer | Examples |
+| --- | --- |
+| Performance | Explore more states per second or use less memory. |
+| Bug fixes | Fix a verifier that reports an incomplete search as a pass. |
+| Mathematical formalism | Define the model precisely or state the assumptions behind a guarantee. |
+| Ergonomics | Make a counterexample easier to read or a check easier to write. |
 
 ### Keeping changes small
 
-- **Prefer composition.** Build on existing primitives. If they can't express
-  the behavior you need, explain what's missing before adding a new one.
-- **While Spectre is in alpha, replace rather than deprecate.** Keep one
-  canonical way to do each thing. When replacing a design, remove the old one
-  and migrate its callers in the same PR instead of keeping compatibility aliases.
-- **Keep the diff focused and modular.** Share logic across modules instead of
-  copying it or growing one huge file. Improve existing examples and docs in
-  place rather than adding parallel versions.
-- **Discuss public API changes first.** Open an issue or discussion with one
-  example of the behavior you need, independent of language.
+- **Compose first.** Before adding a primitive, explain what existing ones can't express.
+
+- **Keep one canonical API.** During alpha, remove the old design and migrate
+  callers in the same PR. Skip compatibility aliases.
+
+- **Keep the diff focused.** Share logic across small modules. Update existing
+  examples and docs in place.
+
+- **Discuss API changes first.** Open an issue or discussion with one
+  language-independent example.
 
 ## AI-assisted contributions
 
