@@ -498,6 +498,11 @@ jobs:
 
   publish-npm:
     name: Publish to npm
+    # One npm publish at a time across all release refs: the step reads `latest` and
+    # then moves dist-tags, so overlapping runs could leave an older release on top.
+    concurrency:
+      group: release-publish-npm
+      cancel-in-progress: false
     # Publish only after every artifact build succeeded, so a failed wheel or addon
     # build cannot leave one registry released and the others missing.
     needs: [preflight, verify, build-pypi, build-npm-native]
