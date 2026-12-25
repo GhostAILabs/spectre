@@ -1,5 +1,7 @@
 # Working with coding agents
 
+Start by writing down a failure a human would reject, such as two refunds for one request. Ask the agent to reproduce it before changing the implementation. Keep the guarantee fixed while iterating on the code.
+
 ## Divide the work
 
 Review the machine's decisions separately from the driver's I/O. A useful handoff gives the agent a verified machine and a clear list of outcomes the driver must handle.
@@ -14,16 +16,16 @@ For example, a timeout after sending a charge is not evidence that the provider 
 
 > Implement the payment driver without changing the machine, event generator or rules. Preserve the idempotency key across retries. Test a timeout after the provider accepts a charge, duplicate callbacks and a restart with a pending charge. If an outcome has no matching event, describe the missing case before changing the model. Report the proof results and integration tests separately.
 
-In Rust, implement `Driver<M>`. Use `actor.run().await` if you need to inspect the actor after an error: state advances before effects run. In Python and TypeScript, use `await machine.actor(driver)`. See the [runtime guide](guide.md#connect-the-machine-to-real-io) for examples.
+In Rust, implement `Driver<M>`. Use `actor.run().await` if you need to inspect the actor after an error: state advances before effects run. In Python and TypeScript, use `await machine.actor(driver)`. See the [driver quickstart](getting-started.md) for examples.
 
 ## Review the proof
 
-Use one model for [verification, replay and regression tests](guide.md#run-the-same-proof-in-three-languages). Review these choices before accepting a passing result:
+Use one model for [verification, replay and regression tests](verification.md). Review these choices before accepting a passing result:
 
 1. **Starting states.** Include both a fresh start and legitimate recovery states, such as a pending refund restored after a restart. Use `verify_from_seeds` in Rust or `seeds` in Python and TypeScript.
 2. **Events.** Generate failures, timer ticks, duplicates and reordered inputs wherever the contract permits them. With 40 cents remaining, try refunds of 0, 1, 40 and 41. Keep sending events after cancellation to check terminal immutability.
 3. **Independent rules.** Use `pre` to check a guaranteed assumption, not to filter requests. Use invariants for state limits and postconditions for changes and effects. A check that `refunded <= captured` can miss a bug that increases both values. On refund success, require captured cents to stay fixed and refunded cents to increase by the previous pending amount.
-4. **State abstraction.** Review every [state key](guide.md#state-abstraction). An ID used only for logging may be safe to ignore. An ID that determines whether a retry is a duplicate is not.
+4. **State abstraction.** Review every [state key](verification.md#state-abstraction). An ID used only for logging may be safe to ignore. An ID that determines whether a retry is a duplicate is not.
 5. **A negative test.** Temporarily emit a duplicate refund. Confirm the intended rule fails, then remove the fault. If the test still passes, check whether the generator reaches that branch and the rule counts effects.
 
 ### Require a complete search
@@ -36,9 +38,9 @@ For a finite model, fail the test on a broken rule, an incomplete search, or any
 | Python | `report = machine.verify(10_000).assert_ok()` |
 | TypeScript | `const report = machine.verify(10_000).assertOk();` |
 
-A generator that returns no events can finish immediately. Check [phase coverage and advisory lints](guide.md#inspect-traces-formatters-and-advisory-lints) to catch gaps in the model.
+A generator that returns no events can finish immediately. Check [phase coverage and advisory lints](verification.md#coverage-and-lints) to catch gaps in the model.
 
-For lock-order checks, require both an acyclic result and an [exhaustive search](guide.md#check-lock-acquisition-order). For terminal reachability, remember that a path to a terminal state does not guarantee that every execution will take it.
+For lock-order checks, require both an acyclic result and an [exhaustive search](systems.md#lock-order). For terminal reachability, remember that a path to a terminal state does not guarantee that every execution will take it.
 
 ### Fuzz longer sequences separately
 
@@ -52,7 +54,7 @@ Record the seed, starting states and search limits. A passing fuzz test means no
 
 ## Diagnose a failure
 
-Read the failing rule, message and trace from Rust’s `Err` or `report.violation` in Python and TypeScript. An empty trace can mean the starting state already violates an invariant. [Replay the trace](guide.md#replay-a-failure-and-keep-it-as-a-test) from the failing seed, then use an actor to inspect each step. Check that each event is possible from the preceding state, especially after shrinking.
+Read the failing rule, message and trace from Rust’s `Err` or `report.violation` in Python and TypeScript. An empty trace can mean the starting state already violates an invariant. [Replay the trace](verification.md#replay-a-failure) from the failing seed, then use an actor to inspect each step. Check that each event is possible from the preceding state, especially after shrinking.
 
 Suppose `no_second_refund` fails on a captured 100-cent payment:
 
@@ -72,3 +74,5 @@ The balance looks valid after both steps. The second effect is the first sign of
 - Keep the failing trace as a regression test. Assert the expected effects, not just the final balance.
 - Rerun verification with the original settings. Report the search limits, completeness, warnings and assumptions.
 - Run the driver integration tests separately. List any provider behavior that remains untested and flag changes to the machine or rules for human review.
+
+Previous: [Tutorials](tutorials.md) | Next: [Conformance reference](conformance.md)

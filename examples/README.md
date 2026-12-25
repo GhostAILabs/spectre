@@ -1,10 +1,10 @@
 # Spectre Examples
 
-Start with payments to see how rules catch duplicate effects, or the HTTP server to see an `Actor` drive real TCP I/O. Follow the [language guides](#by-language) for build and run commands.
+Follow the [tutorials](../docs/tutorials.md) to reproduce each bug, or start with the HTTP server to see an `Actor` drive real TCP I/O. Follow the [language guides](#by-language) for build and run commands.
 
 | Example | What to look for | Rust | Python | TypeScript |
 | --- | --- | --- | --- | --- |
-| **Multi-Service World** | Two services contend on a shared store under GC pauses, crashes, and delayed/duplicate writes; catches a 5-step split-brain overwrite without fencing tokens and proves safety + eventual convergence with monotonic fencing tokens. | [Rust](rust/multi_service_world/multi_service_world.rs) | [Python](python/multi_service_world/multi_service_world.py) | [TypeScript](typescript/multi_service_world/multi_service_world.ts) |
+| **Multi-Service World** | Two services contend on a shared store under GC pauses, crashes, and delayed/duplicate writes; catches a 5-step split-brain overwrite without fencing tokens and checks safety and a path to convergence with monotonic fencing tokens. | [Rust](rust/multi_service_world/multi_service_world.rs) | [Python](python/multi_service_world/multi_service_world.py) | [TypeScript](typescript/multi_service_world/multi_service_world.ts) |
 | **Concurrent Payments (BFS + SMT)** | Exhaustive BFS checks payment/refund/void protocol safety, retries, and lock order, paired with unbounded-length SMT inductive proofs (`BuiltIn`, `Z3`, `Cvc5`) of $10B ledger conservation and relational bug refutation. | [Rust (`smt`)](rust/concurrent_payments/concurrent_payments.rs) | [Python](python/concurrent_payments/concurrent_payments.py) | [TypeScript](typescript/concurrent_payments/concurrent_payments.ts) |
 | **Access Controls** | Read-only requests cannot gain write access. Revoked sessions emit no actions. | [Rust](rust/access_controls/access_controls.rs) | [Python](python/access_controls/access_controls.py) | [TypeScript](typescript/access_controls/access_controls.ts) |
 | **Inventory Management** | Rust proves 1B-unit stock bounds by induction (`smt`). Python and TypeScript check bounded warehouse capacity, dispatch effects, and an off-by-one bug via exhaustive BFS. | [Rust (`smt`)](rust/inventory_management/inventory_management.rs) | [Python](python/inventory_management/inventory_management.py) | [TypeScript](typescript/inventory_management/inventory_management.ts) |

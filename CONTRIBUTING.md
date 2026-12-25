@@ -103,12 +103,12 @@ Start with a **Layer 1 helper**. For example, `never(name, pred)` is just
 
 Only propose a **Layer 0 primitive** if you can show what composition can't
 express. Update [primitives.rs](crates/spectre/src/core/verify/rules/primitives.rs)
-and the [primitive reference](docs/spec/primitives.md) together.
+and the [rule reference](docs/verification.md#rule-callbacks) together.
 
 ### Design constraints
 
 - **Fail closed.** `.assert_ok()` must fail on violations, incomplete searches
-  and lint warnings. State the model, bounds and [limits of the guarantee](docs/spec/guarantees.md).
+  and lint warnings. State the model, bounds and [limits of the guarantee](docs/concepts.md#what-a-passing-check-guarantees).
 
 - **Keep the runtime predictable.** No hidden `tokio::spawn` or cost for disabled checks.
 

@@ -12,7 +12,7 @@ Define the guarantees you care about and let agents iterate on the implementatio
 | A verifier that traces failures back to the events that caused them. | A replacement for unit, integration, or end-to-end tests. |
 | A tool for proving properties of your state machine. | A general-purpose theorem prover. |
 
-[Install](#install) · [Guide](docs/guide.md) · [Examples](#more-examples) · [Docs](docs/README.md)
+[Install](#install) · [Getting started](docs/getting-started.md) · [Examples](#more-examples) · [Docs](docs/README.md)
 
 <a id="the-job-that-retried-three-times"></a>
 
@@ -72,9 +72,11 @@ test tests::verify_access_controls ... ok
 
 ## Install
 
+These commands install published alphas. **For the APIs and examples on `main`, use the [checkout instructions](docs/getting-started.md#install)**. Published versions may not yet include the same exports.
+
 | Language | Command |
 | --- | --- |
-| [Rust](docs/guide.md#rust-payment-test) (1.85+) | `cargo add spectre-fsm@0.0.1-alpha.3 --features verify` |
+| [Rust](docs/getting-started.md#rust) (1.85+) | `cargo add spectre-fsm@0.0.1-alpha.3 --features verify` |
 | [Python](bindings/python/README.md) | `python -m pip install spectre-fsm==0.0.1a3` |
 | [TypeScript](bindings/typescript/README.md) | `npm install spectre-fsm@alpha` |
 
@@ -103,7 +105,7 @@ test tests::verify_access_controls ... ok
 | `System` | Composes multiple machines into a single testable system. |
 | `Network` | Simulates message delivery, loss, duplication, reordering, crashes, and partitions. |
 
-[Verification guarantees](docs/spec/guarantees.md) · [API reference](docs/spec/primitives.md#core-primitives)
+[Verification guarantees](docs/concepts.md#what-a-passing-check-guarantees) · [Rule reference](docs/verification.md#rule-callbacks) · [Tutorials](docs/tutorials.md)
 
 ## More Examples
 
