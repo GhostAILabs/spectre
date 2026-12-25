@@ -155,6 +155,9 @@ jobs:
       - name: Verify cross-language API parity & banned-term lint
         run: python3 scripts/check_api_parity.py
 
+      - name: Verify cross-language conformance matrix docs
+        run: python3 scripts/conformance_matrix.py --check
+
       - name: Verify cargo package (spectre-macros) & npm pack dry-run
         run: |
           cargo package --list -p spectre-macros | grep -qx "LICENSE"

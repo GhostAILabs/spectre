@@ -1,23 +1,40 @@
 {
   "schema_version": 1,
-  "description": "Shared cross-language conformance test vectors verified identically by Rust, Python, and TypeScript.",
+  "description": "Shared cross-language conformance test vectors verified identically by every supported Spectre binding.",
+  "capabilities": {
+    "bfs.exhaustive": "Exhaustive BFS state-space exploration with exact state & dead-end counts",
+    "bfs.invariant_shrink": "Invariant violation detection with event-aware minimal trace shrinking",
+    "bfs.assume": "Transition filtering via assume() recorded in report.assumptions",
+    "bfs.phase_transitions": "Allowed/disallowed phase transition postconditions (allow_phase_transitions)",
+    "bfs.bounded_assert": "Bounded BFS (max_depth / max_states) with fail-closed assert_ok vs bounded assert",
+    "bfs.terminal_immutable": "Terminal state immutability postcondition (terminal_immutable)",
+    "bfs.liveness": "Liveness reachability check (can_always_reach_terminal)",
+    "system.clean": "Multi-machine System verification over a clean Network",
+    "system.fault_duplicate": "Network message duplication fault injection with max_faults",
+    "system.reorder_dedup": "Network reorder(true) canonical sorted-bag state deduplication",
+    "smt.builtin_prove": "Inductive SMT proof via BuiltIn backend over large integer domains",
+    "smt.builtin_refute": "Inductive SMT counterexample refutation via BuiltIn backend",
+    "smt.assume": "Conditional SMT invariant discharge via assume() recorded in report.assumptions"
+  },
   "cases": [
     {
       "id": "exhaustive_pass",
+      "capability": "bfs.exhaustive",
       "description": "Exhaustive BFS verification passes with exact state count and zero dead ends.",
       "machine": {
         "limit": 5,
-        "allow_stuck": false,
+        "allow_jump_bad": false,
         "allow_ping": false,
         "allow_reject": false,
-        "allow_corrupt_terminal": false,
-        "allow_jump_bad": false
+        "allow_stuck": false,
+        "allow_corrupt_terminal": false
       },
       "rules": {
         "invariant_max_count": 5,
         "allowed_phase_transitions": null,
         "terminal_immutable": false,
-        "can_always_reach_terminal": false
+        "can_always_reach_terminal": false,
+        "assumptions": []
       },
       "config": {
         "max_states": 100,
@@ -30,25 +47,28 @@
         "dead_end_states": 0,
         "violation_kind": null,
         "rule": null,
-        "trace": null
+        "trace": null,
+        "assumptions": []
       }
     },
     {
       "id": "invariant_violation_event_aware_shrink",
+      "capability": "bfs.invariant_shrink",
       "description": "Invariant violation preserves prerequisite events during event-aware shrinking.",
       "machine": {
         "limit": 5,
-        "allow_stuck": false,
+        "allow_jump_bad": true,
         "allow_ping": false,
         "allow_reject": false,
-        "allow_corrupt_terminal": false,
-        "allow_jump_bad": true
+        "allow_stuck": false,
+        "allow_corrupt_terminal": false
       },
       "rules": {
         "invariant_max_count": 5,
         "allowed_phase_transitions": null,
         "terminal_immutable": false,
-        "can_always_reach_terminal": false
+        "can_always_reach_terminal": false,
+        "assumptions": []
       },
       "config": {
         "max_states": 100,
@@ -61,19 +81,55 @@
         "dead_end_states": null,
         "violation_kind": "invariant",
         "rule": "max_count",
-        "trace": ["inc", "inc", "jump_bad"]
+        "trace": ["inc", "inc", "jump_bad"],
+        "assumptions": []
+      }
+    },
+    {
+      "id": "assume_filters_jump_bad",
+      "capability": "bfs.assume",
+      "description": "assume() filters out jump_bad transitions, passes exhaustively, and records assumption names in report.assumptions.",
+      "machine": {
+        "limit": 5,
+        "allow_jump_bad": true,
+        "allow_ping": false,
+        "allow_reject": false,
+        "allow_stuck": false,
+        "allow_corrupt_terminal": false
+      },
+      "rules": {
+        "invariant_max_count": 5,
+        "allowed_phase_transitions": null,
+        "terminal_immutable": false,
+        "can_always_reach_terminal": false,
+        "assumptions": ["no_jump_bad"]
+      },
+      "config": {
+        "max_states": 100,
+        "max_depth": null
+      },
+      "expected": {
+        "ok": true,
+        "exhaustive": true,
+        "states_explored": 12,
+        "dead_end_states": 0,
+        "violation_kind": null,
+        "rule": null,
+        "trace": null,
+        "assumptions": ["no_jump_bad"]
       }
     },
     {
       "id": "allow_phase_transitions_pass",
+      "capability": "bfs.phase_transitions",
       "description": "allow_phase_transitions permits same-phase effect-emitting steps, allowed transitions, and rejected events.",
       "machine": {
         "limit": 2,
-        "allow_stuck": false,
+        "allow_jump_bad": false,
         "allow_ping": true,
         "allow_reject": true,
-        "allow_corrupt_terminal": false,
-        "allow_jump_bad": false
+        "allow_stuck": false,
+        "allow_corrupt_terminal": false
       },
       "rules": {
         "invariant_max_count": null,
@@ -85,7 +141,8 @@
           ["running", "done"]
         ],
         "terminal_immutable": false,
-        "can_always_reach_terminal": false
+        "can_always_reach_terminal": false,
+        "assumptions": []
       },
       "config": {
         "max_states": 100,
@@ -98,19 +155,21 @@
         "dead_end_states": 0,
         "violation_kind": null,
         "rule": null,
-        "trace": null
+        "trace": null,
+        "assumptions": []
       }
     },
     {
       "id": "allow_phase_transitions_fail",
+      "capability": "bfs.phase_transitions",
       "description": "allow_phase_transitions rejects disallowed cross-phase transitions.",
       "machine": {
         "limit": 2,
-        "allow_stuck": false,
+        "allow_jump_bad": false,
         "allow_ping": false,
         "allow_reject": false,
-        "allow_corrupt_terminal": false,
-        "allow_jump_bad": false
+        "allow_stuck": false,
+        "allow_corrupt_terminal": false
       },
       "rules": {
         "invariant_max_count": null,
@@ -121,7 +180,8 @@
           ["running", "done"]
         ],
         "terminal_immutable": false,
-        "can_always_reach_terminal": false
+        "can_always_reach_terminal": false,
+        "assumptions": []
       },
       "config": {
         "max_states": 100,
@@ -134,25 +194,28 @@
         "dead_end_states": null,
         "violation_kind": "post",
         "rule": "allow_phase_transitions",
-        "trace": ["finish"]
+        "trace": ["finish"],
+        "assumptions": []
       }
     },
     {
       "id": "max_depth_bounded",
-      "description": "max_depth caps BFS depth, marks report non-exhaustive, and reports exact states_explored and dead_end_states.",
+      "capability": "bfs.bounded_assert",
+      "description": "max_depth caps BFS depth, marks report non-exhaustive, fails default assert_ok, and passes bounded assert_ok.",
       "machine": {
         "limit": 5,
-        "allow_stuck": true,
+        "allow_jump_bad": false,
         "allow_ping": false,
         "allow_reject": false,
-        "allow_corrupt_terminal": false,
-        "allow_jump_bad": false
+        "allow_stuck": true,
+        "allow_corrupt_terminal": false
       },
       "rules": {
         "invariant_max_count": null,
         "allowed_phase_transitions": null,
         "terminal_immutable": false,
-        "can_always_reach_terminal": false
+        "can_always_reach_terminal": false,
+        "assumptions": []
       },
       "config": {
         "max_states": 100,
@@ -165,25 +228,28 @@
         "dead_end_states": 1,
         "violation_kind": null,
         "rule": null,
-        "trace": null
+        "trace": null,
+        "assumptions": []
       }
     },
     {
       "id": "terminal_immutable_fail",
+      "capability": "bfs.terminal_immutable",
       "description": "terminal_immutable catches transitions that mutate a terminal state.",
       "machine": {
         "limit": 2,
-        "allow_stuck": false,
+        "allow_jump_bad": false,
         "allow_ping": false,
         "allow_reject": false,
-        "allow_corrupt_terminal": true,
-        "allow_jump_bad": false
+        "allow_stuck": false,
+        "allow_corrupt_terminal": true
       },
       "rules": {
         "invariant_max_count": null,
         "allowed_phase_transitions": null,
         "terminal_immutable": true,
-        "can_always_reach_terminal": false
+        "can_always_reach_terminal": false,
+        "assumptions": []
       },
       "config": {
         "max_states": 100,
@@ -196,25 +262,28 @@
         "dead_end_states": null,
         "violation_kind": "post",
         "rule": "terminal_immutable",
-        "trace": ["finish", "reopen"]
+        "trace": ["finish", "reopen"],
+        "assumptions": []
       }
     },
     {
       "id": "can_always_reach_terminal_fail",
+      "capability": "bfs.liveness",
       "description": "can_always_reach_terminal catches non-terminal dead-end states with no path to terminal.",
       "machine": {
         "limit": 2,
-        "allow_stuck": true,
+        "allow_jump_bad": false,
         "allow_ping": false,
         "allow_reject": false,
-        "allow_corrupt_terminal": false,
-        "allow_jump_bad": false
+        "allow_stuck": true,
+        "allow_corrupt_terminal": false
       },
       "rules": {
         "invariant_max_count": null,
         "allowed_phase_transitions": null,
         "terminal_immutable": false,
-        "can_always_reach_terminal": true
+        "can_always_reach_terminal": true,
+        "assumptions": []
       },
       "config": {
         "max_states": 100,
@@ -227,25 +296,28 @@
         "dead_end_states": null,
         "violation_kind": "liveness",
         "rule": "can_always_reach_terminal",
-        "trace": ["inc", "stall"]
+        "trace": ["inc", "stall"],
+        "assumptions": []
       }
     },
     {
       "id": "non_exhaustive_max_states",
-      "description": "Truncated max_states exploration succeeds as non-exhaustive and fails default assert_ok / assertOk across Rust, Python, and TypeScript.",
+      "capability": "bfs.bounded_assert",
+      "description": "Truncated max_states exploration succeeds as non-exhaustive, fails default assert_ok, and passes bounded assert_ok.",
       "machine": {
         "limit": 5,
-        "allow_stuck": false,
+        "allow_jump_bad": false,
         "allow_ping": false,
         "allow_reject": false,
-        "allow_corrupt_terminal": false,
-        "allow_jump_bad": false
+        "allow_stuck": false,
+        "allow_corrupt_terminal": false
       },
       "rules": {
         "invariant_max_count": 5,
         "allowed_phase_transitions": null,
         "terminal_immutable": false,
-        "can_always_reach_terminal": false
+        "can_always_reach_terminal": false,
+        "assumptions": []
       },
       "config": {
         "max_states": 3,
@@ -258,7 +330,155 @@
         "dead_end_states": 0,
         "violation_kind": null,
         "rule": null,
-        "trace": null
+        "trace": null,
+        "assumptions": []
+      }
+    }
+  ],
+  "system_cases": [
+    {
+      "id": "system_clean_pass",
+      "capability": "system.clean",
+      "description": "Order + Payment saga passes exhaustively under clean network with exact state count.",
+      "topology": "order_payment",
+      "network": {
+        "drop": 0.0,
+        "duplicate": 0.0,
+        "reorder": false,
+        "max_faults": null,
+        "max_in_flight": 8
+      },
+      "config": {
+        "max_states": 200
+      },
+      "expected": {
+        "ok": true,
+        "exhaustive": true,
+        "states_explored": 4,
+        "violation_kind": null,
+        "rule": null
+      }
+    },
+    {
+      "id": "system_duplicate_double_charge",
+      "capability": "system.fault_duplicate",
+      "description": "duplicate(0.1).max_faults(1) catches non-idempotent double charge on Payment node.",
+      "topology": "order_payment",
+      "network": {
+        "drop": 0.0,
+        "duplicate": 0.1,
+        "reorder": false,
+        "max_faults": 1,
+        "max_in_flight": 8
+      },
+      "config": {
+        "max_states": 200
+      },
+      "expected": {
+        "ok": false,
+        "exhaustive": false,
+        "states_explored": null,
+        "violation_kind": "invariant",
+        "rule": "no_double_charge"
+      }
+    },
+    {
+      "id": "system_reorder_fifo_baseline",
+      "capability": "system.reorder_dedup",
+      "description": "2-sender fan-in with reorder(false) explores FIFO queue orderings distinctly.",
+      "topology": "fan_in_sink",
+      "network": {
+        "drop": 0.0,
+        "duplicate": 0.0,
+        "reorder": false,
+        "max_faults": null,
+        "max_in_flight": 8
+      },
+      "config": {
+        "max_states": 200
+      },
+      "expected": {
+        "ok": true,
+        "exhaustive": true,
+        "states_explored": 10,
+        "violation_kind": null,
+        "rule": null
+      }
+    },
+    {
+      "id": "system_reorder_canonical_dedup",
+      "capability": "system.reorder_dedup",
+      "description": "2-sender fan-in with reorder(true) collapses in-flight orderings into a canonical sorted bag, reducing explored states identically across bindings.",
+      "topology": "fan_in_sink",
+      "network": {
+        "drop": 0.0,
+        "duplicate": 0.0,
+        "reorder": true,
+        "max_faults": null,
+        "max_in_flight": 8
+      },
+      "config": {
+        "max_states": 200
+      },
+      "expected": {
+        "ok": true,
+        "exhaustive": true,
+        "states_explored": 9,
+        "violation_kind": null,
+        "rule": null
+      }
+    }
+  ],
+  "smt_cases": [
+    {
+      "id": "smt_counter_safe_proved",
+      "capability": "smt.builtin_prove",
+      "description": "Safe bounded counter machine proves inductively via BuiltIn backend over billion-scale domain.",
+      "machine": {
+        "cap": 1000000000,
+        "off_by_one": false
+      },
+      "assumptions": [],
+      "expected": {
+        "ok": true,
+        "status": "proved",
+        "min_obligations_checked": 2,
+        "invariant": null,
+        "assumptions": []
+      }
+    },
+    {
+      "id": "smt_counter_buggy_counterexample",
+      "capability": "smt.builtin_refute",
+      "description": "Off-by-one bounded counter machine produces an inductive counterexample via BuiltIn backend.",
+      "machine": {
+        "cap": 1000000000,
+        "off_by_one": true
+      },
+      "assumptions": [],
+      "expected": {
+        "ok": false,
+        "status": "counterexample",
+        "min_obligations_checked": 1,
+        "invariant": "within_cap",
+        "assumptions": []
+      }
+    },
+    {
+      "id": "smt_counter_assume_discharges_invariant",
+      "capability": "smt.assume",
+      "description": "assume() discharges a conditional invariant on the off-by-one counter and records assumption names in report.assumptions.",
+      "machine": {
+        "cap": 1000000000,
+        "off_by_one": true
+      },
+      "assumptions": ["below_cap"],
+      "expected": {
+        "ok": true,
+        "status": "proved",
+        "min_obligations_checked": 2,
+        "invariant": null,
+        "assumptions": ["below_cap"]
       }
     }
   ]
