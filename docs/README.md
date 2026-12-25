@@ -7,6 +7,7 @@
 3. [Explicit-state verification](verification.md) — choose rules, explore events and replay a failure.
 4. [Symbolic proofs](smt.md) — prove integer bounds without visiting every value.
 5. [Systems](systems.md) — route messages, inject faults and check lock order.
+6. [Cross-language workers](interop.md) — verify Rust systems alongside live TypeScript, Python or external workers over `spectre-worker/v1`.
 
 ## Tutorials
 

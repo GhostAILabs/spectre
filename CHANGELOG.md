@@ -4,6 +4,13 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ## [Unreleased]
 
+### Added
+
+- **Cross-language worker RPC (`spectre-worker/v1`)**:
+  - Rust (`interop` feature): add `spectre::interop::{Worker, Remote, RemoteState, RemoteError}` (Layer 1) to spawn out-of-process workers over NDJSON stdio with memoized transitions, per-RPC timeouts, bounded frames, fail-closed transport poisoning, and direct `#[derive(Machine)]` composition.
+  - TypeScript (`spectre-fsm/worker`): add `serve()` with strict canonical JSON wire validation, `console` → `stderr` redirection, and zero internal imports.
+  - Python (`spectre.worker`): add `serve()` with matching `spectre-worker/v1` protocol parity, strict canonical JSON validation, and `stdout` → `stderr` redirection.
+
 ## [0.0.1-alpha.4] - 2026-12-25
 
 ### Changed

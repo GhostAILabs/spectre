@@ -65,4 +65,24 @@ Rust's `spectre::concurrency::check_lock_order(init, ctx, events, held, requeste
 
 A cycle can combine mutually exclusive paths. Inspect `report.cycle` before claiming a deadlock. Conversely, an acyclic result rules out circular waits only if the search finished and all blocking acquisitions are modeled. Try a consistent `account`-then-`ledger` order and rerun.
 
-Previous: [Symbolic proofs](smt.md) | Next: [Tutorials](tutorials.md)
+## Cross-language systems
+
+With the `interop` feature, a node in `#[derive(Machine)]` can be a `spectre::interop::Remote<V, Ev, Fx>` backed by a live TypeScript, Python, or external `spectre-worker/v1` subprocess:
+
+```rust
+type Client = spectre::interop::Remote<ClientView, ClientEvent, ClientEffect>;
+
+#[derive(Machine)]
+enum App {
+    Backend(BackendMachine),
+    Frontend(Client),
+}
+```
+
+- **Crash hooks:** pass `|s| ... frontend.crash(rs)` to `SystemContext::with_on_crash` to invoke the worker's `onCrash` / `on_crash` handler.
+- **Verification-only semantics:** `Remote`'s `Machine::transition` and `crash` panic on transport or decode errors so verification fails closed instead of silently treating a broken worker as a rejected transition. For fallible callers, use `try_step` and `try_crash`.
+- **State identity:** `RemoteState<V>` compares and hashes strictly on the worker's canonical `raw_json()`. `V` can project a subset of fields for invariants while unmodeled worker fields remain preserved; keep volatile counters bounded so the state space stays finite.
+
+See [Cross-language workers](interop.md) for the wire protocol and spawn helpers.
+
+Previous: [Symbolic proofs](smt.md) | Next: [Cross-language workers](interop.md)
