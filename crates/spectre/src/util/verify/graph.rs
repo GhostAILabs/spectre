@@ -15,8 +15,8 @@ pub const DEFAULT_MAX_STATES: usize = 10_000;
 
 /// Directed graph of coarse machine phases extracted via bounded BFS.
 ///
-/// Most callers construct a `PhaseGraph` via [`crate::verify::Proof::graph`] or
-/// [`crate::verify::KeyedProof::graph`], or directly via [`PhaseGraph::from_machine`].
+/// Most callers construct a `PhaseGraph` via [`crate::verify::Proof::graph`], or directly via
+/// [`PhaseGraph::from_machine`].
 ///
 /// # Example
 ///

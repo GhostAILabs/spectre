@@ -38,7 +38,7 @@ Breadth-first search (BFS) starts a queue with the seeds. For each state, it tri
 
 - `proof.verify(10_000)` uses BFS with a state cap. Reaching the count is not itself failure; leaving states unexplored is. `VerifyConfig::exhaustive(10_000).with_max_depth(20)` also bounds depth.
 - `VerifyConfig::fuzz(500, 24, 7)` samples 500 walks of up to 24 steps with seed 7. Save the seed, configuration and failing starting state. See [binding equivalents](agents.md#fuzz-longer-sequences-separately).
-- `VerifyConfig::auto()` starts with BFS and falls back to fuzzing if incomplete. Sampling cannot turn an incomplete search into an exhaustive one. Combined counters come from BFS; maxima include both runs.
+- `VerifyConfig::auto()` starts with BFS and falls back to fuzzing if incomplete. Sampling cannot turn an incomplete search into an exhaustive one. Combined counters sum both runs; maxima take the larger value from either run.
 
 | Intent | Rust (`VerifyResultExt`) | Python | TypeScript |
 | --- | --- | --- | --- |

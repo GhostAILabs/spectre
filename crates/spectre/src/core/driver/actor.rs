@@ -14,6 +14,7 @@ use super::{
 /// Explicitly distinguishes an accepted transition (`accepted == true`, even when
 /// `effects` is empty) from a rejected transition (`accepted == false`, where
 /// [`Machine::transition`] returned `None` and the actor's state was left untouched).
+#[non_exhaustive]
 pub struct StepOutcome<M: Machine> {
     /// `true` if [`Machine::transition`] returned `Some((next, effects))`,
     /// `false` if it returned `None` (event rejected / ignored).
@@ -100,11 +101,6 @@ impl<M: Machine, D> Actor<M, D> {
         &self.ctx
     }
 
-    /// Returns a mutable reference to the machine context.
-    pub fn ctx_mut(&mut self) -> &mut M::Ctx {
-        &mut self.ctx
-    }
-
     /// Consumes the actor and returns the current machine state.
     pub fn into_state(self) -> M::State {
         self.state
@@ -188,6 +184,24 @@ impl<M: Machine> Actor<M, ()> {
     ///
     /// When [`Machine::transition`] returns `None`, `self.state` is left untouched in place
     /// and `StepOutcome { accepted: false, effects: Vec::new() }` is returned.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+    /// # use count::*;
+    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+    /// use spectre::Actor;
+    ///
+    /// let mut actor = Actor::<Count>::standalone(N(0), ());
+    /// let outcome = actor.step(&2);
+    /// assert!(outcome.accepted);
+    /// assert_eq!(outcome.effects, [2]);
+    ///
+    /// let rejected = actor.step(&2); // 2 + 2 overshoots 3
+    /// assert!(!rejected.accepted && rejected.effects.is_empty());
+    /// assert_eq!(actor.state(), &N(2));
+    /// ```
     pub fn step(&mut self, event: &M::Event) -> StepOutcome<M> {
         match M::transition(&self.state, event, &self.ctx) {
             Some((next, effects)) => {

@@ -285,7 +285,7 @@ pub(super) type IntervalEnv = BTreeMap<String, Interval>;
 
 /// Lightweight step & wall-clock budget threaded through recursive interval
 /// evaluation and refinement so deeply nested branching formulas (`implies`,
-/// `ite`) never hang past `SmtConfig::timeout_ms`.
+/// `ite`) never hang past `SmtConfig::timeout`.
 pub(super) struct WorkBudget {
     steps: usize,
     max_steps: usize,

@@ -64,7 +64,7 @@ three languages, look for a [shared test case](conformance/spec.json) to extend.
 | Core drivers and actors | `core/driver/` (`mod.rs`, `actor.rs`) |
 | Core multi-machine systems and networks | `core/system.rs` |
 | Core verification API, rules (Layer 0), and engine | `core/verify/` (`proof.rs`, `report.rs`, `rules/`, `engine/`) |
-| Core symbolic proofs and dual-mode types | `core/smt/` (`proof.rs`, `backend.rs`, `types.rs`) |
+| Core symbolic proofs and dual-mode types | `core/smt/` (`proof/`, `backend.rs`, `types.rs`) |
 | Utility drivers (`FnDriver`, `ReconcileDriver`) | `util/driver.rs` |
 | Utility network presets (`clean`, `flaky`, `chaos`) | `util/network.rs` |
 | Utility lock-order checker | `util/concurrency.rs` |

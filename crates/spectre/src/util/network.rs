@@ -1,4 +1,12 @@
 //! Preset [`crate::Network`] configurations for common testing profiles.
+//!
+//! ```
+//! use spectre::util::network;
+//!
+//! assert_eq!(network::clean(), spectre::Network::new());
+//! assert!(network::flaky().drop_rate() > 0.0 && network::flaky().crash_rate() == 0.0);
+//! assert!(network::chaos().crash_rate() > 0.0 && network::chaos().partition_rate() > 0.0);
+//! ```
 
 use crate::Network;
 

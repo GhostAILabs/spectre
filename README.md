@@ -48,7 +48,7 @@ Spectre finds a counterexample in two steps:
 
 ```text
 verification failed with violation:
-FAIL [post] viewers never emit WriteOk: viewers never emit WriteOk
+FAIL [post] viewers never emit WriteOk
   init: SignedOut [phase: SignedOut]
   1. LoginViewer -> Viewer [phase: Viewer]
   2. Write -> Viewer [phase: Viewer]  <-- violated `viewers never emit WriteOk`
@@ -118,30 +118,3 @@ These commands install published alphas. **For the APIs and examples on `main`, 
 | Inventory Management | [Rust (`smt`)](examples/rust/inventory_management/inventory_management.rs) | [Python](examples/python/inventory_management/inventory_management.py) | [TypeScript](examples/typescript/inventory_management/inventory_management.ts) |
 
 [Apache-2.0 license](LICENSE)
-
-<!-- crates/spectre/tests/readme_quickstart.rs still checks these two lines from the old retry example.
-Remove when that test covers the access-control example instead.
-let proof = Proof::new(Job::Running(0), |_| vec![Event::Retry, Event::Finish], rules);
-let report = proof.verify(100).assert_ok();
--->
-
-<!-- Generated fixture for readme_mermaid_matches_phase_graph. Only the payments example displays the graph. -->
-<div data-phase-graph="
-```mermaid
-stateDiagram-v2
-    [*] --> Draft
-    Draft --> Authorizing: Submit
-    Draft --> Cancelled: Cancel
-    Authorizing --> Authorizing: AuthFail
-    Authorizing --> Cancelling: Cancel
-    Authorizing --> Captured: AuthOk
-    Authorizing --> Cancelled: AuthFail
-    Cancelling --> Cancelling: VoidFailed
-    Cancelling --> Captured: AuthOk
-    Cancelling --> Cancelled: VoidSucceeded
-    Captured --> Captured: Refund
-    Captured --> Refunded: Refund
-    Refunded --> [*]
-    Cancelled --> [*]
-```
-"></div>

@@ -418,6 +418,11 @@ impl PyVerifyReport {
             if !report.ok {
                 return Err(PyAssertionError::new_err(report.format_pretty()));
             }
+            if report.states_explored == 0 {
+                return Err(PyAssertionError::new_err(
+                    "Spectre: verification explored 0 states (no initial seeds or max_states == 0)",
+                ));
+            }
             if exhaustive && !report.exhaustive {
                 return Err(PyAssertionError::new_err(format!(
                     "Spectre: exhaustive verification required (no violation found, but exploration did not saturate):\n{}",

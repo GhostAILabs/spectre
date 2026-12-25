@@ -165,13 +165,12 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use crate::bfs::{GridState, PipelineState};
-    use spectre::assert_verified;
     #[cfg(feature = "smt")]
     use spectre::smt::SmtOutcome;
     #[cfg(feature = "smt")]
     use spectre::smt::backend::BuiltIn;
     use spectre::verify::engine::{verify, verify_parallel};
-    use spectre::verify::{RuleSet, VerifyConfig};
+    use spectre::verify::{RuleSet, VerifyConfig, VerifyResultExt};
 
     use crate::bfs::{
         AcyclicPipeline, Grid, LIVENESS_SIDE, Payment, PipelinePhase, fuzz_stress,
@@ -184,16 +183,14 @@ mod tests {
     #[test]
     fn dogfood_payment_saga_safety_and_liveness() {
         let rules = payment_rules();
-        let report = assert_verified!(
-            verify::<Payment, _>(
-                &[Payment::Pending],
-                &(),
-                &rules,
-                payment_events,
-                VerifyConfig::exhaustive(50),
-            ),
-            exhaustive
-        );
+        let report = verify::<Payment, _>(
+            &[Payment::Pending],
+            &(),
+            &rules,
+            payment_events,
+            VerifyConfig::exhaustive(50),
+        )
+        .assert_ok();
         assert_eq!(report.states_explored, 23);
         assert_eq!(report.transitions_explored, 23);
     }
@@ -226,16 +223,14 @@ mod tests {
             .terminal_immutable()
             .can_always_reach_terminal();
 
-        let report = assert_verified!(
-            verify::<AcyclicPipeline, _>(
-                &[PipelineState(0, 0)],
-                &LIVENESS_SIDE,
-                &rules,
-                |_| vec![0, 1],
-                VerifyConfig::exhaustive(10_000),
-            ),
-            exhaustive
-        );
+        let report = verify::<AcyclicPipeline, _>(
+            &[PipelineState(0, 0)],
+            &LIVENESS_SIDE,
+            &rules,
+            |_| vec![0, 1],
+            VerifyConfig::exhaustive(10_000),
+        )
+        .assert_ok();
         assert_eq!(report.states_explored, 10_000);
         assert_eq!(report.transitions_explored, 19_800);
     }
@@ -251,26 +246,22 @@ mod tests {
                     Err(format!("out of bounds: [{x}, {y}] >= {side}"))
                 }
             });
-        let seq = assert_verified!(
-            verify::<Grid<2>, _>(
-                &[GridState([0, 0])],
-                &side,
-                &rules,
-                |_| vec![0, 1],
-                VerifyConfig::exhaustive(400),
-            ),
-            exhaustive
-        );
-        let par = assert_verified!(
-            verify_parallel::<Grid<2>, _>(
-                &[GridState([0, 0])],
-                &side,
-                &rules,
-                |_| vec![0, 1],
-                VerifyConfig::exhaustive(400),
-            ),
-            exhaustive
-        );
+        let seq = verify::<Grid<2>, _>(
+            &[GridState([0, 0])],
+            &side,
+            &rules,
+            |_| vec![0, 1],
+            VerifyConfig::exhaustive(400),
+        )
+        .assert_ok();
+        let par = verify_parallel::<Grid<2>, _>(
+            &[GridState([0, 0])],
+            &side,
+            &rules,
+            |_| vec![0, 1],
+            VerifyConfig::exhaustive(400),
+        )
+        .assert_ok();
         assert_eq!(seq.states_explored, 400);
         assert_eq!(par.states_explored, seq.states_explored);
         assert_eq!(par.transitions_explored, seq.transitions_explored);

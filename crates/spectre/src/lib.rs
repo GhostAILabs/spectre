@@ -11,7 +11,7 @@
 //!
 //! | Feature  | Default | Description |
 //! |----------|---------|-------------|
-//! | `derive` | Yes     | Re-exports `#[derive(Phase)]` from `spectre-macros`. |
+//! | `derive` | Yes     | Re-exports `#[derive(Phase)]` and `#[derive(Machine)]` from `spectre-macros` (plus `#[derive(SmtState)]`, `#[derive(SmtEvent)]`, and `#[derive(SmtEnum)]` in `spectre::smt` with `smt`). |
 //! | `verify` | No      | Enables `verify`, `graph`, and `concurrency` model-checking modules. |
 //! | `smt`    | No      | Includes `verify` and enables the symbolic inductive prover (`backend::BuiltIn`, `backend::Z3`, `backend::Cvc5`, or custom `SmtBackend`). |
 //!
@@ -59,13 +59,33 @@
 //! assert_eq!(outcome.effects, vec!["beep"]);
 //! ```
 
+//!
+//! # Verifying
+//!
+//! With the `verify` feature, `verify::Proof` explores every reachable state and checks
+//! each rule in a `verify::RuleSet`:
+//!
+#![cfg_attr(feature = "verify", doc = "```")]
+#![cfg_attr(not(feature = "verify"), doc = "```ignore")]
+//! # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+//! # use count::*;
+//! // `Count`: state `N(u8)`, `u8` increment events, accepted while the total stays <= 3.
+//! use spectre::verify::{Proof, RuleSet, VerifyResultExt};
+//!
+//! let rules = RuleSet::<Count>::new().invariant("at most 3", |s| s.0 <= 3);
+//! let report = Proof::new(N(0), |_: &N| vec![1, 2], rules).verify(100).assert_ok();
+//! assert!(report.exhaustive);
+//! assert_eq!(report.states_explored, 4);
+//! ```
+
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub(crate) mod core;
 pub mod util;
 
-pub use core::driver;
+pub mod driver;
 pub use core::system;
 
 pub use core::driver::{Actor, Driver, DriverError, StepOutcome};
@@ -84,30 +104,49 @@ pub mod prelude {
     };
 
     #[cfg(feature = "derive")]
-    pub use crate::Phase;
-    #[cfg(feature = "derive")]
-    pub use spectre_macros::Machine;
+    #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
+    pub use spectre_macros::{Machine, Phase};
 
     #[cfg(feature = "verify")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
     pub use crate::core::verify::{Proof, RuleSet, VerifyConfig, VerifyResultExt};
 }
 
 #[cfg(feature = "derive")]
+#[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
 pub use spectre_macros::{Machine, Phase};
 
 #[cfg(any(feature = "verify", feature = "smt"))]
 pub(crate) mod fmt_util;
 
 #[cfg(feature = "smt")]
-pub use core::smt;
+#[cfg_attr(docsrs, doc(cfg(feature = "smt")))]
+pub mod smt;
 #[cfg(feature = "verify")]
+#[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
 pub use core::verify;
 #[cfg(feature = "verify")]
+#[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
 pub use core::verify::VerifyResultExt;
+/// Lock-order cycle checking for concurrent machines.
 #[cfg(feature = "verify")]
-pub use util::concurrency;
+#[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
+pub mod concurrency {
+    pub use crate::util::concurrency::*;
+}
 #[cfg(feature = "verify")]
+#[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
 pub use util::verify::graph;
+
+/// Plumbing for Spectre's derive macros and language bindings.
+///
+/// Not public API: exempt from semver and may change in any release.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::core::sampling::select_weighted_event;
+    #[cfg(feature = "smt")]
+    pub use crate::core::smt::internal::{RawSmtProof, SymBool, SymInt};
+}
 
 /// Dispatches [`Machine::transition`] to small per-phase handler functions with
 /// compile-time exhaustiveness and zero runtime overhead.

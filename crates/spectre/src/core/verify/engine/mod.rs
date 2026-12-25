@@ -1,10 +1,9 @@
 //! Low-level verification engine primitives and counterexample trace shrinking.
 //!
-//! Most callers should prefer [`super::Proof::verify`] and
-//! [`super::Proof::verify_from_seeds`].
-//! This module exposes the lower-level multi-seed engine entry points (`verify`,
-//! `verify_with_key`, `verify_parallel`) and trace shrinkers (`shrink_trace`,
-//! `shrink_trace_with_events`) directly for custom harnesses and bindings.
+//! [`super::Proof`] is the one canonical verification API.
+//! This module publicly exposes only the trace shrinkers (`shrink_trace`,
+//! `shrink_trace_with_events`); the multi-seed engine entry points are
+//! `#[doc(hidden)]` plumbing for the language bindings, exempt from semver.
 
 pub(crate) mod bfs;
 pub(crate) mod fuzz;
@@ -86,7 +85,27 @@ fn dispatch_verify_mode<M: Machine>(
     run_fuzz: impl FnOnce(FuzzOptions, FxHashSet<MachinePhase<M>>) -> SeededRunResult<M>,
     shrink: impl Fn(usize, Box<Violation<M>>) -> Box<Violation<M>>,
 ) -> VerifyResult<M> {
-    let seeds_empty = seeds.is_empty();
+    if let Mode::Fuzz {
+        iterations,
+        max_steps,
+        ..
+    } = config.mode
+    {
+        // `Mode::Fuzz { .. }` literals bypass the `VerifyConfig::fuzz` constructor checks.
+        assert!(iterations > 0, "Mode::Fuzz requires iterations > 0");
+        assert!(max_steps > 0, "Mode::Fuzz requires max_steps > 0");
+    }
+    if seeds.is_empty() {
+        // Nothing was explored: never claim an exhaustive proof (`assert_ok` rejects 0 states).
+        let mut report = VerifyReport {
+            assumptions: rules.assumption_names(),
+            fuzz_only: matches!(config.mode, Mode::Fuzz { .. }),
+            ..VerifyReport::default()
+        };
+        // Still lint: no rule was triggered and liveness was not checked.
+        rules.run_lints(&mut report, &Default::default());
+        return Ok(report);
+    }
     let (mut report, diag) = match VerifyPlan::from(config) {
         VerifyPlan::Exhaustive {
             max_states,
@@ -132,7 +151,7 @@ fn dispatch_verify_mode<M: Machine>(
                 Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
             };
 
-            if bfs_report.exhaustive || seeds_empty {
+            if bfs_report.exhaustive {
                 (bfs_report, bfs_diag)
             } else {
                 let fuzz_opts = FuzzOptions {
@@ -143,7 +162,7 @@ fn dispatch_verify_mode<M: Machine>(
                 let (fuzz_report, fuzz_phases, fuzz_diag) = match run_fuzz(fuzz_opts, bfs_phases) {
                     Ok(res) => res,
                     Err((seed_idx, mut violation)) => {
-                        violation.states_explored += bfs_report.states_explored;
+                        violation.states_explored = bfs_report.states_explored;
                         violation.transitions_explored += bfs_report.transitions_explored;
                         return Err(shrink(seed_idx, violation));
                     }
@@ -158,8 +177,15 @@ fn dispatch_verify_mode<M: Machine>(
                         .and_modify(|v| *v = (*v).max(val))
                         .or_insert(val);
                 }
+                let mut counters = bfs_report.counters;
+                for (name, val) in fuzz_report.counters {
+                    let total = counters.entry(name).or_insert(0);
+                    *total = total.saturating_add(val);
+                }
                 let combined = VerifyReport {
-                    states_explored: bfs_report.states_explored + fuzz_report.states_explored,
+                    // Unique BFS states only: fuzz walks revisit states, so their step
+                    // count is reported via `transitions_explored` instead.
+                    states_explored: bfs_report.states_explored,
                     transitions_explored: bfs_report.transitions_explored
                         + fuzz_report.transitions_explored,
                     phases_reached: reached_phases.len(),
@@ -168,7 +194,7 @@ fn dispatch_verify_mode<M: Machine>(
                     reached_phases,
                     dead_end_states: bfs_report.dead_end_states,
                     max_branching: bfs_report.max_branching.max(fuzz_report.max_branching),
-                    counters: bfs_report.counters,
+                    counters,
                     maxima,
                     assumptions: rules.assumption_names(),
                     lints: bfs_report.lints,
@@ -182,10 +208,7 @@ fn dispatch_verify_mode<M: Machine>(
 
     report.assumptions = rules.assumption_names();
     if report.violation.is_none() {
-        if !seeds_empty
-            && report.transitions_explored == 0
-            && !seeds.iter().all(HasPhase::is_terminal)
-        {
+        if report.transitions_explored == 0 && !seeds.iter().all(HasPhase::is_terminal) {
             report.lints.push(LintWarning {
                 rule: "empty_exploration".to_owned(),
                 message: "0 transitions explored — check that your events generator returns events for the initial state"
@@ -245,6 +268,7 @@ where
 /// - [`Mode::Fuzz`]: runs deterministic random-walk fuzzing only (skips BFS).
 ///
 /// Any violation is shrunk against its originating seed before being returned.
+#[doc(hidden)]
 pub fn verify<M, F>(
     seeds: &[M::State],
     ctx: &M::Ctx,
@@ -277,6 +301,7 @@ where
 /// Transitions, [`RuleSet`] checks (invariants, phase-scoped rules, liveness), and
 /// counterexample shrinking still operate on the full `M::State`. Only abstract
 /// fields that do not affect verified transitions or rules.
+#[doc(hidden)]
 pub fn verify_with_key<M, F, K, KF>(
     seeds: &[M::State],
     ctx: &M::Ctx,
@@ -287,8 +312,8 @@ pub fn verify_with_key<M, F, K, KF>(
 ) -> VerifyResult<M>
 where
     M: Machine,
-    M::Event: core::fmt::Debug,
-    M::Effect: core::fmt::Debug,
+    M::Event: PartialEq,
+    M::Effect: PartialEq,
     F: Fn(&M::State) -> Vec<M::Event>,
     K: Eq + Hash,
     KF: Fn(&M::State) -> K,
@@ -313,6 +338,7 @@ where
 /// `Mode::Auto`) and partitioned multi-worker exploration for fuzzing (`Mode::Fuzz` /
 /// `Mode::Auto` fallback). Any violation is shrunk against its originating seed before
 /// being returned.
+#[doc(hidden)]
 pub fn verify_parallel<M, F>(
     seeds: &[M::State],
     ctx: &M::Ctx,

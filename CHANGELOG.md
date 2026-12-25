@@ -6,10 +6,34 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ### Changed
 
+- **Sealed API**: `Network` fields are private (read via `drop_rate()`, `duplicate_rate()`, `reorder_enabled()`, `crash_rate()`, `partition_rate()`, `in_flight_limit()`, `fault_limit()`); `StepOutcome`, `SystemEvent`, `SystemEventKind`, `SystemState`, `NodeState`, `Envelope`, `SystemContext`, `FuzzRepro`, `ReplayOutcome`, `ReconcileOutcome`, `Cycle`, `SmtFieldSpec`, `SymbolicEvent` (build the last two with `::new`), and the `Mode::Fuzz` / `Mode::Exhaustive` variants are `#[non_exhaustive]` (build modes with `VerifyConfig::fuzz` / `VerifyConfig::exhaustive`); `verify::engine::{verify, verify_with_key, verify_parallel}` are `#[doc(hidden)]` binding plumbing, with `Proof` the canonical API; `spectre::util::concurrency` is gone (use `spectre::concurrency`).
+- **Solver installer moved out of `spectre-fsm`** (breaking, Rust): `Z3::ensure_installed` / `Cvc5::ensure_installed` and `SmtBackendError` are gone from the core crate, which now ships no downloader code. The workspace crate `spectre-smt-install` provides `ensure_z3` / `ensure_cvc5` returning a typed `InstallError`; Python and TypeScript `ensure_installed` are unchanged.
+- **Typed SMT phase and timeout** (breaking, Rust): `SmtOutcome::Counterexample` / `SmtOutcome::Unknown` carry `phase: SmtPhase` (`Validation`, `Init`, `Base`, `Step(transition)`) instead of a `String`; `Display` keeps the `"base"` / `"step:<transition>"` text, so pretty, compact and JSON reports are unchanged. `SmtConfig::timeout_ms: u64` is now `SmtConfig::timeout: Duration`, set with `with_timeout(Duration)` in place of `with_timeout_ms`. Python `timeout_ms` and TypeScript `timeoutMs` are unchanged.
+- **`Machine::Ctx` is immutable**: `Actor::ctx_mut` and `ReconcileDriver::ctx_mut` are removed.
+- **Failure lines**: a bool-returning rule whose message equals its name prints the name once (`FAIL [post] viewers never emit WriteOk`).
+- **Actor defaults** (breaking, Python/TypeScript): `machine.actor()` no longer checks safety rules on every step, matching Rust's `Actor`. Opt in with `check_rules=True` / `{ checkRules: true }`; `replay` still checks rules.
+- **Rust API surface**: binding plumbing (`smt::__internal`, `system::select_weighted_event`) moved to the hidden, semver-exempt `spectre::__private`; `system::{canonicalize_network, canonical_pair, is_partitioned_pair}` are now crate-private.
+- **`VerifyConfig::from(0usize)`** no longer panics; a zero cap explores nothing and reports non-exhaustive.
 - **Unified verification naming** (#14, #15): standardize around `Proof` / `SmtProof` / `assert_ok()` (and `assert_ok_bounded()`), removing `verify::Runner` and standalone `Actor::drive` / `try_drive` / `run_async`.
+
+### Removed
+
+- **`KeyedProof`** (breaking, Rust): `proof.state_key(...)` now returns `Proof<M, F, KF>`, the same type with the key attached. Rename any spelled-out `KeyedProof<M, F, KF>` to `Proof<M, F, KF>`.
+- **`assert_verified!`**: use `.assert_ok()` / `.assert_ok_bounded()`. The macro's `exhaustive` form passed vacuously on empty seeds.
+
+### Fixed
+
+- **Verifier soundness**: `Mode::Auto` keeps fuzz-phase `counters` and reports `states_explored` as unique BFS states only; empty seeds never report `exhaustive` and still emit lints (skipped liveness, untriggered rules); `Mode::Fuzz` / `Mode::Exhaustive` are `#[non_exhaustive]` variants and `Network` fields are private, so zero-iteration fuzz modes and out-of-range rates cannot be constructed.
+- **Replay diagnostics**: `Proof::replay` and `RuleSet::check_trace` share one checked loop whose violations populate `steps`, so `initial_state()` and pretty/JSON output show the real starting state and trajectory.
+- **`Proof::graph` honors `assume`**: assumed-away events no longer add phases or edges that verification never explores.
+- **Python zero-budget runs**: `report.assert_ok(...)` rejects a report that explored 0 states (such as `verify(0)`), even with `exhaustive=False`, matching Rust `assert_ok_bounded()`.
+- **`state_key` soundness check** compares events and effects with `PartialEq` instead of `Debug` output; a keyed `Proof::verify` now requires `Event: PartialEq` and `Effect: PartialEq` rather than `Debug`.
+- **SMT installer**: downloads time out after 300s, the install lock is only released by its owner and is refreshed while an install runs (a live install is never reclaimed as stale), cache paths are made absolute and must be UTF-8, and `Z3::default()` / `Cvc5::default()` no longer spawn `--version` subprocesses.
+- **TypeScript**: sparse array holes and explicit `undefined` elements no longer share a canonical state encoding.
 
 ### Added
 
+- **`Proof::verify_parallel`**: parallel BFS directly on `Proof`, same report as `Proof::verify`.
 - **Proof assumptions** (#16): add `.assume(name, ...)` and `report.assumptions` across explicit-state BFS and SMT proofs.
 - **Cross-language API parity & PEP 484 generics** (#17): add full generic typing in Python (`__init__.pyi`), lock cross-language API surface parity in `conformance/api_surface.json`, and enforce it in CI via `scripts/check_api_parity.py`.
 - **Dual-mode SMT machine types & `SmtProof::for_machine`** (#21): add `smt::{I64, U64, I32, U32, Int, Bool, Enum, Step, when, when_with, run}`, `#[derive(SmtEnum, SmtState, SmtEvent)]` (Rust), and `SmtProof::for_machine` / `SmtProof.forMachine` across Rust, Python, and TypeScript so one `Machine` runs in `Actor`, BFS `Proof`, and inductive `SmtProof` without a separate symbolic mirror (replacing `check_conformance`).
@@ -29,9 +53,9 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 - **Examples**: add the distributed-contention `multi_service_world`, `inventory_management`, and unified BFS+SMT `concurrent_payments` examples across Rust, Python, and TypeScript.
 - **Release automation**: add idempotent multi-registry release workflow and fix Linux sdist packaging.
 
-## [0.0.1-alpha.2] - Unreleased
+## [0.0.1-alpha.2] - 2026-12-23
 
-## [0.0.1-alpha.1] - 2026-04-12
+## [0.0.1-alpha.1] - 2026-12-23
 
 ### Added
 

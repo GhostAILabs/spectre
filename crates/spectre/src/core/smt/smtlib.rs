@@ -670,11 +670,11 @@ impl Drop for PersistentSolverSession {
 
 fn format_spawn_error(program: &str, e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::NotFound && program == "z3" {
-        return "z3 not found on PATH; call `Z3::ensure_installed()`, install z3 (e.g. `brew install z3` or `apt install z3`), or fall back to VerifyConfig::fuzz(...)"
+        return "z3 not found on PATH; set SPECTRE_Z3_BIN, install z3 (e.g. `brew install z3` or `apt install z3`), or fall back to VerifyConfig::fuzz(...)"
             .to_string();
     }
     if e.kind() == std::io::ErrorKind::NotFound && program == "cvc5" {
-        return "cvc5 not found on PATH; call `Cvc5::ensure_installed()`, install cvc5 (e.g. `brew install cvc5`), or fall back to VerifyConfig::fuzz(...)"
+        return "cvc5 not found on PATH; set SPECTRE_CVC5_BIN, install cvc5 (e.g. `brew install cvc5`), or fall back to VerifyConfig::fuzz(...)"
             .to_string();
     }
     format!("failed to spawn solver '{program}': {e}")

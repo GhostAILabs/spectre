@@ -276,7 +276,7 @@ class Actor:
         phase: Callable[[Any], Any] | None = None,
         terminal: Callable[[Any], bool] | None = None,
         history_limit: int = 1024,
-        check_rules: bool = True,
+        check_rules: bool = False,
         max_effect_steps: int = DEFAULT_MAX_EFFECT_STEPS,
     ) -> None:
         explicit_terminal = terminal

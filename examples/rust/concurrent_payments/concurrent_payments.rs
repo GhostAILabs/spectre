@@ -16,9 +16,11 @@
 //!   execution lengths, and refute a buggy unguarded `settle_unguarded` transition with a
 //!   concrete relational counterexample.
 
+use std::time::Duration;
+
 use spectre::smt::backend::{BuiltIn, Cvc5, SmtBackend, Z3};
 use spectre::smt::{
-    self, SmtConfig, SmtEvent, SmtOutcome, SmtProof, SmtProofBuilder, SmtState, Symbolic,
+    self, SmtConfig, SmtEvent, SmtOutcome, SmtPhase, SmtProof, SmtProofBuilder, SmtState, Symbolic,
 };
 use spectre::{Actor, HasPhase, Machine, Phase};
 const MAX_ATTEMPTS: u8 = 2;
@@ -332,7 +334,8 @@ fn resolve_z3() -> Option<Z3> {
         Some(default)
     } else if std::env::var("SPECTRE_REQUIRE_Z3").as_deref() == Ok("1") {
         Some(
-            Z3::ensure_installed()
+            spectre_smt_install::ensure_z3(Z3::cached_binary_path())
+                .map(Z3::with_binary)
                 .expect("SPECTRE_REQUIRE_Z3=1 is set, but `z3` could not be located or installed"),
         )
     } else {
@@ -346,9 +349,11 @@ fn resolve_cvc5() -> Option<Cvc5> {
         Some(default)
     } else if std::env::var("SPECTRE_REQUIRE_CVC5").as_deref() == Ok("1") {
         Some(
-            Cvc5::ensure_installed().expect(
-                "SPECTRE_REQUIRE_CVC5=1 is set, but `cvc5` could not be located or installed",
-            ),
+            spectre_smt_install::ensure_cvc5(Cvc5::cached_binary_path())
+                .map(Cvc5::with_binary)
+                .expect(
+                    "SPECTRE_REQUIRE_CVC5=1 is set, but `cvc5` could not be located or installed",
+                ),
         )
     } else {
         None
@@ -359,7 +364,7 @@ fn assert_relational_backend<B: SmtBackend>(
     backend: &B,
     expected_method: &'static str,
 ) -> (spectre::smt::SmtReport, spectre::smt::SmtReport) {
-    let cfg = SmtConfig::default().with_timeout_ms(5_000);
+    let cfg = SmtConfig::default().with_timeout(Duration::from_secs(5));
 
     let ledger = payment_ledger_conservation_proof().verify_with(backend, cfg.clone());
     assert_eq!(
@@ -372,7 +377,7 @@ fn assert_relational_backend<B: SmtBackend>(
     let buggy = buggy_payment_settle_proof().verify_with(backend, cfg);
     match &buggy.outcome {
         SmtOutcome::Counterexample { phase, values, .. } => {
-            assert_eq!(phase, "step:SettleUnguarded");
+            assert_eq!(*phase, SmtPhase::Step("SettleUnguarded".to_string()));
             let reserved = values["reserved"];
             let amount = *values
                 .iter()
@@ -623,11 +628,6 @@ mod tests {
             .graph()
             .to_mermaid();
         let expected = format!("```mermaid\n{mermaid}```");
-        let root_readme = include_str!("../../../README.md").replace("\r\n", "\n");
-        assert!(
-            root_readme.contains(&expected),
-            "README.md Mermaid diagram drifted from PhaseGraph::to_mermaid():\n{expected}"
-        );
         let example_readme = include_str!("README.md").replace("\r\n", "\n");
         assert!(
             example_readme.contains(&expected),

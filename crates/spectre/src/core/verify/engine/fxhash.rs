@@ -77,7 +77,6 @@ impl Hasher for FxHasher {
 
 pub(crate) type FxBuildHasher = BuildHasherDefault<FxHasher>;
 pub(crate) type FxHashSet<T> = HashSet<T, FxBuildHasher>;
-#[allow(dead_code)]
 pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
 #[cfg(test)]

@@ -12,8 +12,7 @@ use std::collections::VecDeque;
 
 use spectre::concurrency::check_lock_order;
 use spectre::driver::fn_driver;
-use spectre::verify::engine::verify_parallel;
-use spectre::verify::{Proof, RuleSet, VerifyConfig, VerifyResultExt};
+use spectre::verify::{Mode, Proof, RuleSet, VerifyConfig, VerifyResultExt};
 use spectre::{Actor, Machine, Phase};
 
 // Exact README `Job` machine
@@ -79,17 +78,35 @@ fn ruleset_works_with_verify_and_verify_parallel() {
     let proof = Proof::new(Job::Running(0), job_events, job_rules());
 
     let seq = proof.verify(100).expect("sequential verify must pass");
-    let par = verify_parallel(
-        &[Job::Running(0)],
-        &(),
-        &job_rules(),
-        job_events,
-        VerifyConfig::exhaustive(100),
-    )
-    .expect("parallel verify must pass");
+    let par = proof
+        .verify_parallel(100)
+        .expect("parallel verify must pass");
 
     assert!(seq.exhaustive);
     assert_eq!(seq, par);
+
+    // Counterexamples match too.
+    let rules = || job_rules().invariant("never_retried", |s| *s != Job::Running(1));
+    let broken = Proof::new(Job::Running(0), job_events, rules());
+    let seq_err = broken.verify(100).unwrap_err();
+    let par_err = broken.verify_parallel(100).unwrap_err();
+    assert_eq!(seq_err.trace, vec![Event::Retry]);
+    assert_eq!(par_err, seq_err);
+}
+
+#[test]
+fn usize_zero_converts_without_panicking_and_proves_nothing() {
+    let config = VerifyConfig::from(0);
+    assert!(matches!(
+        config.mode,
+        Mode::Exhaustive { max_states: 0, .. }
+    ));
+
+    let proof = Proof::new(Job::Running(0), job_events, job_rules());
+    for report in [proof.verify(0).unwrap(), proof.verify_parallel(0).unwrap()] {
+        assert_eq!(report.states_explored, 0);
+        assert!(!report.exhaustive, "0 explored states is not a proof");
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -203,10 +220,38 @@ fn check_lock_order_reports_exhaustiveness() {
 }
 
 #[test]
-#[should_panic(expected = "verification explored 0 states (no initial seeds provided)")]
+#[should_panic(expected = "verification explored 0 states (no initial seeds or max_states == 0)")]
+fn zero_state_cap_assert_ok_has_clear_panic_message() {
+    let proof = Proof::new(Job::Running(0), job_events, RuleSet::<Job>::new());
+    let _ = proof.verify(0).assert_ok();
+}
+
+#[test]
+#[should_panic(expected = "verification explored 0 states (no initial seeds or max_states == 0)")]
 fn empty_seeds_assert_ok_has_clear_panic_message() {
     let proof = Proof::new(Job::Running(0), job_events, RuleSet::<Job>::new());
+    let report = proof.verify_from_seeds(&[], 100).unwrap();
+    assert!(!report.exhaustive, "0 explored states is not a proof");
+    // The parallel engine agrees on a search that explores nothing.
+    let parallel = proof.verify_parallel(0).unwrap();
+    assert_eq!(parallel, proof.verify(0).unwrap());
+    assert_eq!(
+        (parallel.states_explored, parallel.exhaustive),
+        (report.states_explored, report.exhaustive)
+    );
     let _ = proof.verify_from_seeds(&[], 100).assert_ok();
+}
+
+#[test]
+fn empty_seeds_still_report_skipped_liveness_lint() {
+    let rules = RuleSet::<Job>::new().can_always_reach_terminal();
+    let proof = Proof::new(Job::Running(0), job_events, rules);
+    let report = proof.verify_from_seeds(&[], 100).unwrap();
+    assert!(!report.exhaustive);
+    assert!(
+        report.has_lints(),
+        "an empty search must still say the liveness rule was not checked"
+    );
 }
 
 #[test]

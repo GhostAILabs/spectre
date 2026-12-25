@@ -11,7 +11,7 @@
 use spectre::concurrency::{Cycle, LockOrderReport, check_lock_order};
 use spectre::verify::engine;
 use spectre::verify::rules::ensure;
-use spectre::verify::{Mode, RuleSet, VerifyConfig, VerifyResult, ViolationKind};
+use spectre::verify::{RuleSet, VerifyConfig, VerifyResult, ViolationKind};
 use spectre::{HasPhase, Machine, MachinePhase, Phase};
 
 fn verify<M, F>(
@@ -57,8 +57,8 @@ fn verify_with_key<M, F, K, KF>(
 ) -> VerifyResult<M>
 where
     M: Machine,
-    M::Event: core::fmt::Debug,
-    M::Effect: core::fmt::Debug,
+    M::Event: PartialEq,
+    M::Effect: PartialEq,
     F: Fn(&M::State) -> Vec<M::Event>,
     K: Eq + core::hash::Hash,
     KF: Fn(&M::State) -> K,
@@ -823,11 +823,7 @@ fn stat_trackers_are_deterministic_across_seq_parallel_keyed_and_visible_to_lint
     assert!(json.contains("\"maxima\":{\"max_bucket_id\":159,\"max_weight\":7}"));
 
     // Fuzz mode determinism between single-threaded and parallel fuzzing.
-    let fuzz_cfg = VerifyConfig::from(Mode::Fuzz {
-        iterations: 256,
-        max_steps: 8,
-        rng_seed: 0xDEAD_BEEF,
-    });
+    let fuzz_cfg = VerifyConfig::fuzz(256, 8, 0xDEAD_BEEF);
     let fuzz_seq = verify(&GridState::Start, &(), &rules, wide_grid_events, fuzz_cfg)
         .expect("seq fuzz must pass");
     let fuzz_par = verify_parallel(&GridState::Start, &(), &rules, wide_grid_events, fuzz_cfg)
@@ -1204,7 +1200,7 @@ fn warn_dead_ends_emits_skipped_warning_in_fuzz_mode() {
 }
 
 #[test]
-fn mode_auto_does_not_mix_fuzz_counters_into_bfs_counters() {
+fn mode_auto_merges_fuzz_counters_and_reports_unique_bfs_states() {
     let rules = RuleSet::<ChainMachine>::new()
         .count_transitions("steps", |_, _, _, _| true)
         .track_max("max_state", |&s| u64::from(s.0));
@@ -1236,8 +1232,13 @@ fn mode_auto_does_not_mix_fuzz_counters_into_bfs_counters() {
         auto.transitions_explored > bfs_only.transitions_explored,
         "Mode::Auto must have executed fuzz fallback"
     );
-    // BFS transition counters must NOT be inflated by fuzz steps!
-    assert_eq!(auto.counters, bfs_only.counters);
+    // Every transition increments `steps`: the fuzz phase's increments must not be dropped.
+    assert_eq!(
+        auto.counters.get("steps"),
+        Some(&(auto.transitions_explored as u64))
+    );
+    // Fuzz walks revisit states, so only the deduplicated BFS states are reported.
+    assert_eq!(auto.states_explored, bfs_only.states_explored);
     // Maxima still merges fuzz maxima with `max` (fuzz reaches up to DEFAULT_FUZZ_MAX_STEPS = 64).
     assert!(
         auto.maxima.get("max_state").copied().unwrap_or(0)

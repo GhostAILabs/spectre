@@ -8,7 +8,7 @@ Review the machine's decisions separately from the driver's I/O. A useful handof
 
 1. **Humans author or review the `Machine` and its proof.** Agree on the state, events, effects and rules. Check that the event generator includes failures and retries the real system can deliver. Review what the proof assumes, not just whether it passed.
 2. **The agent writes and iterates on the `Driver`.** Put socket reads, database calls and provider adapters here. Translate outcomes into events and execute only the effects the machine requests. Integration-test delivery, retries and recovery.
-3. **Run the pair as an `Actor`.** Use the same pure transition in production and verification. Rust's actor runs without rules. Python and TypeScript actors created by `machine.actor()` check safety rules by default, not reachability. A proof that the machine emits one charge cannot stop a driver from submitting it twice.
+3. **Run the pair as an `Actor`.** Use the same pure transition in production and verification. The actor runs without rules in every language. Python and TypeScript can opt in to safety-rule checks, not reachability, with `machine.actor(check_rules=True)` (`{ checkRules: true }`). A proof that the machine emits one charge cannot stop a driver from submitting it twice.
 
 For example, a timeout after sending a charge is not evidence that the provider rejected it. If the distinction affects whether another charge is allowed, model it explicitly. Ask the agent to bring that decision back for review rather than adding a retry inside the driver.
 

@@ -46,7 +46,7 @@ console.assert(!actor.step("retry").accepted);
 
 `machine.verify(100).assertOk()` throws if a rule breaks, the search stops before covering every reachable state, or any lint warning fires. Change `< 2` to `<= 2` to see the three retries that break the limit.
 
-`actor.step(event)` returns a `StepOutcome` with `accepted`, `state` and `effects`. Use `postAccepted` instead of `post` to skip rejected events. For I/O, `await machine.actor(driver)` runs the same machine with a `Driver` that supplies events via `nextEvent(state)` and performs effects via `handle(effect)`.
+`actor.step(event)` returns a `StepOutcome` with `accepted`, `state` and `effects`. Like Rust's `Actor`, it only runs transitions; pass `machine.actor({ checkRules: true })` to check safety rules on every step. Use `postAccepted` instead of `post` to skip rejected events. For I/O, `await machine.actor(driver)` runs the same machine with a `Driver` that supplies events via `nextEvent(state)` and performs effects via `handle(effect)`.
 
 ## State identity
 

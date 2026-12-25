@@ -24,9 +24,13 @@ use std::collections::BTreeMap;
 use crate::{HasPhase, Machine, MachinePhase};
 
 use super::engine::fxhash::FxHashMap;
-use super::report::{LintWarning, VerifyReport, Violation, ViolationKind};
+use super::report::{LintWarning, TraceStep, VerifyReport, Violation, ViolationKind};
 
-pub use crate::util::verify::rules::ensure;
+/// Returns `Ok(())` when `cond` is true, or `Err(msg)` otherwise.
+#[inline]
+pub fn ensure<E>(cond: bool, msg: E) -> Result<(), E> {
+    if cond { Ok(()) } else { Err(msg) }
+}
 
 /// Outcome returned by a [`RuleSet`] invariant, pre-condition, or post-condition closure.
 ///
@@ -184,7 +188,7 @@ impl RunDiagnostics {
 /// stat trackers, and lint hooks for a [`Machine`].
 ///
 /// Rule closures are `Send + Sync`, so the same `RuleSet` works with both
-/// single-threaded [`super::engine::verify`] and multi-threaded [`super::engine::verify_parallel`].
+/// single-threaded [`super::Proof::verify`] and multi-threaded [`super::Proof::verify_parallel`].
 ///
 /// # Example
 ///
@@ -634,27 +638,73 @@ impl<M: Machine> RuleSet<M> {
 
     /// Replay `trace` from `init`, checking invariants and every step.
     ///
-    /// On failure, returns the [`Violation`] with the exact prefix trace that triggered it.
+    /// On failure, returns the [`Violation`] with the exact prefix trace that triggered it and
+    /// the checked trajectory in [`Violation::steps`].
     pub fn check_trace(
         &self,
         init: &M::State,
         trace: &[M::Event],
         ctx: &M::Ctx,
     ) -> Result<M::State, Box<Violation<M>>> {
-        self.check_invariants(init)?;
+        self.replay(init, trace, ctx, drop)
+    }
 
+    /// The one checked replay loop behind [`RuleSet::check_trace`] and `Proof::replay_from`:
+    /// returns the final state, handing each accepted step's effects to `on_effects`.
+    pub(crate) fn replay(
+        &self,
+        init: &M::State,
+        trace: &[M::Event],
+        ctx: &M::Ctx,
+        mut on_effects: impl FnMut(Vec<M::Effect>),
+    ) -> Result<M::State, Box<Violation<M>>> {
+        self.check_invariants(init)?;
         let mut state = init.clone();
         for (idx, event) in trace.iter().enumerate() {
             match self.check_step(&state, event, ctx) {
-                Ok(Some((next, _))) => state = next,
+                Ok(Some((next, effects))) => {
+                    state = next;
+                    on_effects(effects);
+                }
                 Ok(None) => {}
                 Err(mut violation) => {
                     violation.trace = trace[..=idx].to_vec();
+                    violation.steps = self.trajectory(init, &violation.trace, violation.kind, ctx);
                     return Err(violation);
                 }
             }
         }
-
         Ok(state)
+    }
+
+    /// Rebuild the trajectory of a failed replay, one step per event of the violating prefix
+    /// `trace`. Built only on failure so a passing replay keeps no per-event snapshots. Events
+    /// filtered by an assumption (or rejected by the machine) leave the state unchanged, exactly
+    /// as `check_step` saw them.
+    fn trajectory(
+        &self,
+        init: &M::State,
+        trace: &[M::Event],
+        kind: ViolationKind,
+        ctx: &M::Ctx,
+    ) -> Vec<TraceStep<M>> {
+        let mut state = init.clone();
+        let mut steps = Vec::with_capacity(trace.len());
+        for (idx, event) in trace.iter().enumerate() {
+            // The failing (last) event passed every assumption, since rules only run after
+            // them; it transitions unless a pre-condition blocked it.
+            let applied = if idx + 1 == trace.len() {
+                kind != ViolationKind::PreCondition
+            } else {
+                self.check_assumptions(&state, event)
+            };
+            let (next, effects) = applied
+                .then(|| M::transition(&state, event, ctx))
+                .flatten()
+                .unwrap_or_else(|| (state.clone(), Vec::new()));
+            let prev = core::mem::replace(&mut state, next.clone());
+            steps.push(TraceStep::new(idx + 1, event.clone(), prev, next, effects));
+        }
+        steps
     }
 }

@@ -187,6 +187,7 @@ impl LintWarning {
 }
 
 /// Deterministic fuzzing parameters that reproduce a fuzz-discovered [`Violation`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FuzzRepro {
     /// Number of fuzzing iterations configured.
@@ -198,6 +199,23 @@ pub struct FuzzRepro {
 }
 
 /// Counterexample returned when a verification rule fails.
+///
+/// # Example
+///
+/// ```
+/// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+/// # use count::*;
+/// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+/// use spectre::verify::{Proof, RuleSet, ViolationKind};
+///
+/// let rules = RuleSet::<Count>::new().invariant("below_three", |s| s.0 < 3);
+/// let violation = Proof::new(N(0), |_| vec![1, 2], rules).verify(100).unwrap_err();
+///
+/// assert_eq!(violation.kind, ViolationKind::Invariant);
+/// assert_eq!(violation.rule, "below_three");
+/// assert_eq!(violation.trace.len(), 2); // BFS reports a shortest counterexample
+/// assert_eq!(*violation.state, N(3));
+/// ```
 #[non_exhaustive]
 pub struct Violation<M: Machine> {
     /// Category of rule that failed (invariant, pre-condition, post-condition, or liveness).
@@ -393,13 +411,7 @@ where
     M::Event: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "FAIL [{}] {}: {}",
-            self.kind.as_str(),
-            self.rule,
-            self.message
-        )?;
+        writeln!(f, "{}", failure_header(self))?;
         if self.seed_index > 0 {
             writeln!(f, "  seed #{}", self.seed_index)?;
         }
@@ -430,9 +442,27 @@ where
 }
 
 /// Summary returned when verification completes.
+///
+/// # Example
+///
+/// ```
+/// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+/// # use count::*;
+/// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+/// use spectre::VerifyResultExt;
+/// use spectre::verify::{Proof, RuleSet};
+///
+/// let report = Proof::new(N(0), |_| vec![1, 2], RuleSet::<Count>::new()).verify(100).assert_ok();
+/// assert!(report.is_ok() && report.exhaustive);
+/// assert_eq!((report.states_explored, report.phases_reached), (4, 2));
+/// assert!(report.missing_phases(&[false, true]).is_empty());
+/// ```
 #[non_exhaustive]
 pub struct VerifyReport<M: Machine> {
-    /// Number of unique states explored.
+    /// Number of unique states explored by BFS ([`Mode::Exhaustive`](super::Mode::Exhaustive)
+    /// and [`Mode::Auto`](super::Mode::Auto), whose fuzz fallback adds only to
+    /// `transitions_explored`). In fuzz-only runs (`fuzz_only == true`) nothing is
+    /// deduplicated, so this is the number of state visits: seeds plus random-walk steps.
     pub states_explored: usize,
     /// Number of transitions evaluated against rules.
     pub transitions_explored: usize,
@@ -841,6 +871,21 @@ pub trait VerifyResultExt<M: Machine> {
     /// # Panics
     ///
     /// Panics if verification found a counterexample or explored 0 states.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # mod count { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/count.rs")); }
+    /// # use count::*;
+    /// // `Count`: state `N(u8)`, `u8` increment events, emits the new value, terminal at `N(3)`.
+    /// use spectre::VerifyResultExt;
+    /// use spectre::verify::{Proof, RuleSet, VerifyConfig};
+    ///
+    /// let proof = Proof::new(N(0), |_| vec![1, 2], RuleSet::<Count>::new().terminal_immutable());
+    /// // 50 seeded random walks of up to 8 steps: reproducible, but never exhaustive.
+    /// let report = proof.verify(VerifyConfig::fuzz(50, 8, 42)).assert_ok_bounded();
+    /// assert!(!report.exhaustive);
+    /// ```
     #[track_caller]
     fn assert_ok_bounded(self) -> VerifyReport<M>
     where
@@ -866,13 +911,13 @@ impl<M: Machine> VerifyResultExt<M> for super::VerifyResult<M> {
             report.format_pretty()
         );
         assert!(
+            report.states_explored > 0,
+            "verification explored 0 states (no initial seeds or max_states == 0)"
+        );
+        assert!(
             report.exhaustive,
             "verification did not exhaust state space:\n{}",
             report.format_pretty()
-        );
-        assert!(
-            report.states_explored > 0,
-            "verification explored 0 states (no initial seeds provided)"
         );
         assert!(
             report.lints.is_empty(),
@@ -899,7 +944,7 @@ impl<M: Machine> VerifyResultExt<M> for super::VerifyResult<M> {
         );
         assert!(
             report.states_explored > 0,
-            "verification explored 0 states (no initial seeds provided)"
+            "verification explored 0 states (no initial seeds or max_states == 0)"
         );
         report
     }
@@ -915,14 +960,7 @@ where
     M::Effect: fmt::Debug,
     MachinePhase<M>: fmt::Debug,
 {
-    let mut out = String::new();
-    let _ = write!(
-        out,
-        "FAIL [{}] {}: {}",
-        violation.kind.as_str(),
-        violation.rule,
-        violation.message
-    );
+    let mut out = failure_header(violation);
     if violation.seed_index > 0 {
         let _ = write!(out, "\n  seed #{}", violation.seed_index);
     }
@@ -967,7 +1005,7 @@ where
             }
         }
     } else {
-        // Fallback when `steps` was not populated (e.g. direct `RuleSet::check_trace`).
+        // Fallback when `steps` was not populated (e.g. direct `RuleSet::check_step`).
         let last_idx = violation.trace.len() - 1;
         for (idx, event) in violation.trace.iter().enumerate() {
             let is_last = idx == last_idx;
@@ -989,9 +1027,10 @@ where
         match stats {
             Some((states_explored, exhaustive)) => {
                 let mode = if exhaustive { "exhaustive" } else { "bounded" };
+                let states = plural_states(states_explored);
                 let _ = write!(
                     out,
-                    "\n  note: shrunk from {orig} steps to {step_count} ({states_explored} states explored, {mode})"
+                    "\n  note: shrunk from {orig} steps to {step_count} ({states} explored, {mode})"
                 );
             }
             None => {
@@ -1000,7 +1039,8 @@ where
         }
     } else if let Some((states_explored, exhaustive)) = stats {
         let mode = if exhaustive { "exhaustive" } else { "bounded" };
-        let _ = write!(out, "\n  note: {states_explored} states explored, {mode}");
+        let states = plural_states(states_explored);
+        let _ = write!(out, "\n  note: {states} explored, {mode}");
     }
 
     if let Some(repro) = violation.fuzz_repro {
@@ -1014,15 +1054,22 @@ where
     out
 }
 
+/// `FAIL [kind] rule: message`, printing the rule once when a bool-returning
+/// rule's message is just its own name.
+fn failure_header<M: Machine>(violation: &Violation<M>) -> String {
+    let (kind, rule, message) = (violation.kind.as_str(), &violation.rule, &violation.message);
+    if **message == **rule {
+        format!("FAIL [{kind}] {rule}")
+    } else {
+        format!("FAIL [{kind}] {rule}: {message}")
+    }
+}
+
 fn format_violation_compact<M: Machine>(violation: &Violation<M>) -> String {
     let steps = violation.trace.len();
     let step_word = if steps == 1 { "step" } else { "steps" };
-    let mut out = format!(
-        "FAIL [{}] {}: {} ({steps} {step_word}",
-        violation.kind.as_str(),
-        violation.rule,
-        violation.message
-    );
+    let mut out = failure_header(violation);
+    let _ = write!(out, " ({steps} {step_word}");
     if let Some(orig) = violation.shrunk_from {
         let _ = write!(out, ", shrunk from {orig}");
     }
@@ -1103,31 +1150,12 @@ where
     out.push_str("]}");
 }
 
-/// Assert that a Spectre verification [`crate::verify::VerifyResult`] succeeded,
-/// returning the [`VerifyReport`] on success or panicking with a formatted counterexample.
-///
-/// # Forms
-/// - `assert_verified!(result)` — panics with [`Violation`]'s `Display` output on `Err`.
-/// - `assert_verified!(result, exhaustive)` — also panics if `!report.exhaustive`.
-#[macro_export]
-macro_rules! assert_verified {
-    ($result:expr $(,)?) => {
-        match $result {
-            ::core::result::Result::Ok(report) => report,
-            ::core::result::Result::Err(violation) => {
-                ::std::panic!("{violation}");
-            }
-        }
-    };
-    ($result:expr, exhaustive $(,)?) => {{
-        let report = $crate::assert_verified!($result);
-        if !report.exhaustive {
-            ::std::panic!(
-                "Spectre: exhaustive verification required — no violation found, but exploration stopped at limit ({report})"
-            );
-        }
-        report
-    }};
+fn plural_states(n: usize) -> String {
+    if n == 1 {
+        "1 state".to_string()
+    } else {
+        format!("{n} states")
+    }
 }
 
 #[cfg(test)]
