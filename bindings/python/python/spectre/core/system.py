@@ -43,41 +43,24 @@ def _validate_non_negative_int(name: str, value: int) -> int:
     return value
 
 
-def _type_tag(val: Any, exact: bool = False) -> str:
-    ty = type(val)
-    tag = json.dumps(ty.__module__) + ":" + json.dumps(ty.__qualname__)
-    # Two classes can share `module:qualname` (e.g. created by the same factory
-    # function). With `exact`, the tag also pins the class object itself.
-    return f"{tag}@{id(ty)}" if exact else tag
-
-
-def _has_undeclared_state(val: Any, declared: frozenset[str] | set[str]) -> bool:
-    """True when `val` carries instance state outside the `declared` attribute names.
-
-    Covers both `__dict__` entries (set in `__post_init__`, or `obj.extra = 1`) and
-    filled `__slots__` inherited from any class in the MRO.
-    """
-    inst_dict = getattr(val, "__dict__", None)
-    if inst_dict and any(name not in declared for name in inst_dict):
-        return True
-    for klass in type(val).__mro__:
-        # Slots are found through the descriptors the class actually got, not through
-        # `__slots__`: that attribute may be a one-shot iterator that class creation
-        # already consumed, or may have been reassigned since. Descriptors are stored
-        # under the (already name-mangled) attribute name.
-        for name, descr in vars(klass).items():
-            if not isinstance(descr, types.MemberDescriptorType) or name in declared:
-                continue
-            try:
-                descr.__get__(val, klass)
-            except AttributeError:
-                continue
-            return True
-    return False
-
-
 # Non-dataclass bases known to hold no instance state.
 _STATELESS_BASES: frozenset[type] = frozenset({object, abc.ABC, Generic, Protocol})
+
+
+def _has_undeclared_state(val: Any, declared: Iterable[str]) -> bool:
+    """True when `val` holds a `__dict__` entry or a filled slot outside `declared`."""
+    declared = set(declared)
+    if not declared.issuperset(getattr(val, "__dict__", ())):
+        return True
+    # Slots are found through their descriptors: `__slots__` itself may be a consumed
+    # iterator or have been reassigned since class creation.
+    return any(
+        isinstance(descr, types.MemberDescriptorType)
+        and name not in declared
+        and hasattr(val, name)
+        for klass in type(val).__mro__
+        for name, descr in vars(klass).items()
+    )
 
 
 def _canonical_value_key(
@@ -85,20 +68,22 @@ def _canonical_value_key(
 ) -> str:
     """Deterministic, type-tagged key for an envelope payload.
 
-    Uses the tagging scheme of `bindings/python/src/convert.rs`, but more strictly: only
-    exact builtin containers, enums, plain named tuples, and dataclasses with no state
-    beyond their fields are keyed structurally, so equal keys imply interchangeable
-    values. Anything else falls back to `repr`, which is only good
-    enough for a stable sort order; in that case `opaque[0]` is set so callers never treat
-    two equal keys as proof that the values are identical.
+    Only exact builtins, enums, plain named tuples, and pure dataclass hierarchies with
+    no state beyond their fields are keyed structurally, so equal keys imply
+    interchangeable values. Anything else (subclasses of builtins, custom objects)
+    falls back to `repr`, which is only good enough for a stable sort order, and sets
+    `opaque[0]` so callers never read equal keys as proof of identity.
 
-    `exact_types` adds class identity (`id(type)`) to every type tag. Such keys are only
-    comparable while the keyed values are alive and are not stable across runs, so they
-    are for deduplication, never for ordering.
+    `exact_types` adds `id(type)` to type tags so same-named classes differ. Such keys
+    are for deduplication only: they are not stable across runs.
     """
 
     def key(x: Any) -> str:
         return _canonical_value_key(x, opaque, exact_types)
+
+    def tagged(prefix: str, body: str) -> str:
+        tag = json.dumps(ty.__module__) + ":" + json.dumps(ty.__qualname__)
+        return f"{prefix}:{tag}{f'@{id(ty)}' if exact_types else ''}{body}"
 
     ty = type(val)
     if val is None:
@@ -109,22 +94,12 @@ def _canonical_value_key(
         return f"I:{val}"
     if ty is str:
         return "S:" + json.dumps(val)
-    if isinstance(val, enum.Enum):
-        tag = _type_tag(val, exact_types)
-        if val.name is not None:
-            return f"E:{tag}:{json.dumps(val.name)}"
-        # Unnamed `enum.Flag` combinations have no name; their value tells them apart.
-        return f"E:{tag}:#{key(val.value)}"
-    # Builtins are matched by exact type. A subclass can carry extra state or override
-    # `__str__`/`__eq__`/`__missing__` (`OrderedDict`, `defaultdict`, `Counter`, user
-    # subclasses), so it falls through to the opaque `repr` key below and is never
-    # deduplicated against another payload.
     if ty is float:
         if math.isnan(val):
             return "F:NaN"
         if val == 0.0:
             return "F:-0.0" if math.copysign(1.0, val) < 0 else "F:0.0"
-        return f"F:{float(val)!r}"
+        return f"F:{val!r}"
     if ty is bytes:
         return "Y:" + val.hex()
     if ty is bytearray:
@@ -138,30 +113,24 @@ def _canonical_value_key(
     if ty is set or ty is frozenset:
         tag = "FS" if ty is frozenset else "ST"
         return f"{tag}{{" + ",".join(sorted(key(x) for x in val)) + "}"
-    is_dataclass = dataclasses.is_dataclass(val)
-    if isinstance(val, tuple) and not is_dataclass:
-        # Tuple subclasses (`NamedTuple` / `collections.namedtuple`) are distinct types.
-        # One that also carries attributes is not described by its items alone.
-        if not _has_undeclared_state(val, frozenset()):
-            body = ",".join(key(x) for x in val)
-            return f"NT:{_type_tag(val, exact_types)}({body})"
-    elif is_dataclass and all(
-        dataclasses.is_dataclass(base) or base in _STATELESS_BASES
-        for base in ty.__mro__
-    ):
-        # Structural over every declared field: `repr` may omit `field(repr=False)`
-        # members or be overridden, so it cannot stand in for identity. State outside
-        # the declared fields is not covered by them, so such instances stay opaque.
-        # That includes any non-dataclass base: a native one (`list`,
-        # `collections.deque`, `datetime.datetime`, extension types) keeps state at the
-        # C level where `_has_undeclared_state` cannot see it, and nothing reliably
-        # tells such a base from a pure-Python one.
+    if isinstance(val, enum.Enum):
+        # Unnamed `enum.Flag` combinations are told apart by their value.
+        name = val.name
+        return tagged("E", f":#{key(val.value)}" if name is None else ":" + json.dumps(name))
+    if dataclasses.is_dataclass(val):
+        # Structural over every declared field (`repr` may omit or override them). A
+        # non-dataclass base may hold state the fields do not cover -- for native bases
+        # (`list`, `deque`, `datetime`) not even inspectably -- so it stays opaque.
         names = sorted(f.name for f in dataclasses.fields(val))
-        if not _has_undeclared_state(val, set(names)):
-            body = ",".join(
-                f"{json.dumps(name)}:{key(getattr(val, name))}" for name in names
-            )
-            return f"DC:{_type_tag(val, exact_types)}{{{body}}}"
+        if all(
+            dataclasses.is_dataclass(base) or base in _STATELESS_BASES
+            for base in ty.__mro__
+        ) and not _has_undeclared_state(val, names):
+            body = ",".join(f"{json.dumps(n)}:{key(getattr(val, n))}" for n in names)
+            return tagged("DC", "{" + body + "}")
+    elif isinstance(val, tuple) and not _has_undeclared_state(val, ()):
+        # `NamedTuple` / `collections.namedtuple` without extra attributes.
+        return tagged("NT", "(" + ",".join(key(x) for x in val) + ")")
     if opaque is not None:
         opaque[0] = True
     return f"O:{ty.__qualname__}:{val!r}"
@@ -174,11 +143,9 @@ def _canonical_envelope_key(env: dict[str, Any]) -> tuple[str, str, str]:
 def _envelope_dedup_keys(
     in_flight: list[dict[str, Any]],
 ) -> list[tuple[str, str, str] | None]:
-    """Per-envelope identity keys used to collapse interchangeable in-flight messages.
+    """Identity keys used to collapse interchangeable in-flight envelopes.
 
-    An envelope whose payload contains an opaque value gets `None`: its key is not a
-    proof of identity, so it must never be merged with a neighbour. Keys pin the exact
-    class of every typed value, so same-named classes are never merged either.
+    `None` marks an envelope with an opaque payload: it is never merged.
     """
     keys: list[tuple[str, str, str] | None] = []
     for env in in_flight:

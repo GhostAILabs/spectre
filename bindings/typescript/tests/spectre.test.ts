@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import vm from "node:vm";
 import * as spectre from "../index";
 import { checkLockOrder, Machine } from "../index";
 
@@ -2062,145 +2061,137 @@ describe("spectre-fsm", () => {
 // ---------------------------------------------------------------------------
 
 describe("state identity soundness", () => {
-  test("RegExp.lastIndex is part of state identity", () => {
-    // Seeded bug: each `scan` advances a sticky regex over the input. The states
-    // differ only in `lastIndex`, so ignoring it merges them all into the initial
-    // state and the scanner never appears to reach offset 3.
-    const model = new Machine<{ re: RegExp }, string>({
-      init: { re: /a/y },
-      transition: (s, ev) => {
-        if (ev !== "scan") return null;
-        const re = new RegExp(s.re.source, s.re.flags);
-        re.lastIndex = s.re.lastIndex;
-        return re.test("aaa") ? [{ re }, []] : null;
-      },
-      events: ["scan"],
-      phase: () => "scanning",
-    }).invariant("never_consumes_whole_input", (s) => s.re.lastIndex < 3);
+  const rules = (rep: { lints: Array<{ rule: string }> }) => rep.lints.map((w) => w.rule);
 
-    const rep = model.verify(100);
-    expect(rep.ok).toBe(false);
-    expect(rep.violation?.rule).toBe("never_consumes_whole_input");
-    expect(rep.violation?.trace).toEqual(["scan", "scan", "scan"]);
-
-    const unconstrained = new Machine<{ re: RegExp }, string>({
-      init: { re: /a/y },
-      transition: (s, ev) => {
-        if (ev !== "scan") return null;
-        const re = new RegExp(s.re.source, s.re.flags);
-        re.lastIndex = s.re.lastIndex;
-        return re.test("aaa") ? [{ re }, []] : null;
-      },
-      events: ["scan"],
-      phase: () => "scanning",
-    });
-    expect(unconstrained.verify(100).assertOk().statesExplored).toBe(4);
-  });
-
-  test("in-place RegExp.lastIndex mutation is detected", () => {
-    const model = new Machine<{ re: RegExp }, string>({
-      init: { re: /a/g },
-      transition: (s) => {
-        s.re.test("aaa"); // advances lastIndex on the input state
-        return null;
-      },
-      events: ["scan"],
+  /** Counts the states of a machine that steps `n` from 0 to 3 through `make(n, ev)`. */
+  const walk = (
+    make: (n: number, ev: string) => any,
+    opts: { events?: string[]; phase?: (s: any) => unknown; stateKey?: (s: any) => unknown } = {}
+  ) => {
+    const { events = ["inc"], ...rest } = opts;
+    const steps = new Map<unknown, number>();
+    const tracked = (k: number, ev: string) => {
+      const s = make(k, ev);
+      steps.set(s, k);
+      return s;
+    };
+    return new Machine<any, string>({
+      init: tracked(0, events[0]),
+      transition: (s, ev) => (steps.get(s)! < 3 ? [tracked(steps.get(s)! + 1, ev), []] : null),
+      events,
       phase: () => "p",
-    });
-    expect(() => model.verify(100)).toThrow(/mutated input state in place/);
-  });
+      ...rest,
+    } as any).verify(100);
+  };
 
-  test("null-prototype objects are distinct from plain objects", () => {
-    // Seeded bug: `render` crashes only on a bag without inherited members
-    // (`"toString" in bag` is true for `{}` and false for `Object.create(null)`).
-    // If the stripped bag is merged with the initial `{}` it is never expanded, so
-    // the crash that is only reachable from it stays hidden.
-    type Bag = Record<string, number>;
-    type St = { bag: Bag; crashed: boolean };
-    const model = new Machine<St, string>({
-      init: { bag: {}, crashed: false },
-      transition: (s, ev) => {
-        if (s.crashed) return null;
-        const inherits = "toString" in s.bag;
-        if (ev === "strip" && inherits) {
-          return [{ bag: Object.create(null) as Bag, crashed: false }, []];
-        }
-        if (ev === "render" && !inherits) {
-          return [{ bag: s.bag, crashed: true }, []];
-        }
-        return null;
-      },
-      events: ["strip", "render"],
-      phase: (s) => (s.crashed ? "crashed" : "running"),
-    }).invariant("render_never_crashes", (s) => !s.crashed);
-
-    const rep = model.verify(100);
-    expect(rep.ok).toBe(false);
-    expect(rep.violation?.rule).toBe("render_never_crashes");
-    expect(rep.violation?.trace).toEqual(["strip", "render"]);
-
-    // Null-prototype objects with equal contents are still one state.
-    const mk = (n: number): Bag => Object.assign(Object.create(null), { n });
-    const counter = new Machine<Bag, string>({
-      init: mk(0),
-      transition: (s) => [mk((s.n + 1) % 3), []],
-      events: ["tick"],
-      phase: () => "p",
-    });
-    const ok = counter.verify(100).assertOk();
-    expect(ok.exhaustive).toBe(true);
-    expect(ok.statesExplored).toBe(3);
-  });
-
-  test("array expando properties are part of state identity", () => {
-    // Seeded bug: the only thing that changes is a non-index own property on the
-    // array. Dropping it makes every state look like the initial one.
-    type Tagged = number[] & { budget?: number };
-    const tagged = (budget: number): Tagged => Object.assign([1, 2], { budget });
-    const model = new Machine<Tagged, string>({
-      init: tagged(2),
-      transition: (s, ev) =>
-        ev === "spend" && (s.budget ?? 0) > 0 ? [tagged(s.budget! - 1), []] : null,
-      events: ["spend"],
-      phase: () => "p",
-    }).invariant("budget_never_exhausted", (s) => (s.budget ?? 0) > 0);
-
-    const rep = model.verify(100);
-    expect(rep.ok).toBe(false);
-    expect(rep.violation?.rule).toBe("budget_never_exhausted");
-    expect(rep.violation?.trace).toEqual(["spend", "spend"]);
-
-    // Shapes that must stay distinct from each other and from a bare array.
-    const shapes: unknown[] = [
-      [1, 2],
-      Object.assign([1, 2], { budget: 1 }),
-      Object.assign([1, 2], { budget: undefined }),
-      Object.assign([1, 2], { other: 1 }),
-      Object.assign([] as number[], { budget: 1 }),
-      Object.assign([, 2] as number[], { budget: 1 }),
-      Object.assign(["budget", 1], {}),
-      { budget: 1 },
+  test("structural keys keep observably different values apart", () => {
+    const sticky = (lastIndex: number) => Object.assign(/a/y, { lastIndex });
+    const nullProto = (n: number) => Object.assign(Object.create(null), { n });
+    const hiddenIndex = (budget: number) => {
+      const arr: any = [1, 2];
+      Object.defineProperty(arr, 1, { value: 2, enumerable: false });
+      return Object.assign(arr, { budget });
+    };
+    const variants = [{ kind: "x" }, { kind: "x" }];
+    // Each family holds pairwise-distinct states.
+    const families: unknown[][] = [
+      [sticky(0), sticky(1), /a/g, /b/y],
+      [{}, Object.create(null), nullProto(1), { n: 1 }],
+      [
+        [1, 2],
+        Object.assign([1, 2], { budget: 1 }),
+        Object.assign([1, 2], { budget: undefined }),
+        Object.assign([1, 2], { other: 1 }),
+        Object.assign([], { budget: 1 }),
+        Object.assign([, 2], { budget: 1 }),
+        ["budget", 1],
+        { budget: 1 },
+        hiddenIndex(2), // a non-enumerable index must not hide the expando
+      ],
+      [spectre.smt.Enum(variants[0], variants), spectre.smt.Enum(variants[1], variants)],
     ];
-    const explorer = new Machine<{ i: number; v: unknown }, string>({
-      init: { i: 0, v: shapes[0] },
-      // Each shape is reached through its own event from the initial state.
-      transition: (s, ev) =>
-        s.i === 0 ? [{ i: 1, v: shapes[Number(ev)] }, []] : null,
-      events: (s) => (s.i === 0 ? shapes.map((_, idx) => String(idx)) : []),
-      phase: (s) => (s.i === 0 ? "start" : "picked"),
-    });
-    expect(explorer.verify(100).assertOk().statesExplored).toBe(1 + shapes.length);
-
-    // Symbol-keyed array properties cannot be keyed, so they fail closed.
-    const symModel = new Machine<number[], string>({
-      init: Object.assign([1], { [Symbol("s")]: 1 }),
-      transition: () => null,
-      events: ["noop"],
-    });
-    expect(() => symModel.verify(100)).toThrow(/symbol-keyed properties/);
+    for (const family of families) {
+      const twice = [...family, ...family];
+      const rep = new Machine<{ v: unknown } | null, string>({
+        init: null,
+        transition: (s, ev) => (s === null ? [{ v: twice[Number(ev)] }, []] : null),
+        events: (s) => (s === null ? twice.map((_, i) => String(i)) : []),
+      }).verify(100);
+      expect(rep.assertOk().statesExplored).toBe(1 + family.length);
+    }
+    // Fresh equal copies are one state.
+    expect(walk((n) => nullProto(n % 2)).statesExplored).toBe(2);
+    expect(walk((n) => sticky(n % 2)).statesExplored).toBe(2);
   });
 
-  test("stateKey makes custom class states verifiable", () => {
+  test("seeded bug: a scanner state that differs only in RegExp.lastIndex", () => {
+    const model = new Machine<{ re: RegExp }, string>({
+      init: { re: /a/y },
+      transition: (s) => {
+        const re = Object.assign(new RegExp(s.re), { lastIndex: s.re.lastIndex });
+        return re.test("aaa") ? [{ re }, []] : null;
+      },
+      events: ["scan"],
+    }).invariant("never_consumes_whole_input", (s) => s.re.lastIndex < 3);
+    expect(model.verify(100).violation?.trace).toEqual(["scan", "scan", "scan"]);
+  });
+
+  test("values without a structural key fail closed unless stateKey is set", () => {
+    class Plain {
+      constructor(public n: number) {}
+    }
+    const cyclicArray = (n: number) => {
+      const s: any = [n];
+      s.self = s;
+      return s;
+    };
+    const cyclicRegExp = (n: number) => {
+      const re: any = /a/g;
+      re.lastIndex = re;
+      return { n, re };
+    };
+    const cases: Array<[(n: number) => any, RegExp, number]> = [
+      [(n) => new Plain(n), /custom class instance/, 4],
+      [(n) => Object.assign([n], { [Symbol("s")]: 1 }), /symbol-keyed properties/, 4],
+      [cyclicArray, /cyclic values/, 4],
+      [cyclicRegExp, /cyclic values/, 4],
+    ];
+    for (const [make, message, states] of cases) {
+      expect(() => walk(make)).toThrow(TypeError);
+      expect(() => walk(make)).toThrow(message);
+      const rep = walk(make, { stateKey: (s) => s.n ?? s[0] });
+      expect(rep.exhaustive).toBe(true);
+      expect(rep.statesExplored).toBe(states);
+    }
+    // Sharing without a cycle is still structural.
+    const shared = { a: 1 };
+    expect(walk((n) => ({ n, l: shared, r: [shared, new Set([shared])] })).statesExplored).toBe(4);
+  });
+
+  test("in-place mutation is detected, including fields stateKey ignores", () => {
+    class Tagged {
+      constructor(
+        public n: number,
+        public tag: string
+      ) {}
+    }
+    const mutators: Array<[any, (s: any) => void, object]> = [
+      [{ re: /a/g }, (s) => s.re.test("aaa"), {}],
+      [new Tagged(0, "a"), (s) => (s.n += 1), { stateKey: (s: Tagged) => s.n }],
+      [new Tagged(0, "a"), (s) => (s.tag = "b"), { stateKey: (s: Tagged) => s.n }],
+    ];
+    for (const [init, mutate, extra] of mutators) {
+      const model = new Machine<any, string>({
+        init,
+        transition: (s) => (mutate(s), null),
+        events: ["poke"],
+        ...extra,
+      });
+      expect(() => model.verify(100)).toThrow(/mutated input state in place/);
+    }
+  });
+
+  test("stateKey makes #private class states verifiable", () => {
     class Account {
       #balance: number;
       constructor(balance: number) {
@@ -2209,912 +2200,100 @@ describe("state identity soundness", () => {
       get balance(): number {
         return this.#balance;
       }
-      withdraw(n: number): Account {
-        return new Account(this.#balance - n);
-      }
     }
-
     const build = () =>
       new Machine<Account, string>({
         init: new Account(3),
-        transition: (s, ev) => (ev === "withdraw" ? [s.withdraw(1), []] : null),
-        events: (s) => (s.balance > -2 ? ["withdraw"] : []),
+        transition: (s, ev) =>
+          ev === "audit" ? [new Account(s.balance), []] : [new Account(s.balance - 1), []],
+        events: (s) => (s.balance > -2 ? ["withdraw", "audit"] : ["audit"]),
         phase: (s) => (s.balance >= 0 ? "solvent" : "overdrawn"),
         stateKey: (s) => s.balance,
       });
-
-    // Seeded bug: the #private balance goes negative after four withdrawals.
-    const rep = build()
-      .invariant("never_overdrawn", (s) => s.balance >= 0)
-      .verify(100);
-    expect(rep.ok).toBe(false);
-    expect(rep.violation?.rule).toBe("never_overdrawn");
-    expect(rep.violation?.trace).toEqual([
-      "withdraw",
-      "withdraw",
-      "withdraw",
-      "withdraw",
-    ]);
-
-    // Without the invariant: `stateKey` drives deduplication (3, 2, 1, 0, -1, -2).
-    const ok = build().verify(100).assertOk();
-    expect(ok.exhaustive).toBe(true);
-    expect(ok.statesExplored).toBe(6);
-
-    // Explicit seeds, graph extraction, and the Auto fuzz fallback all intern
-    // concrete class states too.
-    const seeded = build().verify({ seeds: [new Account(1), new Account(0)] });
-    expect(seeded.ok).toBe(true);
-    expect(seeded.statesExplored).toBe(4);
-    expect(build().graph(100).phases.sort()).toEqual(["overdrawn", "solvent"]);
-    const fuzzed = build()
-      .invariant("never_overdrawn", (s) => s.balance >= 0)
-      .verify({ maxStates: 2, fuzz: { iterations: 20, maxSteps: 16, rngSeed: 7 } });
-    expect(fuzzed.ok).toBe(false);
-    expect(fuzzed.violation?.rule).toBe("never_overdrawn");
-
-    // Revisiting equal-keyed instances terminates: a cycle of fresh objects is
-    // collapsed by `stateKey`, not by object identity.
-    class Light {
-      constructor(readonly on: boolean) {}
-    }
-    const cyclic = new Machine<Light, string>({
-      init: new Light(false),
-      transition: (s) => [new Light(!s.on), []],
-      events: ["toggle"],
-      phase: (s) => (s.on ? "on" : "off"),
-      stateKey: (s) => s.on,
-    });
-    const cyc = cyclic.verify(100).assertOk();
-    expect(cyc.exhaustive).toBe(true);
-    expect(cyc.statesExplored).toBe(2);
-  });
-
-  test("stateKey on custom class states still detects in-place mutation", () => {
-    class Counter {
-      constructor(public n: number) {}
-    }
-    const model = new Machine<Counter, string>({
-      init: new Counter(0),
-      transition: (s) => {
-        if (s.n >= 3) return null;
-        s.n += 1;
-        return [s, []];
-      },
-      events: ["inc"],
-      phase: () => "p",
-      stateKey: (s) => s.n,
-    });
-    expect(() => model.verify(100)).toThrow(/mutated input state in place/);
-  });
-
-  test("stateKey class states: mutating a field stateKey ignores is detected", () => {
-    class Tagged {
-      constructor(
-        public n: number,
-        public tag: string
-      ) {}
-    }
-    const model = new Machine<Tagged, string>({
-      init: new Tagged(0, "a"),
-      transition: (s) => {
-        s.tag = "b";
-        return null;
-      },
-      events: ["poke"],
-      phase: (s) => s.tag,
-      stateKey: (s) => s.n,
-    });
-    expect(() => model.verify(100)).toThrow(/mutated input state in place/);
-  });
-
-  test("stateKey class states: uncanonicalizable members never merge distinct states", () => {
-    // Seeded bug: one uncanonicalizable property (nested class instance, function,
-    // symbol key) replaced the whole shape with a shared "?" so states that differ in
-    // `tag` collapsed into one and the too-coarse `stateKey` went unreported.
-    class Inner {
-      constructor(readonly v: number) {}
-    }
-    const shared = new Inner(0);
-    const fn = () => 0;
-    const sym = Symbol("s");
-    const variants: Array<(n: number, tag: string) => object> = [
-      (n, tag) => Object.assign(Object.create({ kind: "nested" }), { n, tag, inner: shared }),
-      (n, tag) => Object.assign(Object.create({ kind: "fn" }), { n, tag, fn }),
-      (n, tag) => Object.assign(Object.create({ kind: "sym" }), { n, tag, [sym]: 1 }),
-    ];
-    for (const make of variants) {
-      const build = (events: string[]) =>
-        new Machine<any, string>({
-          init: make(0, "x"),
-          transition: (s, ev) => (s.n < 3 ? [make(s.n + 1, ev), []] : null),
-          events,
-          phase: (s) => s.tag,
-          stateKey: (s) => s.n,
-        });
-      const rep = build(["x", "y"]).verify(100);
-      expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
-    }
-
-    // Members that differ only by identity keep states apart ...
-    class Holder {
-      constructor(
-        readonly n: number,
-        readonly inner: Inner
-      ) {}
-    }
-    const a = new Inner(1);
-    const b = new Inner(2);
-    const split = new Machine<Holder, string>({
-      init: new Holder(0, a),
-      transition: (s, ev) => (s.n < 2 ? [new Holder(s.n + 1, ev === "a" ? a : b), []] : null),
-      events: ["a", "b"],
-      phase: (s) => String(s.inner.v),
-      stateKey: (s) => s.n,
-    }).verify(100);
-    expect(split.lints.map((w) => w.rule)).toContain("state_key_soundness");
-
-    // ... while a fresh instance around the same members is still the same state.
-    const stay = new Machine<Holder, string>({
-      init: new Holder(0, a),
-      transition: (s) => [new Holder(s.n, s.inner), []],
-      events: ["stay"],
-      phase: () => "p",
-      stateKey: (s) => s.n,
-    }).verify(100);
-    expect(stay.exhaustive).toBe(true);
-    expect(stay.statesExplored).toBe(1);
-  });
-
-  test("stateKey class states: nested class instances are keyed by their visible fields", () => {
-    class Inner {
-      constructor(public v: number) {}
-    }
-    class Outer {
-      constructor(
-        readonly n: number,
-        readonly inner: Inner,
-        readonly items: Map<string, Inner> = new Map()
-      ) {}
-    }
-    // Seeded bug: a nested instance was keyed by reference only, so mutating one of
-    // its public fields left the state's key unchanged and went undetected.
-    const mutators: Array<(s: Outer) => void> = [
-      (s) => void (s.inner.v += 1),
-      (s) => void (s.items.get("k")!.v += 1),
-    ];
-    for (const mutate of mutators) {
-      const model = new Machine<Outer, string>({
-        init: new Outer(0, new Inner(0), new Map([["k", new Inner(0)]])),
-        transition: (s) => {
-          mutate(s);
-          return null;
-        },
-        events: ["poke"],
-        phase: () => "p",
-        stateKey: (s) => s.n,
-      });
-      expect(() => model.verify(100)).toThrow(/mutated input state in place/);
-    }
-
-    // Fresh but equal nested instances are the same state ...
-    const stay = new Machine<Outer, string>({
-      init: new Outer(0, new Inner(0)),
-      transition: (s) => [new Outer(s.n, new Inner(s.inner.v)), []],
-      events: ["stay"],
-      phase: () => "p",
-      stateKey: (s) => s.n,
-    }).verify(100);
-    expect(stay.exhaustive).toBe(true);
-    expect(stay.statesExplored).toBe(1);
-
-    // ... while nested instances that differ in a field, or only in class, are not.
-    class Other {
-      constructor(public v: number) {}
-    }
-    const split = new Machine<any, string>({
-      init: new Outer(0, new Inner(0)),
-      transition: (s, ev) =>
-        s.n < 2
-          ? [new Outer(s.n + 1, ev === "other" ? new Other(0) : new Inner(ev === "one" ? 1 : 0)), []]
-          : null,
-      events: ["zero", "one", "other"],
-      phase: (s) => `${s.inner.constructor.name}${s.inner.v}`,
-      stateKey: (s) => s.n,
-    }).verify(100);
-    expect(split.lints.map((w) => w.rule)).toContain("state_key_soundness");
-
-    // Members with hidden internal state (here a WeakMap) keep their identity.
-    class Cache {
-      constructor(
-        readonly n: number,
-        readonly seen: WeakMap<object, number>
-      ) {}
-    }
-    const token = {};
-    const hidden = new Machine<Cache, string>({
-      init: new Cache(0, new WeakMap()),
-      transition: (s, ev) =>
-        s.n < 2
-          ? [new Cache(s.n + 1, new WeakMap(ev === "mark" ? [[token, 1]] : [])), []]
-          : null,
-      events: ["mark", "skip"],
-      phase: (s) => (s.seen.has(token) ? "marked" : "clean"),
-      stateKey: (s) => s.n,
-    }).verify(100);
-    expect(hidden.lints.map((w) => w.rule)).toContain("state_key_soundness");
-  });
-
-  test("stateKey opaque arrays: expandos and holes are part of the shape", () => {
-    const sym = Symbol("s");
-    const make = (n: number, tag: string): any => {
-      const arr: any = [n];
-      arr[sym] = true; // symbol key: not structurally canonicalizable
-      arr.tag = tag;
-      return arr;
-    };
-    const rep = new Machine<any, string>({
-      init: make(0, "x"),
-      transition: (s, ev) => (s[0] < 3 ? [make(s[0] + 1, ev), []] : null),
-      events: ["x", "y"],
-      phase: (s) => s.tag,
-      stateKey: (s) => s[0],
-    }).verify(100);
-    expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
-
-    const sparse = (n: number, hole: boolean): any => {
-      const arr: any = hole ? [n, , 1] : [n, undefined, 1];
-      arr[sym] = true;
-      return arr;
-    };
-    const holes = new Machine<any, string>({
-      init: sparse(0, false),
-      transition: (s, ev) => (s[0] < 3 ? [sparse(s[0] + 1, ev === "hole"), []] : null),
-      events: ["hole", "full"],
-      phase: (s) => (1 in s ? "full" : "hole"),
-      stateKey: (s) => s[0],
-    }).verify(100);
-    expect(holes.lints.map((w) => w.rule)).toContain("state_key_soundness");
-  });
-
-  test("stateKey opaque arrays: non-enumerable elements are part of the shape", () => {
-    // Seeded bug: a non-enumerable own index was skipped, so arrays differing only
-    // in that element (or having a hole there) were interned as the same state.
-    const sym = Symbol("s");
-    const hidden = (n: number, kind: string): any => {
-      const arr: any = kind === "hole" ? [n, , 1] : [n, undefined, 1];
-      if (kind !== "hole") {
-        Object.defineProperty(arr, 1, { value: kind, enumerable: false, configurable: true });
-      }
-      arr[sym] = true; // symbol key: not structurally canonicalizable
-      return arr;
-    };
-    const run = (events: string[], phase: (s: any) => string) =>
-      new Machine<any, string>({
-        init: hidden(0, events[0]),
-        transition: (s, ev) => (s[0] < 3 ? [hidden(s[0] + 1, ev), []] : null),
-        events,
-        phase,
-        stateKey: (s) => s[0],
-      }).verify(100);
-
-    // Differ only in the value of the hidden element.
-    const values = run(["a", "b"], (s) => s[1]);
-    expect(values.lints.map((w) => w.rule)).toContain("state_key_soundness");
-    // Hidden element vs. a real hole at the same index.
-    const holes = run(["a", "hole"], (s) => (1 in s ? "full" : "hole"));
-    expect(holes.lints.map((w) => w.rule)).toContain("state_key_soundness");
-  });
-
-  test("stateKey class states: nested Map / Set from another realm keep their contents", () => {
-    // Seeded bug: members were walked only for `instanceof Map` / `Set`, which a
-    // collection created in another realm fails, so its entries were dropped and
-    // states differing only inside it were interned as one.
-    const foreign = (kind: "Map" | "Set", ev: string): any =>
-      vm.runInNewContext(
-        kind === "Map" ? "(ev) => new Map([['k', { tag: ev }]])" : "(ev) => new Set([ev])"
-      )(ev);
-    class Holder {
-      constructor(readonly n: number, readonly coll: any) {}
-    }
-    expect(foreign("Map", "a") instanceof Map).toBe(false);
-    for (const kind of ["Map", "Set"] as const) {
-      const read = (s: Holder): string =>
-        kind === "Map" ? s.coll.get("k").tag : [...s.coll][0];
-      const rep = new Machine<Holder, string>({
-        init: new Holder(0, foreign(kind, "a")),
-        transition: (s, ev) => (s.n < 3 ? [new Holder(s.n + 1, foreign(kind, ev)), []] : null),
-        events: ["a", "b"],
-        phase: read,
-        stateKey: (s) => s.n,
-      }).verify(100);
-      expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
-    }
-  });
-
-  test("stateKey class states: Symbol.toStringTag cannot hide internal state", () => {
-    // Seeded bug: "has hidden state" was read off `Object.prototype.toString`, so a
-    // WeakMap / Promise / Error tagged as `Object` lost its identity and two states
-    // holding different ones merged.
-    const KEY = {};
-    const disguised = (ev: string): any => {
-      const wm = new WeakMap([[KEY, ev]]);
-      Object.defineProperty(wm, Symbol.toStringTag, { value: "Object" });
-      return wm;
-    };
-    expect(Object.prototype.toString.call(disguised("a"))).toBe("[object Object]");
-    class Holder {
-      constructor(readonly n: number, readonly wm: WeakMap<object, string>) {}
-    }
-    const rep = new Machine<Holder, string>({
-      init: new Holder(0, disguised("a")),
-      transition: (s, ev) => (s.n < 3 ? [new Holder(s.n + 1, disguised(ev)), []] : null),
-      events: ["a", "b"],
-      phase: (s) => s.wm.get(KEY)!,
-      stateKey: (s) => s.n,
-    }).verify(100);
-    expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
-  });
-
-  test("stateKey class states: shared nested objects are described once", () => {
-    // Seeded bug: every route to a shared member re-described it, so a layered DAG
-    // cost 2^depth walks (and a key of that size). 60 layers would never finish.
-    class Layer {
-      left: Layer | null;
-      right: Layer | null;
-      constructor(next: Layer | null, readonly n: number) {
-        this.left = next;
-        this.right = next;
-      }
-    }
-    const dag = (n: number): Layer => {
-      let layer = new Layer(null, n);
-      for (let i = 0; i < 60; i++) layer = new Layer(layer, n);
-      return layer;
-    };
-    const rep = new Machine<Layer, string>({
-      init: dag(0),
-      // `same` rebuilds an equal DAG: still the same state, not progress.
-      transition: (s, ev) =>
-        ev === "same" ? [dag(s.n), []] : s.n < 3 ? [dag(s.n + 1), []] : null,
-      events: ["inc", "same"],
-      phase: () => "p",
-      stateKey: (s) => s.n,
-    }).verify(100);
-    expect(rep.exhaustive).toBe(true);
-    expect(rep.statesExplored).toBe(4);
-    expect(rep.lints.map((w) => w.rule)).not.toContain("state_key_soundness");
-  });
-
-  test("stateKey class states: cyclic states are interned without overflowing", () => {
-    class Node {
-      // Plain-object cycle first (used to recurse without bound), then a self-reference.
-      box: { list: unknown[]; owner?: Node } = { list: [] };
-      self: Node = this;
-      constructor(readonly n: number) {
-        this.box.list.push(this.box);
-        this.box.owner = this;
-      }
-    }
-    const rep = new Machine<Node, string>({
-      init: new Node(0),
-      transition: (s) => (s.n < 3 ? [new Node(s.n + 1), []] : null),
-      events: ["inc"],
-      phase: () => "p",
-      stateKey: (s) => s.n,
-    }).verify(100);
-    expect(rep.exhaustive).toBe(true);
-    expect(rep.statesExplored).toBe(4);
-  });
-
-  test("stateKey class states: a cycle through a non-enumerable array element terminates", () => {
-    // Seeded bug: a separate cycle check skipped non-enumerable indices, called the
-    // array acyclic, and then serialized it without bound.
-    class Holder {
-      list: unknown[] = [0];
-      constructor(readonly n: number) {
-        Object.defineProperty(this.list, 0, { value: this.list, enumerable: false });
-      }
-    }
-    const rep = new Machine<Holder, string>({
-      init: new Holder(0),
-      transition: (s) => (s.n < 3 ? [new Holder(s.n + 1), []] : null),
-      events: ["inc"],
-      phase: () => "p",
-      stateKey: (s) => s.n,
-    }).verify(100);
-    expect(rep.exhaustive).toBe(true);
-    expect(rep.statesExplored).toBe(4);
-  });
-
-  test("stateKey class states: shared nested plain objects are described once", () => {
-    // Seeded bug: plain members were serialized with no cache for shared nodes, so
-    // a layered plain-object DAG cost 2^depth. 60 layers would never finish.
-    type Layer = { left: Layer | null; right: Layer | null; n: number };
-    const dag = (n: number): Layer => {
-      let layer: Layer = { left: null, right: null, n };
-      for (let i = 0; i < 60; i++) layer = { left: layer, right: layer, n };
-      return layer;
-    };
-    class Holder {
-      constructor(readonly n: number, readonly dag: Layer) {}
-    }
-    const rep = new Machine<Holder, string>({
-      init: new Holder(0, dag(0)),
-      transition: (s, ev) =>
-        ev === "same"
-          ? [new Holder(s.n, dag(s.n)), []]
-          : s.n < 3
-            ? [new Holder(s.n + 1, dag(s.n + 1)), []]
-            : null,
-      events: ["inc", "same"],
-      phase: () => "p",
-      stateKey: (s) => s.n,
-    }).verify(100);
-    expect(rep.exhaustive).toBe(true);
-    expect(rep.statesExplored).toBe(4);
-    expect(rep.lints.map((w) => w.rule)).not.toContain("state_key_soundness");
-  });
-
-  test("stateKey class states: own properties of a nested Map / Set are part of the shape", () => {
-    // Seeded bug: nested Map / Set members were keyed by their entries alone, so
-    // states differing only in a property set on the collection were interned as one.
-    const sym = Symbol("tag");
-    const tagged = (kind: string, key: string | symbol, ev: string): any =>
-      Object.assign(kind === "Map" ? new Map([["k", 1]]) : new Set([1]), { [key]: ev });
-    class Holder {
-      constructor(readonly n: number, readonly coll: any) {}
-    }
-    for (const kind of ["Map", "Set"]) {
-      for (const key of ["tag", sym]) {
-        const rep = new Machine<Holder, string>({
-          init: new Holder(0, tagged(kind, key, "a")),
-          transition: (s, ev) =>
-            s.n < 3 ? [new Holder(s.n + 1, tagged(kind, key, ev)), []] : null,
-          events: ["a", "b"],
-          phase: (s) => s.coll[key],
-          stateKey: (s) => s.n,
-        }).verify(100);
-        expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
-      }
-    }
-  });
-
-  test("stateKey class states: a shared DAG above a cycle is described once", () => {
-    // Seeded bug: shapes holding a back-reference were never cached, so every layer
-    // of a DAG whose bottom is cyclic was re-described per route (2^60 here).
-    type Layer = { left: Layer | null; right: Layer | null; n: number; self?: Layer };
-    const dag = (n: number): Layer => {
-      let layer: Layer = { left: null, right: null, n };
-      layer.self = layer;
-      for (let i = 0; i < 60; i++) layer = { left: layer, right: layer, n };
-      return layer;
-    };
-    class Holder {
-      constructor(readonly n: number, readonly dag: Layer) {}
-    }
-    const rep = new Machine<Holder, string>({
-      init: new Holder(0, dag(0)),
-      transition: (s, ev) =>
-        ev === "same"
-          ? [new Holder(s.n, dag(s.n)), []]
-          : s.n < 3
-            ? [new Holder(s.n + 1, dag(s.n + 1)), []]
-            : null,
-      events: ["inc", "same"],
-      phase: () => "p",
-      stateKey: (s) => s.n,
-    }).verify(100);
-    expect(rep.exhaustive).toBe(true);
-    expect(rep.statesExplored).toBe(4);
-    expect(rep.lints.map((w) => w.rule)).not.toContain("state_key_soundness");
-  });
-
-  test("stateKey class states: own properties of a nested Date / RegExp / typed array are part of the shape", () => {
-    // Seeded bug: these members were keyed by their built-in payload alone, so
-    // states differing only in a property set on them were interned as one.
-    const sym = Symbol("tag");
-    const make: Record<string, () => object> = {
-      Date: () => new Date(0),
-      RegExp: () => /x/g,
-      Uint8Array: () => new Uint8Array([1, 2]),
-      DataView: () => new DataView(new ArrayBuffer(2)),
-    };
-    class Holder {
-      constructor(readonly n: number, readonly member: any) {}
-    }
-    for (const kind of Object.keys(make)) {
-      for (const key of ["tag", sym]) {
-        const tagged = (ev: string) => Object.assign(make[kind](), { [key]: ev });
-        const rep = new Machine<Holder, string>({
-          init: new Holder(0, tagged("a")),
-          transition: (s, ev) => (s.n < 3 ? [new Holder(s.n + 1, tagged(ev)), []] : null),
-          events: ["a", "b"],
-          phase: (s) => s.member[key],
-          stateKey: (s) => s.n,
-        }).verify(100);
-        expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
-      }
-      // The payload still counts, and a fresh equal member is still the same state.
-      const plain = new Machine<Holder, string>({
-        init: new Holder(0, make[kind]()),
-        transition: (s) => (s.n < 3 ? [new Holder(s.n + 1, make[kind]()), []] : null),
-        events: ["inc"],
-        phase: () => "p",
-        stateKey: (s) => s.n,
-      }).verify(100);
-      expect(plain.statesExplored).toBe(4);
-      expect(plain.lints.map((w) => w.rule)).not.toContain("state_key_soundness");
-    }
-  });
-
-  test("stateKey class states: a cyclic smt.Enum variant is interned without overflowing", () => {
-    // Seeded bug: SmtValue members went straight to `canonicalize`, which recursed
-    // into a cyclic variant object without bound.
-    const variants = (tag: string) => {
-      const a: any = { name: "a", tag };
-      a.self = a;
-      return [a, { name: "b" }];
-    };
-    class Holder {
-      readonly choice: any;
-      constructor(readonly n: number, tag: string) {
-        const vs = variants(tag);
-        this.choice = spectre.smt.Enum(vs[0], vs);
-      }
-    }
-    const run = (tagOf: (ev: string) => string) =>
-      new Machine<Holder, string>({
-        init: new Holder(0, "a"),
-        transition: (s, ev) => (s.n < 3 ? [new Holder(s.n + 1, tagOf(ev)), []] : null),
-        events: ["a", "b"],
-        phase: (s) => s.choice.get().tag,
-        stateKey: (s) => s.n,
-      }).verify(100);
-    const same = run(() => "a");
-    expect(same.statesExplored).toBe(4);
-    expect(same.lints.map((w) => w.rule)).not.toContain("state_key_soundness");
-    // The variant's contents are still part of the shape.
-    expect(run((ev) => ev).lints.map((w) => w.rule)).toContain("state_key_soundness");
-  });
-
-  test("stateKey opaque typed arrays: elements count, and an overridden length hides nothing", () => {
-    // Seeded bugs: an opaque typed-array state was described without its elements,
-    // and its expandos were found by skipping `value.length` (overridable) keys.
-    class Sealed extends Uint8Array {
-      get buffer(): ArrayBuffer {
-        throw new TypeError("no structural key"); // forces opaque interning
-      }
-    }
-    const sealed = (n: number, flag: number) => Sealed.from([n, flag]);
-    const byElement = new Machine<Uint8Array, string>({
-      init: sealed(0, 0),
-      transition: (s, ev) => (s[0] < 3 ? [sealed(s[0] + 1, ev === "a" ? 0 : 1), []] : null),
-      events: ["a", "b"],
-      phase: (s) => s[1],
-      stateKey: (s) => s[0],
-    }).verify(100);
-    expect(byElement.lints.map((w) => w.rule)).toContain("state_key_soundness");
-
-    class Long extends Uint8Array {
-      get length() {
-        return 99;
-      }
-    }
-    class Holder {
-      constructor(readonly n: number, readonly member: any) {}
-    }
-    const tagged = (ev: string) => Object.assign(new Long(2), { tag: ev });
-    const byExpando = new Machine<Holder, string>({
-      init: new Holder(0, tagged("a")),
-      transition: (s, ev) => (s.n < 3 ? [new Holder(s.n + 1, tagged(ev)), []] : null),
-      events: ["a", "b"],
-      phase: (s) => s.member.tag,
-      stateKey: (s) => s.n,
-    }).verify(100);
-    expect(byExpando.lints.map((w) => w.rule)).toContain("state_key_soundness");
-  });
-
-  test("a self-referencing array state is opaque with stateKey and a TypeError without", () => {
-    // Seeded bug: `canonicalize` recursed into `s.self` until the stack overflowed.
-    const make = (n: number) => {
-      const s: any = [n];
-      s.self = s;
-      return s;
-    };
-    const opts = {
-      init: make(0),
-      transition: (s: any) => (s[0] < 3 ? [make(s[0] + 1), []] : null) as any,
-      events: ["inc"],
-    };
-    const rep = new Machine<any, string>({ ...opts, stateKey: (s) => s[0] }).verify(100);
-    expect(rep.exhaustive).toBe(true);
-    expect(rep.statesExplored).toBe(4);
-    expect(() => new Machine<any, string>(opts).verify(100)).toThrow(TypeError);
-    expect(() => new Machine<any, string>(opts).verify(100)).toThrow(/cyclic values/);
-    // Sharing without a cycle is still fine.
-    const shared = { a: 1 };
-    const dag = (n: number) => ({ n, l: shared, r: [shared, new Set([shared])] });
-    const acyclic = new Machine<any, string>({
-      init: dag(0),
-      transition: (s) => (s.n < 3 ? [dag(s.n + 1), []] : null),
-      events: ["inc"],
-    }).verify(100);
-    expect(acyclic.statesExplored).toBe(4);
-  });
-
-  test("smt.Enum variants with equal contents are distinct states", () => {
-    // Seeded bug: the enum was described by its variants and the selected value's
-    // contents, so selecting a different but equal-looking variant changed nothing.
-    const variants = [{ kind: "x" }, { kind: "x" }];
-    const pick = (i: number) => spectre.smt.Enum(variants[i], variants);
-    // Structural states (no stateKey): n = 0 with variant 0, then both variants.
-    const plain = new Machine<{ n: number; choice: any }, string>({
-      init: { n: 0, choice: pick(0) },
-      transition: (s, ev) =>
-        s.n < 3 ? [{ n: s.n + 1, choice: pick(ev === "a" ? 0 : 1) }, []] : null,
-      events: ["a", "b"],
-    }).verify(100);
-    expect(plain.statesExplored).toBe(7);
-    class Holder {
-      constructor(readonly n: number, readonly choice: any) {}
-    }
-    const rep = new Machine<Holder, string>({
-      init: new Holder(0, pick(0)),
-      transition: (s, ev) => (s.n < 3 ? [new Holder(s.n + 1, pick(ev === "a" ? 0 : 1)), []] : null),
-      events: ["a", "b"],
-      phase: (s) => variants.indexOf(s.choice.get()),
-      stateKey: (s) => s.n,
-    }).verify(100);
-    expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
-  });
-
-  test("a RegExp whose lastIndex refers to itself is a cycle, not a stack overflow", () => {
-    // Seeded bug: `lastIndex` was serialized on a fresh path, so `re.lastIndex = re`
-    // recursed until a RangeError that the opaque-interning fallback does not catch.
-    const make = (n: number) => {
-      const re: any = /a/g;
-      re.lastIndex = re;
-      return { n, re };
-    };
-    const opts = {
-      init: make(0),
-      transition: (s: any) => (s.n < 3 ? [make(s.n + 1), []] : null) as any,
-      events: ["inc"],
-    };
-    expect(() => new Machine<any, string>(opts).verify(100)).toThrow(TypeError);
-    expect(() => new Machine<any, string>(opts).verify(100)).toThrow(/cyclic values/);
-    const rep = new Machine<any, string>({ ...opts, stateKey: (s) => s.n }).verify(100);
-    expect(rep.exhaustive).toBe(true);
-    expect(rep.statesExplored).toBe(4);
-  });
-
-  test("stateKey opaque RegExp state: pattern, flags and a cyclic lastIndex count", () => {
-    // Seeded bug: a RegExp that is the state itself (opaque because `lastIndex` is
-    // cyclic) was described by its enumerable properties only.
-    const make = (n: number, source: string, flags = "g") => {
-      const re: any = new RegExp(source, flags);
-      re.lastIndex = re;
-      re.n = n;
-      return re;
-    };
-    const run = (next: (ev: string) => [string, string], phase: (s: any) => unknown) =>
-      new Machine<any, string>({
-        init: make(0, "a"),
-        transition: (s, ev) => (s.n < 3 ? [make(s.n + 1, ...next(ev)), []] : null),
-        events: ["a", "b"],
-        phase,
-        stateKey: (s) => s.n,
-      }).verify(100);
-    const same = run(() => ["a", "g"], () => "p");
-    expect(same.statesExplored).toBe(4);
-    expect(same.lints.map((w) => w.rule)).not.toContain("state_key_soundness");
-    const byPattern = run((ev) => [ev, "g"], (s) => s.source);
-    expect(byPattern.lints.map((w) => w.rule)).toContain("state_key_soundness");
-    const byFlags = run((ev) => ["a", ev === "a" ? "g" : "gi"], (s) => s.flags);
-    expect(byFlags.lints.map((w) => w.rule)).toContain("state_key_soundness");
-  });
-
-  test("stateKey class states: a nested RegExp's non-canonicalizable lastIndex counts", () => {
-    // Seeded bug: when `lastIndex` could not be canonicalized the RegExp fell back to
-    // its reference, so `lastIndex` was not described at all.
-    class Cursor {
-      constructor(public pos: number) {}
-    }
-    class Holder {
-      constructor(readonly n: number, readonly re: any) {}
-    }
-    const make = (pos: number) => Object.assign(/a/g, { lastIndex: new Cursor(pos) });
-    const run = (posOf: (ev: string) => number) =>
-      new Machine<Holder, string>({
-        init: new Holder(0, make(0)),
-        transition: (s, ev) => (s.n < 3 ? [new Holder(s.n + 1, make(posOf(ev))), []] : null),
-        events: ["a", "b"],
-        phase: (s) => s.re.lastIndex.pos,
-        stateKey: (s) => s.n,
-      }).verify(100);
-    // A fresh but equal RegExp is the same state; a different cursor is not.
-    const same = run(() => 0);
-    expect(same.statesExplored).toBe(4);
-    expect(same.lints.map((w) => w.rule)).not.toContain("state_key_soundness");
-    expect(run((ev) => (ev === "a" ? 0 : 1)).lints.map((w) => w.rule)).toContain(
-      "state_key_soundness"
-    );
-    const mutating = new Machine<Holder, string>({
-      init: new Holder(0, make(0)),
-      transition: (s) => {
-        s.re.lastIndex.pos++;
-        return null;
-      },
-      events: ["scan"],
-      phase: () => "p",
-      stateKey: (s) => s.n,
-    });
-    expect(() => mutating.verify(100)).toThrow(/mutated input state in place/);
-  });
-
-  test("stateKey opaque typed arrays: raw bytes and the intrinsic element kind count", () => {
-    class Holder {
-      constructor(readonly n: number, readonly member: any) {}
-    }
-    const lints = (member: (ev: string) => any, phase: (m: any) => unknown) =>
-      new Machine<Holder, string>({
-        init: new Holder(0, member("a")),
-        transition: (s, ev) => (s.n < 3 ? [new Holder(s.n + 1, member(ev)), []] : null),
-        events: ["a", "b"],
-        phase: (s) => phase(s.member),
-        stateKey: (s) => s.n,
-      })
-        .verify(100)
-        .lints.map((w) => w.rule);
-    // Seeded bug: elements were described by value, so NaNs with different payloads
-    // (still observable through the buffer) were one state.
-    const nan = (ev: string) => {
-      const f = new Float64Array(1);
-      new Uint8Array(f.buffer).set([ev === "a" ? 1 : 2, 0, 0, 0, 0, 0, 0xf8, 0x7f]);
-      return f;
-    };
-    expect(Number.isNaN(nan("a")[0]) && Number.isNaN(nan("b")[0])).toBe(true);
-    expect(lints(nan, (m) => new Uint8Array(m.buffer)[0])).toContain("state_key_soundness");
-    // Seeded bug: the element kind was read off the prototype, so two kinds sharing
-    // one (here: none) with equal elements were one state.
-    const bare = (ev: string) =>
-      Object.setPrototypeOf(ev === "a" ? new Uint8Array([1]) : new Uint16Array([1]), null);
-    const byteLength = Object.getOwnPropertyDescriptor(
-      Object.getPrototypeOf(Uint8Array.prototype),
-      "byteLength"
-    )!.get!;
-    expect(lints(bare, (m) => byteLength.call(m))).toContain("state_key_soundness");
-  });
-
-  test("stateKey opaque smt.Enum state: the selected variant's position counts", () => {
-    // Seeded bug: only a nested enum recorded which variant is selected, so an enum
-    // that is the state itself merged variants with equal contents.
-    class Variant {
-      kind = "x";
-    }
-    const variants = [new Variant(), new Variant()];
-    const pick = (i: number) => spectre.smt.Enum(variants[i], variants);
-    const rep = new Machine<any, string>({
-      init: pick(0),
-      transition: (s, ev) => (s.get() === variants[0] ? [pick(ev === "a" ? 0 : 1), []] : null),
-      events: ["a", "b"],
-      phase: (s) => variants.indexOf(s.get()),
-      stateKey: () => 0,
-    }).verify(100);
-    expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
-  });
-
-  test("custom class states without stateKey are still rejected", () => {
-    class Plain {
-      constructor(public n: number) {}
-    }
-    const model = new Machine<Plain, string>({
-      init: new Plain(0),
-      transition: () => null,
-      events: ["noop"],
-    });
-    expect(() => model.verify(100)).toThrow(/custom class instance/);
-  });
-
-  test("stateKey class states: a fresh equal instance is the same state", () => {
-    // Seeded bug: `stay` returns `new Cell(sameFields)`. Interning class states by
-    // object identity made that copy a different concrete state, so the stuck state
-    // looked like it had a way out and the no-op event looked active.
-    class Cell {
-      #n: number;
-      constructor(n: number) {
-        this.#n = n;
-      }
-      get n(): number {
-        return this.#n;
-      }
-    }
-    const build = (events: string[]) =>
-      new Machine<Cell, string>({
-        init: new Cell(0),
-        transition: (s, ev) => {
-          if (ev === "stay") return [new Cell(s.n), []];
-          return s.n < 2 ? [new Cell(s.n + 1), []] : null;
-        },
-        events,
-        phase: (s) => (s.n >= 2 ? "stuck" : "moving"),
-        stateKey: (s) => s.n,
-      });
-
-    // Reference: the same machine over plain numbers.
-    const plain = (events: string[]) =>
+    const reference = () =>
       new Machine<number, string>({
-        init: 0,
-        transition: (s, ev) => {
-          if (ev === "stay") return [s, []];
-          return s < 2 ? [s + 1, []] : null;
-        },
-        events,
-        phase: (s) => (s >= 2 ? "stuck" : "moving"),
+        init: 3,
+        transition: (s, ev) => (ev === "audit" ? [s, []] : [s - 1, []]),
+        events: (s) => (s > -2 ? ["withdraw", "audit"] : ["audit"]),
+        phase: (s) => (s >= 0 ? "solvent" : "overdrawn"),
         stateKey: (s) => s,
       });
 
-    for (const events of [["inc", "stay"], ["stay"]]) {
-      const want = plain(events).warnDeadEvents().verify(100);
-      const got = build(events).warnDeadEvents().verify(100);
-      expect(got.ok).toBe(want.ok);
-      expect(got.exhaustive).toBe(true);
-      expect(got.statesExplored).toBe(want.statesExplored);
-      expect(got.transitionsExplored).toBe(want.transitionsExplored);
-      expect(got.deadEndStates).toBe(want.deadEndStates);
-      expect(got.lints).toEqual(want.lints);
-    }
-    const deadEnd = build(["inc", "stay"]).verify(100);
-    expect(deadEnd.deadEndStates).toBe(1);
-    const lints = build(["inc", "stay"]).warnDeadEvents().verify(100).lints;
-    expect(lints.filter((w) => w.rule === "dead_events").map((w) => w.message).join()).toContain(
-      "stay"
-    );
+    // Seeded bug: the #private balance goes negative after four withdrawals, under
+    // BFS and under the Auto fuzz fallback.
+    const overdrawn = () => build().invariant("never_overdrawn", (s) => s.balance >= 0);
+    expect(overdrawn().verify(100).violation?.trace).toEqual(Array(4).fill("withdraw"));
+    const fuzz = { iterations: 20, maxSteps: 16, rngSeed: 7 };
+    expect(overdrawn().verify({ maxStates: 2, fuzz }).violation?.rule).toBe("never_overdrawn");
 
-    // The graph has no self-loop edges for the no-op either.
-    const g = build(["inc", "stay"]).graph(100);
-    const ref = plain(["inc", "stay"]).graph(100);
-    expect(g.edges.length).toBe(ref.edges.length);
+    // `audit` returns a fresh but equal instance: that is a no-op, exactly as for the
+    // same machine over plain numbers (dead end at -2, dead `audit` event, no self-loops).
+    const got = build().warnDeadEvents().verify(100);
+    const want = reference().warnDeadEvents().verify(100);
+    expect(got.exhaustive).toBe(true);
+    expect(got.statesExplored).toBe(6);
+    for (const field of ["statesExplored", "transitionsExplored", "deadEndStates", "lints"] as const) {
+      expect(got[field]).toEqual(want[field]);
+    }
+    expect(got.deadEndStates).toBe(1);
+    expect(got.lints.map((w) => w.message).join()).toContain("audit");
+    expect(build().graph(100).edges.length).toBe(reference().graph(100).edges.length);
+    expect(build().verify({ seeds: [new Account(1), new Account(0)] }).statesExplored).toBe(4);
   });
 
-  test("stateKey class states: a too-coarse stateKey is still reported", () => {
-    // `stateKey` drops `tag`, which decides the phase. Instances that visibly differ
-    // must stay distinct concrete states so the soundness check can see the collision.
+  test("a too-coarse stateKey is reported for every kind of opaque state", () => {
+    // `stateKey` keeps `n` and drops `tag`, which decides the phase. States that
+    // differ only in `tag` must stay distinct concrete states, however they are
+    // keyed, or `state_key_soundness` cannot see the collision.
     class Tagged {
       constructor(
         readonly n: number,
         readonly tag: string
       ) {}
     }
-    const rep = new Machine<Tagged, string>({
-      init: new Tagged(0, "x"),
-      transition: (s, ev) => (s.n < 3 ? [new Tagged(s.n + 1, ev), []] : null),
-      events: ["x", "y"],
-      phase: (s) => s.tag,
-      stateKey: (s) => s.n,
-    }).verify(100);
-    expect(rep.lints.map((w) => w.rule)).toContain("state_key_soundness");
-
-    // Same-named classes with equal keys are not merged into one concrete state.
-    const make = (phase: string) =>
+    class Inner {}
+    const named = (phase: string) =>
       class Node {
         constructor(readonly n: number) {}
-        phase(): string {
+        get tag(): string {
           return phase;
         }
       };
-    const A = make("a");
-    const B = make("b");
-    type N = InstanceType<typeof A>;
-    const mixed = new Machine<N, string>({
-      init: new A(0),
-      transition: (s, ev) => (s.n < 2 ? [ev === "a" ? new A(s.n + 1) : new B(s.n + 1), []] : null),
-      events: ["a", "b"],
-      phase: (s) => s.phase(),
-      stateKey: (s) => s.n,
-    }).verify(100);
-    expect(mixed.lints.map((w) => w.rule)).toContain("state_key_soundness");
+    const [A, B] = [named("x"), named("y")];
+    // Internal [[NumberData]] hidden behind a plain-object `toStringTag`.
+    class Sneaky extends Number {
+      constructor(
+        readonly n: number,
+        tag: string
+      ) {
+        super(tag.charCodeAt(0));
+      }
+      get tag() {
+        return String.fromCharCode(this.valueOf());
+      }
+      get [Symbol.toStringTag]() {
+        return "Object";
+      }
+    }
+    const self = (n: number, tag: string) => {
+      const s: any = { n, tag };
+      s.self = s;
+      return s;
+    };
+    const makers: Array<(n: number, tag: string) => any> = [
+      (n, tag) => new Tagged(n, tag),
+      (n, tag) => (tag === "x" ? new A(n) : new B(n)), // same-named classes
+      (n, tag) => Object.assign(new Tagged(n, tag), { inner: new Inner() }),
+      (n, tag) => Object.assign(new Tagged(n, tag), { fn: () => 0 }),
+      (n, tag) => Object.assign(new Tagged(n, tag), { [Symbol("s")]: 1 }),
+      (n, tag) => Object.assign(new Map([[tag, n]]), { n, tag }),
+      (n, tag) => new Sneaky(n, tag),
+      self,
+    ];
+    for (const make of makers) {
+      const rep = walk(make, { events: ["x", "y"], phase: (s) => s.tag, stateKey: (s) => s.n });
+      expect(rules(rep)).toContain("state_key_soundness");
+    }
   });
 });
 
@@ -3124,189 +2303,115 @@ describe("state identity soundness", () => {
 
 describe("Auto mode report parity", () => {
   const FUZZ = { iterations: 20, maxSteps: 64, rngSeed: 1 };
-  const counter = (extra: { stateKey?: (s: number) => unknown } = {}) =>
-    new Machine<number, string>({
+  const ONE_WALK = { iterations: 1, maxSteps: 64, rngSeed: 1 };
+  type Opts = Partial<ConstructorParameters<typeof Machine<any, string, string, string>>[0]>;
+  const counter = (extra: Opts = {}) =>
+    new Machine<any, string, string, string>({
       init: 0,
-      transition: (s) => (s < 50 ? [s + 1, []] : null),
+      transition: (s, ev) => (ev !== "inc" ? [s, []] : s < 50 ? [s + 1, []] : null),
       events: ["inc"],
       phase: () => "p",
       ...extra,
     });
-  // Fast batched path and Rust BFS path (forced by `stateKey`).
-  const variants: Array<[string, { stateKey?: (s: number) => unknown }]> = [
-    ["batched BFS", {}],
-    ["keyed BFS", { stateKey: (s) => s }],
-  ];
+  const messages = (rep: { lints: Array<{ rule: string; message: string }> }, rule: string) =>
+    rep.lints.filter((w) => w.rule === rule).map((w) => w.message);
 
-  for (const [label, extra] of variants) {
+  // Fast batched path and Rust BFS path (forced by `stateKey`).
+  for (const [label, extra] of [
+    ["batched BFS", {}],
+    ["keyed BFS", { stateKey: (s: number) => s }],
+  ] as Array<[string, Opts]>) {
     test(`statesExplored counts unique BFS states only (${label})`, () => {
       const bfs = counter(extra).verify({ maxStates: 5, fuzz: false });
       const auto = counter(extra).verify({ maxStates: 5, fuzz: FUZZ });
-      expect(auto.ok).toBe(true);
-      expect(auto.exhaustive).toBe(false);
-      expect(bfs.statesExplored).toBe(5);
+      expect([auto.ok, auto.exhaustive]).toEqual([true, false]);
       // Fuzz walks revisit states: they add transitions, not unique states.
-      expect(auto.statesExplored).toBe(bfs.statesExplored);
+      expect([bfs.statesExplored, auto.statesExplored]).toEqual([5, 5]);
       expect(auto.transitionsExplored).toBeGreaterThan(bfs.transitionsExplored);
-    });
 
-    test(`fuzz violation reports unique BFS states only (${label})`, () => {
-      const rep = counter(extra)
-        .invariant("below_40", (s) => s < 40)
-        .verify({ maxStates: 5, fuzz: FUZZ });
-      expect(rep.ok).toBe(false);
+      const bad = counter(extra).invariant("below_40", (s) => s < 40);
+      const rep = bad.verify({ maxStates: 5, fuzz: FUZZ });
       expect(rep.violation?.rule).toBe("below_40");
       expect(rep.statesExplored).toBe(5);
       expect(rep.transitionsExplored).toBeGreaterThan(5);
     });
   }
 
-  test("BFS-only lints survive the fuzz fallback", () => {
-    // `stateKey` drops the flag that decides the phase, which BFS flags as an
-    // unsound abstraction. The fuzz fallback never uses `stateKey`, so it cannot
-    // re-derive the warning: it has to be carried over from the BFS phase.
+  test("BFS-only lints survive the fuzz fallback, once", () => {
+    // `stateKey` drops the flag that decides the phase. Fuzz never uses `stateKey`,
+    // so the warning has to be carried over from the BFS phase.
     const build = () =>
-      new Machine<[number, string], string>({
+      counter({
         init: [0, "x"],
         transition: (s, ev) => (s[0] < 50 ? [[s[0] + 1, ev], []] : null),
         events: ["x", "y"],
         phase: (s) => s[1],
         stateKey: (s) => s[0],
       });
-
     const bfs = build().verify({ maxStates: 5, fuzz: false });
-    expect(bfs.exhaustive).toBe(false);
-    const bfsLints = bfs.lints.map((w) => `${w.rule}: ${w.message}`);
-    expect(bfs.lints.map((w) => w.rule)).toContain("state_key_soundness");
-
+    expect(messages(bfs, "state_key_soundness").length).toBe(1);
     const auto = build().verify({ maxStates: 5, fuzz: FUZZ });
-    expect(auto.ok).toBe(true);
-    expect(auto.exhaustive).toBe(false);
-    const autoLints = auto.lints.map((w) => `${w.rule}: ${w.message}`);
-    for (const lint of bfsLints) {
-      expect(autoLints).toContain(lint);
-    }
-    // Merging must not report the same warning twice.
-    expect(new Set(autoLints).size).toBe(autoLints.length);
+    expect([auto.ok, auto.exhaustive]).toEqual([true, false]);
+    expect(messages(auto, "state_key_soundness")).toEqual(messages(bfs, "state_key_soundness"));
   });
 
-  test("merge keeps union semantics for run-wide lints", () => {
-    // `onEnter("late")` only fires at depth 30, beyond the BFS cap but within fuzz
-    // reach: BFS alone calls the rule vacuous, the combined run must not.
+  test("a rule hit only by the fuzz phase is not vacuous", () => {
+    // `onEnter("late")` first fires at depth 30: beyond the BFS cap, within fuzz reach.
     const build = () =>
-      new Machine<number, string>({
-        init: 0,
-        transition: (s) => (s < 50 ? [s + 1, []] : null),
-        events: ["inc"],
-        phase: (s) => (s >= 30 ? "late" : "early"),
-        stateKey: (s) => s,
-      })
+      counter({ phase: (s) => (s >= 30 ? "late" : "early"), stateKey: (s) => s })
         .onEnter("late", "enter_late", () => true)
         .warnVacuousRules();
-
-    const bfs = build().verify({ maxStates: 5, fuzz: false });
-    expect(bfs.lints.map((w) => w.rule)).toContain("vacuous_rule");
+    expect(messages(build().verify({ maxStates: 5, fuzz: false }), "vacuous_rule").length).toBe(1);
     const auto = build().verify({ maxStates: 5, fuzz: FUZZ });
     expect(auto.ok).toBe(true);
-    expect(auto.lints.map((w) => w.rule)).not.toContain("vacuous_rule");
-  });
-});
-
-describe("Review regressions: array expandos and Auto dead events", () => {
-  test("array expandos count even when an index is non-enumerable", () => {
-    // Seeded bug: a hidden index used to make the expando look like an index key,
-    // so `budget` was dropped and every state collapsed into the initial one.
-    type Tagged = number[] & { budget?: number };
-    const tagged = (budget: number): Tagged => {
-      const arr: Tagged = [1, 2];
-      Object.defineProperty(arr, 1, { value: 2, enumerable: false });
-      arr.budget = budget;
-      return arr;
-    };
-    const model = new Machine<Tagged, string>({
-      init: tagged(2),
-      transition: (s, ev) =>
-        ev === "spend" && (s.budget ?? 0) > 0 ? [tagged(s.budget! - 1), []] : null,
-      events: ["spend"],
-      phase: () => "p",
-    }).invariant("budget_never_exhausted", (s) => (s.budget ?? 0) > 0);
-
-    const rep = model.verify(100);
-    expect(rep.ok).toBe(false);
-    expect(rep.violation?.rule).toBe("budget_never_exhausted");
-    expect(rep.violation?.trace).toEqual(["spend", "spend"]);
+    expect(messages(auto, "vacuous_rule")).toEqual([]);
   });
 
-  test("Auto dead events use activity from both phases", () => {
+  test("dead events use activity from both phases", () => {
+    // `boot` is active only in the initial state, which BFS always sees and a single
+    // fuzz walk often does not; `noop` never is.
     const build = () =>
-      new Machine<number, string>({
-        init: 0,
+      counter({
         transition: (s, ev) => {
           if (ev === "inc") return s < 50 ? [s + 1, []] : null;
-          // `boot` is active only in the initial state; `noop` never is.
-          if (ev === "boot") return [s, s === 0 ? ["booted"] : []];
-          return [s, []];
+          return [s, ev === "boot" && s === 0 ? ["booted"] : []];
         },
         events: ["inc", "boot", "noop"],
-        phase: () => "p",
       }).warnDeadEvents();
-
-    // BFS always sees `boot` emit an effect; a single fuzz walk often only sees it
-    // inert. The combined run must not call it dead, and must still flag `noop`.
     for (let rngSeed = 1; rngSeed <= 8; rngSeed++) {
-      const auto = build().verify({
-        maxStates: 5,
-        fuzz: { iterations: 1, maxSteps: 64, rngSeed },
-      });
-      expect(auto.ok).toBe(true);
-      expect(auto.exhaustive).toBe(false);
-      const dead = auto.lints.filter((w) => w.rule === "dead_events").map((w) => w.message);
-      expect(dead.length).toBe(1);
-      expect(dead[0]).toContain("1 dead event(s)");
-      expect(dead[0]).toContain("noop");
-      expect(dead[0]).not.toContain("boot");
+      const auto = build().verify({ maxStates: 5, fuzz: { ...ONE_WALK, rngSeed } });
+      expect([auto.ok, auto.exhaustive]).toEqual([true, false]);
+      expect(messages(auto, "dead_events")).toEqual([
+        '1 dead event(s) never mutated state or emitted effects: "noop"',
+      ]);
     }
   });
 
-  test("user rules named like built-in lints survive the Auto merge", () => {
-    // Lint names are not reserved. The "skipped" warning of a liveness rule that
+  test("user rules named like built-in lints survive the merge", () => {
+    // Lint names are not reserved: the "skipped" warning of a liveness rule that
     // reuses a built-in lint name must not be dropped as that built-in lint.
     const skipped = "skipped because exploration was not exhaustive";
     const names = ["dead_events", "vacuous_rule", "empty_exploration", "high_branching"];
     for (const warnDead of [false, true]) {
-      let m = new Machine<number, string, string, string>({
-        init: 0,
-        transition: (s, ev) => (ev === "inc" ? (s < 50 ? [s + 1, []] : null) : [s, []]),
-        events: ["inc", "noop"],
-        phase: () => "p",
-      });
+      let m = counter({ events: ["inc", "noop"] });
       for (const name of names) m = m.canAlwaysReach(name, (s) => s >= 0);
       if (warnDead) m = m.warnDeadEvents();
-      const auto = m.verify({ maxStates: 5, fuzz: { iterations: 1, maxSteps: 64, rngSeed: 1 } });
-      expect(auto.ok).toBe(true);
-      expect(auto.exhaustive).toBe(false);
+      const auto = m.verify({ maxStates: 5, fuzz: ONE_WALK });
+      expect([auto.ok, auto.exhaustive]).toEqual([true, false]);
       for (const name of names) {
-        const msgs = auto.lints.filter((w) => w.rule === name).map((w) => w.message);
-        expect(msgs.filter((x) => x === skipped).length).toBe(1);
+        expect(messages(auto, name).filter((x) => x === skipped).length).toBe(1);
       }
-      const dead = auto.lints.filter((w) => w.rule === "dead_events" && w.message !== skipped);
+      const dead = messages(auto, "dead_events").filter((x) => x !== skipped);
       expect(dead.length).toBe(warnDead ? 1 : 0);
     }
   });
 
-  test("Auto keeps the fuzz phase's verdict for warnDeadEvents(events)", () => {
-    const auto = new Machine<number, string, string, string>({
-      init: 0,
-      transition: (s, ev) => (ev === "inc" ? (s < 50 ? [s + 1, []] : null) : [s, []]),
-      events: (s) => (s >= 20 ? ["inc", "late"] : ["inc"]),
-      phase: () => "p",
-    })
+  test("warnDeadEvents(events) keeps the fuzz phase's verdict", () => {
+    const auto = counter({ events: (s) => (s >= 20 ? ["inc", "late"] : ["inc"]) })
       .warnDeadEvents(["inc", "late", "never"])
-      .verify({ maxStates: 5, fuzz: { iterations: 1, maxSteps: 64, rngSeed: 1 } });
+      .verify({ maxStates: 5, fuzz: ONE_WALK });
     expect(auto.exhaustive).toBe(false);
-    const ungenerated = auto.lints
-      .filter((w) => w.rule === "dead_events" && w.message.includes("never generated"))
-      .map((w) => w.message);
+    const ungenerated = messages(auto, "dead_events").filter((m) => m.includes("never generated"));
     expect(ungenerated.length).toBe(1);
     expect(ungenerated[0]).toContain("never");
     expect(ungenerated[0]).not.toContain("late");

@@ -2,7 +2,6 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { types: utilTypes } = require("node:util");
 
 let _nativeCache = null;
 
@@ -156,35 +155,34 @@ function getNative() {
   );
 }
 
-/**
- * Deterministic, unambiguous canonical serialization with insertion-ordered object keys.
- * Preserves own `undefined` properties and uses `#`-tagged encodings for special
- * JS values so they can never collide with ordinary plain objects.
- */
 /** True for canonical array index keys ("0", "17"), false for expandos ("tag", "01"). */
 function isArrayIndexKey(key) {
   const n = Number(key);
   return Number.isInteger(n) && n >= 0 && n < 4294967295 && String(n) === key;
 }
 
-const CYCLIC_VALUE_MESSAGE =
-  "cyclic values cannot be safely canonicalized; use acyclic data or provide a custom stateKey";
-
 /**
- * Puts the container `value` on `path` (the containers enclosing it) before its
- * members are serialized; the caller pops it afterwards. A container that is already
- * there contains itself: that is a `TypeError` like every other value without a
- * structural key, so a machine with a `stateKey` interns it as an opaque state
- * instead of overflowing the stack. An error abandons the whole path, so nothing has
- * to be unwound.
+ * Pushes container `value` onto `path` (its enclosing containers) before its members
+ * are serialized; the caller pops it afterwards. A container already on the path
+ * contains itself, which is a `TypeError` like any other value without a structural
+ * key (and not a stack overflow).
  */
-function enterCanonical(value, path) {
+function enterContainer(value, path) {
   if (path === undefined) return [value];
-  if (path.includes(value)) throw new TypeError(CYCLIC_VALUE_MESSAGE);
+  if (path.includes(value)) {
+    throw new TypeError(
+      "cyclic values cannot be safely canonicalized; use acyclic data or provide a custom stateKey"
+    );
+  }
   path.push(value);
   return path;
 }
 
+/**
+ * Deterministic, unambiguous canonical serialization with insertion-ordered object keys.
+ * Preserves own `undefined` properties and uses `#`-tagged encodings for special
+ * JS values so they can never collide with ordinary plain objects.
+ */
 function canonicalize(value) {
   return canonicalizeAt(value, undefined);
 }
@@ -215,16 +213,16 @@ function canonicalizeAt(value, path) {
   }
   if (Array.isArray(value)) {
     const len = value.length;
-    // Own enumerable string keys beyond the indices (`arr.tag = 1`) are part of the
-    // value. `Object.keys` lists index keys first, so expandos are the trailing
-    // non-index keys. Counting present elements instead would miss them whenever an
-    // index is non-enumerable or inherited.
     const keys = Object.keys(value);
-    let out;
-    let entered = false;
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      throw new TypeError(
+        "symbol-keyed properties cannot be safely canonicalized; use string keys or a custom stateKey"
+      );
+    }
     if (
       len === 2 &&
       keys.length === 2 &&
+      keys[1] === "1" &&
       typeof value[0] === "number" &&
       typeof value[1] === "number" &&
       Number.isFinite(value[0]) &&
@@ -232,42 +230,28 @@ function canonicalizeAt(value, path) {
       !Object.is(value[0], -0) &&
       !Object.is(value[1], -0)
     ) {
-      out = `[${value[0]},${value[1]}]`;
-    } else {
-      path = enterCanonical(value, path);
-      entered = true;
-      out = "[";
-      for (let i = 0; i < len; i++) {
-        if (i > 0) out += ",";
-        if (i in value) {
-          out += canonicalizeAt(value[i], path);
-        } else {
-          // Sparse holes (`[ , ]`) are distinct from explicit `[undefined]`.
-          out += "#hole";
-        }
-      }
-      out += "]";
+      return `[${value[0]},${value[1]}]`;
     }
-    if (Object.getOwnPropertySymbols(value).length > 0) {
-      throw new TypeError(
-        "symbol-keyed properties cannot be safely canonicalized; use string keys or a custom stateKey"
-      );
+    path = enterContainer(value, path);
+    let out = "[";
+    for (let i = 0; i < len; i++) {
+      if (i > 0) out += ",";
+      // Sparse holes (`[ , ]`) are distinct from explicit `[undefined]`.
+      out += i in value ? canonicalizeAt(value[i], path) : "#hole";
     }
+    out += "]";
+    // Expandos (`arr.tag = 1`) are part of the value. `Object.keys` lists index keys
+    // first, so they are the trailing non-index keys.
     let firstExpando = keys.length;
     while (firstExpando > 0 && !isArrayIndexKey(keys[firstExpando - 1])) firstExpando--;
-    if (firstExpando === keys.length) {
-      if (entered) path.pop();
-      return out;
-    }
-    if (!entered) path = enterCanonical(value, path);
-    let props = "";
-    for (let i = firstExpando; i < keys.length; i++) {
-      if (i > firstExpando) props += ",";
-      const k = keys[i];
-      props += `${JSON.stringify(k)}:${canonicalizeAt(value[k], path)}`;
+    if (firstExpando < keys.length) {
+      const props = keys
+        .slice(firstExpando)
+        .map((k) => `${JSON.stringify(k)}:${canonicalizeAt(value[k], path)}`);
+      out = `#array(${out},{${props.join(",")}})`;
     }
     path.pop();
-    return `#array(${out},{${props}})`;
+    return out;
   }
   if (value instanceof Date) {
     const ts = value.getTime();
@@ -276,13 +260,13 @@ function canonicalizeAt(value, path) {
       : `#date(${JSON.stringify(value.toISOString())})`;
   }
   if (value instanceof Set) {
-    path = enterCanonical(value, path);
+    path = enterContainer(value, path);
     const items = Array.from(value, (v) => canonicalizeAt(v, path));
     path.pop();
     return `#set([${items.join(",")}])`;
   }
   if (value instanceof Map) {
-    path = enterCanonical(value, path);
+    path = enterContainer(value, path);
     const entries = Array.from(
       value.entries(),
       ([k, v]) => `[${canonicalizeAt(k, path)},${canonicalizeAt(v, path)}]`
@@ -291,10 +275,9 @@ function canonicalizeAt(value, path) {
     return `#map([${entries.join(",")}])`;
   }
   if (value instanceof RegExp) {
-    // `lastIndex` is observable state: it decides where the next `exec`/`test` of a
-    // global or sticky pattern resumes. It is writable and may hold any value, the
-    // RegExp itself included, so the RegExp is on the path while it is serialized.
-    path = enterCanonical(value, path);
+    // `lastIndex` decides where the next `exec`/`test` of a global or sticky pattern
+    // resumes. It is writable and may hold any value, hence the path entry.
+    path = enterContainer(value, path);
     const lastIndex = canonicalizeAt(value.lastIndex, path);
     path.pop();
     return `#regexp(${JSON.stringify(value.source)},${JSON.stringify(value.flags)},${lastIndex})`;
@@ -319,7 +302,7 @@ function canonicalizeAt(value, path) {
         // by identity, so two of them may still serialize the same.
         const current = value.get();
         const index = value.variants.indexOf(current);
-        path = enterCanonical(value, path);
+        path = enterContainer(value, path);
         const out = `#smt(Enum,${canonicalizeAt(value.variants, path)},${index},${canonicalizeAt(current, path)})`;
         path.pop();
         return out;
@@ -350,7 +333,7 @@ function canonicalizeAt(value, path) {
     // `Object.create(null)` has no inherited members (`toString`, `hasOwnProperty`, ...),
     // so it behaves differently from a `{}` with the same own keys.
     let out = proto === null ? "#nullproto{" : "{";
-    path = enterCanonical(value, path);
+    path = enterContainer(value, path);
     for (let i = 0; i < keys.length; i++) {
       if (i > 0) out += ",";
       const k = keys[i];
@@ -363,353 +346,55 @@ function canonicalizeAt(value, path) {
 }
 
 const EMPTY_ARRAY = [];
-
-// Identity ids for values that have no structural key. Objects and functions are held
-// weakly; symbols cannot all be WeakMap keys, so they get a (tiny) strong map.
-const refIdsByObject = new WeakMap();
-const refIdsBySymbol = new Map();
-let nextRefId = 1;
-function refId(value) {
-  const ids = typeof value === "symbol" ? refIdsBySymbol : refIdsByObject;
-  let id = ids.get(value);
-  if (id === undefined) {
-    id = nextRefId++;
-    ids.set(value, id);
-  }
-  return id;
-}
-
-// The intrinsic iterators read the internal slots directly, so they work on a Map /
-// Set from any realm and ignore an overridden `entries` / `Symbol.iterator`.
-const MAP_ENTRIES = Map.prototype.entries;
-const SET_VALUES = Set.prototype.values;
-// Likewise for a typed array's element count, element kind and storage: these are
-// accessors that a subclass or an own property can override, and the prototype itself
-// can be swapped. The intrinsic getters read the slots.
-const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype);
-const typedArrayGetter = (key) =>
-  Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, key).get;
-const TYPED_ARRAY_LENGTH = typedArrayGetter("length");
-const TYPED_ARRAY_KIND = typedArrayGetter(Symbol.toStringTag);
-const TYPED_ARRAY_BUFFER = typedArrayGetter("buffer");
-const TYPED_ARRAY_BYTE_OFFSET = typedArrayGetter("byteOffset");
-const TYPED_ARRAY_BYTE_LENGTH = typedArrayGetter("byteLength");
-
-/**
- * Position of the selected variant of a concrete `smt.Enum`, or -1 for anything else
- * (a symbolic enum included). Variants are distinct by identity but may describe the
- * same, so the position is part of the value wherever the enum is described.
- */
-function enumVariantIndex(v) {
-  if (
-    !SmtValue ||
-    !(v instanceof SmtValue) ||
-    Object.getPrototypeOf(v) !== SmtEnumClass.prototype ||
-    v.isSymbolic
-  ) {
-    return -1;
-  }
-  return v.variants.indexOf(v.get());
-}
-
-// A RegExp's pattern and flags, read from its internal slots. `RegExp.prototype.flags`
-// is not enough on its own: it reads `this.global` etc. as ordinary properties, which
-// an own property or a replaced prototype can shadow.
-const REGEXP_SOURCE = Object.getOwnPropertyDescriptor(RegExp.prototype, "source").get;
-const REGEXP_FLAG_GETTERS = [..."dgimsuvy"].flatMap((flag) => {
-  const name = {
-    d: "hasIndices",
-    g: "global",
-    i: "ignoreCase",
-    m: "multiline",
-    s: "dotAll",
-    u: "unicode",
-    v: "unicodeSets",
-    y: "sticky",
-  }[flag];
-  const desc = Object.getOwnPropertyDescriptor(RegExp.prototype, name);
-  return desc && desc.get ? [[flag, desc.get]] : [];
-});
-function regExpFlags(re) {
-  let flags = "";
-  for (const [flag, get] of REGEXP_FLAG_GETTERS) if (get.call(re)) flags += flag;
-  return flags;
-}
-
-/** Per-walk bookkeeping shared by `opaqueShape` and `memberShape`. */
-function newShapeWalk(shapeIds = new Map()) {
-  return {
-    shapeIds, // full nested shape -> short id; outlives the walk when passed in
-    active: new Map(), // enclosing objects -> depth, outermost is 0
-    memo: new Map(), // every finished object -> what to emit on a later visit
-    walkRefs: 0, // walk-relative references (`#back`, `#seen`) emitted so far
-    cyclic: 0, // finished objects whose shape holds a walk-relative reference
-  };
-}
-
-/**
- * Visible shape of a value that `canonicalize` rejects (class instance, symbol-keyed
- * object, ...): every own enumerable property, string- or symbol-keyed, plus `length`
- * for arrays (so holes and expandos count) and the members of a Map / Set. An array's
- * own elements count even when non-enumerable: `arr[i]` and `i in arr` still see them,
- * so skipping them would merge arrays that differ only there (or confuse one with a
- * hole). Walking own keys rather than `0..length` keeps sparse arrays cheap.
- *
- * Every object member (plain object, array, Map, Set, class instance) is described the
- * same way, recursively, together with its prototype's identity, so changing a public
- * field of a nested class instance changes the shape, and a fresh but equal nested
- * instance does not. This one walk is also the only cycle check and the only place
- * shared members are cached, so the two cannot disagree about what a value contains.
- * Reference identity is used only where nothing visible describes the value:
- * functions, symbols, and objects with hidden internal state (WeakMap, Promise,
- * Error, ...). A reference back to an enclosing object is recorded as its depth, so
- * cycles terminate and equal cyclic structures get equal shapes. Every object is
- * described at most once per walk, whatever mix of sharing and cycles it sits in.
- *
- * A typed array's element kind and raw bytes are written here too, read through its
- * internal slots, so the shape is complete whether the array is the state itself or a
- * member. Likewise the selected variant's position of an `smt.Enum` state, and a
- * `RegExp`'s pattern, flags and (non-enumerable, arbitrary-valued) `lastIndex`.
- * `Date` and `DataView` members add their built-in payload in `describeMember`;
- * their own properties are walked like anyone else's.
- */
-function opaqueShape(value, walk = newShapeWalk()) {
-  walk.active.set(value, walk.active.size);
-  try {
-    const isArray = Array.isArray(value);
-    let out = isArray ? `[${value.length}]{` : "{";
-    const variantIndex = enumVariantIndex(value);
-    if (variantIndex !== -1) out += `#variant(${variantIndex})|`;
-    let keys = Reflect.ownKeys(value);
-    if (utilTypes.isMap(value)) {
-      for (const [k, v] of MAP_ENTRIES.call(value)) {
-        out += `${memberShape(k, walk)}=>${memberShape(v, walk)},`;
-      }
-      out += "|";
-    } else if (utilTypes.isSet(value)) {
-      for (const v of SET_VALUES.call(value)) out += `${memberShape(v, walk)},`;
-      out += "|";
-    } else if (utilTypes.isTypedArray(value)) {
-      // The kind comes from the internal slot, not the (replaceable) prototype, and
-      // the contents are the raw bytes rather than the element values: NaNs with
-      // different payloads read back as the same number but are different storage.
-      const byteLength = TYPED_ARRAY_BYTE_LENGTH.call(value);
-      out += `#typed(${TYPED_ARRAY_KIND.call(value)},[`;
-      // A detached or out-of-bounds view has no bytes (and cannot be re-viewed).
-      if (byteLength > 0) {
-        out += new Uint8Array(
-          TYPED_ARRAY_BUFFER.call(value),
-          TYPED_ARRAY_BYTE_OFFSET.call(value),
-          byteLength
-        ).join(",");
-      }
-      out += "])|";
-      // Own keys list exactly the `length` indices first; the rest are expandos.
-      keys = keys.slice(TYPED_ARRAY_LENGTH.call(value));
-    } else if (utilTypes.isRegExp(value)) {
-      // `lastIndex` may hold anything, the RegExp itself included, so it goes through
-      // the walk (the RegExp is already an enclosing object here).
-      const source = JSON.stringify(REGEXP_SOURCE.call(value));
-      const lastIndex = memberShape(value.lastIndex, walk);
-      out += `#regexp(${source},${JSON.stringify(regExpFlags(value))},${lastIndex})|`;
-    }
-    for (const k of keys) {
-      const isElement = isArray && typeof k === "string" && isArrayIndexKey(k);
-      if (!isElement && !Object.prototype.propertyIsEnumerable.call(value, k)) continue;
-      const name = typeof k === "symbol" ? `#sym(${refId(k)})` : JSON.stringify(k);
-      out += `${name}:${memberShape(value[k], walk)},`;
-    }
-    return out + "}";
-  } finally {
-    // Also on a throw: a caller that recovers must not see this object as enclosing.
-    walk.active.delete(value);
-  }
-}
-
-const VISIBLE_OBJECT_TAGS = new Set([
-  "[object Object]",
-  "[object Array]",
-  "[object Map]",
-  "[object Set]",
-]);
-
-/**
- * True when `v` may keep state in internal slots that no property shows, i.e. it is
- * anything but a plain object / class instance / Array / Map / Set. The brand checks
- * read the internal slots themselves, so a `Symbol.toStringTag` cannot disguise a
- * WeakMap, Promise, Error, ... as a plain object. The tag is still consulted for
- * exotic objects that have no brand check (WeakRef, Intl.*, ...): there it can only
- * be missing or wrong in the safe direction for an object that does not lie.
- */
-function hasHiddenState(v) {
-  if (Array.isArray(v) && !utilTypes.isProxy(v)) return false;
-  if (utilTypes.isMap(v) || utilTypes.isSet(v)) return false;
-  return (
-    utilTypes.isProxy(v) ||
-    utilTypes.isWeakMap(v) ||
-    utilTypes.isWeakSet(v) ||
-    utilTypes.isPromise(v) ||
-    utilTypes.isNativeError(v) ||
-    utilTypes.isDate(v) ||
-    utilTypes.isRegExp(v) ||
-    utilTypes.isAnyArrayBuffer(v) ||
-    utilTypes.isArrayBufferView(v) ||
-    utilTypes.isBoxedPrimitive(v) ||
-    utilTypes.isGeneratorObject(v) ||
-    utilTypes.isMapIterator(v) ||
-    utilTypes.isSetIterator(v) ||
-    utilTypes.isArgumentsObject(v) ||
-    utilTypes.isModuleNamespaceObject(v) ||
-    utilTypes.isExternal(v) ||
-    !VISIBLE_OBJECT_TAGS.has(Object.prototype.toString.call(v))
-  );
-}
-
-function memberShape(v, walk) {
-  const t = typeof v;
-  if (t === "function" || t === "symbol") return `#ref(${refId(v)})`;
-  if (t !== "object" || v === null) return canonicalize(v);
-  const depth = walk.active.get(v);
-  if (depth !== undefined) {
-    walk.walkRefs++;
-    return `#back(${depth})`;
-  }
-  // Every finished object is cached, so an object shared by several members is
-  // described once instead of once per route to it.
-  const known = walk.memo.get(v);
-  if (known !== undefined) {
-    if (known.startsWith("#seen(")) walk.walkRefs++;
-    return known;
-  }
-  const walkRefsBefore = walk.walkRefs;
-  let shape = describeMember(v, walk);
-  if (walk.walkRefs === walkRefsBefore) {
-    // No walk-relative reference inside: the shape does not depend on where it was
-    // reached from, so its text can stand for it on every route.
-    // Stand in a short id for the full text, so a shape repeated along many routes
-    // does not make the enclosing key grow exponentially either. Equal text gets an
-    // equal id, so equal-but-separate objects still describe the same.
-    if (shape.startsWith("#obj(")) {
-      let id = walk.shapeIds.get(shape);
-      if (id === undefined) {
-        id = walk.shapeIds.size + 1;
-        walk.shapeIds.set(shape, id);
-      }
-      shape = `#shape(${id})`;
-    }
-    walk.memo.set(v, shape);
-  } else {
-    // The shape holds a `#back` depth (or a `#seen` number) that is only meaningful
-    // on this route, so it cannot be repeated elsewhere. Number the object instead:
-    // its text appears once, tagged, and later visits name it. Without this a shared
-    // DAG above a cycle was re-described along every route (2^depth).
-    const id = ++walk.cyclic;
-    walk.memo.set(v, `#seen(${id})`);
-    shape = `#cyc(${id},${shape})`;
-  }
-  return shape;
-}
-
-function describeMember(v, walk) {
-  // `canonicalize` is used only where it cannot recurse into arbitrary members.
-  // Everything that can goes through this walk, which handles cycles, caches shared
-  // members, and sees own properties.
-  if (SmtValue && v instanceof SmtValue) {
-    const isEnum = Object.getPrototypeOf(v) === SmtEnumClass.prototype;
-    // Only these two reads may fail and fall back to the generic description below
-    // (an unknown SmtValue subclass, a symbolic enum). Nothing has been walked yet at
-    // that point, so there is no half-recorded walk to recover from; an error from
-    // the walk itself propagates like one from any other member.
-    let value;
-    let described = true;
-    try {
-      if (!isEnum) return canonicalize(v); // Bool / Int fields: a primitive payload
-      value = v.get();
-    } catch (err) {
-      if (!(err instanceof TypeError)) throw err;
-      described = false;
-    }
-    if (described) {
-      // Variants may be objects, and those may be cyclic or shared. They are distinct
-      // by identity but may describe the same, so the selected one's position counts.
-      const index = enumVariantIndex(v);
-      walk.active.set(v, walk.active.size);
-      try {
-        const variants = memberShape(v.variants, walk);
-        const current = memberShape(value, walk);
-        return `#smt(Enum,${variants},${index},${current})`;
-      } finally {
-        walk.active.delete(v);
-      }
-    }
-  }
-  // The built-in payload of a Date / DataView replaces its identity; its own
-  // properties are still described by `opaqueShape` below, which also writes a typed
-  // array's elements and a RegExp's pattern, flags and `lastIndex`.
-  let hidden = hasHiddenState(v) ? `#ref(${refId(v)})` : "";
-  if (utilTypes.isTypedArray(v)) {
-    hidden = "#typed";
-  } else if (utilTypes.isRegExp(v)) {
-    hidden = "#regexp";
-  } else if (utilTypes.isDate(v) || utilTypes.isDataView(v)) {
-    try {
-      hidden = canonicalize(v);
-    } catch (err) {
-      if (!(err instanceof TypeError)) throw err;
-    }
-  }
-  const proto = Object.getPrototypeOf(v);
-  const protoPart = proto === null ? 0 : refId(proto);
-  return `#obj(${protoPart},${hidden}${opaqueShape(v, walk)})`;
-}
 const PREVIEW_RUNNER_ID = Symbol("spectre.previewRunnerId");
 let nextRunnerId = 1;
 
 /**
- * `opaqueKeyFn` is the user's `stateKey`, passed for the concrete states of a machine
- * that has one. Values that cannot be canonicalized structurally (class instances,
- * symbol-keyed objects) are then interned by `stateKey(value)` instead of throwing,
- * so a transition returning a fresh but equal instance (`new Foo(sameFields)`) maps
- * back to the same id. Raw object identity would make every such no-op look like
- * progress and hide dead ends, dead events, and no-op edges.
+ * `stateKeyFn` is the user's `stateKey`, passed for the concrete states of a machine
+ * that has one. Object states `canonicalize` rejects are then interned instead of
+ * throwing:
  *
- * The key also carries the prototype's identity and the visible shape (see
- * `opaqueShape`): instances that share a `stateKey` but visibly differ stay distinct
- * concrete states, so the verifier's `state_key_soundness` checks still see a
- * too-coarse `stateKey`. State held only in `#private` fields is invisible here and
- * is distinguished by `stateKey` alone.
+ * - a class instance whose own enumerable fields canonicalize is keyed by prototype
+ *   identity, `stateKey`, and those fields. A transition returning a fresh but equal
+ *   instance (`new Foo(sameFields)`) is still a no-op, while instances that share a
+ *   `stateKey` but visibly differ stay distinct for `state_key_soundness`. State held
+ *   only in `#private` fields is distinguished by `stateKey` alone;
+ * - anything else (cycles, symbol or non-enumerable keys, functions or class instances
+ *   inside, built-ins with internal slots) is keyed by object identity. That never
+ *   merges two states, so it cannot hide a bug; the cost is that a fresh equal copy is
+ *   a new state and an in-place mutation of such a state goes undetected.
  */
-function createInterner(opaqueKeyFn = null) {
-  const byRef = opaqueKeyFn !== null ? new WeakMap() : null;
-  const opaqueIds = opaqueKeyFn !== null ? new Set() : null;
-  const protoIds = opaqueKeyFn !== null ? new WeakMap() : null;
-  const shapeIds = opaqueKeyFn !== null ? new Map() : null;
-  let nextProtoId = 1;
-  const opaqueKey = (value) => {
+function createInterner(stateKeyFn = null) {
+  const refIds = new WeakMap();
+  let nextRefId = 1;
+  const refId = (obj) => {
+    let id = refIds.get(obj);
+    if (id === undefined) refIds.set(obj, (id = nextRefId++));
+    return id;
+  };
+  const keyFor = (value) => {
+    try {
+      return canonicalize(value);
+    } catch (err) {
+      const keyable = stateKeyFn !== null && typeof value === "object" && value !== null;
+      if (!keyable || !(err instanceof TypeError)) throw err;
+    }
     const proto = Object.getPrototypeOf(value);
-    let protoId = 0;
-    if (proto !== null) {
-      protoId = protoIds.get(proto);
-      if (protoId === undefined) {
-        protoId = nextProtoId++;
-        protoIds.set(proto, protoId);
+    if (
+      proto !== null &&
+      proto !== Object.prototype &&
+      Object.prototype.toString.call(value) === "[object Object]" &&
+      !(Symbol.toStringTag in value) &&
+      Reflect.ownKeys(value).length === Object.keys(value).length
+    ) {
+      const userKey = canonicalize(stateKeyFn(value));
+      try {
+        return `#instance(${refId(proto)},${userKey},${canonicalize({ ...value })})`;
+      } catch (err) {
+        if (!(err instanceof TypeError)) throw err;
       }
     }
-    const userKey = canonicalize(opaqueKeyFn(value));
-    return `#keyed(${protoId},${userKey},${opaqueShape(value, newShapeWalk(shapeIds))})`;
-  };
-  const internOpaque = (value) => {
-    const key = opaqueKey(value);
-    let id = byKey.get(key);
-    if (id === undefined) {
-      id = byId.length;
-      byKey.set(key, id);
-      opaqueIds.add(id);
-      byId.push(value);
-      keysById.push(key);
-    }
-    byRef.set(value, id);
-    return id;
+    return `#opaque(${refId(value)})`;
   };
   const byKey = new Map();
   const byStr = new Map();
@@ -745,19 +430,7 @@ function createInterner(opaqueKeyFn = null) {
         }
         return id;
       }
-      let key;
-      if (byRef !== null && t === "object" && value !== null) {
-        const known = byRef.get(value);
-        if (known !== undefined) return known;
-        try {
-          key = canonicalize(value);
-        } catch (err) {
-          if (!(err instanceof TypeError)) throw err;
-          return internOpaque(value);
-        }
-      } else {
-        key = canonicalize(value);
-      }
+      const key = keyFor(value);
       let id = byKey.get(key);
       if (id === undefined) {
         id = byId.length;
@@ -767,14 +440,8 @@ function createInterner(opaqueKeyFn = null) {
       }
       return id;
     },
-    /** Current key of an opaque value: `stateKey`, prototype identity, and visible shape. */
-    opaqueKeyOf(value) {
-      return opaqueKey(value);
-    },
-    /** True when `id` was interned through `opaqueKeyFn` rather than by structural key. */
-    isOpaque(id) {
-      return opaqueIds !== null && opaqueIds.has(id);
-    },
+    /** The key `value` would be interned under right now. */
+    keyFor,
     internKey(key, value) {
       let id = byKey.get(key);
       if (id === undefined) {
@@ -920,8 +587,7 @@ function buildMachineBridge(opts, callerName = "Machine") {
   }
   const userTransition = resolveTransition(opts, callerName);
   const ctx = opts.ctx;
-  const hasStateKey = typeof opts.stateKey === "function";
-  const states = createInterner(hasStateKey ? opts.stateKey : null);
+  const states = createInterner(typeof opts.stateKey === "function" ? opts.stateKey : null);
   const events = createInterner();
   const effects = createInterner();
   const phases = createInterner();
@@ -945,17 +611,6 @@ function buildMachineBridge(opts, callerName = "Machine") {
 
   const rawPhaseFn = resolvePhaseFn(opts.phase);
 
-  // In-place mutation detection: snapshot the state before the user transition and
-  // compare afterwards. Opaque states have no full structural key, so they are
-  // compared through their interning key: the user's `stateKey` projection plus the
-  // visible shape, so a mutated field that `stateKey` ignores is caught as well.
-  const snapshotBefore = (stateId, state) => {
-    if (typeof state !== "object" || state === null) return null;
-    return states.keyOf(stateId);
-  };
-  const snapshotAfter = (stateId, state) =>
-    states.isOpaque(stateId) ? states.opaqueKeyOf(state) : canonicalize(state);
-
   const getPhaseId = (stateId) => {
     let pId = statePhases[stateId];
     if (pId === undefined) {
@@ -976,9 +631,12 @@ function buildMachineBridge(opts, callerName = "Machine") {
   const transition = (stateId, eventId) => {
     const state = states.get(stateId);
     const event = events.get(eventId);
-    const beforeKey = snapshotBefore(stateId, state);
+    const beforeKey =
+      typeof state === "object" && state !== null
+        ? states.keyOf(stateId)
+        : null;
     const res = userTransition(state, event, ctx);
-    if (beforeKey !== null && snapshotAfter(stateId, state) !== beforeKey) {
+    if (beforeKey !== null && states.keyFor(state) !== beforeKey) {
       throw new TypeError(
         "transition mutated input state in place; return a new state instead"
       );
@@ -1131,7 +789,10 @@ function buildMachineBridge(opts, callerName = "Machine") {
     for (let i = 0; i < batchLen; i++) {
       const stateId = stateIds[i];
       const state = states.get(stateId);
-      const beforeKey = snapshotBefore(stateId, state);
+      const beforeKey =
+        typeof state === "object" && state !== null
+          ? states.keyOf(stateId)
+          : null;
       const evList = userEvents(state);
       if (!Array.isArray(evList)) {
         throw new TypeError("events(state) must return an array");
@@ -1174,7 +835,7 @@ function buildMachineBridge(opts, callerName = "Machine") {
           }
         }
         const res = userTransition(state, ev, ctx);
-        if (beforeKey !== null && snapshotAfter(stateId, state) !== beforeKey) {
+        if (beforeKey !== null && states.keyFor(state) !== beforeKey) {
           throw new TypeError(
             "transition mutated input state in place; return a new state instead"
           );

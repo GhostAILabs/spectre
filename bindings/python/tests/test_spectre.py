@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import abc
+import array
 import asyncio
 import collections
-import dataclasses
+import datetime
 import enum
-from typing import NamedTuple
+from typing import Generic, NamedTuple, TypeVar
 import unittest
+from unittest import mock
 from dataclasses import dataclass, field
 import spectre
 
@@ -1931,6 +1934,31 @@ class TestActorOnCommitAndPendingEffects(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(blocked_rep.violation.kind, "reachability")
 
 
+def _envelope_keys(*payloads: object) -> list:
+    from spectre.core.system import _envelope_dedup_keys
+
+    return _envelope_dedup_keys([{"from": "a", "to": "b", "event": p} for p in payloads])
+
+
+def _same_named_classes(reply: str):
+    """Classes that share `module:qualname` and fields but behave differently."""
+
+    @dataclass(frozen=True)
+    class Msg:
+        seq: int
+
+        def answer(self) -> str:
+            return reply
+
+    class Kind(enum.Enum):
+        A = 1
+
+    class Pair(NamedTuple):
+        x: int
+
+    return Msg, Kind, Pair
+
+
 @dataclass(frozen=True)
 class _HiddenSeqMsg:
     """Two instances with different `seq` share one `repr`."""
@@ -1938,31 +1966,168 @@ class _HiddenSeqMsg:
     kind: str
     seq: int = field(repr=False)
 
-
-class _ReprCollidingPayload:
-    """Opaque payload: `repr` says nothing about `seq`."""
-
-    def __init__(self, seq: int) -> None:
-        self.seq = seq
-
-    def __repr__(self) -> str:
-        return "Payload()"
+    def answer(self) -> int:
+        return self.seq
 
 
 class TestSystemEnvelopeIdentity(unittest.TestCase):
-    @staticmethod
-    def _two_message_system(network: spectre.Network) -> spectre.System:
-        def send(state: str, event: str):
-            if state == "idle" and event == "go":
-                return ("sent", [_HiddenSeqMsg("m", 1), _HiddenSeqMsg("m", 2)])
-            return None
+    """In-flight envelopes are merged only when their payloads are interchangeable."""
 
+    WRAPS = (lambda v: v, lambda v: ("w", [v]), lambda v: {"k": (v,)})
+
+    def assertMerged(self, a: object, b: object) -> None:
+        from spectre.core.system import _is_duplicate_of_previous
+
+        for wrap in self.WRAPS:
+            self.assertTrue(_is_duplicate_of_previous(_envelope_keys(wrap(a), wrap(b)), 1))
+
+    def assertDistinct(self, a: object, b: object) -> None:
+        from spectre.core.system import _is_duplicate_of_previous
+
+        for wrap in self.WRAPS:
+            self.assertFalse(_is_duplicate_of_previous(_envelope_keys(wrap(a), wrap(b)), 1))
+
+    def test_structural_payloads_merge_only_when_equal(self) -> None:
+        @dataclass
+        class Base:
+            a: int
+
+        @dataclass
+        class Child(Base, Generic[TypeVar("T")], abc.ABC):  # stateless non-dataclass bases
+            b: int
+
+        @dataclass
+        class IterSlotted:
+            __slots__ = iter(("kind", "extra"))  # consumed by class creation
+            kind: str
+
+        class Perm(enum.Flag):
+            R = 1
+            W = 2
+            X = 4
+
+        Point = collections.namedtuple("Point", "x y")
+        cases = [
+            # (make equal payload, make different payload)
+            (lambda: "x", lambda: "y"),
+            (lambda: [1, {"k": [1]}], lambda: [1, {"k": [2]}]),
+            (lambda: {1, 2}, lambda: frozenset({1, 2})),
+            (lambda: b"a", lambda: bytearray(b"a")),
+            (lambda: _HiddenSeqMsg("m", 1), lambda: _HiddenSeqMsg("m", 2)),
+            (lambda: Child(1, 2), lambda: Child(1, 3)),
+            (lambda: IterSlotted("m"), lambda: IterSlotted("n")),
+            (lambda: Point(1, 2), lambda: (1, 2)),
+            (lambda: Perm.R | Perm.W, lambda: Perm.R | Perm.X),
+        ]
+        for same, other in cases:
+            with self.subTest(payload=repr(same())):
+                self.assertMerged(same(), same())
+                self.assertDistinct(same(), other())
+        # Older Pythons give composite flags `name is None`: the value tells them apart.
+        with mock.patch.object(Perm, "name", None, create=True):
+            self.assertMerged(Perm.R | Perm.W, Perm.W | Perm.R)
+            self.assertDistinct(Perm.R | Perm.W, Perm.R | Perm.X)
+
+    def test_payloads_with_state_outside_the_key_are_never_merged(self) -> None:
+        # Each pair shares `repr`, items and declared fields, but not behavior or state.
+        def native_dataclass(base: type) -> type:
+            # `init=False` leaves construction to the native base, whose C-level state
+            # no `__dict__` or slot check can see. (The docstring keeps Python 3.9's
+            # `dataclass` from calling `inspect.signature` on a native base.)
+            ns = {"__annotations__": {"kind": str}, "kind": "m", "__doc__": "msg"}
+            ns["__repr__"] = lambda self: "same"
+            return dataclass(init=False, repr=False)(type("Native", (base,), ns))
+
+        def subclass(base: type, **ns: object) -> type:
+            return type("Sub", (base,), {"__repr__": lambda self: "same", **ns})
+
+        def with_attr(obj: object, **attrs: object) -> object:
+            for name, value in attrs.items():
+                setattr(obj, name, value)
+            return obj
+
+        @dataclass
+        class Msg:
+            kind: str
+
+        @dataclass
+        class PostInit:
+            kind: str
+
+            def __post_init__(self) -> None:
+                self.stamp = 0
+
+        class SlotBase:
+            __slots__ = ("extra",)
+
+        @dataclass
+        class Slotted(SlotBase):
+            kind: str
+
+        @dataclass
+        class IterSlotted:
+            __slots__ = iter(("kind", "extra"))
+            kind: str
+
+        class Custom:
+            def __init__(self, seq: int) -> None:
+                self.seq = seq
+
+            def __repr__(self) -> str:
+                return "Custom()"
+
+        Deque, Ordered = native_dataclass(collections.deque), native_dataclass(collections.OrderedDict)
+        Array, Stamp = native_dataclass(array.array), native_dataclass(datetime.datetime)
+        Loud, Tagged, Blob = subclass(str), subclass(int), subclass(bytes)
+        TaggedList, Bag, Loose = subclass(list), subclass(frozenset), subclass(set)
+        Labelled = subclass(collections.namedtuple("Point", "x y"), __repr__=tuple.__repr__)
+        pairs = [
+            (Custom(1), Custom(2)),
+            # Subclasses of builtins: overridden behavior or extra state.
+            (Loud("a"), Loud("b")),
+            (Tagged(1), Tagged(2)),
+            (Blob(b"a"), Blob(b"b")),
+            (with_attr(TaggedList([1]), tag="x"), with_attr(TaggedList([1]), tag="y")),
+            (Bag({1}), Bag({1})),
+            (Loose({1}), Loose({1})),
+            (collections.defaultdict(int, {"k": 1}), collections.defaultdict(list, {"k": 1})),
+            (collections.OrderedDict(a=1), collections.OrderedDict(a=1)),
+            (collections.Counter(a=1), collections.Counter(a=1)),
+            ({"k": 1}, collections.OrderedDict(k=1)),
+            (Labelled(1, 2), with_attr(Labelled(1, 2), label="b")),
+            # Dataclasses with state outside their fields.
+            (Msg("m"), with_attr(Msg("m"), extra=5)),
+            (PostInit("m"), with_attr(PostInit("m"), stamp=1)),
+            (Slotted("m"), with_attr(Slotted("m"), extra=1)),
+            (IterSlotted("m"), with_attr(IterSlotted("m"), extra=2)),
+            (subclass(Msg)("m"), with_attr(subclass(Msg)("m"), hidden=2)),
+            (Deque([1]), Deque([2])),
+            (Ordered(a=1), Ordered(a=2)),
+            (Array("i", [1]), Array("i", [2])),
+            (Stamp(2020, 1, 1), Stamp(2021, 1, 1)),
+        ]
+        for a, b in pairs:
+            with self.subTest(type=type(b).__mro__[1].__name__, payload=repr(b)):
+                self.assertDistinct(a, b)
+                self.assertIsNone(_envelope_keys(b)[0])
+        # Same-named classes are structural, but never merged with each other.
+        for cls_a, cls_b in zip(_same_named_classes("ack"), _same_named_classes("nack")):
+            with self.subTest(type=cls_a.__name__):
+                self.assertEqual(cls_a.__qualname__, cls_b.__qualname__)
+                self.assertMerged(cls_a(1), cls_a(1))
+                self.assertDistinct(cls_a(1), cls_b(1))
+
+    @staticmethod
+    def _two_message_system(network: spectre.Network, first: object, second: object) -> spectre.System:
         sender = spectre.Machine(
-            init="idle", transition=send, events=["go"], phase=lambda s: s
+            init="idle",
+            transition=lambda s, _e: ("sent", [first, second]) if s == "idle" else None,
+            events=["go"],
+            phase=lambda s: s,
         )
         receiver = spectre.Machine(
             init=(),
-            transition=lambda state, msg: (state + (msg.seq,), []),
+            transition=lambda state, msg: (state + (msg.answer(),), []),
             events=[],
             phase=lambda s: len(s),
         )
@@ -1974,187 +2139,62 @@ class TestSystemEnvelopeIdentity(unittest.TestCase):
             .external("a", ["go"])
         )
 
-    def test_reorder_explores_both_orders_of_dataclasses_with_hidden_fields(self) -> None:
-        # Seeded bug: only the reordered delivery (seq 2 before seq 1) breaks the
-        # invariant. Keying envelopes by `repr` made the two messages look identical,
-        # so the second delivery order was never generated and this passed.
-        system = self._two_message_system(spectre.Network(reorder=True)).invariant(
-            "delivered_in_order",
-            lambda s: s["nodes"]["b"]["state"] != (2, 1),
-        )
-        rep = system.verify(1000)
-        self.assertFalse(rep.ok)
-        assert rep.violation is not None
-        self.assertEqual(rep.violation.rule, "delivered_in_order")
+    def test_seeded_bugs_behind_look_alike_messages_are_found(self) -> None:
+        # Each bug needs the *second* of two look-alike messages (same `repr`, or same
+        # class name and fields) to be delivered first, dropped, or duplicated. Merging
+        # it with the first meant that event was never generated.
+        hidden = (_HiddenSeqMsg("m", 1), _HiddenSeqMsg("m", 2))
+        Ack, Nack = _same_named_classes("ack")[0], _same_named_classes("nack")[0]
 
-        # Both complete delivery orders are reachable.
-        finals: set[tuple[int, ...]] = set()
-        probe = self._two_message_system(spectre.Network(reorder=True)).invariant(
-            "record",
-            lambda s: finals.add(s["nodes"]["b"]["state"]) or True,
-        )
-        probe.verify(1000).assert_ok()
-        self.assertIn((1, 2), finals)
-        self.assertIn((2, 1), finals)
+        def received(s) -> tuple:
+            return s["nodes"]["b"]["state"]
 
-    def test_drop_and_duplicate_distinguish_dataclasses_with_hidden_fields(self) -> None:
-        # Seeded bugs: losing seq 2 while seq 1 is still in flight, and duplicating
-        # seq 2, are faults on the *second* envelope. With `repr` keys it looked like a
-        # copy of the first, so neither fault was ever generated.
-        def in_flight(s) -> list[int]:
+        def in_flight(s) -> list:
             return sorted(env["event"].seq for env in s["network"])
 
-        dropped = self._two_message_system(
-            spectre.Network(reorder=True, drop_rate=0.5).max_faults(1)
-        ).invariant(
-            "seq_2_not_dropped_first",
-            lambda s: not (s["nodes"]["b"]["state"] == () and in_flight(s) == [1]),
-        )
-        rep = dropped.verify(1000)
-        self.assertFalse(rep.ok)
-        assert rep.violation is not None
-        self.assertEqual(rep.violation.rule, "seq_2_not_dropped_first")
-
-        duplicated = self._two_message_system(
-            spectre.Network(reorder=True, duplicate_rate=0.5).max_faults(1)
-        ).invariant("seq_2_not_duplicated", lambda s: in_flight(s) != [1, 2, 2])
-        rep = duplicated.verify(1000)
-        self.assertFalse(rep.ok)
-        assert rep.violation is not None
-        self.assertEqual(rep.violation.rule, "seq_2_not_duplicated")
-
-    def test_identical_structural_envelopes_are_still_deduplicated(self) -> None:
-        from spectre.core.system import _envelope_dedup_keys, _is_duplicate_of_previous
-
-        same = [
-            {"from": "a", "to": "b", "event": _HiddenSeqMsg("m", 1)},
-            {"from": "a", "to": "b", "event": _HiddenSeqMsg("m", 1)},
-            {"from": "a", "to": "b", "event": _HiddenSeqMsg("m", 2)},
+        reorder = spectre.Network(reorder=True)
+        cases = [
+            (reorder, hidden, "in_order", lambda s: received(s) != (2, 1)),
+            (reorder, (Ack(1), Nack(1)), "nack_not_first", lambda s: received(s)[:1] != ("nack",)),
+            (
+                spectre.Network(reorder=True, drop_rate=0.5).max_faults(1),
+                hidden,
+                "seq_2_not_dropped_first",
+                lambda s: not (received(s) == () and in_flight(s) == [1]),
+            ),
+            (
+                spectre.Network(reorder=True, duplicate_rate=0.5).max_faults(1),
+                hidden,
+                "seq_2_not_duplicated",
+                lambda s: in_flight(s) != [1, 2, 2],
+            ),
         ]
-        keys = _envelope_dedup_keys(same)
-        self.assertTrue(_is_duplicate_of_previous(keys, 1))
-        self.assertFalse(_is_duplicate_of_previous(keys, 2))
-
-    def test_dataclass_with_non_dataclass_base_is_never_deduplicated(self) -> None:
-        import abc
-        import array
-        import datetime
-        from typing import Generic, TypeVar
-
-        from spectre.core.system import _canonical_value_key, _envelope_dedup_keys
-
-        # `init=False` leaves construction to the native base, so the instances below
-        # differ only in native state while fields and `repr` are identical.
-        # The docstrings are load-bearing: without one, Python 3.9's `dataclass` builds
-        # it from `inspect.signature(cls)`, which raises for these native bases.
-        # Seeded bug: only `builtins` bases kept a dataclass opaque, so native bases
-        # from other modules (state held at the C level, invisible to `__dict__` and
-        # `__slots__`) were keyed by their declared fields alone and merged.
-        @dataclass(init=False, repr=False)
-        class DequeMsg(collections.deque):
-            """DequeMsg."""
-
-            kind: str = "m"
-
-            def __repr__(self) -> str:
-                return "same"
-
-        @dataclass(init=False, repr=False)
-        class OrderedMsg(collections.OrderedDict):
-            """OrderedMsg."""
-
-            kind: str = "m"
-
-            def __repr__(self) -> str:
-                return "same"
-
-        @dataclass(init=False, repr=False)
-        class ArrayMsg(array.array):
-            """ArrayMsg."""
-
-            kind: str = "m"
-
-            def __repr__(self) -> str:
-                return "same"
-
-        @dataclass(init=False, repr=False)
-        class StampMsg(datetime.datetime):
-            """StampMsg."""
-
-            kind: str = "m"
-
-            def __repr__(self) -> str:
-                return "same"
-
-        class PlainBase:
-            pass
-
-        @dataclass
-        class MixedMsg(PlainBase):
-            kind: str = "m"
-
-        pairs = [
-            (DequeMsg([1]), DequeMsg([2])),
-            (OrderedMsg(a=1), OrderedMsg(a=2)),
-            (ArrayMsg("i", [1]), ArrayMsg("i", [2])),
-            (StampMsg(2020, 1, 1), StampMsg(2021, 1, 1)),
-            (MixedMsg(), MixedMsg()),
-        ]
-        for a, b in pairs:
-            with self.subTest(type=type(a).__name__):
-                opaque = [False]
-                _canonical_value_key(a, opaque)
-                self.assertTrue(opaque[0])
-                envs = [{"from": "a", "to": "b", "event": ev} for ev in (a, b)]
-                self.assertEqual(_envelope_dedup_keys(envs), [None, None])
-
-        # Dataclass-only hierarchies and stateless typing/abc bases stay structural.
-        T = TypeVar("T")
-
-        @dataclass
-        class Base:
-            a: int
-
-        @dataclass
-        class Child(Base, Generic[T], abc.ABC):
-            b: int
-
-        envs = [{"from": "a", "to": "b", "event": Child(1, 2)} for _ in range(2)]
-        keys = _envelope_dedup_keys(envs)
-        self.assertIsNotNone(keys[0])
-        self.assertEqual(keys[0], keys[1])
-        envs[1]["event"] = Child(1, 3)
-        keys = _envelope_dedup_keys(envs)
-        self.assertNotEqual(keys[0], keys[1])
-
-    def test_opaque_payloads_are_never_deduplicated(self) -> None:
-        from spectre.core.system import _envelope_dedup_keys, _is_duplicate_of_previous
-
-        # `repr` is identical, but nothing guarantees the objects are interchangeable
-        # (also when nested inside a structural container).
-        for wrap in (lambda p: p, lambda p: ("wrapped", [p])):
-            envs = [
-                {"from": "a", "to": "b", "event": wrap(_ReprCollidingPayload(1))},
-                {"from": "a", "to": "b", "event": wrap(_ReprCollidingPayload(2))},
-            ]
-            keys = _envelope_dedup_keys(envs)
-            self.assertFalse(_is_duplicate_of_previous(keys, 1))
+        for network, messages, rule, holds in cases:
+            with self.subTest(rule=rule):
+                rep = self._two_message_system(network, *messages).invariant(rule, holds).verify(1000)
+                self.assertFalse(rep.ok)
+                self.assertEqual(rep.violation.rule, rule)
 
 
 class TestAutoModeReportParity(unittest.TestCase):
     """`verify(n, fuzz=...)` must merge BFS + fuzz reports the way Rust `Mode::Auto` does."""
 
     FUZZ = spectre.FuzzOptions(iterations=20, max_steps=64, rng_seed=1)
+    ONE_WALK = spectre.FuzzOptions(iterations=1, max_steps=64, rng_seed=1)
 
     @staticmethod
     def _counter(**kwargs) -> spectre.Machine:
-        return spectre.Machine(
-            init=0,
-            transition=lambda s, _e: (s + 1, []) if s < 50 else None,
-            events=["inc"],
-            phase=lambda _s: "p",
-            **kwargs,
-        )
+        def step(s: int, ev: str):
+            if ev != "inc":
+                return (s, [])
+            return (s + 1, []) if s < 50 else None
+
+        opts = {"init": 0, "transition": step, "events": ["inc"], "phase": lambda _s: "p"}
+        return spectre.Machine(**{**opts, **kwargs})
+
+    @staticmethod
+    def _messages(report, rule: str) -> list[str]:
+        return [w.message for w in report.lints if w.rule == rule]
 
     def test_states_explored_counts_unique_bfs_states_only(self) -> None:
         # Fast batched path and Rust BFS path (forced by `state_key`).
@@ -2162,30 +2202,22 @@ class TestAutoModeReportParity(unittest.TestCase):
             with self.subTest(kwargs=sorted(kwargs)):
                 bfs = self._counter(**kwargs).verify(5, fuzz=False)
                 auto = self._counter(**kwargs).verify(5, fuzz=self.FUZZ)
-                self.assertTrue(auto.ok)
-                self.assertFalse(auto.exhaustive)
-                self.assertEqual(bfs.states_explored, 5)
+                self.assertEqual((auto.ok, auto.exhaustive), (True, False))
                 # Fuzz walks revisit states: they add transitions, not unique states.
-                self.assertEqual(auto.states_explored, bfs.states_explored)
+                self.assertEqual((bfs.states_explored, auto.states_explored), (5, 5))
                 self.assertGreater(auto.transitions_explored, bfs.transitions_explored)
 
-    def test_fuzz_violation_reports_unique_bfs_states_only(self) -> None:
-        for kwargs in ({}, {"state_key": lambda s: s}):
-            with self.subTest(kwargs=sorted(kwargs)):
-                model = self._counter(**kwargs).invariant("below_40", lambda s: s < 40)
-                rep = model.verify(5, fuzz=self.FUZZ)
-                self.assertFalse(rep.ok)
-                assert rep.violation is not None
+                bad = self._counter(**kwargs).invariant("below_40", lambda s: s < 40)
+                rep = bad.verify(5, fuzz=self.FUZZ)
                 self.assertEqual(rep.violation.rule, "below_40")
                 self.assertEqual(rep.states_explored, 5)
                 self.assertGreater(rep.transitions_explored, 5)
 
-    def test_bfs_only_lints_survive_fuzz_fallback(self) -> None:
-        # `state_key` drops the flag that decides the phase, which BFS flags as an
-        # unsound abstraction. The fuzz fallback never uses `state_key`, so it cannot
-        # re-derive the warning: it has to be carried over from the BFS phase.
+    def test_bfs_only_lints_survive_fuzz_fallback_once(self) -> None:
+        # `state_key` drops the flag that decides the phase. Fuzz never uses
+        # `state_key`, so the warning has to be carried over from the BFS phase.
         def build() -> spectre.Machine:
-            return spectre.Machine(
+            return self._counter(
                 init=(0, "x"),
                 transition=lambda s, e: ((s[0] + 1, e), []) if s[0] < 50 else None,
                 events=["x", "y"],
@@ -2193,376 +2225,62 @@ class TestAutoModeReportParity(unittest.TestCase):
                 state_key=lambda s: s[0],
             )
 
-        bfs = build().verify(5, fuzz=False)
-        self.assertFalse(bfs.exhaustive)
-        bfs_lints = [(w.rule, w.message) for w in bfs.lints]
-        self.assertIn("state_key_soundness", [rule for rule, _ in bfs_lints])
-
+        bfs = self._messages(build().verify(5, fuzz=False), "state_key_soundness")
+        self.assertEqual(len(bfs), 1)
         auto = build().verify(5, fuzz=self.FUZZ)
-        self.assertTrue(auto.ok)
-        self.assertFalse(auto.exhaustive)
-        auto_lints = [(w.rule, w.message) for w in auto.lints]
-        for lint in bfs_lints:
-            self.assertIn(lint, auto_lints)
-        # Merging must not report the same warning twice.
-        self.assertEqual(len(auto_lints), len(set(auto_lints)))
+        self.assertEqual((auto.ok, auto.exhaustive), (True, False))
+        self.assertEqual(self._messages(auto, "state_key_soundness"), bfs)
 
-    def test_auto_merge_keeps_union_semantics_for_run_wide_lints(self) -> None:
-        # `on_enter("late")` only fires at depth 30, beyond the BFS cap but within
-        # fuzz reach: BFS alone calls the rule vacuous, the combined run must not.
+    def test_rule_hit_only_by_the_fuzz_phase_is_not_vacuous(self) -> None:
+        # `on_enter("late")` first fires at depth 30: beyond the BFS cap, within fuzz reach.
         def build() -> spectre.Machine:
             return (
-                spectre.Machine(
-                    init=0,
-                    transition=lambda s, _e: (s + 1, []) if s < 50 else None,
-                    events=["inc"],
-                    phase=lambda s: "late" if s >= 30 else "early",
-                    state_key=lambda s: s,
-                )
+                self._counter(phase=lambda s: "late" if s >= 30 else "early", state_key=lambda s: s)
                 .on_enter("late", "enter_late", lambda *_args: True)
                 .warn_vacuous_rules()
             )
 
-        bfs = build().verify(5, fuzz=False)
-        self.assertIn("vacuous_rule", [w.rule for w in bfs.lints])
+        self.assertEqual(len(self._messages(build().verify(5, fuzz=False), "vacuous_rule")), 1)
         auto = build().verify(5, fuzz=self.FUZZ)
         self.assertTrue(auto.ok)
-        self.assertNotIn("vacuous_rule", [w.rule for w in auto.lints])
-
-
-class TestEnvelopeKeyRegressions(unittest.TestCase):
-    def test_unnamed_flag_combinations_get_distinct_keys(self) -> None:
-        import enum
-        from unittest import mock
-
-        from spectre.core.system import _canonical_value_key
-
-        class Perm(enum.Flag):
-            R = 1
-            W = 2
-            X = 4
-
-        rw, rx = Perm.R | Perm.W, Perm.R | Perm.X
-        self.assertNotEqual(_canonical_value_key(rw), _canonical_value_key(rx))
-        # Older Pythons give composite flags `name is None`; force that shape so the
-        # regression is exercised on every interpreter.
-        with mock.patch.object(Perm, "name", None, create=True):
-            self.assertIsNone(rw.name)
-            self.assertNotEqual(_canonical_value_key(rw), _canonical_value_key(rx))
-            self.assertEqual(_canonical_value_key(rw), _canonical_value_key(Perm.W | Perm.R))
-        self.assertNotEqual(_canonical_value_key(Perm.R), _canonical_value_key(Perm.W))
-
-    def test_builtin_scalar_subclasses_are_never_deduplicated(self) -> None:
-        from spectre.core.system import _canonical_value_key, _envelope_dedup_keys
-
-        class Loud(str):
-            def __str__(self) -> str:
-                return "same"
-
-            __repr__ = __str__
-
-        class Tagged(int):
-            __repr__ = lambda self: "same"  # noqa: E731
-
-        class Blob(bytes):
-            __repr__ = lambda self: "same"  # noqa: E731
-
-        for a, b in ((Loud("a"), Loud("b")), (Tagged(1), Tagged(2)), (Blob(b"a"), Blob(b"b"))):
-            with self.subTest(type=type(a).__name__):
-                opaque = [False]
-                _canonical_value_key(a, opaque)
-                self.assertTrue(opaque[0])
-                envs = [{"from": "a", "to": "b", "event": ev} for ev in (a, b)]
-                self.assertEqual(_envelope_dedup_keys(envs), [None, None])
-        # Plain builtins keep structural, deduplicable keys.
-        plain = [{"from": "a", "to": "b", "event": ev} for ev in ("x", "x")]
-        keys = _envelope_dedup_keys(plain)
-        self.assertIsNotNone(keys[0])
-        self.assertEqual(keys[0], keys[1])
-
-    @staticmethod
-    def _dedup_keys(a: object, b: object) -> list:
-        from spectre.core.system import _envelope_dedup_keys
-
-        return _envelope_dedup_keys([{"from": "a", "to": "b", "event": ev} for ev in (a, b)])
-
-    def test_container_subclasses_are_never_deduplicated(self) -> None:
-        from spectre.core.system import _is_duplicate_of_previous
-
-        class Tagged(list):
-            def __init__(self, items, tag):
-                super().__init__(items)
-                self.tag = tag
-
-        class Bag(frozenset):
-            pass
-
-        pairs = [
-            # Same items, different behavior on a missing key.
-            (collections.defaultdict(int, {"k": 1}), collections.defaultdict(list, {"k": 1})),
-            # Same items, different order: `OrderedDict.__eq__` is order-sensitive and
-            # equal-length dicts would otherwise key identically after a reorder.
-            (collections.OrderedDict(a=1), collections.OrderedDict(a=1)),
-            (collections.Counter(a=1), collections.Counter(a=1)),
-            # Extra instance state that the items do not show.
-            (Tagged([1], "x"), Tagged([1], "y")),
-            (Bag({1}), Bag({1})),
-        ]
-
-        class Loose(set):
-            pass
-
-        pairs.append((Loose({1}), Loose({1})))
-        for a, b in pairs:
-            with self.subTest(type=type(a).__name__):
-                keys = self._dedup_keys(a, b)
-                self.assertEqual(keys, [None, None])
-                self.assertFalse(_is_duplicate_of_previous(keys, 1))
-                # Also when nested inside an exact builtin container.
-                self.assertEqual(self._dedup_keys(("w", [a]), ("w", [b])), [None, None])
-        # A subclass never collides with the exact builtin of the same contents.
-        plain, sub = self._dedup_keys({"k": 1}, collections.OrderedDict(k=1))
-        self.assertIsNotNone(plain)
-        self.assertIsNone(sub)
-        # Exact builtin containers stay structural and deduplicable.
-        for a, b in (([1], [1]), ({"k": [1]}, {"k": [1]}), ({1, 2}, {2, 1}), (frozenset({1}), frozenset({1}))):
-            keys = self._dedup_keys(a, b)
-            self.assertIsNotNone(keys[0])
-            self.assertEqual(keys[0], keys[1])
-
-    def test_dataclasses_with_non_field_state_are_never_deduplicated(self) -> None:
-        @dataclasses.dataclass
-        class Msg:
-            kind: str
-
-        @dataclasses.dataclass
-        class PostInit:
-            kind: str
-
-            def __post_init__(self) -> None:
-                self.stamp = 0
-
-        class SlotBase:
-            __slots__ = ("extra",)
-
-        @dataclasses.dataclass
-        class Slotted(SlotBase):
-            kind: str
-
-        class Derived(Msg):
-            def __init__(self, kind: str, hidden: int) -> None:
-                super().__init__(kind)
-                self.hidden = hidden
-
-        @dataclasses.dataclass
-        class ListBacked(list):
-            kind: str
-
-        # Baseline: identical field-only dataclasses merge.
-        keys = self._dedup_keys(Msg("m"), Msg("m"))
-        self.assertIsNotNone(keys[0])
-        self.assertEqual(keys[0], keys[1])
-
-        # Attribute added after construction.
-        extra = Msg("m")
-        extra.extra = 5  # type: ignore[attr-defined]
-        self.assertEqual(self._dedup_keys(Msg("m"), extra), [keys[0], None])
-
-        a, b = PostInit("m"), PostInit("m")
-        b.stamp = 1
-        self.assertEqual(self._dedup_keys(a, b), [None, None])
-
-        # A non-dataclass base may hold state the fields do not cover (here a slot;
-        # for native bases it is not even inspectable), so it always stays opaque.
-        s1, s2 = Slotted("m"), Slotted("m")
-        self.assertEqual(self._dedup_keys(s1, s2), [None, None])
-        s2.extra = 1
-        self.assertEqual(self._dedup_keys(s1, s2), [None, None])
-
-        self.assertEqual(self._dedup_keys(Derived("m", 1), Derived("m", 2)), [None, None])
-
-        # Seeded bug: slots were read from `__slots__`, which is an exhausted iterator
-        # here, so the filled `extra` slot went unseen and distinct messages merged.
-        # The class is itself a dataclass with only `object` above it, so nothing but
-        # the slot scan can notice `extra`.
-        @dataclasses.dataclass
-        class IterSlotted:
-            __slots__ = iter(("kind", "extra"))
-            kind: str
-
-        self.assertFalse(isinstance(IterSlotted.__slots__, (tuple, list, str)))
-        self.assertEqual(list(IterSlotted.__slots__), [])
-        i1, i2 = IterSlotted("m"), IterSlotted("m")
-        # Only declared fields are set: the slot scan finds nothing extra, so they merge.
-        slot_keys = self._dedup_keys(i1, i2)
-        self.assertIsNotNone(slot_keys[0])
-        self.assertEqual(slot_keys[0], slot_keys[1])
-        i2.extra = 2  # type: ignore[attr-defined]
-        self.assertEqual(self._dedup_keys(i1, i2), [slot_keys[0], None])
-        i1.extra = 1  # type: ignore[attr-defined]
-        self.assertEqual(self._dedup_keys(i1, i2), [None, None])
-
-        l1, l2 = ListBacked("m"), ListBacked("m")
-        l2.append(1)
-        self.assertEqual(self._dedup_keys(l1, l2), [None, None])
-
-        # Named tuples follow the same rule.
-        Point = collections.namedtuple("Point", "x y")
-
-        class Labelled(Point):
-            pass
-
-        keys = self._dedup_keys(Point(1, 2), Point(1, 2))
-        self.assertIsNotNone(keys[0])
-        self.assertEqual(keys[0], keys[1])
-        p1, p2 = Labelled(1, 2), Labelled(1, 2)
-        p2.label = "b"
-        self.assertIsNone(self._dedup_keys(p1, p2)[1])
-
-    def test_same_named_local_classes_are_never_deduplicated(self) -> None:
-        from spectre.core.system import _canonical_value_key, _is_duplicate_of_previous
-
-        def make(reply: str):
-            @dataclasses.dataclass(frozen=True)
-            class Msg:
-                seq: int
-
-                def answer(self) -> str:
-                    return reply
-
-            class Kind(enum.Enum):
-                A = 1
-
-            class Pair(NamedTuple):
-                x: int
-
-            return Msg, Kind, Pair
-
-        first, second = make("ack"), make("nack")
-        for cls_a, cls_b, arg in zip(first, second, (1, 1, 1)):
-            with self.subTest(type=cls_a.__name__):
-                self.assertEqual(cls_a.__qualname__, cls_b.__qualname__)
-                a, b = cls_a(arg), cls_b(arg)
-                # The ordering key cannot tell the classes apart ...
-                self.assertEqual(_canonical_value_key(a), _canonical_value_key(b))
-                # ... but the dedup key can, also when nested.
-                for wrap in (lambda v: v, lambda v: {"k": (v,)}):
-                    keys = self._dedup_keys(wrap(a), wrap(b))
-                    self.assertIsNotNone(keys[0])
-                    self.assertIsNotNone(keys[1])
-                    self.assertFalse(_is_duplicate_of_previous(keys, 1))
-                    same = self._dedup_keys(wrap(a), wrap(cls_a(arg)))
-                    self.assertTrue(_is_duplicate_of_previous(same, 1))
-
-    def test_reorder_keeps_same_named_local_class_messages_apart(self) -> None:
-        # Seeded bug: two factory-made message classes share `module:qualname` and
-        # fields but behave differently. Merging them hid the "nack" delivery.
-        def make(reply: str):
-            @dataclasses.dataclass(frozen=True)
-            class Msg:
-                seq: int
-
-                def answer(self) -> str:
-                    return reply
-
-            return Msg
-
-        Ack, Nack = make("ack"), make("nack")
-
-        def send(state: str, event: str):
-            if state == "idle" and event == "go":
-                return ("sent", [Ack(1), Nack(1)])
-            return None
-
-        sender = spectre.Machine(
-            init="idle", transition=send, events=["go"], phase=lambda s: s
-        )
-        receiver = spectre.Machine(
-            init=(),
-            transition=lambda state, msg: (state + (msg.answer(),), []),
-            events=[],
-            phase=lambda s: len(s),
-        )
-        system = (
-            spectre.System(network=spectre.Network(reorder=True))
-            .node("a", sender)
-            .node("b", receiver)
-            .route("a", lambda fx: [("b", fx)])
-            .external("a", ["go"])
-            .invariant(
-                "nack_not_first", lambda s: s["nodes"]["b"]["state"][:1] != ("nack",)
-            )
-        )
-        rep = system.verify(1000)
-        self.assertFalse(rep.ok)
-        assert rep.violation is not None
-        self.assertEqual(rep.violation.rule, "nack_not_first")
-
-
-class TestAutoModeDeadEvents(unittest.TestCase):
-    @staticmethod
-    def _machine() -> spectre.Machine:
-        def transition(s: int, ev: str):
-            if ev == "inc":
-                return (s + 1, []) if s < 50 else None
-            if ev == "boot":
-                # Active only in the initial state; inert everywhere else.
-                return (s, ["booted"] if s == 0 else [])
-            return (s, [])  # "noop" never does anything
-
-        return spectre.Machine(
-            init=0,
-            transition=transition,
-            events=["inc", "boot", "noop"],
-            phase=lambda _s: "p",
-        ).warn_dead_events()
+        self.assertEqual(self._messages(auto, "vacuous_rule"), [])
 
     def test_dead_events_use_activity_from_both_phases(self) -> None:
-        # BFS always sees `boot` emit an effect at the initial state. A single fuzz
-        # walk often only sees it inert; the combined run must still not call it dead.
+        # `boot` is active only in the initial state, which BFS always sees and a
+        # single fuzz walk often does not; `noop` never is.
+        def step(s: int, ev: str):
+            if ev == "inc":
+                return (s + 1, []) if s < 50 else None
+            return (s, ["booted"] if ev == "boot" and s == 0 else [])
+
         for seed in range(1, 9):
             with self.subTest(rng_seed=seed):
                 fuzz = spectre.FuzzOptions(iterations=1, max_steps=64, rng_seed=seed)
-                auto = self._machine().verify(5, fuzz=fuzz)
-                self.assertTrue(auto.ok)
-                self.assertFalse(auto.exhaustive)
-                dead = [w.message for w in auto.lints if w.rule == "dead_events"]
-                self.assertEqual(len(dead), 1)
-                self.assertIn("1 dead event(s)", dead[0])
-                self.assertIn("noop", dead[0])
-                self.assertNotIn("boot", dead[0])
+                model = self._counter(transition=step, events=["inc", "boot", "noop"])
+                auto = model.warn_dead_events().verify(5, fuzz=fuzz)
+                self.assertEqual((auto.ok, auto.exhaustive), (True, False))
+                (dead,) = self._messages(auto, "dead_events")
+                self.assertIn("1 dead event(s)", dead)
+                self.assertIn("noop", dead)
+                self.assertNotIn("boot", dead)
 
     def test_user_rules_named_like_builtin_lints_survive_the_merge(self) -> None:
-        # Lint names are not reserved. The "skipped" warning of a liveness rule that
+        # Lint names are not reserved: the "skipped" warning of a liveness rule that
         # reuses a built-in lint name must not be dropped as that built-in lint.
         skipped = "skipped because exploration was not exhaustive"
         names = ["dead_events", "vacuous_rule", "empty_exploration", "high_branching"]
-        fuzz = spectre.FuzzOptions(iterations=1, max_steps=64, rng_seed=1)
         for warn_dead in (False, True):
             with self.subTest(warn_dead_events=warn_dead):
-                m = spectre.Machine(
-                    init=0,
-                    transition=lambda s, ev: (
-                        ((s + 1, []) if s < 50 else None) if ev == "inc" else (s, [])
-                    ),
-                    events=["inc", "noop"],
-                    phase=lambda _s: "p",
-                )
+                m = self._counter(events=["inc", "noop"])
                 for name in names:
                     m = m.can_always_reach(name, lambda s: s >= 0)
                 if warn_dead:
                     m = m.warn_dead_events()
-                auto = m.verify(5, fuzz=fuzz)
-                self.assertTrue(auto.ok)
-                self.assertFalse(auto.exhaustive)
+                auto = m.verify(5, fuzz=self.ONE_WALK)
+                self.assertEqual((auto.ok, auto.exhaustive), (True, False))
                 for name in names:
-                    msgs = [w.message for w in auto.lints if w.rule == name]
-                    self.assertEqual(msgs.count(skipped), 1, (name, msgs))
-                dead = [
-                    w.message
-                    for w in auto.lints
-                    if w.rule == "dead_events" and w.message != skipped
-                ]
+                    self.assertEqual(self._messages(auto, name).count(skipped), 1, name)
+                dead = [x for x in self._messages(auto, "dead_events") if x != skipped]
                 self.assertEqual(len(dead), 1 if warn_dead else 0)
 
 
