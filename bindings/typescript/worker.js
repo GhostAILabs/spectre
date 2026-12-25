@@ -11,6 +11,9 @@ function canonicalJson(value, path = []) {
   if (t === "number") {
     if (!Number.isFinite(value)) throw new TypeError(`non-finite number (${value})`);
     if (Object.is(value, -0)) throw new TypeError("cannot serialize -0; normalize to 0");
+    if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
+      throw new TypeError(`cannot serialize unsafe integer (${value})`);
+    }
     return String(value);
   }
   if (t !== "object") throw new TypeError(`cannot serialize value of type \`${t}\``);
@@ -22,6 +25,9 @@ function canonicalJson(value, path = []) {
   path.push(value);
   try {
     if (Array.isArray(value)) {
+      if (Object.getPrototypeOf(value) !== Array.prototype) {
+        throw new TypeError("cannot serialize non-plain array subclass");
+      }
       if (Object.getOwnPropertyNames(value).length !== value.length + 1) {
         throw new TypeError("cannot serialize sparse arrays or array expando properties");
       }
@@ -173,6 +179,12 @@ async function serve(machines, options = {}) {
   const prevConsole = globalThis.console;
   if (options.redirectConsole !== false) globalThis.console = new console.Console(stderr, stderr);
 
+  let streamError = null;
+  const onOutputError = (err) => {
+    streamError = err;
+  };
+  output.on("error", onOutputError);
+
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
   try {
     for await (const rawLine of rl) {
@@ -185,11 +197,44 @@ async function serve(machines, options = {}) {
         resp = `{"ok":false,"error":${JSON.stringify(`invalid JSON request: ${err?.message ?? err}`)}}`;
       }
       await new Promise((resolve, reject) => {
-        if (output.write(resp + "\n", (e) => (e ? reject(e) : undefined))) resolve();
-        else output.once("drain", resolve);
+        if (streamError) return reject(streamError);
+        let wrote = false;
+        let drained = false;
+        const cleanup = () => {
+          output.off("error", onErr);
+          output.off("drain", onDrain);
+        };
+        const done = () => {
+          if (wrote && drained) {
+            cleanup();
+            resolve();
+          }
+        };
+        const onErr = (err) => {
+          cleanup();
+          reject(err);
+        };
+        const onDrain = () => {
+          drained = true;
+          done();
+        };
+        output.once("error", onErr);
+        const ok = output.write(resp + "\n", (err) => {
+          if (err) {
+            cleanup();
+            reject(err);
+          } else {
+            wrote = true;
+            done();
+          }
+        });
+        if (ok) drained = true;
+        else output.once("drain", onDrain);
+        done();
       });
     }
   } finally {
+    output.off("error", onOutputError);
     rl.close();
     globalThis.console = prevConsole;
   }

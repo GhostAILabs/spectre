@@ -16,14 +16,17 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::marker::PhantomData;
 use std::ops::Deref;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
+use serde::ser::{
+    self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
+    SerializeTupleStruct, SerializeTupleVariant,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::{HasPhase, Machine};
@@ -161,7 +164,8 @@ impl<V> HasPhase for RemoteState<V> {
 }
 
 struct Transport {
-    stdin: Option<ChildStdin>,
+    write_tx: Option<mpsc::SyncSender<String>>,
+    write_ack_rx: mpsc::Receiver<Result<(), String>>,
     rx: mpsc::Receiver<Result<Option<String>, String>>,
     child: Child,
     poisoned: Option<String>,
@@ -171,7 +175,7 @@ impl Transport {
     fn poison(&mut self, reason: String) -> String {
         if self.poisoned.is_none() {
             self.poisoned = Some(reason.clone());
-            let _ = self.stdin.take();
+            let _ = self.write_tx.take();
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -181,7 +185,7 @@ impl Transport {
 
 impl Drop for Transport {
     fn drop(&mut self) {
-        let _ = self.stdin.take();
+        let _ = self.write_tx.take();
         if self.poisoned.is_none() {
             let deadline = Instant::now() + GRACEFUL_SHUTDOWN;
             while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
@@ -225,25 +229,44 @@ impl WorkerInner {
         req_json: &str,
     ) -> Result<T, RemoteError> {
         let timeout = self.timeout.lock().map(|d| *d).unwrap_or(DEFAULT_TIMEOUT);
+        let deadline = Instant::now() + timeout;
         let mut guard = self.transport.lock().unwrap_or_else(|e| e.into_inner());
 
         if let Some(reason) = &guard.poisoned {
             return Err(self.worker_err(op, format!("worker transport poisoned: {reason}")));
         }
 
-        let write_res = match guard.stdin.as_mut() {
-            Some(s) => s
-                .write_all(req_json.as_bytes())
-                .and_then(|()| s.write_all(b"\n"))
-                .and_then(|()| s.flush()),
-            None => Err(std::io::Error::new(ErrorKind::BrokenPipe, "stdin closed")),
-        };
-        if let Err(e) = write_res {
-            let msg = guard.poison(format!("failed to write request to worker stdin: {e}"));
+        let send_ok = guard
+            .write_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(req_json.to_owned()).is_ok());
+        if !send_ok {
+            let msg = guard.poison("worker stdin writer closed unexpectedly".into());
             return Err(self.worker_err(op, msg));
         }
 
-        let line = match guard.rx.recv_timeout(timeout) {
+        let write_wait = deadline.saturating_duration_since(Instant::now());
+        match guard.write_ack_rx.recv_timeout(write_wait) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let msg = guard.poison(format!("failed to write request to worker stdin: {e}"));
+                return Err(self.worker_err(op, msg));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let msg = guard.poison("worker stdin writer disconnected".into());
+                return Err(self.worker_err(op, msg));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let msg = guard.poison(format!(
+                    "worker RPC timed out writing request after {}ms",
+                    timeout.as_millis()
+                ));
+                return Err(self.worker_err(op, msg));
+            }
+        }
+
+        let read_wait = deadline.saturating_duration_since(Instant::now());
+        let line = match guard.rx.recv_timeout(read_wait) {
             Ok(Ok(Some(line))) => line,
             Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let msg = guard.poison("worker closed stdout unexpectedly (EOF)".into());
@@ -394,39 +417,281 @@ fn default_timeout() -> Duration {
         .unwrap_or(DEFAULT_TIMEOUT)
 }
 
-fn validate_safe_json_numbers(val: &Value) -> Result<(), RemoteError> {
-    match val {
-        Value::Number(n) => {
-            let bad = n
-                .as_i64()
-                .is_some_and(|i| !(-MAX_SAFE_JSON_INT..=MAX_SAFE_JSON_INT).contains(&i))
-                || n.as_u64().is_some_and(|u| u > MAX_SAFE_JSON_INT as u64);
-            if bad {
-                return Err(RemoteError::Decode {
-                    target: "event",
-                    message: format!(
-                        "integer {n} exceeds JSON safe-integer bounds (±{MAX_SAFE_JSON_INT})"
-                    ),
-                    payload: n.to_string(),
-                });
-            }
-            Ok(())
+#[derive(Debug)]
+struct EventNumError(String);
+
+impl fmt::Display for EventNumError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EventNumError {}
+
+impl ser::Error for EventNumError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
+    }
+}
+
+struct StrictEventValidator;
+
+impl StrictEventValidator {
+    fn check_f64(v: f64) -> Result<(), EventNumError> {
+        if !v.is_finite() {
+            return Err(EventNumError(format!(
+                "non-finite float ({v}) is not valid JSON"
+            )));
         }
-        Value::Array(items) => items.iter().try_for_each(validate_safe_json_numbers),
-        Value::Object(map) => map.values().try_for_each(validate_safe_json_numbers),
-        _ => Ok(()),
+        if v == 0.0 && v.is_sign_negative() {
+            return Err(EventNumError(
+                "cannot serialize -0.0; normalize to 0.0".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_int(v: i128) -> Result<(), EventNumError> {
+        let bound = i128::from(MAX_SAFE_JSON_INT);
+        if !(-bound..=bound).contains(&v) {
+            return Err(EventNumError(format!(
+                "integer {v} exceeds JSON safe-integer bounds (±{MAX_SAFE_JSON_INT})"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl ser::Serializer for StrictEventValidator {
+    type Ok = ();
+    type Error = EventNumError;
+    type SerializeSeq = Self;
+    type SerializeTuple = Self;
+    type SerializeTupleStruct = Self;
+    type SerializeTupleVariant = Self;
+    type SerializeMap = Self;
+    type SerializeStruct = Self;
+    type SerializeStructVariant = Self;
+
+    fn serialize_bool(self, _: bool) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_i8(self, _: i8) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_i16(self, _: i16) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_i32(self, _: i32) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_i64(self, v: i64) -> Result<(), Self::Error> {
+        Self::check_int(i128::from(v))
+    }
+    fn serialize_i128(self, v: i128) -> Result<(), Self::Error> {
+        Self::check_int(v)
+    }
+    fn serialize_u8(self, _: u8) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_u16(self, _: u16) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_u32(self, _: u32) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_u64(self, v: u64) -> Result<(), Self::Error> {
+        Self::check_int(i128::from(v))
+    }
+    fn serialize_u128(self, v: u128) -> Result<(), Self::Error> {
+        if v > MAX_SAFE_JSON_INT as u128 {
+            return Err(EventNumError(format!(
+                "integer {v} exceeds JSON safe-integer bounds (±{MAX_SAFE_JSON_INT})"
+            )));
+        }
+        Ok(())
+    }
+    fn serialize_f32(self, v: f32) -> Result<(), Self::Error> {
+        Self::check_f64(f64::from(v))
+    }
+    fn serialize_f64(self, v: f64) -> Result<(), Self::Error> {
+        Self::check_f64(v)
+    }
+    fn serialize_char(self, _: char) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_str(self, _: &str) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_none(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<(), Self::Error> {
+        v.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        v: &T,
+    ) -> Result<(), Self::Error> {
+        v.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        v: &T,
+    ) -> Result<(), Self::Error> {
+        v.serialize(self)
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self, Self::Error> {
+        Ok(self)
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self, Self::Error> {
+        Ok(self)
+    }
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self, Self::Error> {
+        Ok(self)
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self, Self::Error> {
+        Ok(self)
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self, Self::Error> {
+        Ok(self)
+    }
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self, Self::Error> {
+        Ok(self)
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self, Self::Error> {
+        Ok(self)
+    }
+}
+
+impl SerializeSeq for StrictEventValidator {
+    type Ok = ();
+    type Error = EventNumError;
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), Self::Error> {
+        v.serialize(Self)
+    }
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+impl SerializeTuple for StrictEventValidator {
+    type Ok = ();
+    type Error = EventNumError;
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), Self::Error> {
+        v.serialize(Self)
+    }
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+impl SerializeTupleStruct for StrictEventValidator {
+    type Ok = ();
+    type Error = EventNumError;
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), Self::Error> {
+        v.serialize(Self)
+    }
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+impl SerializeTupleVariant for StrictEventValidator {
+    type Ok = ();
+    type Error = EventNumError;
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), Self::Error> {
+        v.serialize(Self)
+    }
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+impl SerializeMap for StrictEventValidator {
+    type Ok = ();
+    type Error = EventNumError;
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), Self::Error> {
+        k.serialize(Self)
+    }
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), Self::Error> {
+        v.serialize(Self)
+    }
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+impl SerializeStruct for StrictEventValidator {
+    type Ok = ();
+    type Error = EventNumError;
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        _: &'static str,
+        v: &T,
+    ) -> Result<(), Self::Error> {
+        v.serialize(Self)
+    }
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+impl SerializeStructVariant for StrictEventValidator {
+    type Ok = ();
+    type Error = EventNumError;
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        _: &'static str,
+        v: &T,
+    ) -> Result<(), Self::Error> {
+        v.serialize(Self)
+    }
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
     }
 }
 
 fn serialize_event<Ev: Serialize>(event: &Ev) -> Result<String, RemoteError> {
-    let dec_err = |e: serde_json::Error| RemoteError::Decode {
+    event
+        .serialize(StrictEventValidator)
+        .map_err(|e| RemoteError::Decode {
+            target: "event",
+            message: e.0,
+            payload: String::new(),
+        })?;
+    serde_json::to_string(event).map_err(|e| RemoteError::Decode {
         target: "event",
         message: e.to_string(),
         payload: String::new(),
-    };
-    let val = serde_json::to_value(event).map_err(dec_err)?;
-    validate_safe_json_numbers(&val)?;
-    serde_json::to_string(&val).map_err(dec_err)
+    })
 }
 
 /// Handle to a running out-of-process `spectre-worker/v1` child process.
@@ -468,13 +733,31 @@ impl Worker {
         let mut child = cmd.spawn().map_err(|e| RemoteError::Spawn {
             message: e.to_string(),
         })?;
-        let stdin = child.stdin.take();
+        let mut stdin = child.stdin.take().ok_or_else(|| RemoteError::Spawn {
+            message: "failed to capture worker stdin".into(),
+        })?;
         let stdout = child.stdout.take().ok_or_else(|| RemoteError::Spawn {
             message: "failed to capture worker stdout".into(),
         })?;
         let mut stderr = child.stderr.take().ok_or_else(|| RemoteError::Spawn {
             message: "failed to capture worker stderr".into(),
         })?;
+
+        let (write_tx, write_rx) = mpsc::sync_channel::<String>(1);
+        let (write_ack_tx, write_ack_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        thread::spawn(move || {
+            while let Ok(line) = write_rx.recv() {
+                let res = stdin
+                    .write_all(line.as_bytes())
+                    .and_then(|()| stdin.write_all(b"\n"))
+                    .and_then(|()| stdin.flush())
+                    .map_err(|e| e.to_string());
+                let failed = res.is_err();
+                if write_ack_tx.send(res).is_err() || failed {
+                    break;
+                }
+            }
+        });
 
         let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
         let stderr_dst = Arc::clone(&stderr_buf);
@@ -512,7 +795,8 @@ impl Worker {
 
         let mut inner = WorkerInner {
             transport: Mutex::new(Transport {
-                stdin,
+                write_tx: Some(write_tx),
+                write_ack_rx,
                 rx,
                 child,
                 poisoned: None,

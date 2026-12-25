@@ -93,7 +93,16 @@ describe("spectre-worker/v1 (TypeScript)", () => {
       ["-0", () => ({ n: -0 }), /-0/],
       ["NaN", () => ({ n: NaN }), /non-finite/i],
       ["Infinity", () => ({ n: Infinity }), /non-finite/i],
+      ["unsafe integer", () => ({ n: Number.MAX_SAFE_INTEGER + 1 }), /unsafe integer/i],
       ["BigInt", () => ({ n: 1n }), /bigint/i],
+      [
+        "array subclass",
+        () => {
+          class Tagged extends Array {}
+          return new Tagged(1, 2);
+        },
+        /non-plain array/i,
+      ],
       ["Map", () => new Map(), /non-plain class instance/i],
       ["Date", () => new Date(0), /non-plain class instance/i],
       ["symbol key", () => ({ [Symbol("s")]: 1 }), /symbol/i],
@@ -233,5 +242,18 @@ describe("spectre-worker/v1 (TypeScript)", () => {
       { ok: true, result: { state: { status: "closed" }, phase: "closed", terminal: true, effects: ["closed"] } },
     ]);
     expect(errStr).toContain("stray log: close");
+  });
+
+  test("serve() rejects cleanly on output stream errors", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const stderr = new PassThrough();
+    output._write = (_chunk, _enc, cb) => cb(new Error("broken output pipe"));
+
+    const serving = serve({ counter: counterMachine }, { input, output, stderr });
+    input.write(JSON.stringify({ op: "hello", v: 1 }) + "\n");
+    input.end();
+
+    await expect(serving).rejects.toThrow("broken output pipe");
   });
 });

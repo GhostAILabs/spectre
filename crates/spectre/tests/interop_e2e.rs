@@ -355,7 +355,7 @@ fn fail_closed_poisoning_timeout_unknown_unbound_and_unsafe_int() {
         Err(RemoteError::UnknownMachine { .. })
     ));
 
-    // Unsafe Rust integer in event rejected before hitting wire
+    // Unsafe Rust integer and non-finite / -0.0 floats in events rejected before hitting wire
     let int_edge: Remote<serde_json::Value, i64, serde_json::Value> =
         worker.machine("edge_cases").unwrap();
     let init = int_edge.init().unwrap();
@@ -366,6 +366,21 @@ fn fail_closed_poisoning_timeout_unknown_unbound_and_unsafe_int() {
             ..
         })
     ));
+
+    let float_edge: Remote<serde_json::Value, f64, serde_json::Value> =
+        worker.machine("edge_cases").unwrap();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0_f64] {
+        assert!(
+            matches!(
+                float_edge.try_step(&init, &bad),
+                Err(RemoteError::Decode {
+                    target: "event",
+                    ..
+                })
+            ),
+            "expected Decode error for {bad:?}"
+        );
+    }
 
     // Worker crash -> EOF poisons transport; next call fails immediately with poisoned
     let edge: Remote<serde_json::Value, &str, serde_json::Value> =
