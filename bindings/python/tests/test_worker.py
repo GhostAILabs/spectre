@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
+import sys
 import unittest
 
 import spectre
@@ -160,6 +163,33 @@ class TestWorkerProtocol(unittest.TestCase):
         init_resp = json.loads(handle({"op": "init", "machine": "m"}))
         self.assertEqual(init_resp["result"]["phase"], "a,b")
         self.assertTrue(init_resp["result"]["terminal"])
+
+    def test_subprocess_stdio_is_utf8_independent_of_pythonioencoding(self) -> None:
+        script = """
+import spectre
+from spectre.worker import serve
+machine = spectre.Machine(
+    {"n": 0}, events=[],
+    transition=lambda state, event: ({"n": state["n"] + 1}, [event]),
+    phase=lambda state: "ready",
+)
+serve({"m": machine})
+"""
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.pathsep.join(
+            filter(None, [os.path.abspath("bindings/python/python"), env.get("PYTHONPATH", "")])
+        )
+        env["PYTHONIOENCODING"] = "cp1252"
+        request = json.dumps(
+            {"op": "step", "machine": "m", "state": {"n": 0}, "event": "é"},
+            ensure_ascii=False,
+        ).encode("utf-8") + b"\n"
+        proc = subprocess.run(
+            [sys.executable, "-c", script], input=request, capture_output=True, env=env, check=True
+        )
+        response = json.loads(proc.stdout.decode("utf-8"))
+        self.assertIn("result", response, response)
+        self.assertEqual(response["result"]["effects"], ["é"])
 
     def test_serve_ndjson_and_redirects_stdout_to_stderr(self) -> None:
         def transition(s: dict, e: str):

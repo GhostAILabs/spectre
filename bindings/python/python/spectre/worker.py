@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import redirect_stdout
+import io
 import json
 import math
 import sys
@@ -129,23 +130,41 @@ def serve(
     stderr: TextIO | None = None,
 ) -> None:
     """Serve Spectre `Machine` instances over NDJSON stdio (`spectre-worker/v1`)."""
-    in_s = sys.stdin if input is None else input
-    out_s = sys.stdout if output is None else output
+    in_s = input
+    if in_s is None:
+        in_s = (
+            io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="strict")
+            if hasattr(sys.stdin, "buffer")
+            else sys.stdin
+        )
+    out_s = output
+    detach_output = False
+    if out_s is None:
+        if hasattr(sys.stdout, "buffer"):
+            out_s = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", newline="\n")
+            detach_output = True
+        else:
+            out_s = sys.stdout
     err_s = sys.stderr if stderr is None else stderr
     handle = _create_line_handler(machines)
-    for raw_line in in_s:
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except Exception as exc:
-            resp = f'{{"ok":false,"error":{json.dumps(f"invalid JSON request: {exc}")}}}'
-        else:
-            with redirect_stdout(err_s):
-                resp = handle(req)
-        out_s.write(resp + "\n")
-        out_s.flush()
+    try:
+        for raw_line in in_s:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except Exception as exc:
+                resp = f'{{"ok":false,"error":{json.dumps(f"invalid JSON request: {exc}")}}}'
+            else:
+                with redirect_stdout(err_s):
+                    resp = handle(req)
+            out_s.write(resp + "\n")
+            out_s.flush()
+    finally:
+        if detach_output:
+            out_s.flush()
+            out_s.detach()
 
 
 __all__ = ["serve"]
