@@ -91,6 +91,17 @@
         "rule": "not_corrupted",
         "min_trace_len": 3
       }
+    },
+    {
+      "id": "coarse_state_key_hides_bug_caught_by_soundness",
+      "category": "soundness",
+      "description": "Overly coarse state_key collapses armed and unarmed states into one key, hiding a 2-step invariant breach from naive verify() while state_key_soundness catches the behavioral mismatch and fails assert_ok().",
+      "expected": {
+        "violation_kind": "invariant",
+        "rule": "never_explode",
+        "min_trace_len": 3,
+        "coarse_key_lint_rule": "state_key_soundness"
+      }
     }
   ]
 }

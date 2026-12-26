@@ -22,6 +22,7 @@ interface SeededBugEntry {
     violation_kind: ViolationKind;
     rule: string;
     min_trace_len: number;
+    coarse_key_lint_rule?: string;
   };
 }
 
@@ -269,6 +270,62 @@ const runners: Record<string, BugRunner> = {
     }).invariant("not_corrupted", (s) => !s.corrupted);
     return model.verify(50);
   },
+
+  coarse_state_key_hides_bug_caught_by_soundness: () => {
+    return buildCoarseTrapMachine(false).verify(100);
+  },
+};
+
+type CoarseTrapPhase = "init" | "active" | "primed" | "done";
+type CoarseTrapState = {
+  phase: CoarseTrapPhase;
+  armed: boolean;
+  exploded: boolean;
+};
+
+function buildCoarseTrapMachine(useCoarseStateKey: boolean) {
+  return new Machine<
+    CoarseTrapState,
+    "go_safe" | "go_armed" | "step" | "detonate",
+    never,
+    undefined,
+    CoarseTrapPhase,
+    "phase"
+  >({
+    init: { phase: "init", armed: false, exploded: false },
+    phase: "phase",
+    terminal: (s) => s.phase === "done",
+    ...(useCoarseStateKey ? { stateKey: (s) => s.phase } : {}),
+    events: (s) => {
+      if (s.phase === "init") return ["go_safe", "go_armed"];
+      if (s.phase === "active") return ["step"];
+      if (s.phase === "primed") return ["detonate"];
+      return [];
+    },
+    transition: (s, ev) => {
+      if (s.phase === "init" && ev === "go_safe") {
+        return [{ phase: "active", armed: false, exploded: false }, []];
+      }
+      if (s.phase === "init" && ev === "go_armed") {
+        return [{ phase: "active", armed: true, exploded: false }, []];
+      }
+      if (s.phase === "active" && ev === "step") {
+        if (s.armed) {
+          return [{ phase: "primed", armed: true, exploded: false }, []];
+        }
+        return [{ phase: "done", armed: false, exploded: false }, []];
+      }
+      if (s.phase === "primed" && ev === "detonate") {
+        return [{ phase: "done", armed: true, exploded: true }, []];
+      }
+      return null;
+    },
+  }).invariant("never_explode", (s) => !s.exploded);
+}
+
+const coarseKeyRunners: Record<string, BugRunner> = {
+  coarse_state_key_hides_bug_caught_by_soundness: () =>
+    buildCoarseTrapMachine(true).verify(100),
 };
 
 describe("Cross-language seeded-bug suite (conformance/seeded_bugs.json)", () => {
@@ -277,6 +334,12 @@ describe("Cross-language seeded-bug suite (conformance/seeded_bugs.json)", () =>
     const uniqueCatalogIds = new Set(catalogIds);
     expect(uniqueCatalogIds.size).toBe(catalogIds.length);
     expect([...uniqueCatalogIds].sort()).toEqual(Object.keys(runners).sort());
+
+    const expectedCoarseKeyIds = catalog.bugs
+      .filter((b) => b.expected.coarse_key_lint_rule !== undefined)
+      .map((b) => b.id)
+      .sort();
+    expect(expectedCoarseKeyIds).toEqual(Object.keys(coarseKeyRunners).sort());
   });
 
   for (const bug of catalog.bugs) {
@@ -293,6 +356,25 @@ describe("Cross-language seeded-bug suite (conformance/seeded_bugs.json)", () =>
         bug.expected.min_trace_len
       );
       expect(() => report.assertOk()).toThrow();
+
+      if (bug.expected.coarse_key_lint_rule !== undefined) {
+        const coarseRunner = coarseKeyRunners[bug.id];
+        expect(coarseRunner).toBeDefined();
+        const coarseReport = coarseRunner();
+
+        // Side 1: overly coarse stateKey hides the 2-step invariant breach from naive verify().
+        expect(coarseReport.ok).toBe(true);
+        expect(coarseReport.violation).toBeUndefined();
+
+        // Side 2: state_key_soundness catches the behavioral mismatch and assertOk() throws.
+        expect(coarseReport.hasLints).toBe(true);
+        expect(
+          coarseReport.lints.some(
+            (w) => w.rule === bug.expected.coarse_key_lint_rule
+          )
+        ).toBe(true);
+        expect(() => coarseReport.assertOk()).toThrow();
+      }
     });
   }
 });

@@ -1024,6 +1024,7 @@ function hydrateReport(raw, bridge, isFuzzing = false) {
   const pretty = raw.pretty;
   const compact = raw.compact;
   const json = raw.json;
+  const scopeSummary = raw.scopeSummary;
   const report = {
     ok: raw.ok,
     statesExplored: raw.statesExplored,
@@ -1067,6 +1068,9 @@ function hydrateReport(raw, bridge, isFuzzing = false) {
     },
     formatJson() {
       return json;
+    },
+    scopeSummary() {
+      return scopeSummary;
     },
     missingPhases: buildMissingPhasesFn(reachedPhases),
   };
@@ -1697,6 +1701,33 @@ class Actor {
   }
 }
 
+function formatEventScopeLabel(ev) {
+  if (typeof ev === "string") return ev;
+  if (ev === null) return "#null";
+  if (ev === undefined) return "#undefined";
+  if (typeof ev === "boolean") return `#bool(${ev ? "true" : "false"})`;
+  if (typeof ev === "number") {
+    return `#num(${Object.is(ev, -0) ? "-0" : String(ev)})`;
+  }
+  if (typeof ev === "bigint") return `#bigint(${ev.toString()})`;
+  if (typeof ev === "symbol") {
+    return `#symbol(${ev.description === undefined ? "" : JSON.stringify(ev.description)})`;
+  }
+  if (typeof ev === "function") {
+    return `#fn(${ev.name || "anonymous"})`;
+  }
+  try {
+    return canonicalize(ev);
+  } catch (err) {
+    if (!(err instanceof TypeError)) throw err;
+    const ctorName =
+      ev && typeof ev === "object" && ev.constructor && ev.constructor.name
+        ? ev.constructor.name
+        : "Object";
+    return `#object(${ctorName})`;
+  }
+}
+
 class Machine {
   constructor(spec) {
     if (!spec || typeof spec !== "object") {
@@ -1725,11 +1756,14 @@ class Machine {
 
     if (spec.events === undefined) {
       this._events = undefined;
+      this._staticEvents = undefined;
     } else if (typeof spec.events === "function") {
       this._events = spec.events;
+      this._staticEvents = undefined;
     } else if (Array.isArray(spec.events)) {
       const staticEvents = spec.events.slice();
       this._events = () => staticEvents;
+      this._staticEvents = staticEvents;
     } else {
       throw new TypeError(
         "Machine: events must be a function (state) => Event[] or an array of events"
@@ -2210,6 +2244,10 @@ class Machine {
       stateKey: bridge.stateKeyFn,
       fuzzNetwork,
       classifyEvent,
+      staticEvents:
+        this._staticEvents !== undefined
+          ? Array.from(this._staticEvents, formatEventScopeLabel)
+          : undefined,
     });
     return hydrateReport(raw, bridge, fuzz !== undefined);
   }

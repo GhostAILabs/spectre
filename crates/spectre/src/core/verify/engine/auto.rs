@@ -138,6 +138,8 @@ impl<M: Machine> VerifyReport<M> {
         let fuzz = fuzz.map_err(|mut violation| {
             violation.states_explored = self.states_explored;
             violation.phases_reached = violation.reached_phases.len();
+            violation.scope.used_state_key =
+                violation.scope.used_state_key || self.used_state_key || self.scope.used_state_key;
             violation
         })?;
         self.transitions_explored = fuzz.transitions_explored;

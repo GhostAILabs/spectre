@@ -75,6 +75,7 @@ where
                 lints: Vec::new(),
                 violation: None,
                 fuzz_only: true,
+                scope: Default::default(),
             },
             phases,
             RunDiagnostics {
@@ -127,6 +128,7 @@ where
             lints: Vec::new(),
             violation: None,
             fuzz_only: true,
+            scope: Default::default(),
         };
         return Ok((
             report,
@@ -265,6 +267,7 @@ where
         lints: Vec::new(),
         violation: None,
         fuzz_only: true,
+        scope: Default::default(),
     };
     Ok((report, phases, diag))
 }

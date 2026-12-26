@@ -54,6 +54,7 @@ impl<M: Machine> RuleSet<M> {
         self.invariants.push(Invariant {
             name,
             check: Box::new(move |state| check(state).into_rule_result(&err_name)),
+            phase_scoped: false,
         });
         self
     }
@@ -93,6 +94,7 @@ impl<M: Machine> RuleSet<M> {
                 check(prev, event, next, effects).into_rule_result(&err_name)
             }),
             accepted_only: false,
+            phase_scoped: false,
         });
         self
     }
@@ -117,6 +119,7 @@ impl<M: Machine> RuleSet<M> {
                 check(prev, event, next, effects).into_rule_result(&err_name)
             }),
             accepted_only: true,
+            phase_scoped: false,
         });
         self
     }

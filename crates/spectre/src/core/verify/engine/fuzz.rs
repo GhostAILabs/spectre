@@ -278,6 +278,7 @@ where
         lints: Vec::new(),
         violation: None,
         fuzz_only: true,
+        scope: Default::default(),
     };
     let diag = RunDiagnostics {
         phase_rule_hits: acc.phase_hits,

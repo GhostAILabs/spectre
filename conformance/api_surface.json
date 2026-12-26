@@ -60,7 +60,8 @@
     "missing_phases",
     "format_pretty",
     "format_compact",
-    "format_json"
+    "format_json",
+    "scope_summary"
   ],
   "smt_report_fields": [
     "obligations_checked",

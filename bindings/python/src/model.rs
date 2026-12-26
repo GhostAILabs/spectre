@@ -604,11 +604,307 @@ fn verify_impl(
         || state_key.is_some();
 
     let assumption_names: Vec<String> = assume_rules.iter().map(|r| r.name.clone()).collect();
+    const MAX_PY_LABEL_DEPTH: usize = 32;
+    const MAX_PY_LABEL_BYTES: usize = 1024;
+    const MAX_PY_LABEL_NODES: usize = 128;
+    struct PyLabelBudget {
+        nodes_left: usize,
+        bytes_left: usize,
+        truncated: bool,
+    }
+    impl PyLabelBudget {
+        fn new() -> Self {
+            Self {
+                nodes_left: MAX_PY_LABEL_NODES,
+                bytes_left: MAX_PY_LABEL_BYTES,
+                truncated: false,
+            }
+        }
+        fn consume_node(&mut self) -> bool {
+            if self.truncated {
+                return false;
+            }
+            if self.nodes_left == 0 || self.bytes_left == 0 {
+                self.truncated = true;
+                return false;
+            }
+            self.nodes_left -= 1;
+            true
+        }
+        fn push_str(&mut self, out: &mut String, s: &str) {
+            if self.truncated {
+                return;
+            }
+            if s.len() <= self.bytes_left {
+                out.push_str(s);
+                self.bytes_left -= s.len();
+            } else {
+                let mut cut = self.bytes_left.min(s.len());
+                while cut > 0 && !s.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                out.push_str(&s[..cut]);
+                self.bytes_left = 0;
+                self.truncated = true;
+            }
+        }
+    }
+    fn write_py_label_into(
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        out: &mut String,
+        seen: &mut std::collections::HashSet<usize>,
+        depth: usize,
+        quote_strings: bool,
+        budget: &mut PyLabelBudget,
+    ) {
+        if !budget.consume_node() {
+            return;
+        }
+        if let Ok(s) = obj.extract::<String>() {
+            if quote_strings {
+                let quoted = format!("{s:?}");
+                budget.push_str(out, &quoted);
+            } else {
+                budget.push_str(out, &s);
+            }
+            return;
+        }
+        if obj.is_none() {
+            budget.push_str(out, "None");
+            return;
+        }
+        if let Ok(b) = obj.extract::<bool>() {
+            budget.push_str(out, if b { "True" } else { "False" });
+            return;
+        }
+        if let Ok(i) = obj.extract::<i128>() {
+            let formatted = i.to_string();
+            budget.push_str(out, &formatted);
+            return;
+        }
+        if depth >= MAX_PY_LABEL_DEPTH {
+            budget.push_str(out, "<max_depth>");
+            return;
+        }
+        let ptr = obj.as_ptr() as usize;
+        if let Ok(tuple) = obj.cast::<pyo3::types::PyTuple>() {
+            if !seen.insert(ptr) {
+                budget.push_str(out, "<cycle>");
+                return;
+            }
+            budget.push_str(out, "(");
+            for (idx, item) in tuple.iter().enumerate() {
+                if budget.truncated {
+                    break;
+                }
+                if idx > 0 {
+                    budget.push_str(out, ", ");
+                }
+                write_py_label_into(py, &item, out, seen, depth + 1, true, budget);
+            }
+            if !budget.truncated {
+                if tuple.len() == 1 {
+                    budget.push_str(out, ",");
+                }
+                budget.push_str(out, ")");
+            }
+            seen.remove(&ptr);
+            return;
+        }
+        if let Ok(list) = obj.cast::<pyo3::types::PyList>() {
+            if !seen.insert(ptr) {
+                budget.push_str(out, "<cycle>");
+                return;
+            }
+            budget.push_str(out, "[");
+            for (idx, item) in list.iter().enumerate() {
+                if budget.truncated {
+                    break;
+                }
+                if idx > 0 {
+                    budget.push_str(out, ", ");
+                }
+                write_py_label_into(py, &item, out, seen, depth + 1, true, budget);
+            }
+            if !budget.truncated {
+                budget.push_str(out, "]");
+            }
+            seen.remove(&ptr);
+            return;
+        }
+        if let Ok(dict) = obj.cast::<pyo3::types::PyDict>() {
+            if !seen.insert(ptr) {
+                budget.push_str(out, "<cycle>");
+                return;
+            }
+            let mut entries: Vec<(String, String)> =
+                Vec::with_capacity(dict.len().min(MAX_PY_LABEL_NODES));
+            for (k, v) in dict.iter() {
+                if budget.truncated {
+                    break;
+                }
+                let mut k_buf = String::new();
+                write_py_label_into(py, &k, &mut k_buf, seen, depth + 1, true, budget);
+                if budget.truncated {
+                    break;
+                }
+                let mut v_buf = String::new();
+                write_py_label_into(py, &v, &mut v_buf, seen, depth + 1, true, budget);
+                if budget.truncated {
+                    break;
+                }
+                entries.push((k_buf, v_buf));
+            }
+            if budget.truncated {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{{<dict len={}>}}", dict.len());
+            } else {
+                entries.sort();
+                out.push('{');
+                for (idx, (k, v)) in entries.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(k);
+                    out.push_str(": ");
+                    out.push_str(v);
+                }
+                out.push('}');
+            }
+            seen.remove(&ptr);
+            return;
+        }
+        if let Ok(enum_mod) = py.import("enum")
+            && let Ok(enum_cls) = enum_mod.getattr("Enum")
+            && obj.is_instance(&enum_cls).unwrap_or(false)
+            && let Ok(name) = obj.getattr("name").and_then(|n| n.extract::<String>())
+        {
+            let type_name = obj
+                .get_type()
+                .qualname()
+                .and_then(|q| q.extract::<String>())
+                .unwrap_or_default();
+            if type_name.is_empty() {
+                budget.push_str(out, &name);
+            } else {
+                let formatted = format!("{type_name}.{name}");
+                budget.push_str(out, &formatted);
+            }
+            return;
+        }
+        let uses_default_repr = py
+            .import("builtins")
+            .and_then(|b| b.getattr("object"))
+            .and_then(|o| o.getattr("__repr__"))
+            .and_then(|obj_repr| {
+                let ty_repr = obj.get_type().getattr("__repr__")?;
+                Ok(ty_repr.is(&obj_repr))
+            })
+            .unwrap_or(true);
+        if !uses_default_repr
+            && let Ok(r) = obj.repr()
+            && let Ok(raw) = r.extract::<String>()
+        {
+            let stripped = raw
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .or_else(|| raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+                .unwrap_or(&raw);
+            budget.push_str(out, stripped);
+            return;
+        }
+        let fallback = obj
+            .get_type()
+            .qualname()
+            .and_then(|q| q.extract::<String>())
+            .unwrap_or_else(|_| "<phase>".to_owned());
+        budget.push_str(out, &fallback);
+    }
+    fn format_py_label(py: Python<'_>, obj: &Bound<'_, PyAny>) -> String {
+        let mut out = String::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut budget = PyLabelBudget::new();
+        write_py_label_into(py, obj, &mut out, &mut seen, 0, false, &mut budget);
+        if budget.truncated {
+            out.push_str("...");
+        }
+        out
+    }
+    let py_phase_label =
+        |val: InternedVal| -> String { format_py_label(py, ctx.get_py(py, val).bind(py)) };
+    let finite_events = events.cast::<PyStaticEvents>().ok().map(|s| {
+        s.borrow()
+            .events
+            .bind(py)
+            .iter()
+            .map(|ev| format_py_label(py, &ev))
+            .collect::<Vec<String>>()
+    });
+    let mut scope_reachability: Vec<String> = can_always_reach_rules
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    if can_always_reach_terminal {
+        scope_reachability.push("can_always_reach_terminal".to_owned());
+    }
+    let mut scope_transitions: Vec<String> = pre_rules.iter().map(|r| r.name.clone()).collect();
+    scope_transitions.extend(post_rules.iter().map(|r| r.name.clone()));
+    scope_transitions.extend(effect_requires_rules.iter().map(|r| r.name.clone()));
+    if terminal_immutable {
+        scope_transitions.push("terminal_immutable".to_owned());
+    }
+    let mut scope_phase_rules = Vec::new();
+    for r in &in_phase_interned {
+        scope_phase_rules.push(format!("{}:{}", py_phase_label(r.phase), r.name));
+    }
+    for r in &on_enter_interned {
+        scope_phase_rules.push(format!("enter({}):{}", py_phase_label(r.phase), r.name));
+    }
+    for r in &on_exit_interned {
+        scope_phase_rules.push(format!("exit({}):{}", py_phase_label(r.phase), r.name));
+    }
+    for r in &on_transition_interned {
+        scope_phase_rules.push(format!(
+            "{}->{}:{}",
+            py_phase_label(r.from_phase),
+            py_phase_label(r.to_phase),
+            r.name
+        ));
+    }
+    for &(from, to) in &forbid_transition_interned {
+        scope_phase_rules.push(format!(
+            "{}->{}:forbid_transition",
+            py_phase_label(from),
+            py_phase_label(to)
+        ));
+    }
+    for &phase_val in &no_effects_in_interned {
+        scope_phase_rules.push(format!("{}:no_effects_in", py_phase_label(phase_val)));
+    }
+    for r in &forbid_effect_in_interned {
+        scope_phase_rules.push(format!(
+            "forbid_effect({}):{}",
+            py_phase_label(r.phase),
+            r.name
+        ));
+    }
+    let mut scope_meta = crate::report::PyScopeMeta {
+        max_states,
+        max_depth: if max_states == 0 { None } else { max_depth },
+        max_steps: None,
+        finite_events,
+        invariants: inv_rules.iter().map(|r| r.name.clone()).collect(),
+        reachability: scope_reachability,
+        transitions: scope_transitions,
+        phase_rules: scope_phase_rules,
+    };
 
     // Pure fuzz mode (max_states == 0 with fuzz enabled) skips BFS entirely.
     if let Some(f) = fuzz_opts
         && max_states == 0
     {
+        scope_meta.max_steps = Some(f.max_steps);
         let guard = ContextGuard::install(ctx)?;
         let rules = build_ruleset(
             assume_rules,
@@ -653,6 +949,7 @@ fn verify_impl(
             warn_dead_ends,
             expected_dead_events,
             lint_rules,
+            scope_meta,
         );
     }
 
@@ -683,6 +980,7 @@ fn verify_impl(
                 warn_dead_ends,
                 expected_dead_events,
                 lint_rules,
+                scope_meta,
             );
         }
 
@@ -731,6 +1029,7 @@ fn verify_impl(
             Ok(bfs_report) if bfs_report.exhaustive || fuzz_opts.is_none() => Ok(bfs_report),
             Ok(bfs_report) => {
                 let f = fuzz_opts.unwrap();
+                scope_meta.max_steps = Some(f.max_steps);
                 let fuzz_res = spectre_verify_from_seeds(
                     &seed_states,
                     &(),
@@ -755,6 +1054,7 @@ fn verify_impl(
             warn_dead_ends,
             expected_dead_events,
             lint_rules,
+            scope_meta,
         );
     }
 
@@ -784,9 +1084,11 @@ fn verify_impl(
             warn_dead_ends,
             expected_dead_events,
             lint_rules,
+            scope_meta,
         ),
         Ok(bfs_report) => {
             let f = fuzz_opts.unwrap();
+            scope_meta.max_steps = Some(f.max_steps);
             let rules = build_ruleset(
                 assume_rules,
                 inv_rules,
@@ -832,6 +1134,7 @@ fn verify_impl(
                 warn_dead_ends,
                 expected_dead_events,
                 lint_rules,
+                scope_meta,
             )
         }
         Err(failure) => {
@@ -899,6 +1202,7 @@ fn verify_impl(
                 warn_dead_ends,
                 expected_dead_events,
                 lint_rules,
+                scope_meta,
             )
         }
     }

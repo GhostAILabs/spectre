@@ -1236,6 +1236,14 @@ fn apply_post_lints(
     Ok(())
 }
 
+struct BindingScopeMeta<'a> {
+    rules: &'a RuleSet<JsMachine>,
+    max_states: usize,
+    max_depth: Option<usize>,
+    max_steps: Option<usize>,
+    static_events: Option<Vec<String>>,
+}
+
 fn finalize_verify_result(
     env: Env,
     result: spectre::verify::VerifyResult<JsMachine>,
@@ -1243,6 +1251,7 @@ fn finalize_verify_result(
     require_phases: Option<Vec<u32>>,
     warn_dead_ends: Option<bool>,
     lints: Option<Vec<JsRuleEntry>>,
+    scope_meta: BindingScopeMeta<'_>,
 ) -> Result<JsVerifyReport> {
     if let Some(err) = take_runtime_error() {
         return Err(err);
@@ -1252,11 +1261,19 @@ fn finalize_verify_result(
     if report.assumptions.is_empty() {
         report.assumptions = assumption_names;
     }
+    report.set_binding_scope(
+        scope_meta.rules,
+        scope_meta.max_states,
+        scope_meta.max_depth,
+        scope_meta.max_steps,
+        scope_meta.static_events,
+    );
     apply_post_lints(env, &mut report, require_phases, warn_dead_ends, lints)?;
 
     let pretty = report.format_pretty();
     let compact = report.format_compact();
     let json = report.format_json();
+    let scope_summary = report.scope_summary();
     if let Some(err) = take_runtime_error() {
         return Err(err);
     }
@@ -1324,6 +1341,7 @@ fn finalize_verify_result(
         pretty,
         compact,
         json,
+        scope_summary,
     })
 }
 
@@ -1424,6 +1442,7 @@ pub struct JsVerifyOptions {
     pub state_key: Option<JsFunction>,
     pub fuzz_network: Option<JsFuzzNetwork>,
     pub classify_event: Option<JsFunction>,
+    pub static_events: Option<Vec<String>>,
 }
 
 #[napi(object)]
@@ -1483,6 +1502,7 @@ pub struct JsVerifyReport {
     pub pretty: String,
     pub compact: String,
     pub json: String,
+    pub scope_summary: String,
 }
 
 #[napi(object)]
@@ -1874,6 +1894,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
 
     let max_states = opts.max_states.map(|v| v as usize);
     let max_depth = opts.max_depth.map(|v| v as usize);
+    let static_events = opts.static_events;
     let fuzz_opts = opts.fuzz.map(|f| {
         (
             f.iterations
@@ -2017,9 +2038,11 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         }
     };
 
+    let mut effective_max_steps = None;
     let result = match fuzz_opts {
         None => run_bfs(max_states.unwrap_or(DEFAULT_AUTO_MAX_STATES))?,
         Some((iterations, max_steps, rng_seed)) if max_states == Some(0) => {
+            effective_max_steps = Some(max_steps);
             spectre_verify_from_seeds(
                 &seeds,
                 &(),
@@ -2033,6 +2056,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
             match run_bfs(cap)? {
                 Ok(bfs_report) if bfs_report.exhaustive => Ok(bfs_report),
                 Ok(bfs_report) => {
+                    effective_max_steps = Some(max_steps);
                     let fuzz_res = spectre_verify_from_seeds(
                         &seeds,
                         &(),
@@ -2046,6 +2070,15 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
             }
         }
     };
+    let effective_max_states = match fuzz_opts {
+        Some(_) if max_states == Some(0) => 0,
+        _ => max_states.unwrap_or(DEFAULT_AUTO_MAX_STATES),
+    };
+    let effective_max_depth = if effective_max_states == 0 {
+        None
+    } else {
+        max_depth
+    };
     finalize_verify_result(
         env,
         result,
@@ -2053,6 +2086,13 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         require_phases,
         warn_dead_ends,
         lints,
+        BindingScopeMeta {
+            rules: &rules,
+            max_states: effective_max_states,
+            max_depth: effective_max_depth,
+            max_steps: effective_max_steps,
+            static_events,
+        },
     )
 }
 

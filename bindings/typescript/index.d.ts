@@ -150,6 +150,7 @@ export interface VerifyReportBase<
   formatPretty(): string;
   formatCompact(): string;
   formatJson(): string;
+  scopeSummary(): string;
 }
 
 export interface VerifyReportOk<
