@@ -708,3 +708,44 @@ impl<M: Machine> RuleSet<M> {
         steps
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::RunDiagnostics;
+
+    #[test]
+    fn run_diagnostics_merge_resizes_and_ors_bits() {
+        let mut a = RunDiagnostics {
+            phase_rule_hits: vec![true],
+            dead_events: [("ev_a".to_owned(), false), ("ev_b".to_owned(), true)]
+                .into_iter()
+                .collect(),
+        };
+        let b = RunDiagnostics {
+            phase_rule_hits: vec![false, true, false],
+            dead_events: [("ev_a".to_owned(), true), ("ev_b".to_owned(), false)]
+                .into_iter()
+                .collect(),
+        };
+        a.merge(b);
+        assert_eq!(a.phase_rule_hits, vec![true, true, false]);
+        assert_eq!(a.dead_events.get("ev_a"), Some(&true));
+        assert_eq!(a.dead_events.get("ev_b"), Some(&true));
+
+        // Merging a shorter vector into a longer one preserves tail entries.
+        let c = RunDiagnostics {
+            phase_rule_hits: vec![false],
+            dead_events: Default::default(),
+        };
+        a.merge(c);
+        assert_eq!(a.phase_rule_hits, vec![true, true, false]);
+
+        // Merging equal-length vectors ORs without truncating.
+        let d = RunDiagnostics {
+            phase_rule_hits: vec![false, false, true],
+            dead_events: Default::default(),
+        };
+        a.merge(d);
+        assert_eq!(a.phase_rule_hits, vec![true, true, true]);
+    }
+}

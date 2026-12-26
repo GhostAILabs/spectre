@@ -940,4 +940,34 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn worker_count_and_shard_index_behave_correctly() {
+        let expected_workers = thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .max(1);
+        assert_eq!(worker_count(), expected_workers);
+        assert!(worker_count() >= 1);
+
+        let num_shards = 8;
+        let mut counts = vec![0usize; num_shards];
+        for i in 0..256u64 {
+            let s = shard_index(&i, num_shards);
+            assert!(s < num_shards);
+            counts[s] += 1;
+        }
+        assert!(
+            counts.iter().all(|&c| c > 0),
+            "expected all shards to receive keys, got {counts:?}"
+        );
+
+        // Verify exact XOR folding of high and low 32 bits in shard_index.
+        let key: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        let mut hasher = FxHasher::default();
+        key.hash(&mut hasher);
+        let h = hasher.finish();
+        let expected_shard = ((h ^ (h >> 32)) as usize) % 97;
+        assert_eq!(shard_index(&key, 97), expected_shard);
+    }
 }

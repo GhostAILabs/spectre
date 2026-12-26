@@ -232,3 +232,74 @@ where
 
     Some(best)
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{HasPhase, Machine};
+
+    use super::{RuleSet, ViolationKind, check_trace_enabled};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    struct S(i32);
+
+    impl HasPhase for S {
+        type Phase = bool;
+        fn phase(&self) -> bool {
+            self.0 >= 0
+        }
+    }
+
+    struct M;
+    impl Machine for M {
+        type State = S;
+        type Event = i32;
+        type Effect = ();
+        type Ctx = ();
+
+        fn transition(s: &S, e: &i32, _: &()) -> Option<(S, Vec<()>)> {
+            Some((S(s.0 + *e), vec![]))
+        }
+    }
+
+    #[test]
+    fn check_trace_enabled_matches_initial_invariant_kind_and_rule() {
+        let rules = RuleSet::<M>::new().invariant("non_neg", |s| s.0 >= 0);
+        let events = |_: &S| vec![1];
+        assert!(
+            check_trace_enabled(
+                &rules,
+                &S(-1),
+                &[],
+                &(),
+                &events,
+                ViolationKind::Invariant,
+                "non_neg",
+            )
+            .is_some()
+        );
+        assert!(
+            check_trace_enabled(
+                &rules,
+                &S(-1),
+                &[],
+                &(),
+                &events,
+                ViolationKind::PostCondition,
+                "non_neg",
+            )
+            .is_none()
+        );
+        assert!(
+            check_trace_enabled(
+                &rules,
+                &S(-1),
+                &[],
+                &(),
+                &events,
+                ViolationKind::Invariant,
+                "other_rule",
+            )
+            .is_none()
+        );
+    }
+}

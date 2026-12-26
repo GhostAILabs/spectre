@@ -633,3 +633,30 @@ where
     wave_guard.disarm();
     local.into_output()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::thread;
+
+    use super::WaveBarrier;
+
+    #[test]
+    fn wave_guard_drop_poisons_barrier_and_wakes_waiter() {
+        let barrier = Arc::new(WaveBarrier::new(2));
+        let b_clone = Arc::clone(&barrier);
+        let waiter = thread::spawn(move || b_clone.wait());
+
+        {
+            let _guard = barrier.guard();
+            // Dropping armed guard poisons the barrier and wakes the waiting peer.
+        }
+
+        assert!(
+            !waiter.join().expect("waiter thread should not panic"),
+            "waiter must observe poisoned barrier and return false"
+        );
+        // Subsequent waits also immediately observe poisoned state.
+        assert!(!barrier.wait());
+    }
+}
