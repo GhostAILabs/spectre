@@ -378,6 +378,49 @@ class TestEventSpace(unittest.TestCase):
         dec_evs = event_space(Q, val=[[Decimal("1")], [Decimal("1")], [Decimal("2")]])
         self.assertEqual(len(dec_evs), 2)
 
+        # 13. Temporary objects (e.g. complex.real/imag or property-backed fields)
+        # must not collide via id() reuse during memoized structural hashing
+        complex_evs = event_space(Q, val=[1 + 2j, 1 + 3j, 1 + 2j])
+        self.assertEqual(complex_evs, [Q(1 + 2j), Q(1 + 3j)])
+
+        nested_complex_evs = event_space(Q, val=[(1 + 2j,), (1 + 3j,), (1 + 2j,)])
+        self.assertEqual(nested_complex_evs, [Q((1 + 2j,)), Q((1 + 3j,))])
+
+        @dataclass
+        class PropertyBacked:
+            first: object
+            second: object
+
+            @property  # type: ignore[no-redef]
+            def first(self) -> list[int]:
+                return [self._first]
+
+            @first.setter
+            def first(self, value: int) -> None:
+                self._first = value
+
+            @property  # type: ignore[no-redef]
+            def second(self) -> list[int]:
+                return [self._second]
+
+            @second.setter
+            def second(self, value: int) -> None:
+                self._second = value
+
+        prop_evs = event_space(
+            Q,
+            val=[
+                PropertyBacked(1, 2),
+                PropertyBacked(1, 3),
+                PropertyBacked(1, 2),
+            ],
+        )
+        self.assertEqual(len(prop_evs), 2)
+        self.assertEqual(
+            [(e.val.first, e.val.second) for e in prop_evs],
+            [([1], [2]), ([1], [3])],
+        )
+
     def test_flag_and_intflag_enumerate_all_power_set_combinations(self) -> None:
         class Perm3(Flag):
             R = 1

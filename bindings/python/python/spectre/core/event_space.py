@@ -59,7 +59,7 @@ def _extra_state_digest(
     item: Any,
     item_type: type[Any],
     exclude_names: set[str],
-    memo: dict[int, bytes],
+    memo: dict[int, tuple[Any, bytes]],
     active: dict[int, int],
     opaque_ids: dict[tuple[type[Any], Any], int],
 ) -> bytes:
@@ -92,7 +92,7 @@ def _extra_state_digest(
 
 def _structural_digest(
     item: Any,
-    memo: dict[int, bytes],
+    memo: dict[int, tuple[Any, bytes]],
     active: dict[int, int],
     opaque_ids: dict[tuple[type[Any], Any], int],
 ) -> bytes:
@@ -124,7 +124,8 @@ def _structural_digest(
 
     obj_id = id(item)
     if obj_id in memo:
-        return memo[obj_id]
+        _, cached_digest = memo[obj_id]
+        return cached_digest
     if obj_id in active:
         return _hash_bytes(b"cycle", type_id, active[obj_id].to_bytes(8, "little"))
 
@@ -279,16 +280,17 @@ def _structural_digest(
     finally:
         del active[obj_id]
 
-    memo[obj_id] = digest
+    memo[obj_id] = (item, digest)
     return digest
 
 
 def _dedup_preserve_order(items: Iterable[Any]) -> list[Any]:
     out: list[Any] = []
     seen: set[bytes] = set()
+    memo: dict[int, tuple[Any, bytes]] = {}
     opaque_ids: dict[tuple[type[Any], Any], int] = {}
     for item in items:
-        key = _structural_digest(item, {}, {}, opaque_ids)
+        key = _structural_digest(item, memo, {}, opaque_ids)
         if key in seen:
             continue
         seen.add(key)
