@@ -208,6 +208,7 @@ struct SeededBugSpec {
     expected_kind: ViolationKind,
     expected_rule: String,
     min_trace_len: usize,
+    coarse_key_lint_rule: Option<String>,
 }
 
 fn parse_violation_kind(kind: &str) -> ViolationKind {
@@ -236,11 +237,16 @@ fn load_catalog() -> Vec<SeededBugSpec> {
                 "duplicate seeded bug id `{id}` in conformance/seeded_bugs.json"
             );
             let expected = entry.field("expected");
+            let coarse_key_lint_rule = expected
+                .as_object()
+                .get("coarse_key_lint_rule")
+                .map(|v| v.as_str().to_owned());
             SeededBugSpec {
                 id,
                 expected_kind: parse_violation_kind(expected.field("violation_kind").as_str()),
                 expected_rule: expected.field("rule").as_str().to_owned(),
                 min_trace_len: expected.field("min_trace_len").as_usize(),
+                coarse_key_lint_rule,
             }
         })
         .collect()
@@ -250,6 +256,17 @@ struct ObservedFailure {
     kind: ViolationKind,
     rule: String,
     trace_len: usize,
+    assert_ok_panicked: bool,
+}
+
+struct ObservedPair {
+    sequential: ObservedFailure,
+    parallel: ObservedFailure,
+}
+
+struct ObservedCoarseKey {
+    used_state_key: bool,
+    lint_rules: Vec<String>,
     assert_ok_panicked: bool,
 }
 
@@ -278,6 +295,22 @@ where
         rule,
         trace_len,
         assert_ok_panicked,
+    }
+}
+
+fn run_both<M, F>(proof: &Proof<M, F>, max_states: usize) -> ObservedPair
+where
+    M: Machine,
+    M::State: core::hash::Hash + core::fmt::Debug + Send + Sync,
+    M::Event: core::fmt::Debug + Send + Sync,
+    M::Effect: core::fmt::Debug,
+    M::Ctx: Sync,
+    <M::State as HasPhase>::Phase: core::fmt::Debug + Send + Sync,
+    F: Fn(&M::State) -> Vec<M::Event> + Sync,
+{
+    ObservedPair {
+        sequential: expect_failure(proof.verify(max_states)),
+        parallel: expect_failure(proof.verify_parallel(max_states)),
     }
 }
 
@@ -329,7 +362,7 @@ impl Machine for WalletMachine {
     }
 }
 
-fn run_invariant_breach_direct() -> ObservedFailure {
+fn run_invariant_breach_direct() -> ObservedPair {
     let rules =
         RuleSet::<WalletMachine>::new().invariant("non_negative_balance", |s| s.balance >= 0);
     let proof = Proof::new(
@@ -337,7 +370,7 @@ fn run_invariant_breach_direct() -> ObservedFailure {
         |_| vec![WalletEvent::Withdraw6, WalletEvent::Overdraw],
         rules,
     );
-    expect_failure(proof.verify(100))
+    run_both(&proof, 100)
 }
 
 // ---------------------------------------------------------------------------
@@ -411,7 +444,7 @@ impl Machine for PipelineMachine {
     }
 }
 
-fn run_invariant_breach_deep() -> ObservedFailure {
+fn run_invariant_breach_deep() -> ObservedPair {
     let rules =
         RuleSet::<PipelineMachine>::new().invariant("credits_non_negative", |s| s.credits >= 0);
     let proof = Proof::new(
@@ -428,7 +461,7 @@ fn run_invariant_breach_deep() -> ObservedFailure {
         },
         rules,
     );
-    expect_failure(proof.verify(100))
+    run_both(&proof, 100)
 }
 
 // ---------------------------------------------------------------------------
@@ -474,7 +507,7 @@ impl Machine for ArchiveMachine {
     }
 }
 
-fn run_unreachable_target() -> ObservedFailure {
+fn run_unreachable_target() -> ObservedPair {
     let rules = RuleSet::<ArchiveMachine>::new()
         .can_always_reach("target_archived", |s| *s == ArchivePhase::Archived);
     let proof = Proof::new(
@@ -486,7 +519,7 @@ fn run_unreachable_target() -> ObservedFailure {
         },
         rules,
     );
-    expect_failure(proof.verify(100))
+    run_both(&proof, 100)
 }
 
 // ---------------------------------------------------------------------------
@@ -535,7 +568,7 @@ impl Machine for JobMachine {
     }
 }
 
-fn run_deadlock_stuck_phase() -> ObservedFailure {
+fn run_deadlock_stuck_phase() -> ObservedPair {
     let rules = RuleSet::<JobMachine>::new().can_always_reach_terminal();
     let proof = Proof::new(
         JobPhase::Queued,
@@ -546,7 +579,7 @@ fn run_deadlock_stuck_phase() -> ObservedFailure {
         },
         rules,
     );
-    expect_failure(proof.verify(100))
+    run_both(&proof, 100)
 }
 
 // ---------------------------------------------------------------------------
@@ -597,7 +630,7 @@ impl Machine for VersionMachine {
     }
 }
 
-fn run_transition_rule_breach() -> ObservedFailure {
+fn run_transition_rule_breach() -> ObservedPair {
     let rules = RuleSet::<VersionMachine>::new()
         .post("version_monotonic", |prev, _ev, next, _fx| {
             next.version >= prev.version
@@ -616,7 +649,7 @@ fn run_transition_rule_breach() -> ObservedFailure {
         },
         rules,
     );
-    expect_failure(proof.verify(100))
+    run_both(&proof, 100)
 }
 
 // ---------------------------------------------------------------------------
@@ -657,7 +690,7 @@ impl Machine for SessionMachine {
     }
 }
 
-fn run_pre_condition_breach() -> ObservedFailure {
+fn run_pre_condition_breach() -> ObservedPair {
     let rules = RuleSet::<SessionMachine>::new().pre("delete_requires_auth", |s, ev| {
         *ev != SessionEvent::DeleteAccount || s.authed
     });
@@ -672,7 +705,7 @@ fn run_pre_condition_breach() -> ObservedFailure {
         },
         rules,
     );
-    expect_failure(proof.verify(100))
+    run_both(&proof, 100)
 }
 
 // ---------------------------------------------------------------------------
@@ -735,7 +768,7 @@ impl Machine for OrderMachine {
     }
 }
 
-fn run_phase_rule_breach() -> ObservedFailure {
+fn run_phase_rule_breach() -> ObservedPair {
     let rules = RuleSet::<OrderMachine>::new().in_phase(
         OrderPhase::Paid,
         "paid_requires_positive_amount",
@@ -752,7 +785,7 @@ fn run_phase_rule_breach() -> ObservedFailure {
         },
         rules,
     );
-    expect_failure(proof.verify(100))
+    run_both(&proof, 100)
 }
 
 // ---------------------------------------------------------------------------
@@ -824,7 +857,7 @@ impl Machine for WorkerMachine {
     }
 }
 
-fn run_bounded_starvation_failure() -> ObservedFailure {
+fn run_bounded_starvation_failure() -> ObservedPair {
     let rules = RuleSet::<WorkerMachine>::new()
         .can_always_reach("progress_done", |s| s.phase == WorkerPhase::Done);
     let proof = Proof::new(
@@ -839,7 +872,7 @@ fn run_bounded_starvation_failure() -> ObservedFailure {
         },
         rules,
     );
-    expect_failure(proof.verify(100))
+    run_both(&proof, 100)
 }
 
 // ---------------------------------------------------------------------------
@@ -900,28 +933,197 @@ impl Machine for CacheMachine {
     }
 }
 
-fn run_custom_state_key_bug_still_caught() -> ObservedFailure {
-    let rules = RuleSet::<CacheMachine>::new().invariant("not_corrupted", |s| !s.corrupted);
+fn run_custom_state_key_bug_still_caught() -> ObservedPair {
+    let make_proof = || {
+        let rules = RuleSet::<CacheMachine>::new().invariant("not_corrupted", |s| !s.corrupted);
+        Proof::new(
+            CacheState {
+                count: 0,
+                aux_tick: 0,
+                corrupted: false,
+            },
+            |s| {
+                let mut evs = Vec::new();
+                if s.count < 2 {
+                    evs.push(CacheEvent::Tick);
+                }
+                if s.count == 2 && !s.corrupted {
+                    evs.push(CacheEvent::Corrupt);
+                }
+                evs
+            },
+            rules,
+        )
+    };
+    let sequential = expect_failure(
+        make_proof()
+            .state_key(|s| (s.count, s.corrupted))
+            .verify(50),
+    );
+    let parallel = expect_failure(make_proof().verify_parallel(50));
+    ObservedPair {
+        sequential,
+        parallel,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. coarse_state_key_hides_bug_caught_by_soundness
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CoarseTrapPhase {
+    Init,
+    Active,
+    Primed,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CoarseTrapState {
+    phase: CoarseTrapPhase,
+    armed: bool,
+    exploded: bool,
+}
+
+impl HasPhase for CoarseTrapState {
+    type Phase = CoarseTrapPhase;
+    fn phase(&self) -> CoarseTrapPhase {
+        self.phase
+    }
+    fn is_terminal(&self) -> bool {
+        self.phase == CoarseTrapPhase::Done
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoarseTrapEvent {
+    GoSafe,
+    GoArmed,
+    Step,
+    Detonate,
+}
+
+struct CoarseTrapMachine;
+impl Machine for CoarseTrapMachine {
+    type State = CoarseTrapState;
+    type Event = CoarseTrapEvent;
+    type Effect = ();
+    type Ctx = ();
+
+    fn transition(
+        s: &CoarseTrapState,
+        e: &CoarseTrapEvent,
+        _: &(),
+    ) -> Option<(CoarseTrapState, Vec<()>)> {
+        match (s.phase, e) {
+            (CoarseTrapPhase::Init, CoarseTrapEvent::GoSafe) => Some((
+                CoarseTrapState {
+                    phase: CoarseTrapPhase::Active,
+                    armed: false,
+                    exploded: false,
+                },
+                vec![],
+            )),
+            (CoarseTrapPhase::Init, CoarseTrapEvent::GoArmed) => Some((
+                CoarseTrapState {
+                    phase: CoarseTrapPhase::Active,
+                    armed: true,
+                    exploded: false,
+                },
+                vec![],
+            )),
+            (CoarseTrapPhase::Active, CoarseTrapEvent::Step) => {
+                if s.armed {
+                    Some((
+                        CoarseTrapState {
+                            phase: CoarseTrapPhase::Primed,
+                            armed: true,
+                            exploded: false,
+                        },
+                        vec![],
+                    ))
+                } else {
+                    Some((
+                        CoarseTrapState {
+                            phase: CoarseTrapPhase::Done,
+                            armed: false,
+                            exploded: false,
+                        },
+                        vec![],
+                    ))
+                }
+            }
+            (CoarseTrapPhase::Primed, CoarseTrapEvent::Detonate) => Some((
+                CoarseTrapState {
+                    phase: CoarseTrapPhase::Done,
+                    armed: true,
+                    exploded: true,
+                },
+                vec![],
+            )),
+            _ => None,
+        }
+    }
+}
+
+fn coarse_trap_events(s: &CoarseTrapState) -> Vec<CoarseTrapEvent> {
+    match s.phase {
+        CoarseTrapPhase::Init => vec![CoarseTrapEvent::GoSafe, CoarseTrapEvent::GoArmed],
+        CoarseTrapPhase::Active => vec![CoarseTrapEvent::Step],
+        CoarseTrapPhase::Primed => vec![CoarseTrapEvent::Detonate],
+        CoarseTrapPhase::Done => vec![],
+    }
+}
+
+fn run_coarse_state_key_hides_bug_caught_by_soundness() -> ObservedPair {
+    let rules = RuleSet::<CoarseTrapMachine>::new().invariant("never_explode", |s| !s.exploded);
     let proof = Proof::new(
-        CacheState {
-            count: 0,
-            aux_tick: 0,
-            corrupted: false,
+        CoarseTrapState {
+            phase: CoarseTrapPhase::Init,
+            armed: false,
+            exploded: false,
         },
-        |s| {
-            let mut evs = Vec::new();
-            if s.count < 2 {
-                evs.push(CacheEvent::Tick);
-            }
-            if s.count == 2 && !s.corrupted {
-                evs.push(CacheEvent::Corrupt);
-            }
-            evs
+        coarse_trap_events,
+        rules,
+    );
+    run_both(&proof, 100)
+}
+
+fn run_coarse_state_key_soundness_check() -> ObservedCoarseKey {
+    let rules = RuleSet::<CoarseTrapMachine>::new().invariant("never_explode", |s| !s.exploded);
+    let result = Proof::new(
+        CoarseTrapState {
+            phase: CoarseTrapPhase::Init,
+            armed: false,
+            exploded: false,
         },
+        coarse_trap_events,
         rules,
     )
-    .state_key(|s| (s.count, s.corrupted));
-    expect_failure(proof.verify(50))
+    // Intentionally overly coarse state_key: drops `armed` and collides
+    // `Active { armed: false }` with `Active { armed: true }`.
+    .state_key(|s: &CoarseTrapState| s.phase)
+    .verify(100);
+
+    // Side 1: naive verify() with the coarse state_key misses the 2-step invariant breach!
+    let report = result.as_ref().expect(
+        "overly coarse state_key should hide the 2-step invariant violation from naive verify()",
+    );
+    let used_state_key = report.used_state_key;
+    let lint_rules = report.lints.iter().map(|w| w.rule.clone()).collect();
+
+    // Side 2: state_key_soundness catches the behavioral mismatch and assert_ok() panics!
+    let assert_ok_panicked = catch_unwind(AssertUnwindSafe(move || {
+        result.assert_ok();
+    }))
+    .is_err();
+
+    ObservedCoarseKey {
+        used_state_key,
+        lint_rules,
+        assert_ok_panicked,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -936,44 +1138,53 @@ fn seeded_bug_catalog_matches_and_fails_with_expected_violation_kinds() {
         "conformance/seeded_bugs.json must define at least one seeded bug"
     );
 
-    let runners: BTreeMap<&str, fn() -> ObservedFailure> = BTreeMap::from([
+    let runners: BTreeMap<&str, fn() -> ObservedPair> = BTreeMap::from([
         (
             "invariant_breach_direct",
-            run_invariant_breach_direct as fn() -> ObservedFailure,
+            run_invariant_breach_direct as fn() -> ObservedPair,
         ),
         (
             "invariant_breach_deep",
-            run_invariant_breach_deep as fn() -> ObservedFailure,
+            run_invariant_breach_deep as fn() -> ObservedPair,
         ),
         (
             "unreachable_target",
-            run_unreachable_target as fn() -> ObservedFailure,
+            run_unreachable_target as fn() -> ObservedPair,
         ),
         (
             "deadlock_stuck_phase",
-            run_deadlock_stuck_phase as fn() -> ObservedFailure,
+            run_deadlock_stuck_phase as fn() -> ObservedPair,
         ),
         (
             "transition_rule_breach",
-            run_transition_rule_breach as fn() -> ObservedFailure,
+            run_transition_rule_breach as fn() -> ObservedPair,
         ),
         (
             "pre_condition_breach",
-            run_pre_condition_breach as fn() -> ObservedFailure,
+            run_pre_condition_breach as fn() -> ObservedPair,
         ),
         (
             "phase_rule_breach",
-            run_phase_rule_breach as fn() -> ObservedFailure,
+            run_phase_rule_breach as fn() -> ObservedPair,
         ),
         (
             "bounded_starvation_failure",
-            run_bounded_starvation_failure as fn() -> ObservedFailure,
+            run_bounded_starvation_failure as fn() -> ObservedPair,
         ),
         (
             "custom_state_key_bug_still_caught",
-            run_custom_state_key_bug_still_caught as fn() -> ObservedFailure,
+            run_custom_state_key_bug_still_caught as fn() -> ObservedPair,
+        ),
+        (
+            "coarse_state_key_hides_bug_caught_by_soundness",
+            run_coarse_state_key_hides_bug_caught_by_soundness as fn() -> ObservedPair,
         ),
     ]);
+
+    let coarse_key_runners: BTreeMap<&str, fn() -> ObservedCoarseKey> = BTreeMap::from([(
+        "coarse_state_key_hides_bug_caught_by_soundness",
+        run_coarse_state_key_soundness_check as fn() -> ObservedCoarseKey,
+    )]);
 
     let catalog_ids: BTreeSet<&str> = catalog.iter().map(|b| b.id.as_str()).collect();
     let runner_ids: BTreeSet<&str> = runners.keys().copied().collect();
@@ -982,31 +1193,80 @@ fn seeded_bug_catalog_matches_and_fails_with_expected_violation_kinds() {
         "Rust seeded-bug runner IDs must exactly match conformance/seeded_bugs.json"
     );
 
+    let expected_coarse_ids: BTreeSet<&str> = catalog
+        .iter()
+        .filter(|b| b.coarse_key_lint_rule.is_some())
+        .map(|b| b.id.as_str())
+        .collect();
+    let coarse_runner_ids: BTreeSet<&str> = coarse_key_runners.keys().copied().collect();
+    assert_eq!(
+        expected_coarse_ids, coarse_runner_ids,
+        "Rust coarse-key runner IDs must match catalog entries with coarse_key_lint_rule"
+    );
+
     for bug in &catalog {
         let runner = runners[bug.id.as_str()];
-        let observed = runner();
+        let pair = runner();
+
+        for (engine_label, observed) in [
+            ("verify", &pair.sequential),
+            ("verify_parallel", &pair.parallel),
+        ] {
+            assert_eq!(
+                observed.kind, bug.expected_kind,
+                "[{}][{engine_label}] expected ViolationKind::{:?}, got {:?}",
+                bug.id, bug.expected_kind, observed.kind
+            );
+            assert_eq!(
+                observed.rule, bug.expected_rule,
+                "[{}][{engine_label}] expected rule `{}`, got `{}`",
+                bug.id, bug.expected_rule, observed.rule
+            );
+            assert!(
+                observed.trace_len >= bug.min_trace_len,
+                "[{}][{engine_label}] expected trace len >= {}, got {}",
+                bug.id,
+                bug.min_trace_len,
+                observed.trace_len
+            );
+            assert!(
+                observed.assert_ok_panicked,
+                "[{}][{engine_label}] assert_ok() must panic on a failed seeded bug",
+                bug.id
+            );
+        }
+
+        // Assert exact verdict parity between verify() and verify_parallel().
         assert_eq!(
-            observed.kind, bug.expected_kind,
-            "[{}] expected ViolationKind::{:?}, got {:?}",
-            bug.id, bug.expected_kind, observed.kind
-        );
-        assert_eq!(
-            observed.rule, bug.expected_rule,
-            "[{}] expected rule `{}`, got `{}`",
-            bug.id, bug.expected_rule, observed.rule
-        );
-        assert!(
-            observed.trace_len >= bug.min_trace_len,
-            "[{}] expected trace len >= {}, got {}",
-            bug.id,
-            bug.min_trace_len,
-            observed.trace_len
-        );
-        assert!(
-            observed.assert_ok_panicked,
-            "[{}] assert_ok() must panic on a failed seeded bug",
+            pair.sequential.kind, pair.parallel.kind,
+            "[{}] verify() and verify_parallel() must report the same ViolationKind",
             bug.id
         );
+        assert_eq!(
+            pair.sequential.rule, pair.parallel.rule,
+            "[{}] verify() and verify_parallel() must report the same violated rule",
+            bug.id
+        );
+
+        if let Some(expected_lint_rule) = &bug.coarse_key_lint_rule {
+            let coarse = coarse_key_runners[bug.id.as_str()]();
+            assert!(
+                coarse.used_state_key,
+                "[{}] expected used_state_key == true on coarse state_key run",
+                bug.id
+            );
+            assert!(
+                coarse.lint_rules.iter().any(|r| r == expected_lint_rule),
+                "[{}] expected `{expected_lint_rule}` lint on coarse state_key run, got {:?}",
+                bug.id,
+                coarse.lint_rules
+            );
+            assert!(
+                coarse.assert_ok_panicked,
+                "[{}] assert_ok() must panic on coarse state_key soundness lint",
+                bug.id
+            );
+        }
     }
 }
 
@@ -1127,4 +1387,286 @@ fn network_duplicate_delivery_bug() {
         panicked,
         "assert_ok() must panic on duplicate delivery violation"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 11. Wide-frontier parallel seeded bug (crosses PARALLEL_MIN_FRONTIER = 128)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct WideShardState {
+    stage: u8,
+    bucket: u8,
+    lane: u8,
+    breached: bool,
+}
+
+impl HasPhase for WideShardState {
+    type Phase = u8;
+    fn phase(&self) -> u8 {
+        self.stage
+    }
+    fn is_terminal(&self) -> bool {
+        self.stage == 3
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideShardEvent {
+    PickBucket(u8),
+    PickLane(u8),
+    Finalize,
+}
+
+struct WideShardMachine;
+impl Machine for WideShardMachine {
+    type State = WideShardState;
+    type Event = WideShardEvent;
+    type Effect = ();
+    type Ctx = ();
+
+    fn transition(
+        s: &WideShardState,
+        e: &WideShardEvent,
+        _: &(),
+    ) -> Option<(WideShardState, Vec<()>)> {
+        match (s.stage, e) {
+            (0, WideShardEvent::PickBucket(bucket)) if *bucket < 16 => Some((
+                WideShardState {
+                    stage: 1,
+                    bucket: *bucket,
+                    lane: 0,
+                    breached: false,
+                },
+                vec![],
+            )),
+            (1, WideShardEvent::PickLane(lane)) if *lane < 12 => Some((
+                WideShardState {
+                    stage: 2,
+                    bucket: s.bucket,
+                    lane: *lane,
+                    breached: false,
+                },
+                vec![],
+            )),
+            // Depth-3 bug fired after depth-2 frontier reaches 16 * 12 = 192 >= 128.
+            (2, WideShardEvent::Finalize) => Some((
+                WideShardState {
+                    stage: 3,
+                    bucket: s.bucket,
+                    lane: s.lane,
+                    breached: s.bucket == 11 && s.lane == 7,
+                },
+                vec![],
+            )),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn wide_frontier_parallel_seeded_bug() {
+    let rules = RuleSet::<WideShardMachine>::new().invariant("no_shard_breach", |s| !s.breached);
+    let proof = Proof::new(
+        WideShardState {
+            stage: 0,
+            bucket: 0,
+            lane: 0,
+            breached: false,
+        },
+        |s| match s.stage {
+            0 => (0..16).map(WideShardEvent::PickBucket).collect(),
+            1 => (0..12).map(WideShardEvent::PickLane).collect(),
+            2 => vec![WideShardEvent::Finalize],
+            _ => vec![],
+        },
+        rules,
+    );
+
+    let seq_res = proof.verify(2_000);
+    let par_res = proof.verify_parallel(2_000);
+
+    let seq_err = seq_res
+        .as_ref()
+        .expect_err("sequential verify must catch wide-frontier shard breach");
+    let par_err = par_res
+        .as_ref()
+        .expect_err("parallel verify must catch wide-frontier shard breach");
+
+    assert_eq!(seq_err.kind, ViolationKind::Invariant);
+    assert_eq!(par_err.kind, ViolationKind::Invariant);
+    assert_eq!(seq_err.rule, "no_shard_breach");
+    assert_eq!(par_err.rule, "no_shard_breach");
+    assert_eq!(seq_err.trace.len(), 3);
+    assert_eq!(par_err.trace.len(), 3);
+
+    // Both counterexample traces must replay to the exact same invariant violation.
+    assert_eq!(
+        proof
+            .replay(&seq_err.trace)
+            .expect_err("sequential trace must reproduce violation")
+            .rule,
+        "no_shard_breach"
+    );
+    assert_eq!(
+        proof
+            .replay(&par_err.trace)
+            .expect_err("parallel trace must reproduce violation")
+            .rule,
+        "no_shard_breach"
+    );
+
+    assert!(
+        catch_unwind(AssertUnwindSafe(move || {
+            seq_res.assert_ok();
+        }))
+        .is_err()
+    );
+    assert!(
+        catch_unwind(AssertUnwindSafe(move || {
+            par_res.assert_ok();
+        }))
+        .is_err()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 12. SMT-only seeded bug: missed by bounded explicit BFS, caught by SmtProof
+// ---------------------------------------------------------------------------
+
+#[cfg(all(feature = "smt", feature = "derive"))]
+mod smt_only_seeded_bug {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use spectre::smt::backend::BuiltIn;
+    use spectre::smt::{
+        self, SmtEvent, SmtOutcome, SmtPhase, SmtProof, SmtState, Step, Symbolic, U64,
+    };
+    use spectre::verify::{Proof, RuleSet};
+    use spectre::{HasPhase, Machine};
+
+    const LEDGER_CAP: u64 = 1_000_000;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, SmtState)]
+    struct HighThresholdLedgerState {
+        balance: U64,
+    }
+
+    impl HasPhase for HighThresholdLedgerState {
+        type Phase = ();
+        fn phase(&self) {}
+    }
+
+    #[derive(Clone, Debug, SmtEvent)]
+    enum HighThresholdLedgerEvent {
+        Deposit,
+        Withdraw,
+    }
+
+    struct HighThresholdLedgerMachine;
+
+    impl Symbolic for HighThresholdLedgerMachine {
+        fn step(
+            s: &HighThresholdLedgerState,
+            e: &HighThresholdLedgerEvent,
+        ) -> Step<HighThresholdLedgerState> {
+            match e {
+                // Seeded off-by-one bug: `<= LEDGER_CAP` allows balance == 1_000_000 to increment
+                // to 1_000_001, breaching `balance <= 1_000_000`.
+                HighThresholdLedgerEvent::Deposit => smt::when(
+                    s.balance.le(LEDGER_CAP),
+                    HighThresholdLedgerState {
+                        balance: &s.balance + 1,
+                    },
+                ),
+                HighThresholdLedgerEvent::Withdraw => smt::when(
+                    s.balance.gt(0),
+                    HighThresholdLedgerState {
+                        balance: &s.balance - 1,
+                    },
+                ),
+            }
+        }
+    }
+
+    impl Machine for HighThresholdLedgerMachine {
+        type State = HighThresholdLedgerState;
+        type Event = HighThresholdLedgerEvent;
+        type Effect = ();
+        type Ctx = ();
+
+        fn transition(
+            s: &HighThresholdLedgerState,
+            e: &HighThresholdLedgerEvent,
+            _: &(),
+        ) -> Option<(HighThresholdLedgerState, Vec<()>)> {
+            smt::run(Self::step(s, e))
+        }
+    }
+
+    #[test]
+    fn smt_only_seeded_bug_missed_by_bounded_bfs() {
+        let init = HighThresholdLedgerState {
+            balance: U64::new(0),
+        };
+        let rules = RuleSet::<HighThresholdLedgerMachine>::new()
+            .invariant("within_cap", |s| s.balance.get() <= LEDGER_CAP);
+        let proof = Proof::new(
+            init.clone(),
+            |_| {
+                vec![
+                    HighThresholdLedgerEvent::Deposit,
+                    HighThresholdLedgerEvent::Withdraw,
+                ]
+            },
+            rules,
+        );
+
+        // Explicit finite BFS under a reasonable budget (2,000 states) cannot reach
+        // balance == 1_000_000 and misses the off-by-one bug (non-exhaustive Ok).
+        let bfs_report = proof
+            .verify(2_000)
+            .expect("bounded explicit BFS should miss the 1_000_000-threshold bug");
+        assert!(
+            !bfs_report.exhaustive,
+            "bounded explicit BFS must report non-exhaustive on the 1_000_001-state domain"
+        );
+        let par_report = proof
+            .verify_parallel(2_000)
+            .expect("bounded parallel BFS should also miss the 1_000_000-threshold bug");
+        assert!(!par_report.exhaustive);
+
+        // SMT inductive verification catches the off-by-one counterexample immediately!
+        let smt_report = SmtProof::for_machine::<HighThresholdLedgerMachine>(&init)
+            .invariant("within_cap", |s| s.balance.le(LEDGER_CAP))
+            .verify::<BuiltIn>();
+
+        assert!(
+            smt_report.is_counterexample(),
+            "SmtProof must catch the 1_000_000-threshold off-by-one bug, got: {smt_report:?}"
+        );
+        assert!(smt_report.is_inductive_step());
+        match &smt_report.outcome {
+            SmtOutcome::Counterexample {
+                phase,
+                invariant,
+                values,
+                ..
+            } => {
+                assert_eq!(*phase, SmtPhase::Step("Deposit".to_owned()));
+                assert_eq!(invariant, "within_cap");
+                assert_eq!(values.get("balance"), Some(&(LEDGER_CAP as i128)));
+            }
+            other => panic!("expected inductive step counterexample, got {other:?}"),
+        }
+
+        let panicked = catch_unwind(AssertUnwindSafe(move || {
+            smt_report.assert_ok();
+        }))
+        .is_err();
+        assert!(
+            panicked,
+            "SmtReport::assert_ok() must panic on inductive counterexample"
+        );
+    }
 }
