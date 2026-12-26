@@ -1,3 +1,5 @@
+#![cfg(feature = "verify")]
+
 //! Targeted mutation-killing regression tests for `crates/spectre/src/core/verify`.
 
 use std::collections::BTreeMap;
