@@ -313,8 +313,7 @@ fn pending_effects_empty_and_consumption_methods_never_panic() {
 }
 
 #[test]
-fn actor_step_with_handles_effects_inline_for_standalone_and_driven_actors() {
-    // 1. Standalone actor
+fn actor_step_with_handles_effects_inline() {
     let mut actor = Actor::<JobMachine>::standalone(
         JobState {
             count: 0,
@@ -345,20 +344,6 @@ fn actor_step_with_handles_effects_inline_for_standalone_and_driven_actors() {
     // Rejected transition does not mutate state or invoke callback
     assert!(!actor.step_with(JobEvent::Tick, |fx| seen.push(fx)));
     assert_eq!(seen.len(), 2);
-
-    // 2. Driver-backed actor (`Actor<M, D>`) also supports `step_with`
-    let mut driven = Actor::<JobMachine, _>::new(
-        JobState {
-            count: 0,
-            done: false,
-        },
-        2,
-        ScriptedDriver::new([]),
-    );
-    let mut driven_seen = Vec::new();
-    assert!(driven.step_with(JobEvent::Step(2), |fx| driven_seen.push(fx)));
-    assert!(driven.is_terminal());
-    assert_eq!(driven_seen, vec![JobEffect::NotifyDone(2)]);
 }
 
 #[test]

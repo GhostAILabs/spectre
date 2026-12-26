@@ -304,6 +304,21 @@ impl<M: Machine, D> Actor<M, D> {
     pub fn pending_events(&self) -> &VecDeque<M::Event> {
         &self.pending_events
     }
+}
+
+impl<M: Machine> Actor<M, ()> {
+    /// Creates a standalone actor (without an attached [`Driver`]) for synchronous
+    /// stepping via [`Actor::step`] or [`Actor::step_with`].
+    pub fn standalone(state: M::State, ctx: M::Ctx) -> Self {
+        Self {
+            state,
+            ctx,
+            driver: (),
+            pending_effects: VecDeque::new(),
+            pending_events: VecDeque::new(),
+            max_effect_steps: DEFAULT_MAX_EFFECT_STEPS,
+        }
+    }
 
     /// Applies a single event, advances the internal state if accepted, invokes
     /// `on_effect` for every emitted effect in order, and returns `true` if the
@@ -339,21 +354,6 @@ impl<M: Machine, D> Actor<M, D> {
                 true
             }
             None => false,
-        }
-    }
-}
-
-impl<M: Machine> Actor<M, ()> {
-    /// Creates a standalone actor (without an attached [`Driver`]) for synchronous
-    /// stepping via [`Actor::step`].
-    pub fn standalone(state: M::State, ctx: M::Ctx) -> Self {
-        Self {
-            state,
-            ctx,
-            driver: (),
-            pending_effects: VecDeque::new(),
-            pending_events: VecDeque::new(),
-            max_effect_steps: DEFAULT_MAX_EFFECT_STEPS,
         }
     }
 
