@@ -3,7 +3,7 @@
 Define a state machine in TypeScript, step through it in JavaScript and check its event sequences with the Rust verifier. Install `spectre-fsm` for Node.js or Bun.
 
 ```sh
-npm install spectre-fsm@0.0.1-alpha.4
+npm install spectre-fsm@0.0.1-alpha.5
 ```
 
 `Machine`, `Actor` and `machine.replay(trace)` run in JavaScript. `verify()`, `graph()` and `checkLockOrder()` require the native Rust addon. Prebuilt addons ship for Linux (x64 & arm64, glibc & Alpine/musl), macOS (arm64), and Windows (x64). To build from source, install Rust and Node.js, then run `npm run build:release` in `bindings/typescript` in a repository checkout.

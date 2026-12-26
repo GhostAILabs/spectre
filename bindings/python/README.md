@@ -3,7 +3,7 @@
 Write a state machine in Python and check its event sequences with the Rust verifier in the same process. For Python 3.9+, install `spectre-fsm` and import `spectre`.
 
 ```sh
-pip install spectre-fsm==0.0.1a4
+pip install spectre-fsm==0.0.1a5
 ```
 
 Prebuilt wheels target Linux (x64 & arm64, glibc & Alpine/musl), macOS (arm64), and Windows (x64). To build from source, install Rust and run `python -m pip install ./bindings/python` from the repository root in a virtual environment.

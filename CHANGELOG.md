@@ -4,12 +4,15 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ## [Unreleased]
 
+## [0.0.1-alpha.5] - 2026-12-26
+
 ### Added
 
 - **Bounded event-space generators (`EventSpace` / `eventSpace` / `event_space`)** (#53): fail-closed, deterministic finite event-space enumeration across all three languages so proofs do not silently omit event variants or field combinations:
   - Rust: `spectre::EventSpace` trait (with built-in impls for `()`, `bool`, and `Option<T>`) and `#[derive(EventSpace)]` (with `derive` feature) using `#[domain(...)]` on unbounded fields (`u32`, `String`, etc.); fails at compile time when an unbounded field has no `#[domain(...)]` and panics on empty runtime range domains.
   - TypeScript: `eventSpace(spec, options?)` expanding tagged-union field domains into deterministic Cartesian-product event arrays; throws on empty or non-array domains.
   - Python: `event_space(spec, **domains)` enumerating `Enum`/`Flag`, `bool`, `Literal`, `Optional`/`Union`, and `dataclass` event specs; raises `ValueError` on unbounded fields without explicit domain overrides or empty domains.
+  - Hardening (#56): Python `Flag`/`IntFlag` 2^n power-set enumeration, qualified `"Class.field"` domain overrides with ambiguity errors, structural deduplication, and fail-closed rejection of empty event spaces across all three languages.
 - **`Actor::step_with` / `Actor.stepWith` / `AsyncioDriver.step_with`**: add synchronous effect-handling step helpers across Rust (`Actor::step_with(&event, on_effect) -> bool`), TypeScript (`Actor.stepWith(event, onEffect): boolean`), and Python (`Actor.step_with(event, on_effect) -> bool` and `AsyncioDriver.step_with(event, on_effect) -> bool`) that invoke the callback for every emitted effect in order and return whether the transition was accepted.
 - **Diffable proof-scope summary (`spectre proof-scope v1`)**: added `VerifyReport::scope_summary()` (Rust/Python) and `VerifyReport.scopeSummary()` (TypeScript) to render a deterministic, sorted, line-oriented plain-text summary of verification bounds, `state_key` mode, event generation kind, registered rules, and assumptions for snapshot testing and PR review diffs.
 - **Cross-language seeded-bug test suite (`conformance/seeded_bugs.json`)**:
@@ -91,3 +94,10 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 - **Graph checks** (`verify`). Check whether a target or terminal state remains reachable, detect lock-order cycles with `check_lock_order`, and export `PhaseGraph` diagrams as Mermaid, Graphviz DOT or LaTeX/TikZ.
 - **Symbolic proofs** (`smt`). `SmtProof` checks integer bounds by induction using pluggable `SmtBackend` implementations: `smt::backend::BuiltIn` (boundary probes and interval reasoning), `smt::backend::Z3` (external `z3` subprocess with SHA-256-verified `Z3::ensure_installed()`), and `smt::backend::Cvc5` (external `cvc5` subprocess with SHA-256-verified `Cvc5::ensure_installed()`), plus `solve_via_smtlib_command` for custom SMT-LIB2 solvers. `SmtOutcome::Vacuous` distinguishes contradictory assumptions from a successful proof.
 - **[Python](bindings/python/README.md) and [TypeScript](bindings/typescript/README.md) bindings**. Both use the Rust verifier and ship as `spectre-fsm`. Prebuilt alpha binaries target Linux x64 (glibc 2.34+). The JavaScript runtime also works without the native addon.
+
+[Unreleased]: https://github.com/GhostAILabs/spectre/compare/v0.0.1-alpha.5...HEAD
+[0.0.1-alpha.5]: https://github.com/GhostAILabs/spectre/compare/v0.0.1-alpha.4...v0.0.1-alpha.5
+[0.0.1-alpha.4]: https://github.com/GhostAILabs/spectre/compare/v0.0.1-alpha.3...v0.0.1-alpha.4
+[0.0.1-alpha.3]: https://github.com/GhostAILabs/spectre/compare/v0.0.1-alpha.2...v0.0.1-alpha.3
+[0.0.1-alpha.2]: https://github.com/GhostAILabs/spectre/compare/v0.0.1-alpha.1...v0.0.1-alpha.2
+[0.0.1-alpha.1]: https://github.com/GhostAILabs/spectre/releases/tag/v0.0.1-alpha.1
