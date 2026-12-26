@@ -1060,7 +1060,17 @@ impl<V, Ev, Fx> Remote<V, Ev, Fx> {
             inner.worker.check_poisoned("step")?;
             let hit_index = inner.step_cache_hits.fetch_add(1, Ordering::Relaxed);
             if hit_index % STEP_RECHECK_INTERVAL == 0 {
-                let fresh = Self::call_step_wire(inner, &key)?;
+                let fresh = match Self::call_step_wire(inner, &key) {
+                    Ok(fresh) => fresh,
+                    Err(err) => {
+                        let msg = format!(
+                            "non-deterministic worker transition detected for machine `{}` on cache re-check: cached {} but re-check failed: {err}",
+                            inner.machine,
+                            describe_step_val(&hit),
+                        );
+                        return Err(inner.worker.poison_and_err("step", msg));
+                    }
+                };
                 if fresh != hit {
                     let msg = format!(
                         "non-deterministic worker transition detected for machine `{}` on cache re-check: cached {} != fresh {}",

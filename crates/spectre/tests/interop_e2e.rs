@@ -532,9 +532,24 @@ class FlipOnThird:
             return ({"n": val}, [val])
         return None
 
+class ThrowOnSecond:
+    init = {"n": 0}
+    def __init__(self):
+        self.calls = 0
+    def phase(self, s): return "p"
+    def terminal(self, s): return False
+    def transition(self, s, e):
+        if e == "flip":
+            self.calls += 1
+            if self.calls >= 2:
+                raise RuntimeError("transient error on re-check")
+            return ({"n": 1}, [1])
+        return None
+
 mod.serve({
     "flip_second": {"machine": FlipOnSecond()},
     "flip_third": {"machine": FlipOnThird()},
+    "throw_second": {"machine": ThrowOnSecond()},
 })
 "#;
 
@@ -621,5 +636,25 @@ mod.serve({
     assert!(
         msg.contains("offline verification only"),
         "expected panic to mention offline-verification-only guard, got: {msg}"
+    );
+
+    // 4. Worker returns ok:false (exception) on re-check after succeeding initially:
+    //    must poison the transport so subsequent unsampled cache hits fail closed.
+    let worker4 = spawn_flaky();
+    let flaky_err: Remote<FlipView, &str, u8> = worker4.machine("throw_second").unwrap();
+    let init4 = flaky_err.init().unwrap();
+    let (s4, fx4) = flaky_err.try_step(&init4, &"flip").unwrap().unwrap();
+    assert_eq!(s4.n, 1);
+    assert_eq!(fx4, vec![1]);
+
+    let recheck_err = flaky_err.try_step(&init4, &"flip").unwrap_err();
+    assert!(
+        recheck_err.to_string().contains("non-deterministic"),
+        "expected non-determinism error on failing re-check, got: {recheck_err}"
+    );
+    let after_err = flaky_err.try_step(&init4, &"flip").unwrap_err();
+    assert!(
+        after_err.to_string().contains("poisoned"),
+        "expected subsequent unsampled cache hit to fail closed as poisoned, got: {after_err}"
     );
 }
