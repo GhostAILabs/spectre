@@ -324,17 +324,17 @@ fn actor_step_with_handles_effects_inline() {
     let mut seen = Vec::new();
 
     // Accepted with no effects
-    assert!(actor.step_with(JobEvent::Tick, |fx| seen.push(fx)));
+    assert!(actor.step_with(&JobEvent::Tick, |fx| seen.push(fx)));
     assert_eq!(actor.state().count, 1);
     assert!(seen.is_empty());
 
     // Accepted with effect
-    assert!(actor.step_with(JobEvent::Step(1), |fx| seen.push(fx)));
+    assert!(actor.step_with(&JobEvent::Step(1), |fx| seen.push(fx)));
     assert_eq!(actor.state().count, 2);
     assert_eq!(seen, vec![JobEffect::EmitFollowUp(1)]);
 
     // Accepted reaching terminal with effect
-    assert!(actor.step_with(JobEvent::Step(1), |fx| seen.push(fx)));
+    assert!(actor.step_with(&JobEvent::Step(1), |fx| seen.push(fx)));
     assert!(actor.is_terminal());
     assert_eq!(
         seen,
@@ -342,7 +342,7 @@ fn actor_step_with_handles_effects_inline() {
     );
 
     // Rejected transition does not mutate state or invoke callback
-    assert!(!actor.step_with(JobEvent::Tick, |fx| seen.push(fx)));
+    assert!(!actor.step_with(&JobEvent::Tick, |fx| seen.push(fx)));
     assert_eq!(seen.len(), 2);
 }
 

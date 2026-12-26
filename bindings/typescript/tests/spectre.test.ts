@@ -963,6 +963,58 @@ describe("spectre-fsm", () => {
     expect(() => buggyUndef.actor().step("go")).toThrow(TypeError);
   });
 
+  test("Actor.stepWith handles effects in order, skips callback on rejection, and validates callback", () => {
+    type State = { n: number; closed: boolean };
+    type Ev = "noop" | "burst" | "close" | "ignored";
+    type Fx = string;
+
+    const model = new Machine<State, Ev, Fx>({
+      init: { n: 0, closed: false },
+      transition: (s, ev) => {
+        if (s.closed || ev === "ignored") return null;
+        if (ev === "noop") return [{ ...s, n: s.n + 1 }, []];
+        if (ev === "burst") {
+          return [{ ...s, n: s.n + 1 }, ["first", "second", "third"]];
+        }
+        return [{ ...s, closed: true }, ["closing"]];
+      },
+      events: () => ["noop", "burst", "close", "ignored"],
+    });
+
+    const actor = model.actor();
+    const seen: Fx[] = [];
+
+    // Accepted with no effects
+    expect(actor.stepWith("noop", (fx) => seen.push(fx))).toBe(true);
+    expect(actor.state).toEqual({ n: 1, closed: false });
+    expect(seen).toEqual([]);
+
+    // Accepted with multiple effects: invoked in exact emission order
+    expect(actor.stepWith("burst", (fx) => seen.push(fx))).toBe(true);
+    expect(actor.state).toEqual({ n: 2, closed: false });
+    expect(seen).toEqual(["first", "second", "third"]);
+
+    // Rejected transition: returns false, leaves state untouched, does not invoke callback
+    expect(actor.stepWith("ignored", (fx) => seen.push(fx))).toBe(false);
+    expect(actor.state).toEqual({ n: 2, closed: false });
+    expect(seen).toEqual(["first", "second", "third"]);
+
+    // Non-callable onEffect throws TypeError before mutating actor state
+    for (const bad of [null, undefined, 42, {}, "not-a-fn"]) {
+      expect(() =>
+        actor.stepWith("close", bad as unknown as (fx: Fx) => void)
+      ).toThrow(TypeError);
+    }
+    expect(actor.state).toEqual({ n: 2, closed: false });
+
+    // Actor remains usable after rejected TypeError calls
+    expect(actor.stepWith("close", (fx) => seen.push(fx))).toBe(true);
+    expect(actor.state).toEqual({ n: 2, closed: true });
+    expect(seen).toEqual(["first", "second", "third", "closing"]);
+    expect(actor.stepWith("burst", (fx) => seen.push(fx))).toBe(false);
+    expect(seen).toEqual(["first", "second", "third", "closing"]);
+  });
+
   test("sparse array holes and explicit undefined are distinct states", () => {
     for (const len of [1, 2, 3]) {
       const holes = new Array<undefined>(len);

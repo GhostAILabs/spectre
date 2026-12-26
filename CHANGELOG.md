@@ -6,6 +6,7 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ### Added
 
+- **`Actor::step_with` / `Actor.stepWith` / `AsyncioDriver.step_with`**: add synchronous effect-handling step helpers across Rust (`Actor::step_with(&event, on_effect) -> bool`), TypeScript (`Actor.stepWith(event, onEffect): boolean`), and Python (`Actor.step_with(event, on_effect) -> bool` and `AsyncioDriver.step_with(event, on_effect) -> bool`) that invoke the callback for every emitted effect in order and return whether the transition was accepted.
 - **Diffable proof-scope summary (`spectre proof-scope v1`)**: added `VerifyReport::scope_summary()` (Rust/Python) and `VerifyReport.scopeSummary()` (TypeScript) to render a deterministic, sorted, line-oriented plain-text summary of verification bounds, `state_key` mode, event generation kind, registered rules, and assumptions for snapshot testing and PR review diffs.
 - **Cross-language seeded-bug test suite (`conformance/seeded_bugs.json`)**:
   - Add a canonical catalog of 9 named known-broken machines covering every `ViolationKind` (`invariant`, `pre`, `post`, `reachability`), deep multi-step breaches, deadlocks, phase-scoped rules, spin-loop starvation, and custom `state_key` projection, verified identically across Rust (`crates/spectre/tests/seeded_bugs.rs`), TypeScript (`bindings/typescript/tests/seeded_bugs.test.ts`), and Python (`bindings/python/tests/test_seeded_bugs.py`), plus a Rust `System` duplicate-delivery test under `util::network::flaky()`.
@@ -13,6 +14,10 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
   - Rust (`interop` feature): add `spectre::interop::{Worker, Remote, RemoteState, RemoteError}` (Layer 1) to spawn out-of-process workers over NDJSON stdio with memoized transitions, per-RPC timeouts, bounded frames, fail-closed transport poisoning, and direct `#[derive(Machine)]` composition.
   - TypeScript (`spectre-fsm/worker`): add `serve()` with strict canonical JSON wire validation, `console` → `stderr` redirection, and zero internal imports.
   - Python (`spectre.worker`): add `serve()` with matching `spectre-worker/v1` protocol parity, strict canonical JSON validation, and `stdout` → `stderr` redirection.
+
+### Changed
+
+- **`PendingEffects<E>` drop guard on `StepOutcome::effects`** (breaking, Rust): `StepOutcome::effects` is now `PendingEffects<M::Effect>` instead of `Vec<M::Effect>`. Dropping a non-empty `PendingEffects` without consuming it (`into_vec()`, `drain()`, `handle_each(...)`, `IntoIterator`) or explicitly ignoring it (`.ignore()` / `StepOutcome::ignore_effects()`) panics in debug builds (`#[cfg(debug_assertions)]`).
 
 ## [0.0.1-alpha.4] - 2026-12-25
 

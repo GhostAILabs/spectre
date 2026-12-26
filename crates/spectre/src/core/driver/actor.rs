@@ -336,25 +336,18 @@ impl<M: Machine> Actor<M, ()> {
     ///
     /// let mut actor = Actor::<Count>::standalone(N(0), ());
     /// let mut seen = Vec::new();
-    /// assert!(actor.step_with(2, |fx| seen.push(fx)));
+    /// assert!(actor.step_with(&2, |fx| seen.push(fx)));
     /// assert_eq!(seen, [2]);
-    /// assert!(!actor.step_with(2, |fx| seen.push(fx)));
+    /// assert!(!actor.step_with(&2, |fx| seen.push(fx)));
     /// assert_eq!(seen, [2]);
     /// ```
-    pub fn step_with<F>(&mut self, event: M::Event, mut on_effect: F) -> bool
+    pub fn step_with<F>(&mut self, event: &M::Event, on_effect: F) -> bool
     where
         F: FnMut(M::Effect),
     {
-        match M::transition(&self.state, &event, &self.ctx) {
-            Some((next, effects)) => {
-                self.state = next;
-                for effect in effects {
-                    on_effect(effect);
-                }
-                true
-            }
-            None => false,
-        }
+        let outcome = self.step(event);
+        outcome.effects.handle_each(on_effect);
+        outcome.accepted
     }
 
     /// Applies a single event, advances the internal state if accepted, and returns a
