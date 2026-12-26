@@ -1,0 +1,136 @@
+name: Mutation Testing (Weekly)
+
+on:
+  schedule:
+    # Weekly on Sunday at 04:00 UTC (never blocks normal PRs).
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      file_glob:
+        description: "File glob under crates/spectre/src/core/verify/**"
+        required: false
+        default: "crates/spectre/src/core/verify/**"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mutants:
+    name: cargo-mutants (core/verify)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants --version 27.1.0
+
+      - name: Run cargo-mutants on core/verify
+        shell: bash
+        env:
+          FILE_GLOB: ${{ inputs.file_glob || 'crates/spectre/src/core/verify/**' }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/spectre-mutants
+          set +e
+          cargo mutants \
+            --package spectre-fsm \
+            --features verify \
+            --dir . \
+            -f "${FILE_GLOB}" \
+            -o /tmp/spectre-mutants \
+            -j 2 \
+            --timeout 120 \
+            --no-shuffle
+          rc=$?
+          set -e
+          # cargo-mutants exits 0 (all caught), 2 (missed mutants), or 3 (timed-out mutants);
+          # any other exit code indicates a baseline or runner error.
+          if [[ "$rc" -ne 0 && "$rc" -ne 2 && "$rc" -ne 3 ]]; then
+            echo "cargo-mutants failed with exit code $rc" >&2
+            exit "$rc"
+          fi
+          test -f /tmp/spectre-mutants/mutants.out/missed.txt
+
+      - name: Upload mutants.out artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mutants-out-${{ github.run_id }}
+          path: /tmp/spectre-mutants/mutants.out
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Check survivors against conformance/mutants_accepted.json
+        shell: bash
+        env:
+          FILE_GLOB: ${{ inputs.file_glob || 'crates/spectre/src/core/verify/**' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+
+          out_dir = "/tmp/spectre-mutants/mutants.out"
+          def read_lines(name):
+              path = os.path.join(out_dir, name)
+              if not os.path.isfile(path):
+                  return []
+              with open(path) as f:
+                  return [l.strip() for l in f if l.strip()]
+
+          caught = read_lines("caught.txt")
+          missed = read_lines("missed.txt")
+          timeout = read_lines("timeout.txt")
+          unviable = read_lines("unviable.txt")
+          total = len(caught) + len(missed) + len(timeout) + len(unviable)
+
+          with open("conformance/mutants_accepted.json") as f:
+              accepted_doc = json.load(f)
+
+          accepted = {
+              f"{e['file']}:{e['line']}:{e['column']}: {e['mutation']}"
+              for e in accepted_doc["accepted"]
+          }
+          missed_set = set(missed)
+          unexpected = sorted(missed_set - accepted)
+          stale = sorted(accepted - missed_set) if os.environ.get("FILE_GLOB") == "crates/spectre/src/core/verify/**" else []
+
+          summary = [
+              "## Weekly `cargo-mutants` Report (`core/verify`)",
+              "",
+              f"- **Scope:** `{os.environ.get('FILE_GLOB')}`",
+              f"- **Total:** {total} | **Caught:** {len(caught)} | **Timeout:** {len(timeout)} | **Unviable:** {len(unviable)} | **Missed:** {len(missed)}",
+              f"- **Unexpected survivors (not in `conformance/mutants_accepted.json`):** {len(unexpected)}",
+          ]
+          if stale:
+              summary.append(f"- **Stale accepted entries (now killed or moved):** {len(stale)}")
+          if unexpected:
+              summary.append("")
+              summary.append("### Unexpected Survivors")
+              for m in unexpected:
+                  summary.append(f"- `{m}`")
+
+          text = "\n".join(summary) + "\n"
+          print(text)
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a") as sf:
+                  sf.write(text)
+
+          if unexpected:
+              print(f"ERROR: {len(unexpected)} unexpected surviving mutant(s) found.", file=sys.stderr)
+              sys.exit(1)
+          PY
