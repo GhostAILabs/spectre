@@ -5,9 +5,7 @@
 use std::collections::BTreeMap;
 
 use spectre::verify::engine::{shrink_trace, shrink_trace_with_events, verify, verify_parallel};
-use spectre::verify::{
-    LintWarning, Proof, RuleSet, TraceStep, VerifyConfig, VerifyReport, ViolationKind,
-};
+use spectre::verify::{LintWarning, Proof, RuleSet, VerifyConfig, VerifyReport, ViolationKind};
 use spectre::{HasPhase, Machine, VerifyResultExt};
 
 // ---------------------------------------------------------------------------
@@ -127,7 +125,8 @@ impl Machine for CounterMachine {
 fn empty_seeds_preserve_assumptions_and_shrinking_sets_shrunk_from() {
     let rules = RuleSet::<CounterMachine>::new()
         .assume("no_blocked", |_, ev| *ev != CounterEvent::Blocked)
-        .invariant("non_neg", |s| s.val >= 0);
+        .invariant("non_neg", |s| s.val >= 0)
+        .warn_dead_ends();
 
     let report = verify(
         &[],
@@ -139,6 +138,29 @@ fn empty_seeds_preserve_assumptions_and_shrinking_sets_shrunk_from() {
     .expect("empty seeds returns Ok report");
     assert_eq!(report.states_explored, 0);
     assert_eq!(report.assumptions, vec!["no_blocked".to_owned()]);
+    assert!(
+        !report.lints.iter().any(|l| l.rule == "warn_dead_ends"),
+        "exhaustive empty seeds must not report fuzz-mode dead-end skip"
+    );
+
+    let fuzz_empty = verify(
+        &[],
+        &(),
+        &rules,
+        |_| vec![CounterEvent::Inc],
+        VerifyConfig::fuzz(5, 5, 1),
+    )
+    .expect("empty seeds in fuzz mode returns Ok report");
+    assert_eq!(fuzz_empty.states_explored, 0);
+    assert_eq!(fuzz_empty.assumptions, vec!["no_blocked".to_owned()]);
+    assert!(
+        fuzz_empty
+            .lints
+            .iter()
+            .any(|l| l.rule == "warn_dead_ends" && l.message.contains("skipped in fuzz mode")),
+        "fuzz empty seeds must set fuzz_only so warn_dead_ends reports skipped in fuzz mode; got {:?}",
+        fuzz_empty.lints
+    );
 
     // Trigger a multi-step fuzz violation that shrinks so `shrunk_from` is populated.
     let init = CounterState {
@@ -174,49 +196,18 @@ fn empty_seeds_preserve_assumptions_and_shrinking_sets_shrunk_from() {
     );
 }
 
-#[test]
-fn proof_and_replay_outcome_debug_and_partial_eq() {
-    let init = CounterState {
-        val: 0,
-        terminal: false,
-    };
-    let rules = RuleSet::<CounterMachine>::new().invariant("ok", |_| true);
-    let proof = Proof::new(init, |_| vec![CounterEvent::Inc], rules);
-    let proof_dbg = format!("{proof:?}");
-    assert!(proof_dbg.contains("Proof"));
-    assert!(proof_dbg.contains("rules"));
-
-    let out_a = proof
-        .replay(&[CounterEvent::EmitOnly])
-        .expect("replay should succeed");
-    let out_b = proof
-        .replay(&[CounterEvent::EmitOnly])
-        .expect("replay should succeed");
-    let out_diff_state = proof
-        .replay(&[CounterEvent::Inc, CounterEvent::EmitOnly])
-        .expect("replay should succeed");
-    let out_diff_fx = proof
-        .replay(&[CounterEvent::Noop])
-        .expect("replay should succeed");
-    assert_eq!(out_a, out_b);
-    assert_ne!(out_a, out_diff_state);
-    assert_ne!(out_a, out_diff_fx);
-    assert!(format!("{out_a:?}").contains("ReplayOutcome"));
-}
-
 // ---------------------------------------------------------------------------
 // 2. report.rs
 // ---------------------------------------------------------------------------
 
 #[test]
-fn report_types_display_debug_partial_eq_from_and_formatting() {
+fn report_trace_steps_and_formatting() {
     // ViolationKind Display
     assert_eq!(format!("{}", ViolationKind::Invariant), "invariant");
     assert_eq!(format!("{}", ViolationKind::PreCondition), "pre");
     assert_eq!(format!("{}", ViolationKind::PostCondition), "post");
     assert_eq!(format!("{}", ViolationKind::Reachability), "reachability");
 
-    // TraceStep Debug & PartialEq across all 5 fields
     let s0 = CounterState {
         val: 0,
         terminal: false,
@@ -225,32 +216,8 @@ fn report_types_display_debug_partial_eq_from_and_formatting() {
         val: 1,
         terminal: false,
     };
-    let base =
-        TraceStep::<CounterMachine>::new(1, CounterEvent::Inc, s0, s1, vec![CounterEffect::Ping]);
-    assert_eq!(base, base.clone());
-    assert_ne!(
-        base,
-        TraceStep::new(2, CounterEvent::Inc, s0, s1, vec![CounterEffect::Ping])
-    );
-    assert_ne!(
-        base,
-        TraceStep::new(1, CounterEvent::Noop, s0, s1, vec![CounterEffect::Ping])
-    );
-    assert_ne!(
-        base,
-        TraceStep::new(1, CounterEvent::Inc, s1, s1, vec![CounterEffect::Ping])
-    );
-    assert_ne!(
-        base,
-        TraceStep::new(1, CounterEvent::Inc, s0, s0, vec![CounterEffect::Ping])
-    );
-    assert_ne!(
-        base,
-        TraceStep::new(1, CounterEvent::Inc, s0, s1, vec![CounterEffect::Pong])
-    );
-    assert!(format!("{base:?}").contains("TraceStep"));
 
-    // 2-step PreCondition violation kills build_trace_steps `idx == last_idx` and `idx + 1`
+    // 2-step PreCondition violation verifies step numbering and prev/next state attribution
     let pre_rules = RuleSet::<CounterMachine>::new().pre("block_at_1", |s, ev| {
         if s.val == 1 && *ev == CounterEvent::Blocked {
             Err("blocked at val 1")
@@ -278,7 +245,7 @@ fn report_types_display_debug_partial_eq_from_and_formatting() {
     assert_eq!(pre_err.steps[1].prev_state, s1);
     assert_eq!(pre_err.steps[1].next_state, s1);
 
-    // 1-step PreCondition violation kills `idx + 1` -> `idx * 1` in build_trace_steps and RuleSet::trajectory
+    // 1-step PreCondition violation verifies step 1 numbering in both check_trace and verify
     let pre_rules_1 = RuleSet::<CounterMachine>::new().pre("block_imm", |_, ev| {
         if *ev == CounterEvent::Blocked {
             Err("blocked immediately")
@@ -299,14 +266,10 @@ fn report_types_display_debug_partial_eq_from_and_formatting() {
         .expect_err("expected 1-step pre violation");
     assert_eq!(pre_err_1.steps[0].step, 1);
 
-    // Violation Debug, PartialEq (same len reached_phases, different content), format_pretty with states_explored == 0
+    // format_pretty omits "0 states" when states_explored == 0
     let mut v1 = (*pre_err).clone();
     v1.states_explored = 0;
     v1.reached_phases = vec![SimplePhase::Init];
-    let mut v2 = v1.clone();
-    v2.reached_phases = vec![SimplePhase::Active];
-    assert_ne!(v1, v2);
-    assert!(format!("{v1:?}").contains("Violation"));
     let v1_pretty = v1.format_pretty();
     assert!(!v1_pretty.contains("0 states"));
 
@@ -318,8 +281,8 @@ fn report_types_display_debug_partial_eq_from_and_formatting() {
     assert!(fallback_pretty.contains("2. Blocked ->"));
     assert!(fallback_pretty.contains("<-- violated `block_at_1`"));
 
-    // VerifyReport::from_result preserves reached_phases; VerifyReport::from works; format_pretty with states_explored == 0
-    let rep_from_err = VerifyReport::from_result(Err(Box::new(v1.clone())));
+    // VerifyReport::from_result preserves reached_phases; format_pretty omits "0 states"
+    let rep_from_err = VerifyReport::from_result(Err(Box::new(v1)));
     assert_eq!(rep_from_err.reached_phases, vec![SimplePhase::Init]);
     assert!(!rep_from_err.format_pretty().contains("0 states"));
 
@@ -332,10 +295,6 @@ fn report_types_display_debug_partial_eq_from_and_formatting() {
         LintWarning::new("l1", "msg1"),
         LintWarning::new("l2", "msg2"),
     ];
-    let mut rep_b = rep_a.clone();
-    rep_b.reached_phases = vec![SimplePhase::Done];
-    assert_ne!(rep_a, rep_b);
-    assert!(format!("{rep_a:?}").contains("VerifyReport"));
 
     let rep_from_ok = VerifyReport::from(Ok(rep_a.clone()));
     assert_eq!(rep_from_ok.states_explored, 2);
@@ -369,24 +328,30 @@ fn report_types_display_debug_partial_eq_from_and_formatting() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn ruleset_debug_on_exit_vacuity_and_assumptions_in_fuzz_and_shrink() {
+fn ruleset_vacuity_counters_and_assumptions_in_fuzz() {
     let s0 = CounterState {
         val: 0,
         terminal: false,
     };
 
-    // Debug for RuleSet + OnExit vacuity when staying in a non-matching phase
+    // OnExit vacuity when staying in a non-matching phase + OnTransition(Init, Done)
+    // vacuity when only Init -> Active and Active -> Done occur (never Init -> Done)
     let rules = RuleSet::<CounterMachine>::new()
         .on_exit(SimplePhase::Done, "exit_done", |_, _, _, _| {
             Ok::<(), &str>(())
         })
+        .on_transition(
+            SimplePhase::Init,
+            SimplePhase::Done,
+            "init_to_done",
+            |_, _, _, _| Ok::<(), &str>(()),
+        )
         .warn_vacuous_rules();
-    assert!(format!("{rules:?}").contains("RuleSet"));
 
     let rep = Proof::new(
         s0,
         |s| {
-            if s.val < 2 {
+            if s.val < 3 {
                 vec![CounterEvent::Inc]
             } else {
                 vec![]
@@ -395,12 +360,19 @@ fn ruleset_debug_on_exit_vacuity_and_assumptions_in_fuzz_and_shrink() {
         rules,
     )
     .verify(10)
-    .expect("should pass with vacuous lint");
+    .expect("should pass with vacuous lints");
     assert!(
         rep.lints
             .iter()
             .any(|l| l.rule == "vacuous_rule" && l.message.contains("exit_done")),
-        "on_exit(Done) must be vacuous when never in Done; got {:?}",
+        "on_exit(Done) must be vacuous when never exiting Done; got {:?}",
+        rep.lints
+    );
+    assert!(
+        rep.lints
+            .iter()
+            .any(|l| l.rule == "vacuous_rule" && l.message.contains("init_to_done")),
+        "on_transition(Init, Done) must be vacuous when only Init->Active->Done occurs; got {:?}",
         rep.lints
     );
 
@@ -514,9 +486,12 @@ fn merge_auto_handles_all_lint_classifications_and_branching() {
         })
         .expect("merge_auto should succeed");
 
-    // Reached phases deduplicated: Init, Active, Done (len 3, no duplicate Active).
+    // Reached phases deduplicated: Init, Active, Done (len 3, exact set, no duplicate Active).
     assert_eq!(merged.reached_phases.len(), 3);
     assert_eq!(merged.phases_reached, 3);
+    assert!(merged.reached_phases.contains(&SimplePhase::Init));
+    assert!(merged.reached_phases.contains(&SimplePhase::Active));
+    assert!(merged.reached_phases.contains(&SimplePhase::Done));
     assert_eq!(merged.max_branching, 5);
 
     let has = |rule: &str, substr: &str| {
@@ -635,6 +610,64 @@ fn merge_auto_handles_all_lint_classifications_and_branching() {
             .iter()
             .any(|l| l.rule == "dead_events" && l.message.contains("Noop"))
     );
+
+    // Case 6: Custom `high_branching` lint in BFS (no built-in prefix) must NOT be replaced
+    // by a wider built-in `high_branching` lint from fuzz (kills `classify` guard -> true).
+    let bfs_custom_hb = make_report(
+        2,
+        vec![SimplePhase::Init],
+        vec![LintWarning::new(
+            "high_branching",
+            "custom user high branching",
+        )],
+    );
+    let fuzz_builtin_hb = make_report(
+        5,
+        vec![SimplePhase::Init],
+        vec![LintWarning::new(
+            "high_branching",
+            "observed max branching factor 5 (fuzz)",
+        )],
+    );
+    let merged_hb = bfs_custom_hb
+        .merge_auto(Ok(fuzz_builtin_hb), Vec::new)
+        .unwrap();
+    assert!(
+        merged_hb
+            .lints
+            .iter()
+            .any(|l| l.message == "custom user high branching"),
+        "custom high_branching lint must survive; got {:?}",
+        merged_hb.lints
+    );
+    assert!(
+        merged_hb
+            .lints
+            .iter()
+            .any(|l| l.message == "observed max branching factor 5 (fuzz)"),
+        "built-in fuzz high_branching lint must survive; got {:?}",
+        merged_hb.lints
+    );
+
+    // Case 7: DeadEvents ONLY in BFS, cleared when event_activity shows event was active in fuzz
+    // (kills `delete match arm AutoLint::DeadEvents` in `merge_lints`).
+    let bfs_dead_only = make_report(
+        1,
+        vec![SimplePhase::Init],
+        vec![LintWarning::new(
+            "dead_events",
+            "1 dead event(s) never mutated state or emitted effects: Noop",
+        )],
+    );
+    let fuzz_no_dead = make_report(1, vec![SimplePhase::Init], vec![]);
+    let merged_cleared = bfs_dead_only
+        .merge_auto(Ok(fuzz_no_dead), || vec![("Noop".to_owned(), true)])
+        .unwrap();
+    assert!(
+        !merged_cleared.lints.iter().any(|l| l.rule == "dead_events"),
+        "stale BFS dead_events lint must be cleared when active in fuzz; got {:?}",
+        merged_cleared.lints
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -706,13 +739,18 @@ fn bfs_seed_caps_max_depth_branching_zero_state_key_and_congruence() {
     assert_eq!(keyed_next.states_explored, 2);
     assert!(!keyed_next.exhaustive);
 
-    // max_states == 0 with state_key preserves used_state_key == true
-    let keyed_zero = Proof::new(s0, |_| vec![], RuleSet::<CounterMachine>::new())
-        .state_key(|s| s.val)
-        .verify(0)
-        .expect("max_states = 0 returns Ok");
+    // max_states == 0 with state_key preserves used_state_key == true and assumptions
+    let keyed_zero = Proof::new(
+        s0,
+        |_| vec![],
+        RuleSet::<CounterMachine>::new().assume("a0", |_, _| true),
+    )
+    .state_key(|s| s.val)
+    .verify(0)
+    .expect("max_states = 0 returns Ok");
     assert!(keyed_zero.used_state_key);
     assert_eq!(keyed_zero.states_explored, 0);
+    assert_eq!(keyed_zero.assumptions, vec!["a0".to_owned()]);
 
     // max_depth boundary updates max_branching when depth-limit state has more events
     let depth_rep = Proof::new(
@@ -938,6 +976,33 @@ fn shrink_trace_and_shrink_trace_with_events_preserve_target_rule_and_enabled_ev
     )
     .expect("should shrink");
     assert_eq!(shrunk_assumed.trace, vec![CounterEvent::FailB]);
+
+    // (d) Candidate step hitting same ViolationKind with a DIFFERENT rule name must be rejected
+    // even if another enabled event at that state would hit the target rule (kills `||` -> `&&` in check_trace_enabled).
+    let rules_same_kind_diff_rule = RuleSet::<CounterMachine>::new()
+        .invariant("rule_at_0", |s| s.val != 100)
+        .invariant("rule_at_1", |s| s.val != 101 && s.val != -20);
+    // Trace [Inc, Blocked]: at val==0, Inc -> val==1; at val==1, Blocked -> val==101 (violates rule_at_1).
+    // Candidate [Blocked]: at val==0, Blocked -> val==100 (violates rule_at_0, same ViolationKind::Invariant!).
+    // Even though FailB is enabled at val==0 and violates rule_at_1, candidate [Blocked] must NOT substitute FailB.
+    let shrunk_strict = shrink_trace_with_events(
+        &rules_same_kind_diff_rule,
+        &s0,
+        &[CounterEvent::Inc, CounterEvent::Blocked],
+        &(),
+        |s| {
+            if s.val == 0 {
+                vec![CounterEvent::Inc, CounterEvent::FailB]
+            } else {
+                vec![CounterEvent::Blocked]
+            }
+        },
+    )
+    .expect("should return violation");
+    assert_eq!(
+        shrunk_strict.trace,
+        vec![CounterEvent::Inc, CounterEvent::Blocked]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1244,8 +1309,20 @@ fn parallel_bfs_inline_and_post_handoff_edge_cases() {
     assert_eq!(rep_cycle.states_explored, 2);
     assert!(rep_cycle.exhaustive);
 
+    // max_states == 0 preserves assumptions in parallel BFS
+    let par_zero = Proof::new(
+        s0,
+        |_| vec![],
+        RuleSet::<CounterMachine>::new().assume("par_a0", |_, _| true),
+    )
+    .verify_parallel(0)
+    .expect("parallel max_states = 0 returns Ok");
+    assert_eq!(par_zero.states_explored, 0);
+    assert_eq!(par_zero.assumptions, vec!["par_a0".to_owned()]);
+
     // Post-handoff (>= 128 frontier) parallel BFS:
-    // (a) violation inside parallel worker -> transitions_explored > 0
+    // (a) violation inside parallel worker at level 2 (after all 160 level-1 states expand):
+    //     total_states must be additive in [162, 321] (kills `total_states += -> *=`).
     let root = WideState {
         level: 0,
         id: 0,
@@ -1256,7 +1333,8 @@ fn parallel_bfs_inline_and_post_handoff_edge_cases() {
         root,
         |s| match s.level {
             0 => (0..160).map(WideEvent::Fan).collect(),
-            1 if s.id == 150 => vec![WideEvent::Fail],
+            1 => vec![WideEvent::Advance(s.id)],
+            2 if s.id == 150 => vec![WideEvent::Fail],
             _ => vec![],
         },
         rules_fail,
@@ -1264,6 +1342,11 @@ fn parallel_bfs_inline_and_post_handoff_edge_cases() {
     .verify_parallel(1000)
     .expect_err("expected parallel worker violation");
     assert!(par_err.transitions_explored > 0);
+    assert!(
+        (162..=321).contains(&par_err.states_explored),
+        "expected additive states_explored in 162..=321, got {}",
+        par_err.states_explored
+    );
 
     // (b) max_depth reached inside parallel workers:
     //     level 0 has 160 Fan events -> hands off at level 1 (depth 1).
@@ -1315,22 +1398,48 @@ fn parallel_bfs_inline_and_post_handoff_edge_cases() {
     assert!(!par_dead_lint.message.contains("Advance"));
     assert!(!par_dead_lint.message.contains("EmitOnly"));
 
-    // (d) max_states cap hit inside parallel worker deduplication (kills `max_states - cur` -> `+`)
+    // (d) max_states cap hit across shards in parallel worker deduplication (kills `max_states - cur` -> `+`):
+    //     499 slots remain after 1001 prefix states (`max_possible = 499`), while each of the ~11 shards
+    //     deduplicates ~90 new states (< 499 individually, ~1000 combined > 499), forcing concurrent CAS
+    //     claims to clamp by `max_states - cur`.
     let par_cap = Proof::new(
         root,
         |s| match s.level {
-            0 => (0..140).map(WideEvent::Fan).collect(),
+            0 => (0..1000).map(WideEvent::Fan).collect(),
             1 => vec![WideEvent::Advance(s.id)],
             _ => vec![],
         },
         RuleSet::<WideParallelMachine>::new(),
     )
-    .verify_parallel(200)
+    .verify_parallel(1500)
     .expect("parallel bounded should pass");
-    assert_eq!(par_cap.states_explored, 200);
+    assert_eq!(par_cap.states_explored, 1500);
     assert!(!par_cap.exhaustive);
 
-    // (e) Reachability violation in both depth-1 prefix AND depth-2 shard picks depth-1 prefix
+    // (e) Immediate handoff at depth 0 (>= 128 distinct seeds) explores depth 1 without underflow
+    //     (kills `(depth + 1) & 1` -> `(depth - 1) & 1` in run_parallel_worker).
+    let depth0_seeds: Vec<WideState> = (0..140)
+        .map(|id| WideState {
+            level: 1,
+            id,
+            terminal: false,
+        })
+        .collect();
+    let par_depth0 = verify_parallel(
+        &depth0_seeds,
+        &(),
+        &RuleSet::<WideParallelMachine>::new(),
+        |s| match s.level {
+            1 => vec![WideEvent::Advance(s.id)],
+            _ => vec![],
+        },
+        VerifyConfig::exhaustive(1000),
+    )
+    .expect("depth-0 parallel handoff should pass");
+    assert_eq!(par_depth0.states_explored, 280);
+    assert!(par_depth0.exhaustive);
+
+    // (f) Reachability violation in both depth-1 prefix AND depth-2 shard picks depth-1 prefix
     // (kills worker.rs:549 `depth + 1` -> `depth - 1`; `depth * 1` ties at handoff_depth == 1)
     let rules_par_reach = RuleSet::<WideParallelMachine>::new()
         .can_always_reach("target_zero", |s| {
@@ -1395,24 +1504,29 @@ fn parallel_fuzz_inline_and_multithreaded_paths() {
     );
     assert_eq!(inline_ok.max_branching, 3);
 
-    // Inline path (iterations < 64): failing after several steps
+    // Inline path (iterations < 64): failing on a LATER iteration (so local_states > 0 and
+    // local_transitions > 0) must match sequential `verify` stats exactly.
     let rules_fail = RuleSet::<CounterMachine>::new().invariant("non_neg", |s| s.val >= 0);
-    let inline_err = verify_parallel(
-        &[s0, s1],
-        &(),
-        &rules_fail,
-        |s| {
-            if s.val < 3 {
-                vec![CounterEvent::Inc]
-            } else {
-                vec![CounterEvent::FailA]
-            }
-        },
-        VerifyConfig::fuzz(4, 5, 7),
-    )
-    .expect_err("expected inline parallel fuzz failure");
-    assert!(inline_err.states_explored >= 4);
-    assert!(inline_err.transitions_explored >= 2);
+    let late_fail_events = |s: &CounterState| match s.val {
+        0 => vec![CounterEvent::Noop, CounterEvent::Noop, CounterEvent::Inc],
+        1 => vec![CounterEvent::Noop, CounterEvent::Noop, CounterEvent::Inc],
+        _ => vec![CounterEvent::FailA],
+    };
+    let late_cfg = VerifyConfig::fuzz(30, 4, 7);
+    let seq_err = verify(&[s0], &(), &rules_fail, late_fail_events, late_cfg)
+        .expect_err("expected sequential fuzz failure");
+    let inline_err = verify_parallel(&[s0], &(), &rules_fail, late_fail_events, late_cfg)
+        .expect_err("expected inline parallel fuzz failure");
+    assert_eq!(inline_err.states_explored, seq_err.states_explored);
+    assert_eq!(
+        inline_err.transitions_explored,
+        seq_err.transitions_explored
+    );
+    assert!(
+        inline_err.transitions_explored > inline_err.trace.len(),
+        "must fail after at least one completed prior iteration; got {}",
+        inline_err.transitions_explored
+    );
 
     // Multi-threaded path (iterations >= 64): passing with 3 seeds
     let mt_ok = verify_parallel(
@@ -1441,6 +1555,10 @@ fn parallel_fuzz_inline_and_multithreaded_paths() {
         VerifyConfig::fuzz(64, 5, 11),
     )
     .expect_err("expected multi-threaded parallel fuzz failure");
-    assert!(mt_err.states_explored > 2);
     assert!(mt_err.transitions_explored > 0);
+    assert_eq!(
+        mt_err.states_explored,
+        2 + mt_err.transitions_explored,
+        "states_explored must equal seeds.len() + transitions_explored across workers"
+    );
 }

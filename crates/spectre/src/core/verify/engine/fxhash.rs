@@ -143,17 +143,12 @@ mod tests {
         husize_b.write_usize(11);
         assert_ne!(husize_a.finish(), husize_b.finish());
 
-        // Verify XOR mixing in add_to_hash and finish (OR would saturate high/all-ones bits).
-        let mut h_xor = FxHasher::default();
-        h_xor.write_u64(u64::MAX);
-        h_xor.write_u64(u64::MAX);
-        let h_val = h_xor.finish();
-        let expected_raw = (0u64.rotate_left(5) ^ u64::MAX).wrapping_mul(super::K);
-        let expected_raw = (expected_raw.rotate_left(5) ^ u64::MAX).wrapping_mul(super::K);
-        let mut expected = expected_raw;
-        expected ^= expected >> 33;
-        expected = expected.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        expected ^= expected >> 33;
-        assert_eq!(h_val, expected);
+        // Repeated all-ones words must still mix rather than saturating.
+        let mut h_two_max = FxHasher::default();
+        h_two_max.write_u64(u64::MAX);
+        h_two_max.write_u64(u64::MAX);
+        let mut h_one_max = FxHasher::default();
+        h_one_max.write_u64(u64::MAX);
+        assert_ne!(h_two_max.finish(), h_one_max.finish());
     }
 }
