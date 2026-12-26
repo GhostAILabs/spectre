@@ -737,9 +737,11 @@ fn bfs_seed_caps_max_depth_branching_zero_state_key_and_congruence() {
     .verify(2)
     .expect("keyed bounded should pass");
     assert_eq!(keyed_next.states_explored, 2);
+    assert!(keyed_next.used_state_key);
     assert!(!keyed_next.exhaustive);
 
-    // max_states == 0 with state_key preserves used_state_key == true and assumptions
+    // max_states == 0 explores no states, so keyed deduplication did not run (`used_state_key == false`),
+    // while registered assumptions are still preserved on the report.
     let keyed_zero = Proof::new(
         s0,
         |_| vec![],
@@ -748,7 +750,7 @@ fn bfs_seed_caps_max_depth_branching_zero_state_key_and_congruence() {
     .state_key(|s| s.val)
     .verify(0)
     .expect("max_states = 0 returns Ok");
-    assert!(keyed_zero.used_state_key);
+    assert!(!keyed_zero.used_state_key);
     assert_eq!(keyed_zero.states_explored, 0);
     assert_eq!(keyed_zero.assumptions, vec!["a0".to_owned()]);
 
