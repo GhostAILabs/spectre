@@ -36,7 +36,7 @@ pub(crate) type SeededRunResult<M> = Result<
     (usize, Box<Violation<M>>),
 >;
 
-pub use crate::StepOutcome;
+pub use crate::{PendingEffects, StepOutcome};
 pub use proof::{Proof, ReplayOutcome};
 pub(crate) use report::PhaseRuleScope;
 pub use report::{

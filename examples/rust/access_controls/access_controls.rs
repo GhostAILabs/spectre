@@ -62,7 +62,7 @@ fn main() {
             "{ev:?} -> {:?} accepted={} fx={:?}",
             actor.state(),
             out.accepted,
-            out.effects
+            out.effects.into_vec()
         );
     }
 }

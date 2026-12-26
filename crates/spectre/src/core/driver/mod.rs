@@ -1,4 +1,4 @@
-//! Layer 0 runtime primitives: [`Driver`], [`Actor`], [`StepOutcome`], [`DriverError`].
+//! Layer 0 runtime primitives: [`Driver`], [`Actor`], [`StepOutcome`], [`PendingEffects`], [`DriverError`].
 
 mod actor;
 
@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use crate::{HasPhase, Machine};
 
-pub use actor::{Actor, StepOutcome};
+pub use actor::{Actor, PendingEffects, StepOutcome};
 
 /// Default upper bound on effect-triggered follow-up events per event/reconciliation cycle.
 pub const DEFAULT_MAX_EFFECT_STEPS: usize = 1_000;

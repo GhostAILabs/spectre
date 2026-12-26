@@ -21,6 +21,7 @@
       "Cvc5"
     ],
     "rust_only": [
+      "PendingEffects",
       "Proof",
       "RuleSet",
       "VerifyConfig",

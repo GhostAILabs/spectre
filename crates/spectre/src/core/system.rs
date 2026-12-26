@@ -571,9 +571,9 @@ impl<M: Machine> SystemContext<M> {
 /// let init = System::<Count>::init_state([("a", N(0)), ("b", N(0))]);
 ///
 /// let mut system = Actor::<System<Count>>::standalone(init, ctx);
-/// assert!(system.step(&SystemEvent::Inject { to: "a".into(), event: 2 }).accepted);
+/// assert!(system.step(&SystemEvent::Inject { to: "a".into(), event: 2 }).ignore_effects());
 /// assert_eq!(system.state().in_flight(), 1);
-/// assert!(system.step(&SystemEvent::Deliver(0)).accepted);
+/// assert!(system.step(&SystemEvent::Deliver(0)).ignore_effects());
 /// assert_eq!(system.state().node_state("b"), Some(&N(1)));
 /// ```
 pub struct System<M: Machine>(PhantomData<fn() -> M>);

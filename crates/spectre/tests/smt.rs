@@ -753,7 +753,7 @@ fn smt_machine_types_work_in_actor_bfs_fuzz_system_and_smt_proof() {
     let mut actor = Actor::<OrderMachine>::standalone(init.clone(), ());
     let r1 = actor.step(&OrderEvent::Open);
     assert!(r1.accepted);
-    assert_eq!(r1.effects, vec![OrderEffect::Opened]);
+    assert_eq!(r1.effects.into_vec(), vec![OrderEffect::Opened]);
     let r_underflow_rejected = actor.step(&OrderEvent::Reserve {
         amount: U64::new(50),
     });
@@ -763,6 +763,7 @@ fn smt_machine_types_work_in_actor_bfs_fuzz_system_and_smt_proof() {
         amount: U64::new(100),
     });
     assert!(r2.accepted);
+    assert_eq!(r2.effects.into_vec(), vec![OrderEffect::Deposited]);
     assert_eq!(actor.state().balance.get(), 100);
     let r3 = actor.step(&OrderEvent::Reserve {
         amount: U64::new(10),

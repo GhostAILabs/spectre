@@ -144,12 +144,12 @@ fn three_node_raft_partition_catches_split_brain_and_heal_recovers() {
                 to: "n1".to_string(),
                 event: RaftEvent::Elect,
             })
-            .accepted
+            .ignore_effects()
     );
     assert_eq!(actor.state().in_flight(), 2);
     // Delivery to partitioned peer n2 (index 0) is blocked; delivery to n3 (index 1) succeeds.
     assert!(!actor.step(&SystemEvent::Deliver(0)).accepted);
-    assert!(actor.step(&SystemEvent::Deliver(1)).accepted);
+    assert!(actor.step(&SystemEvent::Deliver(1)).ignore_effects());
     assert_eq!(actor.state().node_state("n3").unwrap().term, 1);
 
     // Heal restores delivery to n2 (does not consume fault budget).
@@ -159,7 +159,7 @@ fn three_node_raft_partition_catches_split_brain_and_heal_recovers() {
             .accepted
     );
     assert!(!actor.state().is_partitioned("n1", "n2"));
-    assert!(actor.step(&SystemEvent::Deliver(0)).accepted);
+    assert!(actor.step(&SystemEvent::Deliver(0)).ignore_effects());
     assert!(actor.state().network.is_empty());
     assert_eq!(actor.state().node_state("n2").unwrap().term, 1);
 }
@@ -596,14 +596,14 @@ fn canonical_sorted_bag_deduplicates_reordered_envelopes_in_bfs() {
             to: "s1".to_string(),
             event: BagEvent::Send(1),
         })
-        .accepted
+        .ignore_effects()
     );
     assert!(
         a1.step(&SystemEvent::Inject {
             to: "s2".to_string(),
             event: BagEvent::Send(2),
         })
-        .accepted
+        .ignore_effects()
     );
 
     let mut a2 = Actor::<System<BagMachine>>::standalone(init.clone(), ctx_bag.clone());
@@ -612,14 +612,14 @@ fn canonical_sorted_bag_deduplicates_reordered_envelopes_in_bfs() {
             to: "s2".to_string(),
             event: BagEvent::Send(2),
         })
-        .accepted
+        .ignore_effects()
     );
     assert!(
         a2.step(&SystemEvent::Inject {
             to: "s1".to_string(),
             event: BagEvent::Send(1),
         })
-        .accepted
+        .ignore_effects()
     );
     assert_eq!(
         a1.state(),
@@ -800,7 +800,7 @@ fn crashed_node_is_never_terminal_and_max_in_flight_is_lossless() {
                 to: "a".to_string(),
                 event: KvEvent::Write,
             })
-            .accepted
+            .ignore_effects()
     );
     assert!(
         !cap_actor
@@ -811,14 +811,14 @@ fn crashed_node_is_never_terminal_and_max_in_flight_is_lossless() {
             .accepted
     );
     assert_eq!(cap_actor.state().node_state("a").unwrap().version, 1);
-    assert!(cap_actor.step(&SystemEvent::Deliver(0)).accepted);
+    assert!(cap_actor.step(&SystemEvent::Deliver(0)).ignore_effects());
     assert!(
         cap_actor
             .step(&SystemEvent::Inject {
                 to: "a".to_string(),
                 event: KvEvent::Write,
             })
-            .accepted
+            .ignore_effects()
     );
 }
 
