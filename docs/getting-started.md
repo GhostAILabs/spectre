@@ -4,15 +4,15 @@ A queue can deliver `send` twice. The first delivery should request a notificati
 
 ## Install
 
-Choose one language. These commands install the `0.0.1-alpha.4` release:
+Choose one language. These commands install the `0.0.1-alpha.5` release:
 
 | Language | Command | Import |
 | --- | --- | --- |
-| Rust 1.85+ | `cargo add spectre-fsm@0.0.1-alpha.4 --features verify` (add `interop` for cross-language workers: `--features verify,interop`) | `spectre` |
-| Python 3.9+ | `python -m pip install spectre-fsm==0.0.1a4` | `spectre` |
-| TypeScript | `npm install spectre-fsm@0.0.1-alpha.4` | `spectre-fsm` |
+| Rust 1.85+ | `cargo add spectre-fsm@0.0.1-alpha.5 --features verify` (add `interop` for cross-language workers: `--features verify,interop`) | `spectre` |
+| Python 3.9+ | `python -m pip install spectre-fsm==0.0.1a5` | `spectre` |
+| TypeScript | `npm install spectre-fsm@0.0.1-alpha.5` | `spectre-fsm` |
 
-Cargo only selects a prerelease when the version is spelled out, so keep the `@0.0.1-alpha.4` pin.
+Cargo only selects a prerelease when the version is spelled out, so keep the `@0.0.1-alpha.5` pin.
 
 To track `main` instead, use a checkout. Don't mix registry and checkout installs. Clone the [repository](https://github.com/GhostAILabs/spectre) and set `SPECTRE` to its absolute path. From a separate application directory, use the matching command instead:
 

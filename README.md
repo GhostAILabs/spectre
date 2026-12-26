@@ -72,13 +72,13 @@ test tests::verify_access_controls ... ok
 
 ## Install
 
-These commands install the latest published alpha, `0.0.1-alpha.4`. To build from source instead, use the [checkout instructions](https://github.com/GhostAILabs/spectre/blob/main/docs/getting-started.md#install).
+These commands install the latest published alpha, `0.0.1-alpha.5`. To build from source instead, use the [checkout instructions](https://github.com/GhostAILabs/spectre/blob/main/docs/getting-started.md#install).
 
 | Language | Command |
 | --- | --- |
-| [Rust](https://github.com/GhostAILabs/spectre/blob/main/docs/getting-started.md#rust) (1.85+) | `cargo add spectre-fsm@0.0.1-alpha.4 --features verify` |
-| [Python](https://github.com/GhostAILabs/spectre/blob/main/bindings/python/README.md) | `python -m pip install spectre-fsm==0.0.1a4` |
-| [TypeScript](https://github.com/GhostAILabs/spectre/blob/main/bindings/typescript/README.md) | `npm install spectre-fsm@0.0.1-alpha.4` |
+| [Rust](https://github.com/GhostAILabs/spectre/blob/main/docs/getting-started.md#rust) (1.85+) | `cargo add spectre-fsm@0.0.1-alpha.5 --features verify` |
+| [Python](https://github.com/GhostAILabs/spectre/blob/main/bindings/python/README.md) | `python -m pip install spectre-fsm==0.0.1a5` |
+| [TypeScript](https://github.com/GhostAILabs/spectre/blob/main/bindings/typescript/README.md) | `npm install spectre-fsm@0.0.1-alpha.5` |
 
 ## Core primitives
 

@@ -103,14 +103,14 @@ dependencies = [
 
 [[package]]
 name = "spectre-fsm"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 dependencies = [
  "spectre-macros",
 ]
 
 [[package]]
 name = "spectre-macros"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "spectre-py"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 dependencies = [
  "pyo3",
  "spectre-fsm",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "spectre-smt-install"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 
 [[package]]
 name = "syn"
