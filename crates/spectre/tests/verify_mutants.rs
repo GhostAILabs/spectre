@@ -404,18 +404,24 @@ fn ruleset_debug_on_exit_vacuity_and_assumptions_in_fuzz_and_shrink() {
         rep.lints
     );
 
-    // Assumptions actively filter events in Fuzz mode (kills `has_assumptions -> false`)
+    // Assumptions actively filter events in Fuzz mode via raw `verify` (bypasses `Proof::verify`
+    // pre-filter, killing `has_assumptions -> false` and `delete !`)
     let fuzz_rules = RuleSet::<CounterMachine>::new()
         .assume("forbid_fail", |_, ev| *ev != CounterEvent::FailA)
         .invariant("non_neg", |s| s.val >= 0);
-    let fuzz_rep = Proof::new(
-        s0,
+    let fuzz_rep = verify(
+        &[s0],
+        &(),
+        &fuzz_rules,
         |_| vec![CounterEvent::Inc, CounterEvent::FailA],
-        fuzz_rules,
+        VerifyConfig::fuzz(10, 5, 1),
     )
-    .verify(VerifyConfig::fuzz(10, 5, 1))
     .expect("fuzz should pass with assumption");
     assert!(fuzz_rep.states_explored > 1);
+    assert_eq!(
+        fuzz_rep.max_branching, 1,
+        "assumption must filter FailA before max_branching is recorded"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1324,7 +1330,8 @@ fn parallel_bfs_inline_and_post_handoff_edge_cases() {
     assert_eq!(par_cap.states_explored, 200);
     assert!(!par_cap.exhaustive);
 
-    // (e) Reachability violation in both depth-1 prefix AND depth-2 shard picks depth-1 prefix (kills worker.rs:549 `depth + 1` -> `depth - 1`)
+    // (e) Reachability violation in both depth-1 prefix AND depth-2 shard picks depth-1 prefix
+    // (kills worker.rs:549 `depth + 1` -> `depth - 1`; `depth * 1` ties at handoff_depth == 1)
     let rules_par_reach = RuleSet::<WideParallelMachine>::new()
         .can_always_reach("target_zero", |s| {
             s.level == 0 || (s.level == 1 && s.id == 0)
