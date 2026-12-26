@@ -22,6 +22,27 @@
 /// assert_eq!(bool::all_events(), vec![false, true]);
 /// assert_eq!(<Option<bool>>::all_events(), vec![None, Some(false), Some(true)]);
 /// ```
+/// Unbounded fields fail to compile with `E0277` unless annotated with `#[domain(...)]`:
+///
+#[cfg_attr(feature = "derive", doc = "```compile_fail,E0277")]
+#[cfg_attr(not(feature = "derive"), doc = "```ignore")]
+/// use spectre::EventSpace;
+///
+/// #[derive(EventSpace)]
+/// enum UnboundedEvent {
+///     Submit { qty: u32 },
+/// }
+/// ```
+///
+#[cfg_attr(feature = "derive", doc = "```compile_fail,E0277")]
+#[cfg_attr(not(feature = "derive"), doc = "```ignore")]
+/// use spectre::EventSpace;
+///
+/// #[derive(EventSpace)]
+/// struct UnboundedLabel {
+///     label: String,
+/// }
+/// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not implement `spectre::EventSpace`",
     label = "unbounded event field type; add `#[domain(...)]` or implement `spectre::EventSpace`",

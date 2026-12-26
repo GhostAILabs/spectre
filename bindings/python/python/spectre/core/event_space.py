@@ -6,7 +6,9 @@ from enum import Enum
 import itertools
 import sys
 import types
-from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
+from typing import Any, Literal, Optional, Union, get_args, get_origin, get_type_hints
+
+_UNION_TYPE = getattr(types, "UnionType", None)
 
 
 def _dedup_preserve_order(items: Iterable[Any]) -> list[Any]:
@@ -55,6 +57,7 @@ def _resolve_dataclass_hints(cls: type[Any]) -> dict[str, Any]:
             "None": None,
             "Any": Any,
             "Literal": Literal,
+            "Optional": Optional,
             "Union": Union,
         }
         merged_ns = {**builtins_ns, **globalns}
@@ -87,7 +90,7 @@ def _enumerate_type(
     if origin is Literal:
         return _dedup_preserve_order(get_args(spec))
 
-    if origin is Union or origin is types.UnionType:
+    if origin is Union or (_UNION_TYPE is not None and origin is _UNION_TYPE):
         out: list[Any] = []
         for member in get_args(spec):
             out.extend(_enumerate_type(member, domains, used_domains, context))
