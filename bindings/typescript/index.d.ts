@@ -873,3 +873,40 @@ export declare class System<
     string
   >;
 }
+
+/**
+ * Specification mapping each event variant name to a record of bounded field
+ * value arrays for `eventSpace()`.
+ */
+export type EventSpaceSpec = Record<string, Record<string, readonly unknown[]>>;
+
+/** Options for `eventSpace()`. */
+export interface EventSpaceOptions<Tag extends string = "type"> {
+  /** Discriminant property name attached to each event object (default: `"type"`). */
+  tag?: Tag;
+}
+
+/** Discriminated union of event objects expanded by `eventSpace()`. */
+export type EventFromSpec<
+  Spec extends EventSpaceSpec,
+  Tag extends string = "type",
+> = {
+  [K in keyof Spec & string]: {
+    -readonly [P in Tag | keyof Spec[K]]: P extends Tag
+      ? K
+      : P extends keyof Spec[K]
+        ? Spec[K][P][number]
+        : never;
+  };
+}[keyof Spec & string];
+
+/**
+ * Expand a tagged-union domain specification into a deterministic Cartesian
+ * product array of concrete event objects.
+ *
+ * Throws an `Error` if any field domain is not an array or is empty.
+ */
+export declare function eventSpace<
+  const Spec extends EventSpaceSpec,
+  const Tag extends string = "type",
+>(spec: Spec, options?: EventSpaceOptions<Tag>): EventFromSpec<Spec, Tag>[];

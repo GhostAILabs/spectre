@@ -969,3 +969,5 @@ class smt:
     BuiltIn: type[BuiltIn]
     Z3: type[Z3]
     Cvc5: type[Cvc5]
+
+def event_space(spec: Any, /, **domains: Any) -> list[Any]: ...
