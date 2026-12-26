@@ -1,5 +1,9 @@
 # Cross-language worker RPC (`spectre-worker/v1`)
 
+> **Experimental:** The `interop` feature (`spectre-worker/v1`, `Worker`, `Remote`, and the TypeScript/Python `serve` helpers) is **experimental and outside Spectre's public API stability promise**. Wire formats, APIs, and error semantics may change without notice between releases.
+
+> **Verification only — do not use `Remote` in a production `Actor`:** `Remote<V, Ev, Fx>` implements `Machine` solely for offline verification (`Proof` / `System`). Because `Machine::transition` is infallible, `Remote::transition` panics on worker, transport, timeout, protocol, decode, or non-determinism errors. Never wire a `Remote` machine into a production `Actor`.
+
 Verify a Rust backend alongside a real TypeScript, Python, or external-language state machine without rewriting either side. Enable the optional `interop` feature in Rust (`cargo add spectre-fsm --features verify,interop`), spawn a worker over stdio with `spectre::interop::Worker`, and bind machines as `Remote<V, Ev, Fx>` handles that implement `Machine` and plug into `#[derive(Machine)]` systems.
 
 ## Spawning workers
@@ -40,5 +44,6 @@ Requests and responses are one UTF-8 JSON object per newline (`\n`). Every respo
 4. **Normalized metadata:** Workers evaluate `phase` and `terminal` on the canonicalized wire state so structurally equal wire states always report identical phase and terminal flags.
 5. **Explicit rejection:** TypeScript `transition()` must return explicit `null` to reject (returning `undefined` fails loudly); Python `transition()` returns `None` to reject or a 2-element `(next_state, effects)` sequence to accept.
 6. **Raw-JSON state identity:** Rust's `RemoteState<V>` hashes and compares strictly on `raw_json()`. `V` may project only the fields Rust invariants inspect while private worker fields are preserved verbatim.
+7. **Determinism re-checks:** `Remote` memoizes `step` transitions by `(raw_json, event)` and deterministically re-queries the worker on the 1st cache hit and every 16th cache hit thereafter. If a worker returns a different result (accepted vs rejected, canonical next state, `phase`, `terminal`, or canonical `effects`), the transport is poisoned immediately and verification aborts loudly rather than silently trusting a non-deterministic worker.
 
 Previous: [Systems](systems.md) | Next: [Tutorials](tutorials.md)

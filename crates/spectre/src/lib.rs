@@ -14,7 +14,7 @@
 //! | `derive` | Yes     | Re-exports `#[derive(Phase)]` and `#[derive(Machine)]` from `spectre-macros` (plus `#[derive(SmtState)]`, `#[derive(SmtEvent)]`, and `#[derive(SmtEnum)]` in `spectre::smt` with `smt`). |
 //! | `verify` | No      | Enables `verify`, `graph`, and `concurrency` model-checking modules. |
 //! | `smt`    | No      | Includes `verify` and enables the symbolic inductive prover (`backend::BuiltIn`, `backend::Z3`, `backend::Cvc5`, or custom `SmtBackend`). |
-//! | `interop` | No     | Enables `interop` (`spectre-worker/v1` NDJSON stdio RPC hub for verifying remote TypeScript/Python/external machines alongside Rust). |
+//! | `interop` | No     | **Experimental** (outside the public API stability promise): enables `interop` (`spectre-worker/v1` NDJSON stdio RPC hub for offline verification of remote TypeScript/Python/external machines alongside Rust). |
 //!
 //! # Quick Example
 //!
@@ -124,7 +124,8 @@ pub(crate) mod fmt_util;
 #[cfg(feature = "smt")]
 #[cfg_attr(docsrs, doc(cfg(feature = "smt")))]
 pub mod smt;
-/// Cross-language worker RPC (`spectre-worker/v1`) for verifying remote machines.
+/// **Experimental** (outside the public API stability promise): cross-language
+/// worker RPC (`spectre-worker/v1`) for offline verification of remote machines.
 #[cfg(feature = "interop")]
 #[cfg_attr(docsrs, doc(cfg(feature = "interop")))]
 pub mod interop {

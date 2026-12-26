@@ -493,3 +493,133 @@ mod.serve({"counter": {"machine": Counter(), "on_crash": lambda s: {"n": s["n"],
     assert_eq!(crashed.n, 1);
     assert!(crashed.raw_json().contains("\"_hidden\":0"));
 }
+
+#[test]
+fn non_deterministic_worker_detected_by_sampled_recheck_and_proof_verify() {
+    if !has_tool("python3", "SPECTRE_REQUIRE_PYTHON") {
+        return;
+    }
+    let worker_py = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../bindings/python/python/spectre/worker.py");
+    let script = r#"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("spectre_worker", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+class FlipOnSecond:
+    init = {"n": 0}
+    def __init__(self):
+        self.calls = 0
+    def phase(self, s): return "p"
+    def terminal(self, s): return False
+    def transition(self, s, e):
+        if e == "flip":
+            self.calls += 1
+            return ({"n": self.calls}, [self.calls])
+        return None
+
+class FlipOnThird:
+    init = {"n": 0}
+    def __init__(self):
+        self.calls = 0
+    def phase(self, s): return "p"
+    def terminal(self, s): return False
+    def transition(self, s, e):
+        if e == "flip":
+            self.calls += 1
+            val = 1 if self.calls <= 2 else 99
+            return ({"n": val}, [val])
+        return None
+
+mod.serve({
+    "flip_second": {"machine": FlipOnSecond()},
+    "flip_third": {"machine": FlipOnThird()},
+})
+"#;
+
+    let spawn_flaky = || {
+        let mut cmd = Command::new("python3");
+        cmd.arg("-c").arg(script).arg(&worker_py);
+        Worker::spawn_command(&mut cmd).expect("spawn non-deterministic python3 worker")
+    };
+
+    #[derive(Clone, Debug, Deserialize)]
+    struct FlipView {
+        n: u8,
+    }
+
+    // 1. Direct try_step: 1st cache hit (hit_index == 0) triggers re-check, detects
+    //    mismatch, poisons transport, and fails closed on subsequent cached hits.
+    let worker = spawn_flaky();
+    let flaky: Remote<FlipView, &str, u8> = worker.machine("flip_second").unwrap();
+    let init = flaky.init().unwrap();
+    let (s1, fx1) = flaky.try_step(&init, &"flip").unwrap().unwrap();
+    assert_eq!(s1.n, 1);
+    assert_eq!(fx1, vec![1]);
+
+    let err = flaky.try_step(&init, &"flip").unwrap_err();
+    match &err {
+        RemoteError::Worker {
+            op: "step",
+            message,
+            ..
+        } => {
+            assert!(
+                message.contains("non-deterministic"),
+                "expected non-determinism error, got: {message}"
+            );
+        }
+        other => panic!("expected Worker error on non-deterministic re-check, got: {other:?}"),
+    }
+
+    // Subsequent cache hit must fail closed because transport is now poisoned.
+    let err2 = flaky.try_step(&init, &"flip").unwrap_err();
+    assert!(
+        err2.to_string().contains("poisoned"),
+        "expected poisoned error after non-determinism detection, got: {err2}"
+    );
+
+    // 2. Periodic re-check: worker agrees on the 1st cache hit (hit_index == 0)
+    //    and diverges on the 17th cache hit (hit_index == 16).
+    let worker2 = spawn_flaky();
+    let delayed: Remote<FlipView, &str, u8> = worker2.machine("flip_third").unwrap();
+    let init2 = delayed.init().unwrap();
+    let _ = delayed.try_step(&init2, &"flip").unwrap().unwrap(); // cache miss (worker call 1)
+    for _ in 0..16 {
+        // hit_index 0 (worker call 2, agrees) and hit_index 1..=15 (served from cache)
+        let (s, fx) = delayed.try_step(&init2, &"flip").unwrap().unwrap();
+        assert_eq!(s.n, 1);
+        assert_eq!(fx, vec![1]);
+    }
+    // hit_index 16 triggers periodic re-check (worker call 3 -> returns 99 != 1)
+    let delayed_err = delayed.try_step(&init2, &"flip").unwrap_err();
+    assert!(
+        delayed_err.to_string().contains("non-deterministic"),
+        "expected periodic re-check to catch non-determinism, got: {delayed_err}"
+    );
+
+    // 3. Proof::verify aborts loudly (panics) with non-determinism + offline-verification notice.
+    let worker3 = spawn_flaky();
+    let flaky_proof: Remote<FlipView, &str, u8> = worker3.machine("flip_second").unwrap();
+    let init3 = flaky_proof.init().unwrap();
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let rules = RuleSet::<Remote<FlipView, &str, u8>>::new().invariant("always_ok", |_| true);
+        let _ = Proof::with_ctx(init3, flaky_proof, |_| vec!["flip", "flip"], rules).verify(100);
+    }));
+    let payload =
+        panic_res.expect_err("Proof::verify must abort loudly on non-deterministic worker");
+    let msg = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains("non-deterministic"),
+        "expected panic to mention non-determinism, got: {msg}"
+    );
+    assert!(
+        msg.contains("offline verification only"),
+        "expected panic to mention offline-verification-only guard, got: {msg}"
+    );
+}

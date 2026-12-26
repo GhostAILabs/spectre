@@ -1,8 +1,19 @@
 //! Cross-language worker RPC (`spectre-worker/v1`) over NDJSON stdio.
 //!
+//! > **Experimental:** The `interop` feature (`spectre-worker/v1`, [`Worker`],
+//! > [`Remote`], and the TypeScript/Python `serve` helpers) is **experimental
+//! > and outside Spectre's public API stability promise**. Wire formats, types,
+//! > and error semantics may change without notice between releases.
+//!
 //! [`Worker`] spawns an out-of-process worker speaking the 4-op `spectre-worker/v1`
 //! protocol (`hello`, `init`, `step`, `crash`) and exposes named machines as
 //! [`Remote`] values implementing [`Machine`].
+//!
+//! [`Remote`] is strictly for **offline verification** ([`crate::verify::Proof`] /
+//! [`crate::System`]) — **do not use [`Remote`] in a production [`crate::Actor`]**
+//! because [`Machine::transition`] is infallible and [`Remote::transition`]
+//! panics on worker, transport, timeout, protocol, decode, or non-determinism
+//! errors.
 //!
 //! States, events, and effects cross the wire as canonical JSON; numbers must be
 //! finite and Rust integers sent as events must lie within JSON safe-integer
@@ -17,6 +28,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,6 +49,8 @@ const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 const GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(2);
 const MAX_SAFE_JSON_INT: i64 = (1_i64 << 53) - 1;
+const STEP_RECHECK_INTERVAL: u64 = 16;
+const MAX_ERROR_SNIPPET_BYTES: usize = 200;
 
 /// Error returned by [`Worker`] and [`Remote`] operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,6 +237,20 @@ impl WorkerInner {
         }
     }
 
+    fn check_poisoned(&self, op: &'static str) -> Result<(), RemoteError> {
+        let guard = self.transport.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = &guard.poisoned {
+            return Err(self.worker_err(op, format!("worker transport poisoned: {reason}")));
+        }
+        Ok(())
+    }
+
+    fn poison_and_err(&self, op: &'static str, message: String) -> RemoteError {
+        let mut guard = self.transport.lock().unwrap_or_else(|e| e.into_inner());
+        let msg = guard.poison(message);
+        self.worker_err(op, msg)
+    }
+
     fn call<T: DeserializeOwned>(
         &self,
         op: &'static str,
@@ -362,7 +390,7 @@ struct WireStep {
     effects: Box<RawValue>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct CachedWireState {
     raw: Arc<str>,
     phase: Arc<str>,
@@ -899,6 +927,7 @@ impl Worker {
                 machine: name.to_owned(),
                 machine_json,
                 step_cache: Mutex::new(HashMap::new()),
+                step_cache_hits: AtomicU64::new(0),
                 crash_cache: Mutex::new(HashMap::new()),
             })),
             _marker: PhantomData,
@@ -916,6 +945,7 @@ struct RemoteInner {
     machine: String,
     machine_json: String,
     step_cache: Mutex<HashMap<StepCacheKey, StepCacheVal>>,
+    step_cache_hits: AtomicU64,
     crash_cache: Mutex<HashMap<Arc<str>, CachedWireState>>,
 }
 
@@ -924,6 +954,18 @@ struct RemoteInner {
 /// `Remote` serves as both the [`Machine`] type and its own [`Machine::Ctx`],
 /// plugging directly into `#[derive(Machine)]` systems and `Proof::new`.
 /// `Default::default()` produces an unbound handle that fails closed.
+///
+/// # Verification Only — Do Not Use in Production `Actor`s
+///
+/// `Remote` is intended **strictly for offline verification** (`Proof` /
+/// `System`). **Do not run `Remote` inside a production [`crate::Actor`]**:
+/// [`Machine::transition`] is infallible, so [`Remote::transition`] panics on
+/// worker, transport, timeout, protocol, decode, or non-determinism errors.
+///
+/// # Experimental
+///
+/// Part of the experimental `interop` feature, which is outside Spectre's
+/// public API stability promise.
 pub struct Remote<V, Ev, Fx> {
     inner: Option<Arc<RemoteInner>>,
     _marker: RemoteMarker<V, Ev, Fx>,
@@ -977,7 +1019,29 @@ impl<V, Ev, Fx> Remote<V, Ev, Fx> {
         CachedWireState::from_wire(&wire.state, wire.phase, wire.terminal).decode()
     }
 
+    fn call_step_wire(
+        inner: &RemoteInner,
+        key: &StepCacheKey,
+    ) -> Result<StepCacheVal, RemoteError> {
+        let m = &inner.machine_json;
+        let req = format!(
+            r#"{{"op":"step","machine":{m},"state":{},"event":{}}}"#,
+            key.0, key.1
+        );
+        let wire: Option<WireStep> = inner.worker.call("step", &req)?;
+        Ok(wire.map(|w| {
+            (
+                CachedWireState::from_wire(&w.state, w.phase, w.terminal),
+                Arc::<str>::from(w.effects.get()),
+            )
+        }))
+    }
+
     /// Steps the remote machine with `event`, memoizing by `(raw_json, event)`.
+    ///
+    /// Deterministically re-queries the worker on the 1st cache hit and every
+    /// 16th cache hit thereafter to detect non-deterministic worker transitions;
+    /// any mismatch poisons the worker transport and returns an error.
     pub fn try_step(&self, state: &RemoteState<V>, event: &Ev) -> StepResult<V, Fx>
     where
         V: DeserializeOwned,
@@ -986,27 +1050,30 @@ impl<V, Ev, Fx> Remote<V, Ev, Fx> {
     {
         let inner = self.require_bound("step")?;
         let key = (Arc::clone(&state.raw), serialize_event(event)?);
-        if let Some(hit) = inner
+        let cached_hit = inner
             .step_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
-            .cloned()
-        {
+            .cloned();
+        if let Some(hit) = cached_hit {
+            inner.worker.check_poisoned("step")?;
+            let hit_index = inner.step_cache_hits.fetch_add(1, Ordering::Relaxed);
+            if hit_index % STEP_RECHECK_INTERVAL == 0 {
+                let fresh = Self::call_step_wire(inner, &key)?;
+                if fresh != hit {
+                    let msg = format!(
+                        "non-deterministic worker transition detected for machine `{}` on cache re-check: cached {} != fresh {}",
+                        inner.machine,
+                        describe_step_val(&hit),
+                        describe_step_val(&fresh),
+                    );
+                    return Err(inner.worker.poison_and_err("step", msg));
+                }
+            }
             return decode_step_hit(hit);
         }
-        let m = &inner.machine_json;
-        let req = format!(
-            r#"{{"op":"step","machine":{m},"state":{},"event":{}}}"#,
-            key.0, key.1
-        );
-        let wire: Option<WireStep> = inner.worker.call("step", &req)?;
-        let cached = wire.map(|w| {
-            (
-                CachedWireState::from_wire(&w.state, w.phase, w.terminal),
-                Arc::<str>::from(w.effects.get()),
-            )
-        });
+        let cached = Self::call_step_wire(inner, &key)?;
         let decoded = decode_step_hit(cached.clone())?;
         inner
             .step_cache
@@ -1029,6 +1096,7 @@ impl<V, Ev, Fx> Remote<V, Ev, Fx> {
             .get(&state.raw)
             .cloned()
         {
+            inner.worker.check_poisoned("crash")?;
             return hit.decode();
         }
         let m = &inner.machine_json;
@@ -1052,6 +1120,30 @@ impl<V, Ev, Fx> Remote<V, Ev, Fx> {
     {
         self.try_crash(state)
             .unwrap_or_else(|err| panic!("spectre::interop remote crash failed: {err}"))
+    }
+}
+
+fn truncate_for_error(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn describe_step_val(val: &StepCacheVal) -> String {
+    match val {
+        None => "rejected (null)".to_owned(),
+        Some((s, fx)) => format!(
+            "accepted(state={}, phase={:?}, terminal={}, effects={})",
+            truncate_for_error(&s.raw, MAX_ERROR_SNIPPET_BYTES),
+            s.phase,
+            s.terminal,
+            truncate_for_error(fx, MAX_ERROR_SNIPPET_BYTES),
+        ),
     }
 }
 
@@ -1089,7 +1181,10 @@ where
         event: &Self::Event,
         ctx: &Self::Ctx,
     ) -> Option<(Self::State, Vec<Self::Effect>)> {
-        ctx.try_step(state, event)
-            .unwrap_or_else(|err| panic!("spectre::interop remote transition failed: {err}"))
+        ctx.try_step(state, event).unwrap_or_else(|err| {
+            panic!(
+                "spectre::interop::Remote::transition failed (Remote is for offline verification only and panics on worker/transport errors — do not use in a production Actor): {err}"
+            )
+        })
     }
 }
