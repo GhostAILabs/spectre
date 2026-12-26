@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import InitVar, dataclass, field
+from decimal import Decimal
 from enum import Enum, Flag, IntEnum, IntFlag
 import math
 import sys
-from typing import ClassVar, Literal, Optional, Union
+from typing import ClassVar, Literal, NamedTuple, Optional, Union
 import unittest
 
 from spectre import Machine, event_space
@@ -310,6 +311,72 @@ class TestEventSpace(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "ordered iterable.*frozenset"):
             event_space(Submit, qty=frozenset({1, 2}))
+
+        # 8. NamedTuple preserves 1 vs True
+        class PairNT(NamedTuple):
+            v: object
+
+        nt_evs = event_space(Q, val=[PairNT(1), PairNT(True), PairNT(1)])
+        self.assertEqual(len(nt_evs), 2)
+        self.assertEqual([type(e.val.v) for e in nt_evs], [int, bool])
+
+        # 9. Builtin subclass with attributes preserves underlying payload
+        class TaggedList(list):
+            def __init__(self, items, tag: str) -> None:
+                super().__init__(items)
+                self.tag = tag
+
+        tl_evs = event_space(Q, val=[TaggedList([1], "a"), TaggedList([2], "a")])
+        self.assertEqual(len(tl_evs), 2)
+        self.assertEqual([list(e.val) for e in tl_evs], [[1], [2]])
+
+        # 10. Private __slots__ (name-mangled) and inherited dataclass slots
+        class PrivateSlotToken:
+            __slots__ = ("__value",)
+
+            def __init__(self, value: int) -> None:
+                self.__value = value
+
+            def get(self) -> int:
+                return self.__value
+
+        tok_evs = event_space(Q, val=[PrivateSlotToken(1), PrivateSlotToken(2)])
+        self.assertEqual(len(tok_evs), 2)
+        self.assertEqual([e.val.get() for e in tok_evs], [1, 2])
+
+        class SlotBase:
+            __slots__ = ("mode",)
+
+            def __init__(self, mode: str) -> None:
+                self.mode = mode
+
+        @dataclass
+        class SlottedDC(SlotBase):
+            x: int
+
+            def __post_init__(self) -> None:
+                self.mode = "default"
+
+        s1 = SlottedDC(1)
+        s1.mode = "fast"
+        s2 = SlottedDC(1)
+        s2.mode = "safe"
+        slotted_evs = event_space(Q, val=[s1, s2])
+        self.assertEqual(len(slotted_evs), 2)
+        self.assertEqual([e.val.mode for e in slotted_evs], ["fast", "safe"])
+
+        # 11. 30-level shared-reference DAG does not blow up exponentially
+        dag1: list = [1]
+        dag2: list = [2]
+        for _ in range(30):
+            dag1 = [dag1, dag1]
+            dag2 = [dag2, dag2]
+        dag_evs = event_space(Q, val=[dag1, dag2, dag1])
+        self.assertEqual(len(dag_evs), 2)
+
+        # 12. Opaque stdlib value types nested inside containers
+        dec_evs = event_space(Q, val=[[Decimal("1")], [Decimal("1")], [Decimal("2")]])
+        self.assertEqual(len(dec_evs), 2)
 
     def test_flag_and_intflag_enumerate_all_power_set_combinations(self) -> None:
         class Perm3(Flag):

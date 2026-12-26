@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 import dataclasses
 from enum import Enum, Flag
+import hashlib
 import itertools
 import math
 import sys
@@ -29,117 +30,265 @@ def _iter_slots(cls: type[Any]) -> tuple[str, ...]:
             continue
         if isinstance(slots, str):
             slots = (slots,)
+        prefix = base.__name__.lstrip("_")
         for name in slots:
-            if name not in ("__dict__", "__weakref__") and name not in seen:
-                seen.add(name)
-                names.append(name)
+            if name in ("__dict__", "__weakref__"):
+                continue
+            attr_name = (
+                f"_{prefix}{name}"
+                if name.startswith("__") and not name.endswith("__") and prefix
+                else name
+            )
+            if attr_name not in seen:
+                seen.add(attr_name)
+                names.append(attr_name)
     return tuple(names)
 
 
-def _structural_key(item: Any, _seen_ids: frozenset[int] = frozenset()) -> Any:
-    """Return a hashable, type-aware structural key for deduplication.
+def _hash_bytes(tag: bytes, *parts: bytes) -> bytes:
+    h = hashlib.blake2b(digest_size=32)
+    h.update(len(tag).to_bytes(4, "little"))
+    h.update(tag)
+    for part in parts:
+        h.update(len(part).to_bytes(8, "little"))
+        h.update(part)
+    return h.digest()
+
+
+def _extra_state_digest(
+    item: Any,
+    item_type: type[Any],
+    exclude_names: set[str],
+    memo: dict[int, bytes],
+    active: dict[int, int],
+    opaque_ids: dict[tuple[type[Any], Any], int],
+) -> bytes:
+    parts: list[bytes] = []
+    item_dict = getattr(item, "__dict__", None)
+    if isinstance(item_dict, dict):
+        for k, v in item_dict.items():
+            if k not in exclude_names:
+                parts.append(
+                    _hash_bytes(
+                        b"attr",
+                        str(k).encode("utf-8"),
+                        _structural_digest(v, memo, active, opaque_ids),
+                    )
+                )
+    if item_type.__module__ != "builtins":
+        for slot_name in _iter_slots(item_type):
+            if slot_name not in exclude_names:
+                parts.append(
+                    _hash_bytes(
+                        b"slot",
+                        slot_name.encode("utf-8"),
+                        _structural_digest(
+                            getattr(item, slot_name, _MISSING), memo, active, opaque_ids
+                        ),
+                    )
+                )
+    return _hash_bytes(b"extra", *parts)
+
+
+def _structural_digest(
+    item: Any,
+    memo: dict[int, bytes],
+    active: dict[int, int],
+    opaque_ids: dict[tuple[type[Any], Any], int],
+) -> bytes:
+    """Return a fixed-size, type-aware structural digest for deduplication.
 
     Unlike ``(type(item), item)``, this never collapses distinct values that
     compare equal in Python (e.g. ``1`` vs ``True`` vs ``1.0``, ``0.0`` vs
-    ``-0.0``, ``(IntEnum.A,)`` vs ``(1,)``, dataclass ``field(compare=False)``,
-    or classes with custom ``__eq__``).
+    ``-0.0``, ``(IntEnum.A,)`` vs ``(1,)``, ``NamedTuple(1)`` vs
+    ``NamedTuple(True)``, builtin subclasses with attributes, dataclass
+    ``field(compare=False)``, private/inherited ``__slots__``, or classes with
+    custom ``__eq__``). Memoization by object identity keeps shared-reference
+    DAGs linear in the number of distinct nodes.
     """
+    if item is _MISSING:
+        return _hash_bytes(b"missing")
     if item is None:
-        return ("none",)
+        return _hash_bytes(b"none")
 
     item_type = type(item)
+    type_id = id(item_type).to_bytes(8, "little")
+
     if item_type is bool:
-        return ("bool", item)
-    if item_type is int:
-        return ("int", item)
-    if item_type is float:
-        if math.isnan(item):
-            return ("float_nan",)
-        return ("float", item, math.copysign(1.0, item))
-    if item_type is complex:
-        return (
-            "complex",
-            _structural_key(item.real, _seen_ids),
-            _structural_key(item.imag, _seen_ids),
-        )
-    if item_type in (str, bytes):
-        return ("scalar", item_type, item)
-    if item_type is bytearray:
-        return ("bytearray", bytes(item))
+        return _hash_bytes(b"bool", b"\x01" if item else b"\x00")
 
     if isinstance(item, Enum):
         if isinstance(item, Flag):
-            return ("flag", item_type, item.value)
-        return ("enum", item_type, item.name)
-
-    if item_type is tuple:
-        return ("tuple", tuple(_structural_key(x, _seen_ids) for x in item))
+            return _hash_bytes(b"flag", type_id, repr(item.value).encode("utf-8"))
+        return _hash_bytes(b"enum", type_id, item.name.encode("utf-8"))
 
     obj_id = id(item)
-    if obj_id in _seen_ids:
-        return ("cycle", item_type, obj_id)
-    next_seen = _seen_ids | {obj_id}
+    if obj_id in memo:
+        return memo[obj_id]
+    if obj_id in active:
+        return _hash_bytes(b"cycle", type_id, active[obj_id].to_bytes(8, "little"))
 
-    if item_type is list:
-        return ("list", tuple(_structural_key(x, next_seen) for x in item))
-    if item_type is dict:
-        return (
-            "dict",
-            tuple(
-                (_structural_key(k, next_seen), _structural_key(v, next_seen))
-                for k, v in item.items()
-            ),
-        )
-    if isinstance(item, (set, frozenset)):
-        return ("set", item_type, frozenset(_structural_key(x, next_seen) for x in item))
-
-    if dataclasses.is_dataclass(item) and not isinstance(item, type):
-        dc_fields = dataclasses.fields(item)
-        field_names = {f.name for f in dc_fields}
-        field_keys = tuple(
-            (f.name, _structural_key(getattr(item, f.name, _MISSING), next_seen))
-            for f in dc_fields
-        )
-        extra_keys: tuple[tuple[str, Any], ...] = ()
-        item_dict = getattr(item, "__dict__", None)
-        if isinstance(item_dict, dict):
-            extras = [
-                (k, _structural_key(v, next_seen))
-                for k, v in item_dict.items()
-                if k not in field_names
-            ]
-            if extras:
-                extra_keys = tuple(extras)
-        return ("dataclass", item_type, field_keys, extra_keys)
-
-    # Custom user objects (including ones with custom __eq__): inspect state
-    # structurally instead of delegating to __eq__.
-    item_dict = getattr(item, "__dict__", None)
-    slot_names = _iter_slots(item_type) if item_type.__module__ != "builtins" else ()
-    if (isinstance(item_dict, dict) and item_dict) or slot_names:
-        dict_keys = (
-            tuple((k, _structural_key(v, next_seen)) for k, v in item_dict.items())
-            if isinstance(item_dict, dict)
-            else ()
-        )
-        slot_keys = tuple(
-            (name, _structural_key(getattr(item, name, _MISSING), next_seen))
-            for name in slot_names
-        )
-        return ("object", item_type, dict_keys, slot_keys)
-
+    active[obj_id] = len(active)
     try:
-        hash(item)
-        return ("hashable", item_type, item)
-    except TypeError:
-        return ("unhashable", item_type, obj_id)
+        if isinstance(item, int):
+            base = _hash_bytes(b"int", type_id, str(int(item)).encode("ascii"))
+            digest = (
+                base
+                if item_type is int
+                else _hash_bytes(
+                    b"sub", base, _extra_state_digest(item, item_type, set(), memo, active, opaque_ids)
+                )
+            )
+        elif isinstance(item, float):
+            fval = float(item)
+            if math.isnan(fval):
+                base = _hash_bytes(b"float_nan", type_id)
+            else:
+                sign = b"+" if math.copysign(1.0, fval) > 0 else b"-"
+                base = _hash_bytes(b"float", type_id, sign, fval.hex().encode("ascii"))
+            digest = (
+                base
+                if item_type is float
+                else _hash_bytes(
+                    b"sub", base, _extra_state_digest(item, item_type, set(), memo, active, opaque_ids)
+                )
+            )
+        elif isinstance(item, complex):
+            cval = complex(item)
+            base = _hash_bytes(
+                b"complex",
+                type_id,
+                _structural_digest(cval.real, memo, active, opaque_ids),
+                _structural_digest(cval.imag, memo, active, opaque_ids),
+            )
+            digest = (
+                base
+                if item_type is complex
+                else _hash_bytes(
+                    b"sub", base, _extra_state_digest(item, item_type, set(), memo, active, opaque_ids)
+                )
+            )
+        elif isinstance(item, str):
+            base = _hash_bytes(b"str", type_id, str(item).encode("utf-8", "surrogatepass"))
+            digest = (
+                base
+                if item_type is str
+                else _hash_bytes(
+                    b"sub", base, _extra_state_digest(item, item_type, set(), memo, active, opaque_ids)
+                )
+            )
+        elif isinstance(item, bytes):
+            base = _hash_bytes(b"bytes", type_id, bytes(item))
+            digest = (
+                base
+                if item_type is bytes
+                else _hash_bytes(
+                    b"sub", base, _extra_state_digest(item, item_type, set(), memo, active, opaque_ids)
+                )
+            )
+        elif isinstance(item, bytearray):
+            base = _hash_bytes(b"bytearray", type_id, bytes(item))
+            digest = (
+                base
+                if item_type is bytearray
+                else _hash_bytes(
+                    b"sub", base, _extra_state_digest(item, item_type, set(), memo, active, opaque_ids)
+                )
+            )
+        elif isinstance(item, tuple):
+            elem_digests = tuple(
+                _structural_digest(x, memo, active, opaque_ids) for x in tuple.__iter__(item)
+            )
+            base = _hash_bytes(b"tuple", type_id, *elem_digests)
+            digest = (
+                base
+                if item_type is tuple
+                else _hash_bytes(
+                    b"sub", base, _extra_state_digest(item, item_type, set(), memo, active, opaque_ids)
+                )
+            )
+        elif isinstance(item, list):
+            elem_digests = tuple(
+                _structural_digest(x, memo, active, opaque_ids) for x in list.__iter__(item)
+            )
+            base = _hash_bytes(b"list", type_id, *elem_digests)
+            digest = (
+                base
+                if item_type is list
+                else _hash_bytes(
+                    b"sub", base, _extra_state_digest(item, item_type, set(), memo, active, opaque_ids)
+                )
+            )
+        elif isinstance(item, dict):
+            entry_digests = tuple(
+                _hash_bytes(
+                    b"kv",
+                    _structural_digest(k, memo, active, opaque_ids),
+                    _structural_digest(v, memo, active, opaque_ids),
+                )
+                for k, v in dict.items(item)
+            )
+            base = _hash_bytes(b"dict", type_id, *entry_digests)
+            digest = (
+                base
+                if item_type is dict
+                else _hash_bytes(
+                    b"sub", base, _extra_state_digest(item, item_type, set(), memo, active, opaque_ids)
+                )
+            )
+        elif isinstance(item, (set, frozenset)):
+            elem_digests = sorted(_structural_digest(x, memo, active, opaque_ids) for x in item)
+            base = _hash_bytes(b"set", type_id, *elem_digests)
+            digest = (
+                base
+                if item_type in (set, frozenset)
+                else _hash_bytes(
+                    b"sub", base, _extra_state_digest(item, item_type, set(), memo, active, opaque_ids)
+                )
+            )
+        elif dataclasses.is_dataclass(item) and not isinstance(item, type):
+            dc_fields = dataclasses.fields(item)
+            field_names = {f.name for f in dc_fields}
+            field_parts = [
+                _hash_bytes(
+                    b"field",
+                    f.name.encode("utf-8"),
+                    _structural_digest(getattr(item, f.name, _MISSING), memo, active, opaque_ids),
+                )
+                for f in dc_fields
+            ]
+            extra = _extra_state_digest(item, item_type, field_names, memo, active, opaque_ids)
+            digest = _hash_bytes(b"dataclass", type_id, *field_parts, extra)
+        else:
+            item_dict = getattr(item, "__dict__", None)
+            slot_names = _iter_slots(item_type) if item_type.__module__ != "builtins" else ()
+            if (isinstance(item_dict, dict) and item_dict) or slot_names:
+                extra = _extra_state_digest(item, item_type, set(), memo, active, opaque_ids)
+                digest = _hash_bytes(b"object", type_id, extra)
+            else:
+                # Opaque C / stdlib value types without __dict__ or __slots__ (e.g. Decimal, UUID).
+                try:
+                    opaque_key = (item_type, item)
+                    oid = opaque_ids.get(opaque_key)
+                    if oid is None:
+                        oid = len(opaque_ids)
+                        opaque_ids[opaque_key] = oid
+                    digest = _hash_bytes(b"opaque", type_id, oid.to_bytes(8, "little"))
+                except TypeError:
+                    digest = _hash_bytes(b"unhashable", type_id, obj_id.to_bytes(8, "little"))
+    finally:
+        del active[obj_id]
+
+    memo[obj_id] = digest
+    return digest
 
 
 def _dedup_preserve_order(items: Iterable[Any]) -> list[Any]:
     out: list[Any] = []
-    seen: set[Any] = set()
+    seen: set[bytes] = set()
+    opaque_ids: dict[tuple[type[Any], Any], int] = {}
     for item in items:
-        key = _structural_key(item)
+        key = _structural_digest(item, {}, {}, opaque_ids)
         if key in seen:
             continue
         seen.add(key)
