@@ -362,7 +362,7 @@
       "column": 17,
       "mutation": "replace || with && in expand_worker_frontier",
       "category": "perf-only",
-      "reason": "Early-exit / short-circuit guard on violation_found or panicked; omitting early break still converges to the same outcome."
+      "reason": "Early-exit guard on violation_found/panicked; parallel violation stats are scheduling-dependent across threads and violation correctness (kind/rule/trace/state) is unchanged."
     },
     {
       "file": "crates/spectre/src/core/verify/engine/parallel/worker.rs",
@@ -378,7 +378,7 @@
       "column": 56,
       "mutation": "replace && with || in expand_worker_frontier",
       "category": "perf-only",
-      "reason": "Early-exit / short-circuit guard on violation_found or panicked; omitting early break still converges to the same outcome."
+      "reason": "Early-exit guard on violation_found/panicked; parallel violation stats are scheduling-dependent across threads and violation correctness (kind/rule/trace/state) is unchanged."
     },
     {
       "file": "crates/spectre/src/core/verify/engine/parallel/worker.rs",
@@ -386,7 +386,7 @@
       "column": 52,
       "mutation": "replace || with && in deduplicate_worker_inbox",
       "category": "perf-only",
-      "reason": "Early-exit / short-circuit guard on violation_found or panicked; omitting early break still converges to the same outcome."
+      "reason": "Early-exit guard on violation_found/panicked; parallel violation stats are scheduling-dependent across threads and violation correctness (kind/rule/trace/state) is unchanged."
     },
     {
       "file": "crates/spectre/src/core/verify/engine/parallel/worker.rs",
@@ -402,7 +402,7 @@
       "column": 59,
       "mutation": "replace || with && in run_parallel_worker",
       "category": "perf-only",
-      "reason": "Early-exit / short-circuit guard on violation_found or panicked; omitting early break still converges to the same outcome."
+      "reason": "Early-exit guard on violation_found/panicked; parallel violation stats are scheduling-dependent across threads and violation correctness (kind/rule/trace/state) is unchanged."
     },
     {
       "file": "crates/spectre/src/core/verify/engine/parallel/worker.rs",
@@ -418,7 +418,7 @@
       "column": 53,
       "mutation": "replace && with || in run_parallel_worker",
       "category": "perf-only",
-      "reason": "Early-exit / short-circuit guard on violation_found or panicked; omitting early break still converges to the same outcome."
+      "reason": "Early-exit guard on violation_found/panicked; parallel violation stats are scheduling-dependent across threads and violation correctness (kind/rule/trace/state) is unchanged."
     },
     {
       "file": "crates/spectre/src/core/verify/engine/shrink.rs",
@@ -426,7 +426,7 @@
       "column": 43,
       "mutation": "replace / with * in shrink_trace_with_events",
       "category": "perf-only",
-      "reason": "Delta-debugging chunk_size heuristic; outer loop still halves down to chunk_size == 1 and finds the same minimal trace."
+      "reason": "Delta-debugging chunk_size search heuristic; outer loop still halves down to chunk_size == 1 and guarantees a 1-minimal counterexample."
     },
     {
       "file": "crates/spectre/src/core/verify/engine/shrink.rs",
@@ -450,7 +450,7 @@
       "column": 66,
       "mutation": "replace / with % in shrink_trace_with_events",
       "category": "perf-only",
-      "reason": "Delta-debugging chunk_size heuristic; outer loop still halves down to chunk_size == 1 and finds the same minimal trace."
+      "reason": "Delta-debugging chunk_size search heuristic; outer loop still halves down to chunk_size == 1 and guarantees a 1-minimal counterexample."
     },
     {
       "file": "crates/spectre/src/core/verify/engine/shrink.rs",
@@ -458,7 +458,7 @@
       "column": 66,
       "mutation": "replace / with * in shrink_trace_with_events",
       "category": "perf-only",
-      "reason": "Delta-debugging chunk_size heuristic; outer loop still halves down to chunk_size == 1 and finds the same minimal trace."
+      "reason": "Delta-debugging chunk_size search heuristic; outer loop still halves down to chunk_size == 1 and guarantees a 1-minimal counterexample."
     },
     {
       "file": "crates/spectre/src/core/verify/engine/shrink.rs",
@@ -466,7 +466,7 @@
       "column": 43,
       "mutation": "replace / with * in shrink_trace",
       "category": "perf-only",
-      "reason": "Delta-debugging chunk_size heuristic; outer loop still halves down to chunk_size == 1 and finds the same minimal trace."
+      "reason": "Delta-debugging chunk_size search heuristic; outer loop still halves down to chunk_size == 1 and guarantees a 1-minimal counterexample."
     },
     {
       "file": "crates/spectre/src/core/verify/engine/shrink.rs",
@@ -490,7 +490,7 @@
       "column": 66,
       "mutation": "replace / with % in shrink_trace",
       "category": "perf-only",
-      "reason": "Delta-debugging chunk_size heuristic; outer loop still halves down to chunk_size == 1 and finds the same minimal trace."
+      "reason": "Delta-debugging chunk_size search heuristic; outer loop still halves down to chunk_size == 1 and guarantees a 1-minimal counterexample."
     },
     {
       "file": "crates/spectre/src/core/verify/engine/shrink.rs",
@@ -498,7 +498,7 @@
       "column": 66,
       "mutation": "replace / with * in shrink_trace",
       "category": "perf-only",
-      "reason": "Delta-debugging chunk_size heuristic; outer loop still halves down to chunk_size == 1 and finds the same minimal trace."
+      "reason": "Delta-debugging chunk_size search heuristic; outer loop still halves down to chunk_size == 1 and guarantees a 1-minimal counterexample."
     },
     {
       "file": "crates/spectre/src/core/verify/proof.rs",

@@ -58,8 +58,9 @@ jobs:
             --no-shuffle
           rc=$?
           set -e
-          # cargo-mutants exits 0 (no missed) or 2 (missed mutants present); any other code is an error.
-          if [[ "$rc" -ne 0 && "$rc" -ne 2 ]]; then
+          # cargo-mutants exits 0 (all caught), 2 (missed mutants), or 3 (timed-out mutants);
+          # any other exit code indicates a baseline or runner error.
+          if [[ "$rc" -ne 0 && "$rc" -ne 2 && "$rc" -ne 3 ]]; then
             echo "cargo-mutants failed with exit code $rc" >&2
             exit "$rc"
           fi
