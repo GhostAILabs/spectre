@@ -35,8 +35,40 @@ describe("eventSpace", () => {
     ]);
   });
 
-  test("handles empty spec", () => {
-    expect(eventSpace({})).toEqual([]);
+  test("fails loudly on empty spec, symbol/non-enumerable keys, and sparse arrays", () => {
+    expect(() => eventSpace({})).toThrow(/at least one event variant|cannot be empty/i);
+
+    const sym = Symbol("hidden");
+    const specWithSym = { Cancel: {}, [sym]: {} };
+    expect(() => eventSpace(specWithSym as unknown as Record<string, Record<string, unknown[]>>)).toThrow(
+      /symbol or non-enumerable/i
+    );
+
+    const fieldsWithSym = { ok: [true], [sym]: [1] };
+    expect(() =>
+      eventSpace({ Submit: fieldsWithSym as unknown as Record<string, unknown[]> })
+    ).toThrow(/symbol or non-enumerable/i);
+
+    const specWithNonEnum: Record<string, Record<string, unknown[]>> = { Cancel: {} };
+    Object.defineProperty(specWithNonEnum, "Hidden", {
+      value: {},
+      enumerable: false,
+    });
+    expect(() => eventSpace(specWithNonEnum)).toThrow(/symbol or non-enumerable/i);
+
+    const fieldsWithNonEnum: Record<string, unknown[]> = { ok: [true] };
+    Object.defineProperty(fieldsWithNonEnum, "secret", {
+      value: [1, 2],
+      enumerable: false,
+    });
+    expect(() => eventSpace({ Submit: fieldsWithNonEnum })).toThrow(
+      /symbol or non-enumerable/i
+    );
+
+    // eslint-disable-next-line no-sparse-arrays
+    const sparse = [1, , 3];
+    expect(() => eventSpace({ Submit: { qty: sparse } })).toThrow(/sparse array/i);
+    expect(() => eventSpace({ Submit: { qty: new Array(2) } })).toThrow(/sparse array/i);
   });
 
   test("fails loudly on empty domain, non-array domain, invalid spec, or tag conflict", () => {

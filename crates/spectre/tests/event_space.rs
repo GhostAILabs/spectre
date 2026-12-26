@@ -51,9 +51,6 @@ enum GenericEvent<T> {
     None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, EventSpace)]
-enum EmptyEnum {}
-
 #[test]
 fn derives_structs_and_enums_deterministically_without_duplicates() {
     assert_eq!(UnitStruct::all_events(), vec![UnitStruct]);
@@ -154,8 +151,6 @@ fn supports_ranges_negative_literals_explicit_lists_generics_and_empty() {
             GenericEvent::None,
         ]
     );
-
-    assert!(EmptyEnum::all_events().is_empty());
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Phase)]
@@ -310,4 +305,43 @@ fn generic_bounds_are_minimal_and_overlapping_domains_dedup() {
 #[should_panic(expected = "produced an empty domain")]
 fn empty_range_domain_panics_loudly() {
     let _ = EmptyRangeEvent::all_events();
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ZeroDomain;
+
+impl EventSpace for ZeroDomain {
+    fn all_events() -> Vec<Self> {
+        Vec::new()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, EventSpace)]
+enum EventWithEmptyVariant {
+    Bad(ZeroDomain),
+    Good,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, EventSpace)]
+struct StructWithEmptyNamedField {
+    z: ZeroDomain,
+    ok: bool,
+}
+
+#[test]
+#[should_panic(expected = "produced an empty domain")]
+fn zero_event_variant_panics_loudly() {
+    let _ = EventWithEmptyVariant::all_events();
+}
+
+#[test]
+#[should_panic(expected = "produced an empty domain")]
+fn zero_event_named_field_panics_loudly() {
+    let _ = StructWithEmptyNamedField::all_events();
+}
+
+#[test]
+#[should_panic(expected = "produced an empty domain")]
+fn option_of_zero_event_type_panics_loudly() {
+    let _ = <Option<ZeroDomain> as EventSpace>::all_events();
 }
