@@ -246,6 +246,52 @@ def _run_custom_state_key_bug_still_caught() -> VerifyReport[Any, Any, Any]:
     return model.verify(50)
 
 
+def _build_coarse_trap_machine(use_coarse_state_key: bool) -> Machine[Any, Any, Any]:
+    def transition(s: dict[str, Any], ev: str):
+        if s["phase"] == "init" and ev == "go_safe":
+            return {"phase": "active", "armed": False, "exploded": False}, []
+        if s["phase"] == "init" and ev == "go_armed":
+            return {"phase": "active", "armed": True, "exploded": False}, []
+        if s["phase"] == "active" and ev == "step":
+            if s["armed"]:
+                return {"phase": "primed", "armed": True, "exploded": False}, []
+            return {"phase": "done", "armed": False, "exploded": False}, []
+        if s["phase"] == "primed" and ev == "detonate":
+            return {"phase": "done", "armed": True, "exploded": True}, []
+        return None
+
+    def events(s: dict[str, Any]) -> list[str]:
+        if s["phase"] == "init":
+            return ["go_safe", "go_armed"]
+        if s["phase"] == "active":
+            return ["step"]
+        if s["phase"] == "primed":
+            return ["detonate"]
+        return []
+
+    kwargs: dict[str, Any] = {
+        "transition": transition,
+        "events": events,
+        "phase": lambda s: s["phase"],
+        "terminal": lambda s: s["phase"] == "done",
+    }
+    if use_coarse_state_key:
+        kwargs["state_key"] = lambda s: s["phase"]
+
+    return Machine(
+        {"phase": "init", "armed": False, "exploded": False},
+        **kwargs,
+    ).invariant("never_explode", lambda s: not s["exploded"])
+
+
+def _run_coarse_state_key_hides_bug_caught_by_soundness() -> VerifyReport[Any, Any, Any]:
+    return _build_coarse_trap_machine(use_coarse_state_key=False).verify(100)
+
+
+def _run_coarse_state_key_hides_bug_with_coarse_key() -> VerifyReport[Any, Any, Any]:
+    return _build_coarse_trap_machine(use_coarse_state_key=True).verify(100)
+
+
 RUNNERS: dict[str, Callable[[], VerifyReport[Any, Any, Any]]] = {
     "invariant_breach_direct": _run_invariant_breach_direct,
     "invariant_breach_deep": _run_invariant_breach_deep,
@@ -256,6 +302,11 @@ RUNNERS: dict[str, Callable[[], VerifyReport[Any, Any, Any]]] = {
     "phase_rule_breach": _run_phase_rule_breach,
     "bounded_starvation_failure": _run_bounded_starvation_failure,
     "custom_state_key_bug_still_caught": _run_custom_state_key_bug_still_caught,
+    "coarse_state_key_hides_bug_caught_by_soundness": _run_coarse_state_key_hides_bug_caught_by_soundness,
+}
+
+COARSE_KEY_RUNNERS: dict[str, Callable[[], VerifyReport[Any, Any, Any]]] = {
+    "coarse_state_key_hides_bug_caught_by_soundness": _run_coarse_state_key_hides_bug_with_coarse_key,
 }
 
 
@@ -272,6 +323,14 @@ class SeededBugSuiteTests(unittest.TestCase):
             set(catalog_ids),
             set(RUNNERS.keys()),
             "Python seeded-bug runner IDs must exactly match conformance/seeded_bugs.json",
+        )
+        expected_coarse_ids = {
+            b["id"] for b in catalog if "coarse_key_lint_rule" in b["expected"]
+        }
+        self.assertEqual(
+            expected_coarse_ids,
+            set(COARSE_KEY_RUNNERS.keys()),
+            "Python coarse-key runner IDs must match catalog entries with coarse_key_lint_rule",
         )
 
     def test_all_seeded_bugs_fail_with_expected_violation_kinds(self) -> None:
@@ -300,6 +359,26 @@ class SeededBugSuiteTests(unittest.TestCase):
                 )
                 with self.assertRaises(Exception):
                     report.assert_ok()
+
+                coarse_lint_rule = expected.get("coarse_key_lint_rule")
+                if coarse_lint_rule is not None:
+                    coarse_report = COARSE_KEY_RUNNERS[bug_id]()
+                    # Side 1: overly coarse state_key hides the 2-step invariant breach from naive verify().
+                    self.assertTrue(
+                        coarse_report.ok,
+                        f"[{bug_id}] coarse state_key should hide the violation from naive verify()",
+                    )
+                    self.assertIsNone(coarse_report.violation)
+                    # Side 2: state_key_soundness catches the behavioral mismatch and assert_ok() raises.
+                    self.assertTrue(coarse_report.has_lints())
+                    lint_rules = [w.rule for w in coarse_report.lints]
+                    self.assertIn(
+                        coarse_lint_rule,
+                        lint_rules,
+                        f"[{bug_id}] expected {coarse_lint_rule!r} lint, got {lint_rules!r}",
+                    )
+                    with self.assertRaises(Exception):
+                        coarse_report.assert_ok()
 
 
 if __name__ == "__main__":
