@@ -16,6 +16,7 @@ import {
   System,
   Z3,
   checkLockOrder,
+  eventSpace,
   smt,
   util,
   type Driver,
@@ -544,4 +545,31 @@ void (null as unknown as _CompatReport);
   void clean;
   void sys2;
   void sysReport;
+
+  // eventSpace() type inference & custom tag support
+  const orderEvents = eventSpace({
+    Submit: { qty: [1, 2, 3], express: [true, false] },
+    Cancel: {},
+  });
+  type OrderEv = (typeof orderEvents)[number];
+  type _OrderEv = Expect<
+    Equal<
+      OrderEv,
+      | { type: "Submit"; qty: 1 | 2 | 3; express: boolean }
+      | { type: "Cancel" }
+    >
+  >;
+
+  const customTagEvents = eventSpace(
+    {
+      Open: { level: ["low", "high"] },
+      Close: {},
+    },
+    { tag: "kind" }
+  );
+  const firstCustom = customTagEvents[0];
+  if (firstCustom && firstCustom.kind === "Open") {
+    const lvl: "low" | "high" = firstCustom.level;
+    void lvl;
+  }
 }

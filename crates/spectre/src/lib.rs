@@ -14,7 +14,7 @@
 //! | `derive` | Yes     | Re-exports `#[derive(Phase)]` and `#[derive(Machine)]` from `spectre-macros` (plus `#[derive(SmtState)]`, `#[derive(SmtEvent)]`, and `#[derive(SmtEnum)]` in `spectre::smt` with `smt`). |
 //! | `verify` | No      | Enables `verify`, `graph`, and `concurrency` model-checking modules. |
 //! | `smt`    | No      | Includes `verify` and enables the symbolic inductive prover (`backend::BuiltIn`, `backend::Z3`, `backend::Cvc5`, or custom `SmtBackend`). |
-//! | `interop` | No     | Enables `interop` (`spectre-worker/v1` NDJSON stdio RPC hub for verifying remote TypeScript/Python/external machines alongside Rust). |
+//! | `interop` | No     | **Experimental** (outside the public API stability promise): enables `interop` (`spectre-worker/v1` NDJSON stdio RPC hub for offline verification of remote TypeScript/Python/external machines alongside Rust). |
 //!
 //! # Quick Example
 //!
@@ -91,6 +91,7 @@ pub mod driver;
 pub use core::system;
 
 pub use core::driver::{Actor, Driver, DriverError, PendingEffects, StepOutcome};
+pub use core::event_space::EventSpace;
 pub use core::machine::{HasPhase, Machine, MachinePhase};
 pub use core::system::{
     Envelope, Network, NodeState, System, SystemContext, SystemEvent, SystemState,
@@ -100,6 +101,7 @@ pub use core::system::{
 pub mod prelude {
     pub use crate::System;
     pub use crate::core::driver::{Actor, Driver, DriverError, PendingEffects, StepOutcome};
+    pub use crate::core::event_space::EventSpace;
     pub use crate::core::machine::{HasPhase, Machine, MachinePhase};
     pub use crate::core::system::{
         Envelope, Network, NodeState, SystemContext, SystemEvent, SystemState,
@@ -107,7 +109,7 @@ pub mod prelude {
 
     #[cfg(feature = "derive")]
     #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
-    pub use spectre_macros::{Machine, Phase};
+    pub use spectre_macros::{EventSpace, Machine, Phase};
 
     #[cfg(feature = "verify")]
     #[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
@@ -116,7 +118,7 @@ pub mod prelude {
 
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
-pub use spectre_macros::{Machine, Phase};
+pub use spectre_macros::{EventSpace, Machine, Phase};
 
 #[cfg(any(feature = "verify", feature = "smt"))]
 pub(crate) mod fmt_util;
@@ -124,7 +126,8 @@ pub(crate) mod fmt_util;
 #[cfg(feature = "smt")]
 #[cfg_attr(docsrs, doc(cfg(feature = "smt")))]
 pub mod smt;
-/// Cross-language worker RPC (`spectre-worker/v1`) for verifying remote machines.
+/// **Experimental** (outside the public API stability promise): cross-language
+/// worker RPC (`spectre-worker/v1`) for offline verification of remote machines.
 #[cfg(feature = "interop")]
 #[cfg_attr(docsrs, doc(cfg(feature = "interop")))]
 pub mod interop {
@@ -151,6 +154,7 @@ pub use util::verify::graph;
 /// Not public API: exempt from semver and may change in any release.
 #[doc(hidden)]
 pub mod __private {
+    pub use crate::core::event_space::{DomainPushFallback, DomainPushUnique, DomainVec};
     pub use crate::core::sampling::select_weighted_event;
     #[cfg(feature = "smt")]
     pub use crate::core::smt::internal::{RawSmtProof, SymBool, SymInt};

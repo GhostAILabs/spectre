@@ -1564,3 +1564,98 @@ fn parallel_fuzz_inline_and_multithreaded_paths() {
         "states_explored must equal seeds.len() + transitions_explored across workers"
     );
 }
+
+#[test]
+fn max_states_zero_preserves_assumptions_sequential_and_parallel() {
+    let s0 = CounterState {
+        val: 0,
+        terminal: false,
+    };
+    let rules = RuleSet::<CounterMachine>::new().assume("non_negative", |s, _| s.val >= 0);
+
+    let seq = verify(
+        &[s0],
+        &(),
+        &rules,
+        |_| vec![CounterEvent::Inc],
+        VerifyConfig::from(0usize),
+    )
+    .expect("max_states=0 sequential should succeed");
+    assert_eq!(seq.assumptions, vec!["non_negative"]);
+
+    let par = verify_parallel(
+        &[s0],
+        &(),
+        &rules,
+        |_| vec![CounterEvent::Inc],
+        VerifyConfig::from(0usize),
+    )
+    .expect("max_states=0 parallel should succeed");
+    assert_eq!(par.assumptions, vec!["non_negative"]);
+}
+
+#[test]
+fn parallel_bfs_enforces_max_states_cap_after_parallel_handoff() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    struct WideState {
+        depth: u8,
+        id: u16,
+    }
+
+    impl HasPhase for WideState {
+        type Phase = u8;
+        fn phase(&self) -> u8 {
+            self.depth
+        }
+        fn is_terminal(&self) -> bool {
+            self.depth == 2
+        }
+    }
+
+    struct WideMachine;
+    impl Machine for WideMachine {
+        type State = WideState;
+        type Event = u16;
+        type Effect = ();
+        type Ctx = ();
+
+        fn transition(s: &WideState, e: &u16, _: &()) -> Option<(WideState, Vec<()>)> {
+            match s.depth {
+                0 => Some((WideState { depth: 1, id: *e }, vec![])),
+                1 => Some((
+                    WideState {
+                        depth: 2,
+                        id: s.id * 2 + *e,
+                    },
+                    vec![],
+                )),
+                _ => None,
+            }
+        }
+    }
+
+    // Depth 0 -> 140 distinct depth-1 states (>= PARALLEL_MIN_FRONTIER=128 triggers parallel handoff).
+    // Depth 1 -> 280 distinct depth-2 states (total 421 states).
+    // With max_states = 200, the parallel wave must cap total admitted states at 200 and mark non-exhaustive.
+    let report = verify_parallel(
+        &[WideState { depth: 0, id: 0 }],
+        &(),
+        &RuleSet::<WideMachine>::new(),
+        |s| match s.depth {
+            0 => (0..140u16).collect(),
+            1 => vec![0, 1],
+            _ => vec![],
+        },
+        VerifyConfig::exhaustive(200),
+    )
+    .expect("wide parallel BFS should succeed");
+
+    assert!(
+        !report.exhaustive,
+        "must mark non-exhaustive when parallel wave hits max_states=200"
+    );
+    assert_eq!(
+        report.states_explored, 200,
+        "parallel BFS must not exceed max_states=200"
+    );
+}

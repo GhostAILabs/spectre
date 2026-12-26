@@ -341,3 +341,198 @@ fn scope_summary_edge_cases_fuzz_depth_state_key_reachability_and_escaping() {
         "unexpected phase_rules summary:\n{uni_summary}"
     );
 }
+
+#[test]
+fn scope_summary_empty_seeds_violation_state_key_and_defensive_bounds() {
+    let rules = RuleSet::<LedgerMachine>::new()
+        .assume("single_writer", |_s, e| *e != Ev::Noop)
+        .invariant("non_negative_balance", |s| s.balance >= 0);
+
+    // Empty seeds must still preserve configured scope metadata (max_states, rules, identity key).
+    let empty_report = Proof::new(init_ledger(), all_events, rules)
+        .verify_from_seeds(&[], VerifyConfig::exhaustive(42))
+        .unwrap();
+    let empty_summary = empty_report.scope_summary();
+    assert!(
+        empty_summary
+            .contains("bounds: max_states=42 max_depth=none exhaustive=false\nstate_key: identity"),
+        "empty-seed scope summary lost bounds:\n{empty_summary}"
+    );
+    assert!(empty_summary.contains("invariants: [non_negative_balance]"));
+    assert!(empty_summary.contains("assumptions: [single_writer]"));
+
+    // Violation::used_state_key and VerifyReport::from_result must faithfully reflect keyed vs unkeyed runs.
+    let failing_rules =
+        RuleSet::<LedgerMachine>::new().invariant("never_settled", |s| s.phase != "settled");
+    let keyed_err = Proof::new(init_ledger(), all_events, failing_rules)
+        .state_key(|s| (s.phase, s.balance, s.version, s.active_tx))
+        .verify(100)
+        .unwrap_err();
+    assert!(keyed_err.used_state_key());
+    let failed_keyed = VerifyReport::from_result(Err(keyed_err));
+    assert!(failed_keyed.used_state_key);
+
+    let unkeyed_err = Proof::new(
+        init_ledger(),
+        all_events,
+        RuleSet::<LedgerMachine>::new().invariant("never_settled", |s| s.phase != "settled"),
+    )
+    .verify(100)
+    .unwrap_err();
+    assert!(!unkeyed_err.used_state_key());
+    let failed_unkeyed = VerifyReport::from_result(Err(unkeyed_err));
+    assert!(!failed_unkeyed.used_state_key);
+
+    // Defensive render guard: max_states == 0 must render identity even if used_state_key is set manually.
+    let mut manual_zero = VerifyReport::<LedgerMachine>::default();
+    manual_zero.used_state_key = true;
+    assert!(manual_zero.scope_summary().contains("state_key: identity"));
+
+    // scope_summary honors report.used_state_key || report.scope.used_state_key when max_states > 0.
+    let mut manual_keyed = Proof::new(init_ledger(), all_events, RuleSet::<LedgerMachine>::new())
+        .verify(10)
+        .unwrap();
+    assert!(!manual_keyed.used_state_key);
+    manual_keyed.used_state_key = true;
+    assert!(manual_keyed.scope_summary().contains("state_key: custom"));
+}
+
+#[test]
+fn scope_summary_set_binding_scope() {
+    let rules =
+        RuleSet::<LedgerMachine>::new().invariant("non_negative_balance", |s| s.balance >= 0);
+
+    let mut report = VerifyReport::<LedgerMachine>::default();
+    report.used_state_key = true;
+    report.set_binding_scope(
+        &rules,
+        10,
+        Some(3),
+        None,
+        Some(vec!["B".to_string(), "A".to_string()]),
+    );
+    let summary = report.scope_summary();
+    assert!(summary.contains("bounds: max_states=10 max_depth=3 exhaustive=false"));
+    assert!(summary.contains("state_key: custom"));
+    assert!(summary.contains("events: [A, B]"));
+    assert!(summary.contains("invariants: [non_negative_balance]"));
+
+    // max_states == 0 must force identity state_key even when report.used_state_key is true.
+    report.set_binding_scope(&rules, 0, None, None, None);
+    let zero_summary = report.scope_summary();
+    assert!(zero_summary.contains("state_key: identity"));
+    assert!(zero_summary.contains("events: dynamic"));
+
+    // used_state_key == false with max_states > 0 must also report identity.
+    report.used_state_key = false;
+    report.set_binding_scope(&rules, 10, None, None, None);
+    assert!(report.scope_summary().contains("state_key: identity"));
+}
+
+#[test]
+fn scope_summary_debug_label_unescaping() {
+    use core::fmt;
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct RawDebugEvent(&'static str);
+
+    impl fmt::Debug for RawDebugEvent {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct LabelState;
+
+    impl HasPhase for LabelState {
+        type Phase = &'static str;
+        fn phase(&self) -> &'static str {
+            "ok"
+        }
+        fn is_terminal(&self) -> bool {
+            true
+        }
+    }
+
+    struct LabelMachine;
+    impl Machine for LabelMachine {
+        type State = LabelState;
+        type Event = RawDebugEvent;
+        type Effect = ();
+        type Ctx = ();
+        fn transition(_: &LabelState, _: &RawDebugEvent, _: &()) -> Option<(LabelState, Vec<()>)> {
+            None
+        }
+    }
+
+    // Standard Rust string escapes (\n, \r, \t, \\, \", \', \0) unescape cleanly to their real chars,
+    // while malformed \u{...} (>6 hex digits or non-hex) fall back to the raw Debug string.
+    let report = Proof::with_finite_events(
+        LabelState,
+        [
+            RawDebugEvent(r#""a\nb""#),
+            RawDebugEvent(r#""a\rb""#),
+            RawDebugEvent(r#""a\tb""#),
+            RawDebugEvent(r#""a\\b""#),
+            RawDebugEvent(r#""a\"b""#),
+            RawDebugEvent(r#""a\'b""#),
+            RawDebugEvent(r#""a\0b""#),
+            RawDebugEvent(r#""\u{0000041}""#),
+            RawDebugEvent(r#""\u{zzzz}""#),
+        ],
+        RuleSet::<LabelMachine>::new(),
+    )
+    .verify(10)
+    .assert_ok();
+
+    let summary = report.scope_summary();
+    let events_line = summary
+        .lines()
+        .find(|line| line.starts_with("events: "))
+        .expect("events line missing");
+
+    // Unescaped single-quote label has no special chars so it renders unquoted as `a'b`.
+    assert!(
+        events_line.contains("a'b"),
+        "expected unescaped a'b in {events_line}"
+    );
+    // Unescaped \n, \r, \t, \\, \", \0 render as single-escaped tokens (NOT double-escaped with outer quotes).
+    assert!(
+        events_line.contains(r#""a\nb""#),
+        "expected a\\nb in {events_line}"
+    );
+    assert!(
+        events_line.contains(r#""a\rb""#),
+        "expected a\\rb in {events_line}"
+    );
+    assert!(
+        events_line.contains(r#""a\tb""#),
+        "expected a\\tb in {events_line}"
+    );
+    assert!(
+        events_line.contains(r#""a\\b""#),
+        "expected a\\\\b in {events_line}"
+    );
+    assert!(
+        events_line.contains(r#""a\"b""#),
+        "expected a\\\"b in {events_line}"
+    );
+    assert!(
+        events_line.contains(r#""a\0b""#),
+        "expected a\\0b in {events_line}"
+    );
+    // Malformed \u{0000041} (7 hex digits) must NOT unescape to "A"; it falls back to the raw quoted Debug string.
+    assert!(
+        !events_line.contains(", A,") && !events_line.contains("[A,"),
+        "7-digit \\u escape must not unescape to A: {events_line}"
+    );
+    assert!(
+        events_line.contains(r#"\"\\u{0000041}\""#),
+        "expected raw fallback for 7-digit \\u escape in {events_line}"
+    );
+    assert!(
+        events_line.contains(r#"\"\\u{zzzz}\""#),
+        "expected raw fallback for non-hex \\u escape in {events_line}"
+    );
+}

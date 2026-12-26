@@ -7,7 +7,7 @@
 //! `crates/spectre/src/core/verify/engine`.
 //!
 //! Generates:
-//!   - 100 deterministic seeded small random finite state machines (4–24 states),
+//!   - 2,000 deterministic seeded small random finite state machines (4–24 states),
 //!     mirroring `bindings/typescript/tests/oracle.test.ts` and
 //!     `bindings/python/tests/test_oracle.py`, and
 //!   - 40 deterministic wide-frontier machines (depth-2 frontier width 168–224 >=
@@ -671,7 +671,7 @@ fn run_differential_case(label: &str, spec: Arc<MachineSpec>) -> OracleResult {
 
 #[test]
 fn differential_naive_bfs_oracle_vs_sequential_and_parallel() {
-    const NUM_CASES: u32 = 100;
+    const NUM_CASES: u32 = 2_000;
 
     let mut pass_exhaustive = 0usize;
     let mut pass_bounded = 0usize;

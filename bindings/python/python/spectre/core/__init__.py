@@ -1,5 +1,6 @@
 """Layer 0 core primitives for Spectre Python bindings."""
 
+from .event_space import event_space
 from .machine import (
     BuiltIn,
     Cvc5,
@@ -33,4 +34,5 @@ __all__ = [
     "VerifyReport",
     "Violation",
     "Z3",
+    "event_space",
 ]

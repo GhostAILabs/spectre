@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, S
 import inspect
 from typing import Any, Literal, Protocol, Union
 
+from .core.event_space import event_space
 from .core.machine import (
     BuiltIn,
     Cvc5,
@@ -602,6 +603,7 @@ __all__ = [
     "ViolationKind",
     "Z3",
     "check_lock_order",
+    "event_space",
     "smt",
     "util",
 ]
