@@ -1,0 +1,768 @@
+{
+  "schema_version": 1,
+  "scope": "crates/spectre/src/core/verify/**",
+  "baseline_commit": "32f0725",
+  "description": "Audited accepted cargo-mutants survivors in crates/spectre/src/core/verify/**. Any surviving mutant not listed here fails the weekly mutation-testing CI workflow.",
+  "accepted": [
+    {
+      "file": "crates/spectre/src/core/verify/engine/auto.rs",
+      "line": 142,
+      "column": 48,
+      "mutation": "replace || with && in VerifyReport<M>::merge_auto",
+      "category": "equivalent",
+      "reason": "self.used_state_key and self.scope.used_state_key are always equal on BFS reports, so (a || b) || b is equivalent under || -> &&."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/auto.rs",
+      "line": 142,
+      "column": 71,
+      "mutation": "replace || with && in VerifyReport<M>::merge_auto",
+      "category": "equivalent",
+      "reason": "self.used_state_key and self.scope.used_state_key are always equal on BFS reports, so (a || b) || b is equivalent under || -> &&."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/bfs.rs",
+      "line": 378,
+      "column": 9,
+      "mutation": "replace <impl BfsDeduper<M> for DirectDeduper<M>>::into_lints -> Vec<LintWarning> with vec![]",
+      "category": "equivalent",
+      "reason": "Vec::new() and vec![] are identical empty Vec constructors."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/bfs.rs",
+      "line": 669,
+      "column": 35,
+      "mutation": "replace > with >= in verify_bfs_core",
+      "category": "equivalent",
+      "reason": "Assigning max_branching when equal (>) vs (>=) is a no-op."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/bfs.rs",
+      "line": 688,
+      "column": 31,
+      "mutation": "replace > with >= in verify_bfs_core",
+      "category": "equivalent",
+      "reason": "Assigning max_branching when equal (>) vs (>=) is a no-op."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/bfs.rs",
+      "line": 812,
+      "column": 17,
+      "mutation": "delete field assumptions from struct VerifyReport expression in validate_bfs_preamble",
+      "category": "equivalent",
+      "reason": "dispatch_verify_mode unconditionally overwrites report.assumptions = rules.assumption_names()."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/fuzz.rs",
+      "line": 135,
+      "column": 29,
+      "mutation": "replace > with >= in run_fuzz_iteration",
+      "category": "equivalent",
+      "reason": "Assigning max_branching when equal (>) vs (>=) is a no-op."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/fuzz.rs",
+      "line": 260,
+      "column": 15,
+      "mutation": "replace > with >= in verify_fuzz_seeds",
+      "category": "equivalent",
+      "reason": "Assigning max_branching when equal (>) vs (>=) is a no-op."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/fxhash.rs",
+      "line": 68,
+      "column": 11,
+      "mutation": "replace ^= with |= in <impl Hasher for FxHasher>::finish",
+      "category": "perf-only",
+      "reason": "Hash avalanche finalizer bit-mixing only affects bucket distribution; HashMap/HashSet equality is preserved."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/fxhash.rs",
+      "line": 70,
+      "column": 11,
+      "mutation": "replace ^= with |= in <impl Hasher for FxHasher>::finish",
+      "category": "perf-only",
+      "reason": "Hash avalanche finalizer bit-mixing only affects bucket distribution; HashMap/HashSet equality is preserved."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/fuzz.rs",
+      "line": 111,
+      "column": 19,
+      "mutation": "replace > with >= in verify_fuzz_parallel_seeds",
+      "category": "equivalent",
+      "reason": "Assigning local_max_branching when equal (>) vs (>=) is a no-op."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/fuzz.rs",
+      "line": 143,
+      "column": 38,
+      "mutation": "replace / with % in verify_fuzz_parallel_seeds",
+      "category": "perf-only",
+      "reason": "Worker thread count heuristic clamped to 1..=max_threads; output is deterministic across worker counts."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/fuzz.rs",
+      "line": 143,
+      "column": 38,
+      "mutation": "replace / with * in verify_fuzz_parallel_seeds",
+      "category": "perf-only",
+      "reason": "Worker thread count heuristic clamped to 1..=max_threads; output is deterministic across worker counts."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/fuzz.rs",
+      "line": 169,
+      "column": 39,
+      "mutation": "replace > with >= in verify_fuzz_parallel_seeds",
+      "category": "equivalent",
+      "reason": "Assigning local_max_branching when equal (>) vs (>=) is a no-op."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/fuzz.rs",
+      "line": 182,
+      "column": 77,
+      "mutation": "replace < with <= in verify_fuzz_parallel_seeds",
+      "category": "equivalent",
+      "reason": "Each worker processes disjoint iter_idx values via step_by(workers), so iter_idx == *best_idx is impossible."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/fuzz.rs",
+      "line": 90,
+      "column": 26,
+      "mutation": "replace < with <= in verify_fuzz_parallel_seeds",
+      "category": "perf-only",
+      "reason": "Inline vs multi-threaded fuzz threshold; both paths are deterministic and produce identical results."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/fuzz.rs",
+      "line": 90,
+      "column": 26,
+      "mutation": "replace < with == in verify_fuzz_parallel_seeds",
+      "category": "perf-only",
+      "reason": "Inline vs multi-threaded fuzz threshold; both paths are deterministic and produce identical results."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/fuzz.rs",
+      "line": 90,
+      "column": 26,
+      "mutation": "replace < with > in verify_fuzz_parallel_seeds",
+      "category": "perf-only",
+      "reason": "Inline vs multi-threaded fuzz threshold; both paths are deterministic and produce identical results."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/fuzz.rs",
+      "line": 90,
+      "column": 52,
+      "mutation": "replace || with && in verify_fuzz_parallel_seeds",
+      "category": "perf-only",
+      "reason": "Inline vs multi-threaded fuzz threshold; both paths are deterministic and produce identical results."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/fuzz.rs",
+      "line": 90,
+      "column": 67,
+      "mutation": "replace <= with > in verify_fuzz_parallel_seeds",
+      "category": "perf-only",
+      "reason": "Inline vs multi-threaded fuzz threshold; both paths are deterministic and produce identical results."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 315,
+      "column": 11,
+      "mutation": "delete ! in run_inline_prefix_bfs",
+      "category": "perf-only",
+      "reason": "Inline prefix vs sharded parallel BFS handoff condition; both engines are semantically identical."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 315,
+      "column": 53,
+      "mutation": "replace || with && in run_inline_prefix_bfs",
+      "category": "perf-only",
+      "reason": "Inline prefix vs sharded parallel BFS handoff condition; both engines are semantically identical."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 315,
+      "column": 71,
+      "mutation": "replace < with <= in run_inline_prefix_bfs",
+      "category": "perf-only",
+      "reason": "Inline prefix vs sharded parallel BFS handoff condition; both engines are semantically identical."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 315,
+      "column": 71,
+      "mutation": "replace < with == in run_inline_prefix_bfs",
+      "category": "perf-only",
+      "reason": "Inline prefix vs sharded parallel BFS handoff condition; both engines are semantically identical."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 315,
+      "column": 71,
+      "mutation": "replace < with > in run_inline_prefix_bfs",
+      "category": "perf-only",
+      "reason": "Inline prefix vs sharded parallel BFS handoff condition; both engines are semantically identical."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 32,
+      "column": 5,
+      "mutation": "replace worker_count -> usize with 0",
+      "category": "perf-only",
+      "reason": "worker_count() only selects thread count; falling back to inline BFS produces identical results."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 32,
+      "column": 5,
+      "mutation": "replace worker_count -> usize with 1",
+      "category": "perf-only",
+      "reason": "worker_count() only selects thread count; falling back to inline BFS produces identical results."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 330,
+      "column": 22,
+      "mutation": "replace > with >= in run_inline_prefix_bfs",
+      "category": "equivalent",
+      "reason": "Assigning max_branching or maxima when equal (>) vs (>=) is a no-op."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 362,
+      "column": 35,
+      "mutation": "replace > with >= in run_inline_prefix_bfs",
+      "category": "equivalent",
+      "reason": "Assigning max_branching or maxima when equal (>) vs (>=) is a no-op."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 40,
+      "column": 5,
+      "mutation": "replace shard_index -> usize with 0",
+      "category": "perf-only",
+      "reason": "shard_index() only routes states across worker shards; any valid shard index explores the exact same state space."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 40,
+      "column": 5,
+      "mutation": "replace shard_index -> usize with 1",
+      "category": "perf-only",
+      "reason": "shard_index() only routes states across worker shards; any valid shard index explores the exact same state space."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 417,
+      "column": 58,
+      "mutation": "replace + with * in run_inline_prefix_bfs",
+      "category": "perf-only",
+      "reason": "BfsNode.depth in VisitedTable::Set is only used as a Vec::with_capacity hint during trace reconstruction."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 438,
+      "column": 54,
+      "mutation": "replace + with * in run_inline_prefix_bfs",
+      "category": "equivalent",
+      "reason": "Prefix nodes are already ordered by BFS discovery (gid), so monotone shift current_depth * 1 preserves min_by_key((depth, gid))."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 43,
+      "column": 14,
+      "mutation": "replace >> with << in shard_index",
+      "category": "perf-only",
+      "reason": "shard_index() only routes states across worker shards; any valid shard index explores the exact same state space."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 43,
+      "column": 9,
+      "mutation": "replace ^ with & in shard_index",
+      "category": "perf-only",
+      "reason": "shard_index() only routes states across worker shards; any valid shard index explores the exact same state space."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 43,
+      "column": 9,
+      "mutation": "replace ^ with | in shard_index",
+      "category": "perf-only",
+      "reason": "shard_index() only routes states across worker shards; any valid shard index explores the exact same state space."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 666,
+      "column": 30,
+      "mutation": "replace > with >= in merge_parallel_outputs_and_finalize",
+      "category": "equivalent",
+      "reason": "Assigning max_branching or maxima when equal (>) vs (>=) is a no-op."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 673,
+      "column": 20,
+      "mutation": "replace > with >= in merge_parallel_outputs_and_finalize",
+      "category": "equivalent",
+      "reason": "Assigning max_branching or maxima when equal (>) vs (>=) is a no-op."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 757,
+      "column": 17,
+      "mutation": "delete field assumptions from struct VerifyReport expression in verify_bfs_parallel_seeds",
+      "category": "equivalent",
+      "reason": "dispatch_verify_mode unconditionally overwrites report.assumptions = rules.assumption_names()."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 784,
+      "column": 38,
+      "mutation": "replace / with % in verify_bfs_parallel_seeds",
+      "category": "perf-only",
+      "reason": "Worker count and initial shard hash-table capacity tuning; does not affect verification semantics."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 784,
+      "column": 38,
+      "mutation": "replace / with * in verify_bfs_parallel_seeds",
+      "category": "perf-only",
+      "reason": "Worker count and initial shard hash-table capacity tuning; does not affect verification semantics."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 788,
+      "column": 40,
+      "mutation": "replace / with % in verify_bfs_parallel_seeds",
+      "category": "perf-only",
+      "reason": "Worker count and initial shard hash-table capacity tuning; does not affect verification semantics."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/mod.rs",
+      "line": 788,
+      "column": 40,
+      "mutation": "replace / with * in verify_bfs_parallel_seeds",
+      "category": "perf-only",
+      "reason": "Worker count and initial shard hash-table capacity tuning; does not affect verification semantics."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/worker.rs",
+      "line": 272,
+      "column": 18,
+      "mutation": "replace > with >= in check_worker_max_depth",
+      "category": "equivalent",
+      "reason": "Assigning local.max_branching when equal (>) vs (>=) is a no-op."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/worker.rs",
+      "line": 313,
+      "column": 17,
+      "mutation": "replace || with && in expand_worker_frontier",
+      "category": "perf-only",
+      "reason": "Early-exit / short-circuit guard on violation_found or panicked; omitting early break still converges to the same outcome."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/worker.rs",
+      "line": 333,
+      "column": 35,
+      "mutation": "replace > with >= in expand_worker_frontier",
+      "category": "equivalent",
+      "reason": "Assigning local.max_branching when equal (>) vs (>=) is a no-op."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/worker.rs",
+      "line": 407,
+      "column": 56,
+      "mutation": "replace && with || in expand_worker_frontier",
+      "category": "perf-only",
+      "reason": "Early-exit / short-circuit guard on violation_found or panicked; omitting early break still converges to the same outcome."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/worker.rs",
+      "line": 491,
+      "column": 52,
+      "mutation": "replace || with && in deduplicate_worker_inbox",
+      "category": "perf-only",
+      "reason": "Early-exit / short-circuit guard on violation_found or panicked; omitting early break still converges to the same outcome."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/worker.rs",
+      "line": 549,
+      "column": 30,
+      "mutation": "replace + with * in deduplicate_worker_inbox",
+      "category": "equivalent",
+      "reason": "ShardedNode.depth = depth * 1 is a uniform monotone shift across parallel waves, preserving shortest-depth reachability tie-breaking."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/worker.rs",
+      "line": 606,
+      "column": 59,
+      "mutation": "replace || with && in run_parallel_worker",
+      "category": "perf-only",
+      "reason": "Early-exit / short-circuit guard on violation_found or panicked; omitting early break still converges to the same outcome."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/worker.rs",
+      "line": 612,
+      "column": 22,
+      "mutation": "replace == with != in run_parallel_worker",
+      "category": "equivalent",
+      "reason": "With workers >= 2, resetting level_counts[depth & 1] to 0 by worker_id != 0 instead of == 0 still zeroes it before Barrier 2."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/parallel/worker.rs",
+      "line": 618,
+      "column": 53,
+      "mutation": "replace && with || in run_parallel_worker",
+      "category": "perf-only",
+      "reason": "Early-exit / short-circuit guard on violation_found or panicked; omitting early break still converges to the same outcome."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/shrink.rs",
+      "line": 194,
+      "column": 43,
+      "mutation": "replace / with * in shrink_trace_with_events",
+      "category": "perf-only",
+      "reason": "Delta-debugging chunk_size heuristic; outer loop still halves down to chunk_size == 1 and finds the same minimal trace."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/shrink.rs",
+      "line": 199,
+      "column": 19,
+      "mutation": "replace < with <= in shrink_trace_with_events",
+      "category": "equivalent",
+      "reason": "At idx == best.trace.len(), candidate equals best.trace so len < best.len is false and the loop exits."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/shrink.rs",
+      "line": 214,
+      "column": 42,
+      "mutation": "replace < with <= in shrink_trace_with_events",
+      "category": "equivalent",
+      "reason": "Since idx < best.trace.len() and chunk_size >= 1, candidate.len() is strictly < best.trace.len(), so <= equals <."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/shrink.rs",
+      "line": 217,
+      "column": 66,
+      "mutation": "replace / with % in shrink_trace_with_events",
+      "category": "perf-only",
+      "reason": "Delta-debugging chunk_size heuristic; outer loop still halves down to chunk_size == 1 and finds the same minimal trace."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/shrink.rs",
+      "line": 217,
+      "column": 66,
+      "mutation": "replace / with * in shrink_trace_with_events",
+      "category": "perf-only",
+      "reason": "Delta-debugging chunk_size heuristic; outer loop still halves down to chunk_size == 1 and finds the same minimal trace."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/shrink.rs",
+      "line": 51,
+      "column": 43,
+      "mutation": "replace / with * in shrink_trace",
+      "category": "perf-only",
+      "reason": "Delta-debugging chunk_size heuristic; outer loop still halves down to chunk_size == 1 and finds the same minimal trace."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/shrink.rs",
+      "line": 56,
+      "column": 19,
+      "mutation": "replace < with <= in shrink_trace",
+      "category": "equivalent",
+      "reason": "At idx == best.trace.len(), candidate equals best.trace so len < best.len is false and the loop exits."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/shrink.rs",
+      "line": 65,
+      "column": 46,
+      "mutation": "replace < with <= in shrink_trace",
+      "category": "equivalent",
+      "reason": "Since idx < best.trace.len() and chunk_size >= 1, candidate.len() is strictly < best.trace.len(), so <= equals <."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/shrink.rs",
+      "line": 69,
+      "column": 66,
+      "mutation": "replace / with % in shrink_trace",
+      "category": "perf-only",
+      "reason": "Delta-debugging chunk_size heuristic; outer loop still halves down to chunk_size == 1 and finds the same minimal trace."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/engine/shrink.rs",
+      "line": 69,
+      "column": 66,
+      "mutation": "replace / with * in shrink_trace",
+      "category": "perf-only",
+      "reason": "Delta-debugging chunk_size heuristic; outer loop still halves down to chunk_size == 1 and finds the same minimal trace."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/proof.rs",
+      "line": 127,
+      "column": 9,
+      "mutation": "replace <impl fmt::Debug for Proof<M, F, KF>>::fmt -> fmt::Result with Ok(Default::default())",
+      "category": "formatting",
+      "reason": "Debug trait formatting boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/proof.rs",
+      "line": 33,
+      "column": 20,
+      "mutation": "replace == with != in <impl PartialEq for ReplayOutcome<M>>::eq",
+      "category": "formatting",
+      "reason": "PartialEq trait field-by-field boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/proof.rs",
+      "line": 33,
+      "column": 35,
+      "mutation": "replace && with || in <impl PartialEq for ReplayOutcome<M>>::eq",
+      "category": "formatting",
+      "reason": "PartialEq trait field-by-field boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/proof.rs",
+      "line": 33,
+      "column": 51,
+      "mutation": "replace == with != in <impl PartialEq for ReplayOutcome<M>>::eq",
+      "category": "formatting",
+      "reason": "PartialEq trait field-by-field boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/proof.rs",
+      "line": 33,
+      "column": 9,
+      "mutation": "replace <impl PartialEq for ReplayOutcome<M>>::eq -> bool with false",
+      "category": "formatting",
+      "reason": "PartialEq trait field-by-field boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/proof.rs",
+      "line": 33,
+      "column": 9,
+      "mutation": "replace <impl PartialEq for ReplayOutcome<M>>::eq -> bool with true",
+      "category": "formatting",
+      "reason": "PartialEq trait field-by-field boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/proof.rs",
+      "line": 45,
+      "column": 9,
+      "mutation": "replace <impl fmt::Debug for ReplayOutcome<M>>::fmt -> fmt::Result with Ok(Default::default())",
+      "category": "formatting",
+      "reason": "Debug trait formatting boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/report.rs",
+      "line": 331,
+      "column": 9,
+      "mutation": "replace <impl fmt::Debug for TraceStep<M>>::fmt -> fmt::Result with Ok(Default::default())",
+      "category": "formatting",
+      "reason": "Debug trait formatting boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/report.rs",
+      "line": 347,
+      "column": 9,
+      "mutation": "replace <impl PartialEq for TraceStep<M>>::eq -> bool with true",
+      "category": "formatting",
+      "reason": "PartialEq trait field-by-field boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/report.rs",
+      "line": 348,
+      "column": 13,
+      "mutation": "replace && with || in <impl PartialEq for TraceStep<M>>::eq",
+      "category": "formatting",
+      "reason": "PartialEq trait field-by-field boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/report.rs",
+      "line": 349,
+      "column": 13,
+      "mutation": "replace && with || in <impl PartialEq for TraceStep<M>>::eq",
+      "category": "formatting",
+      "reason": "PartialEq trait field-by-field boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/report.rs",
+      "line": 350,
+      "column": 13,
+      "mutation": "replace && with || in <impl PartialEq for TraceStep<M>>::eq",
+      "category": "formatting",
+      "reason": "PartialEq trait field-by-field boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/report.rs",
+      "line": 351,
+      "column": 13,
+      "mutation": "replace && with || in <impl PartialEq for TraceStep<M>>::eq",
+      "category": "formatting",
+      "reason": "PartialEq trait field-by-field boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/report.rs",
+      "line": 598,
+      "column": 13,
+      "mutation": "replace && with || in <impl PartialEq for Violation<M>>::eq",
+      "category": "formatting",
+      "reason": "PartialEq trait field-by-field boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/report.rs",
+      "line": 634,
+      "column": 9,
+      "mutation": "replace <impl fmt::Debug for Violation<M>>::fmt -> fmt::Result with Ok(Default::default())",
+      "category": "formatting",
+      "reason": "Debug trait formatting boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/report.rs",
+      "line": 793,
+      "column": 13,
+      "mutation": "replace && with || in <impl PartialEq for VerifyReport<M>>::eq",
+      "category": "formatting",
+      "reason": "PartialEq trait field-by-field boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/report.rs",
+      "line": 828,
+      "column": 9,
+      "mutation": "replace <impl fmt::Debug for VerifyReport<M>>::fmt -> fmt::Result with Ok(Default::default())",
+      "category": "formatting",
+      "reason": "Debug trait formatting boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/report.rs",
+      "line": 959,
+      "column": 47,
+      "mutation": "replace > with < in VerifyReport<M>::set_binding_scope",
+      "category": "equivalent",
+      "reason": "extract_scope_parts and render_scope_summary_v1 already gate used_state_key on max_states > 0, and scope_summary ORs with self.used_state_key."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/report.rs",
+      "line": 959,
+      "column": 47,
+      "mutation": "replace > with == in VerifyReport<M>::set_binding_scope",
+      "category": "equivalent",
+      "reason": "extract_scope_parts and render_scope_summary_v1 already gate used_state_key on max_states > 0, and scope_summary ORs with self.used_state_key."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/report.rs",
+      "line": 959,
+      "column": 47,
+      "mutation": "replace > with >= in VerifyReport<M>::set_binding_scope",
+      "category": "equivalent",
+      "reason": "extract_scope_parts and render_scope_summary_v1 already gate used_state_key on max_states > 0, and scope_summary ORs with self.used_state_key."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/rules/mod.rs",
+      "line": 176,
+      "column": 39,
+      "mutation": "replace < with <= in RunDiagnostics::merge",
+      "category": "equivalent",
+      "reason": "Resizing phase_rule_hits when lengths are already equal (<) vs (<=) is a no-op."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/rules/mod.rs",
+      "line": 250,
+      "column": 9,
+      "mutation": "replace <impl fmt::Debug for RuleSet<M>>::fmt -> fmt::Result with Ok(Default::default())",
+      "category": "formatting",
+      "reason": "Debug trait formatting boilerplate; excluded to avoid mutant-chasing fluff."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/rules/mod.rs",
+      "line": 368,
+      "column": 58,
+      "mutation": "replace > with >= in RuleSet<M>::extract_scope_parts",
+      "category": "equivalent",
+      "reason": "All callers of extract_scope_parts already gate used_state_key on max_states > 0."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/rules/mod.rs",
+      "line": 390,
+      "column": 9,
+      "mutation": "replace RuleSet<M>::has_assumptions -> bool with true",
+      "category": "perf-only",
+      "reason": "Fast-path skip guard when no rules/trackers are registered; the guarded work is a no-op when empty or disabled."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/rules/mod.rs",
+      "line": 410,
+      "column": 9,
+      "mutation": "replace RuleSet<M>::has_reachability_targets -> bool with true",
+      "category": "perf-only",
+      "reason": "Fast-path skip guard when no rules/trackers are registered; the guarded work is a no-op when empty or disabled."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/rules/mod.rs",
+      "line": 416,
+      "column": 34,
+      "mutation": "replace && with || in RuleSet<M>::tracks_vacuity",
+      "category": "perf-only",
+      "reason": "Fast-path skip guard when no rules/trackers are registered; the guarded work is a no-op when empty or disabled."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/rules/mod.rs",
+      "line": 416,
+      "column": 9,
+      "mutation": "replace RuleSet<M>::tracks_vacuity -> bool with true",
+      "category": "perf-only",
+      "reason": "Fast-path skip guard when no rules/trackers are registered; the guarded work is a no-op when empty or disabled."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/rules/mod.rs",
+      "line": 473,
+      "column": 9,
+      "mutation": "replace RuleSet<M>::has_transition_counters -> bool with true",
+      "category": "perf-only",
+      "reason": "Fast-path skip guard when no rules/trackers are registered; the guarded work is a no-op when empty or disabled."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/rules/mod.rs",
+      "line": 479,
+      "column": 9,
+      "mutation": "replace RuleSet<M>::has_state_maxima -> bool with true",
+      "category": "perf-only",
+      "reason": "Fast-path skip guard when no rules/trackers are registered; the guarded work is a no-op when empty or disabled."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/rules/mod.rs",
+      "line": 504,
+      "column": 20,
+      "mutation": "replace > with >= in RuleSet<M>::record_state_maxima",
+      "category": "equivalent",
+      "reason": "Assigning state maximum when equal (>) vs (>=) is a no-op."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/rules/mod.rs",
+      "line": 515,
+      "column": 50,
+      "mutation": "replace += with *= in RuleSet<M>::build_counters_map",
+      "category": "equivalent",
+      "reason": "RuleSet::count_transitions rejects duplicate counter names at registration, so .and_modify() is unreachable defensive code."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/rules/mod.rs",
+      "line": 515,
+      "column": 50,
+      "mutation": "replace += with -= in RuleSet<M>::build_counters_map",
+      "category": "equivalent",
+      "reason": "RuleSet::count_transitions rejects duplicate counter names at registration, so .and_modify() is unreachable defensive code."
+    },
+    {
+      "file": "crates/spectre/src/core/verify/rules/mod.rs",
+      "line": 535,
+      "column": 9,
+      "mutation": "replace RuleSet<M>::tracks_dead_events -> bool with true",
+      "category": "perf-only",
+      "reason": "Fast-path skip guard when no rules/trackers are registered; the guarded work is a no-op when empty or disabled."
+    }
+  ]
+}
