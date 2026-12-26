@@ -905,7 +905,8 @@ export type EventFromSpec<
  * Expand a tagged-union domain specification into a deterministic Cartesian
  * product array of concrete event objects.
  *
- * Throws an `Error` if any field domain is not an array or is empty.
+ * Throws an `Error` if the spec is empty, contains symbol or non-enumerable
+ * keys, or if any field domain is not a dense non-empty array.
  */
 export declare function eventSpace<
   const Spec extends EventSpaceSpec,

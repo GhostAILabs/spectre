@@ -974,4 +974,6 @@ class smt:
     Z3: type[Z3]
     Cvc5: type[Cvc5]
 
-def event_space(spec: Any, /, **domains: Any) -> list[Any]: ...
+def event_space(
+    spec: Any, domains: Mapping[str, Any] | None = None, /, **kw_domains: Any
+) -> list[Any]: ...

@@ -68,6 +68,10 @@ impl EventSpace for bool {
 impl<T: EventSpace> EventSpace for Option<T> {
     fn all_events() -> Vec<Self> {
         let inner = T::all_events();
+        assert!(
+            !inner.is_empty(),
+            "Option<T> EventSpace inner type produced an empty domain"
+        );
         let mut out = Vec::with_capacity(inner.len() + 1);
         out.push(None);
         out.extend(inner.into_iter().map(Some));

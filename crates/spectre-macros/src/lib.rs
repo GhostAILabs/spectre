@@ -589,6 +589,12 @@ fn expand_derive_event_space(input: DeriveInput) -> syn::Result<TokenStream2> {
             expand_event_fields(&data_struct.fields, quote! { Self })?
         }
         Data::Enum(data_enum) => {
+            if data_enum.variants.is_empty() {
+                return Err(syn::Error::new_spanned(
+                    data_enum.enum_token,
+                    "#[derive(EventSpace)] cannot be derived for empty enums with zero variants",
+                ));
+            }
             let mut blocks = Vec::with_capacity(data_enum.variants.len());
             for variant in &data_enum.variants {
                 for attr in &variant.attrs {
@@ -642,6 +648,11 @@ fn expand_derive_event_space(input: DeriveInput) -> syn::Result<TokenStream2> {
             fn all_events() -> ::std::vec::Vec<Self> {
                 let mut __out = ::std::vec::Vec::new();
                 #body
+                assert!(
+                    !__out.is_empty(),
+                    "EventSpace for `{}` produced an empty event space",
+                    stringify!(#ident)
+                );
                 __out
             }
         }
@@ -675,8 +686,14 @@ fn expand_event_fields(fields: &Fields, constructor: TokenStream2) -> syn::Resul
                 let val_ident = format_ident!("__val_{idx}");
                 let dom_init = build_field_domain(field)?;
                 let field_ty = &field.ty;
+                let field_label = field_ident.to_string();
                 dom_bindings.push(quote! {
                     let #dom_ident: ::std::vec::Vec<#field_ty> = #dom_init;
+                    assert!(
+                        !#dom_ident.is_empty(),
+                        "EventSpace field `{}` produced an empty domain",
+                        #field_label
+                    );
                 });
                 if count == 1 {
                     field_inits.push(quote! { #field_ident: #val_ident });
@@ -729,8 +746,14 @@ fn expand_event_fields(fields: &Fields, constructor: TokenStream2) -> syn::Resul
                 let val_ident = format_ident!("__val_{idx}");
                 let dom_init = build_field_domain(field)?;
                 let field_ty = &field.ty;
+                let field_label = format!("<tuple field {idx}>");
                 dom_bindings.push(quote! {
                     let #dom_ident: ::std::vec::Vec<#field_ty> = #dom_init;
+                    assert!(
+                        !#dom_ident.is_empty(),
+                        "EventSpace field `{}` produced an empty domain",
+                        #field_label
+                    );
                 });
                 if count == 1 {
                     field_args.push(quote! { #val_ident });
@@ -1161,6 +1184,12 @@ mod tests {
                 }
             })
             .contains("bounded on both ends")
+        );
+        assert!(
+            expand_event_space_err(quote! {
+                enum EmptyEnum {}
+            })
+            .contains("empty enums with zero variants")
         );
     }
 
