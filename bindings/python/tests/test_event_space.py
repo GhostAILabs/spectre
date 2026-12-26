@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import array
+from collections import defaultdict, deque
 from dataclasses import InitVar, dataclass, field
 from decimal import Decimal
 from enum import Enum, Flag, IntEnum, IntFlag
@@ -481,6 +483,46 @@ class TestEventSpace(unittest.TestCase):
         deep_evs = event_space(Q, val=[deep])
         self.assertEqual(len(deep_evs), 1)
         self.assertIs(deep_evs[0].val, deep)
+
+        # 18. Distinct cyclic values sharing sub-cycles must not collide via shared memo
+        cyc_inner: list = [2]
+        cyc_outer: list = [1, cyc_inner]
+        cyc_inner.append(cyc_outer)
+        cyc_self: list = [2]
+        cyc_self.append(cyc_self)
+        cyc_evs = event_space(Q, val=[cyc_outer, cyc_inner, cyc_self])
+        self.assertEqual(len(cyc_evs), 3)
+
+        # 19. C-backed subclasses (defaultdict, attributed deque/array, chained exceptions)
+        dd_evs = event_space(Q, val=[defaultdict(int), defaultdict(list)])
+        self.assertEqual(len(dd_evs), 2)
+        self.assertEqual([e.val.default_factory for e in dd_evs], [int, list])
+
+        class TaggedDeque(deque):
+            def __init__(self, items, tag: str) -> None:
+                super().__init__(items)
+                self.tag = tag
+
+        class TaggedArray(array.array):
+            pass
+
+        td_evs = event_space(Q, val=[TaggedDeque([1], "a"), TaggedDeque([2], "a")])
+        self.assertEqual(len(td_evs), 2)
+        self.assertEqual([list(e.val) for e in td_evs], [[1], [2]])
+
+        ta1 = TaggedArray("i", [1])
+        ta1.tag = "a"  # type: ignore[attr-defined]
+        ta2 = TaggedArray("i", [2])
+        ta2.tag = "a"  # type: ignore[attr-defined]
+        ta_evs = event_space(Q, val=[ta1, ta2])
+        self.assertEqual(len(ta_evs), 2)
+        self.assertEqual([list(e.val) for e in ta_evs], [[1], [2]])
+
+        os1 = OSError(2, "no file", "a.txt")
+        os2 = OSError(2, "no file", "b.txt")
+        os_evs = event_space(Q, val=[os1, os2])
+        self.assertEqual(len(os_evs), 2)
+        self.assertEqual([e.val.filename for e in os_evs], ["a.txt", "b.txt"])
 
     def test_flag_and_intflag_enumerate_all_power_set_combinations(self) -> None:
         class Perm3(Flag):
