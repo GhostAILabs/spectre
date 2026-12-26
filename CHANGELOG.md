@@ -6,6 +6,7 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ### Added
 
+- **Diffable proof-scope summary (`spectre proof-scope v1`)**: added `VerifyReport::scope_summary()` (Rust/Python) and `VerifyReport.scopeSummary()` (TypeScript) to render a deterministic, sorted, line-oriented plain-text summary of verification bounds, `state_key` mode, event generation kind, registered rules, and assumptions for snapshot testing and PR review diffs.
 - **Cross-language seeded-bug test suite (`conformance/seeded_bugs.json`)**:
   - Add a canonical catalog of 9 named known-broken machines covering every `ViolationKind` (`invariant`, `pre`, `post`, `reachability`), deep multi-step breaches, deadlocks, phase-scoped rules, spin-loop starvation, and custom `state_key` projection, verified identically across Rust (`crates/spectre/tests/seeded_bugs.rs`), TypeScript (`bindings/typescript/tests/seeded_bugs.test.ts`), and Python (`bindings/python/tests/test_seeded_bugs.py`), plus a Rust `System` duplicate-delivery test under `util::network::flaky()`.
 - **Cross-language worker RPC (`spectre-worker/v1`)**:

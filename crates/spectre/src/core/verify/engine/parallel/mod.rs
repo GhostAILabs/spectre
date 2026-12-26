@@ -170,6 +170,7 @@ impl<M: Machine> RawViolation<M> {
             phases_reached: self.phases_reached,
             reached_phases: Vec::new(),
             assumptions: Vec::new(),
+            scope: Default::default(),
         })
     }
 }
@@ -526,6 +527,7 @@ fn finalize_inline_prefix_bfs<M: Machine>(
             lints: Vec::new(),
             violation: None,
             fuzz_only: false,
+            scope: Default::default(),
         },
         prefix.phases,
         RunDiagnostics {
@@ -722,6 +724,7 @@ fn merge_parallel_outputs_and_finalize<M: Machine>(
         lints: Vec::new(),
         violation: None,
         fuzz_only: false,
+        scope: Default::default(),
     };
     Ok((report, prefix.phases, diag))
 }

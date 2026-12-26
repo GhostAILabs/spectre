@@ -124,6 +124,7 @@ pub(crate) fn make_reachability_violation<M: Machine>(
         phases_reached: 0,
         reached_phases: Vec::new(),
         assumptions: Vec::new(),
+        scope: Default::default(),
     })
 }
 
@@ -784,6 +785,7 @@ where
         lints,
         violation: None,
         fuzz_only: false,
+        scope: Default::default(),
     };
     let diag = RunDiagnostics {
         phase_rule_hits: local_phase_hits,
@@ -796,7 +798,6 @@ fn validate_bfs_preamble<M: Machine>(
     seeds: &[M::State],
     rules: &RuleSet<M>,
     config: BfsConfig,
-    used_state_key: bool,
 ) -> Option<SeededRunResult<M>> {
     for (seed_idx, seed) in seeds.iter().enumerate() {
         if let Err(mut violation) = rules.check_invariants(seed) {
@@ -808,7 +809,6 @@ fn validate_bfs_preamble<M: Machine>(
     if config.max_states == 0 {
         return Some(Ok((
             VerifyReport {
-                used_state_key,
                 assumptions: rules.assumption_names(),
                 ..VerifyReport::default()
             },
@@ -834,7 +834,7 @@ where
     M::State: Hash,
     F: Fn(&M::State) -> Vec<M::Event>,
 {
-    if let Some(early) = validate_bfs_preamble(seeds, rules, config, false) {
+    if let Some(early) = validate_bfs_preamble(seeds, rules, config) {
         return early;
     }
 
@@ -946,7 +946,7 @@ where
     K: Eq + Hash,
     KF: Fn(&M::State) -> K,
 {
-    if let Some(early) = validate_bfs_preamble(seeds, rules, config, true) {
+    if let Some(early) = validate_bfs_preamble(seeds, rules, config) {
         return early;
     }
 

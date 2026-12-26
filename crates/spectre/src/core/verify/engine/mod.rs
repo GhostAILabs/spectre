@@ -82,6 +82,7 @@ fn dispatch_verify_mode<M: Machine>(
     seeds: &[M::State],
     rules: &RuleSet<M>,
     config: VerifyConfig,
+    used_state_key: bool,
     run_bfs: impl FnOnce(BfsConfig) -> SeededRunResult<M>,
     run_fuzz: impl FnOnce(FuzzOptions, FxHashSet<MachinePhase<M>>) -> SeededRunResult<M>,
     shrink: impl Fn(usize, Box<Violation<M>>) -> Box<Violation<M>>,
@@ -96,11 +97,19 @@ fn dispatch_verify_mode<M: Machine>(
         assert!(iterations > 0, "Mode::Fuzz requires iterations > 0");
         assert!(max_steps > 0, "Mode::Fuzz requires max_steps > 0");
     }
+    let effective_used_state_key = used_state_key
+        && !seeds.is_empty()
+        && !matches!(
+            config.mode,
+            Mode::Fuzz { .. } | Mode::Exhaustive { max_states: 0 }
+        );
+    let mut scope = rules.extract_scope(config, effective_used_state_key);
     if seeds.is_empty() {
         // Nothing was explored: never claim an exhaustive proof (`assert_ok` rejects 0 states).
         let mut report = VerifyReport {
             assumptions: rules.assumption_names(),
             fuzz_only: matches!(config.mode, Mode::Fuzz { .. }),
+            scope,
             ..VerifyReport::default()
         };
         // Still lint: no rule was triggered and reachability was not checked.
@@ -118,7 +127,11 @@ fn dispatch_verify_mode<M: Machine>(
             };
             match run_bfs(bfs_cfg) {
                 Ok((report, _phases, diag)) => (report, diag),
-                Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
+                Err((seed_idx, violation)) => {
+                    let mut v = shrink(seed_idx, violation);
+                    v.scope = scope;
+                    return Err(v);
+                }
             }
         }
         VerifyPlan::Fuzz {
@@ -133,7 +146,11 @@ fn dispatch_verify_mode<M: Machine>(
             };
             match run_fuzz(fuzz_opts, FxHashSet::default()) {
                 Ok((report, _phases, diag)) => (report, diag),
-                Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
+                Err((seed_idx, violation)) => {
+                    let mut v = shrink(seed_idx, violation);
+                    v.scope = scope;
+                    return Err(v);
+                }
             }
         }
         VerifyPlan::Auto {
@@ -149,12 +166,17 @@ fn dispatch_verify_mode<M: Machine>(
             };
             let (bfs_report, bfs_phases, mut bfs_diag) = match run_bfs(bfs_cfg) {
                 Ok(res) => res,
-                Err((seed_idx, violation)) => return Err(shrink(seed_idx, violation)),
+                Err((seed_idx, violation)) => {
+                    let mut v = shrink(seed_idx, violation);
+                    v.scope = scope;
+                    return Err(v);
+                }
             };
 
             if bfs_report.exhaustive {
                 (bfs_report, bfs_diag)
             } else {
+                scope.max_steps = Some(fuzz_max_steps);
                 let fuzz_opts = FuzzOptions {
                     iterations: fuzz_iterations,
                     max_steps: fuzz_max_steps,
@@ -171,13 +193,18 @@ fn dispatch_verify_mode<M: Machine>(
                 // is needed to reconcile per-phase `dead_events` lints here.
                 match bfs_report.merge_auto(fuzz, Vec::new) {
                     Ok(combined) => (combined, bfs_diag),
-                    Err(violation) => return Err(shrink(seed_idx, violation)),
+                    Err(violation) => {
+                        let mut v = shrink(seed_idx, violation);
+                        v.scope = scope;
+                        return Err(v);
+                    }
                 }
             }
         }
     };
 
     report.assumptions = rules.assumption_names();
+    report.scope = scope;
     if report.violation.is_none() {
         if report.transitions_explored == 0 && !seeds.iter().all(HasPhase::is_terminal) {
             report.lints.push(LintWarning {
@@ -256,6 +283,7 @@ where
         seeds,
         rules,
         config,
+        false,
         |bfs_cfg| verify_bfs_seeds(seeds, ctx, rules, &events, bfs_cfg),
         |fuzz_opts, init_phases| {
             verify_fuzz_seeds(seeds, ctx, rules, &events, fuzz_opts, init_phases)
@@ -293,6 +321,7 @@ where
         seeds,
         rules,
         config,
+        true,
         |bfs_cfg| verify_bfs_seeds_with_key(seeds, ctx, rules, &events, bfs_cfg, &state_key),
         |fuzz_opts, init_phases| {
             verify_fuzz_seeds(seeds, ctx, rules, &events, fuzz_opts, init_phases)
@@ -329,6 +358,7 @@ where
         seeds,
         rules,
         config,
+        false,
         |bfs_cfg| verify_bfs_parallel_seeds(seeds, ctx, rules, &events, bfs_cfg),
         |fuzz_opts, init_phases| {
             verify_fuzz_parallel_seeds(seeds, ctx, rules, &events, fuzz_opts, init_phases)
