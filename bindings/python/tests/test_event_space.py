@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from enum import Enum
+from dataclasses import InitVar, dataclass, field
+from enum import Enum, Flag
 import sys
 from typing import Literal, Optional, Union
 import unittest
@@ -151,6 +151,63 @@ class TestEventSpace(unittest.TestCase):
         self.assertTrue(report.exhaustive)
         # Draft + 6 Placed + Cancelled = 8 states
         self.assertEqual(report.states_explored, 8)
+
+    def test_iterator_domain_reuse_spec_field_initvar_flag_cycle_and_nested_errors(self) -> None:
+        # 1. One-shot iterator domain reused across multiple variants
+        @dataclass(frozen=True)
+        class A:
+            qty: int
+
+        @dataclass(frozen=True)
+        class B:
+            qty: int
+
+        evs = event_space([A, B], qty=(i for i in range(1, 3)))
+        self.assertEqual(evs, [A(1), A(2), B(1), B(2)])
+
+        # 2. Field named `spec` works because `spec` param is positional-only
+        @dataclass(frozen=True)
+        class Configure:
+            spec: str
+
+        self.assertEqual(
+            event_space(Configure, spec=["fast", "safe"]),
+            [Configure("fast"), Configure("safe")],
+        )
+
+        # 3. InitVar parameter is enumerated and passed to __init__
+        @dataclass
+        class WithInitVar:
+            flag: InitVar[bool]
+            doubled: int = field(init=False, default=0)
+
+            def __post_init__(self, flag: bool) -> None:
+                self.doubled = 2 if flag else 0
+
+        iv_evs = event_space(WithInitVar)
+        self.assertEqual([e.doubled for e in iv_evs], [0, 2])
+
+        # 4. Flag / IntFlag includes declared zero and combined members
+        class Perm(Flag):
+            NONE = 0
+            R = 1
+            W = 2
+            RW = R | W
+
+        self.assertEqual(event_space(Perm), [Perm.NONE, Perm.R, Perm.W, Perm.RW])
+
+        # 5. Nested empty domain error is NOT rewritten as parent unbounded error
+        with self.assertRaisesRegex(ValueError, "domain for field 'label' must not be empty"):
+            event_space(Outer, label=[])
+
+        # 6. Recursive dataclass fails with ValueError instead of RecursionError
+        with self.assertRaisesRegex(ValueError, "recursive dataclass|unbounded"):
+            event_space(RecursiveNode)
+
+
+@dataclass(frozen=True)
+class RecursiveNode:
+    next: Optional[RecursiveNode]
 
 
 if __name__ == "__main__":

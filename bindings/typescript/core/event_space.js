@@ -1,7 +1,20 @@
 "use strict";
 
 function isPlainObject(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function setOwnDataProperty(obj, key, value) {
+  Object.defineProperty(obj, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
 }
 
 /**
@@ -69,7 +82,9 @@ function eventSpace(spec, options) {
     }
 
     if (fieldNames.length === 0) {
-      out.push({ [tag]: variantName });
+      const obj = {};
+      setOwnDataProperty(obj, tag, variantName);
+      out.push(obj);
       continue;
     }
 
@@ -77,9 +92,10 @@ function eventSpace(spec, options) {
     const current = new Array(fieldNames.length);
     function emit(depth) {
       if (depth === fieldNames.length) {
-        const obj = { [tag]: variantName };
+        const obj = {};
+        setOwnDataProperty(obj, tag, variantName);
         for (let i = 0; i < fieldNames.length; i++) {
-          obj[fieldNames[i]] = current[i];
+          setOwnDataProperty(obj, fieldNames[i], current[i]);
         }
         out.push(obj);
         return;

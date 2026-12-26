@@ -1,9 +1,9 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{ToTokens, format_ident, quote};
+use quote::{format_ident, quote};
 use syn::{
-    Data, DeriveInput, Expr, ExprLit, Fields, Ident, Lit, Meta, Token, UnOp, parse_macro_input,
-    punctuated::Punctuated,
+    Data, DeriveInput, Expr, ExprLit, Fields, GenericArgument, Ident, Lit, Meta, PathArguments,
+    Token, Type, UnOp, parse_macro_input, punctuated::Punctuated,
 };
 
 /// Derives a companion fieldless phase enum and implements `spectre::HasPhase`.
@@ -563,7 +563,14 @@ fn expand_derive_event_space(input: DeriveInput) -> syn::Result<TokenStream2> {
         }
     }
 
-    let mut needs_clone_bound = false;
+    let type_params: Vec<Ident> = input
+        .generics
+        .type_params()
+        .map(|tp| tp.ident.clone())
+        .collect();
+    let type_param_set: std::collections::HashSet<Ident> = type_params.iter().cloned().collect();
+    let mut needs_event_space = std::collections::HashSet::new();
+    let mut needs_clone = std::collections::HashSet::new();
 
     let body = match &input.data {
         Data::Union(data) => {
@@ -573,9 +580,12 @@ fn expand_derive_event_space(input: DeriveInput) -> syn::Result<TokenStream2> {
             ));
         }
         Data::Struct(data_struct) => {
-            if data_struct.fields.len() > 1 {
-                needs_clone_bound = true;
-            }
+            record_generic_bounds(
+                &data_struct.fields,
+                &type_param_set,
+                &mut needs_event_space,
+                &mut needs_clone,
+            );
             expand_event_fields(&data_struct.fields, quote! { Self })?
         }
         Data::Enum(data_enum) => {
@@ -589,9 +599,12 @@ fn expand_derive_event_space(input: DeriveInput) -> syn::Result<TokenStream2> {
                         ));
                     }
                 }
-                if variant.fields.len() > 1 {
-                    needs_clone_bound = true;
-                }
+                record_generic_bounds(
+                    &variant.fields,
+                    &type_param_set,
+                    &mut needs_event_space,
+                    &mut needs_clone,
+                );
                 let var_ident = &variant.ident;
                 let block = expand_event_fields(&variant.fields, quote! { Self::#var_ident })?;
                 blocks.push(block);
@@ -602,18 +615,22 @@ fn expand_derive_event_space(input: DeriveInput) -> syn::Result<TokenStream2> {
 
     let ident = &input.ident;
     let mut generics = input.generics.clone();
-    let type_params: Vec<Ident> = generics.type_params().map(|tp| tp.ident.clone()).collect();
-    if !type_params.is_empty() {
+    if !needs_event_space.is_empty() || !needs_clone.is_empty() {
         let where_clause = generics.make_where_clause();
-        for tp in type_params {
-            if needs_clone_bound {
-                where_clause
+        for tp in &type_params {
+            let need_es = needs_event_space.contains(tp);
+            let need_cl = needs_clone.contains(tp);
+            match (need_es, need_cl) {
+                (true, true) => where_clause
                     .predicates
-                    .push(syn::parse_quote!(#tp: ::spectre::EventSpace + ::core::clone::Clone));
-            } else {
-                where_clause
+                    .push(syn::parse_quote!(#tp: ::spectre::EventSpace + ::core::clone::Clone)),
+                (true, false) => where_clause
                     .predicates
-                    .push(syn::parse_quote!(#tp: ::spectre::EventSpace));
+                    .push(syn::parse_quote!(#tp: ::spectre::EventSpace)),
+                (false, true) => where_clause
+                    .predicates
+                    .push(syn::parse_quote!(#tp: ::core::clone::Clone)),
+                (false, false) => {}
             }
         }
     }
@@ -792,8 +809,13 @@ fn build_field_domain(field: &syn::Field) -> syn::Result<TokenStream2> {
         ));
     }
 
+    let field_label = field
+        .ident
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "<tuple field>".to_string());
+    let multi_item = exprs.len() > 1;
     let mut stmts = Vec::with_capacity(exprs.len());
-    let mut seen_tokens = std::collections::HashSet::new();
 
     for expr in exprs {
         match expr {
@@ -804,22 +826,52 @@ fn build_field_domain(field: &syn::Field) -> syn::Result<TokenStream2> {
                         "`#[domain(...)]` range must be bounded on both ends (e.g. `1..=3` or `0..4`)",
                     ));
                 }
-                stmts.push(quote! {
-                    __tmp.extend(#range);
-                });
-            }
-            other => {
-                let key = other.to_token_stream().to_string();
-                if !seen_tokens.insert(key) {
-                    continue;
-                }
-                if is_numeric_literal_expr(&other) {
+                if multi_item {
                     stmts.push(quote! {
-                        __tmp.push(#other);
+                        {
+                            let mut __range_any = false;
+                            for __item in #range {
+                                __range_any = true;
+                                if !__tmp.contains(&__item) {
+                                    __tmp.push(__item);
+                                }
+                            }
+                            assert!(
+                                __range_any,
+                                "#[domain(...)] range for field `{}` produced an empty domain",
+                                #field_label
+                            );
+                        }
                     });
                 } else {
                     stmts.push(quote! {
-                        __tmp.push(::core::convert::Into::<#field_ty>::into(#other));
+                        __tmp.extend(#range);
+                        assert!(
+                            !__tmp.is_empty(),
+                            "#[domain(...)] range for field `{}` produced an empty domain",
+                            #field_label
+                        );
+                    });
+                }
+            }
+            other => {
+                let item_expr = if is_numeric_literal_expr(&other) {
+                    quote! { #other }
+                } else {
+                    quote! { ::core::convert::Into::<#field_ty>::into(#other) }
+                };
+                if multi_item {
+                    stmts.push(quote! {
+                        {
+                            let __item: #field_ty = #item_expr;
+                            if !__tmp.contains(&__item) {
+                                __tmp.push(__item);
+                            }
+                        }
+                    });
+                } else {
+                    stmts.push(quote! {
+                        __tmp.push(#item_expr);
                     });
                 }
             }
@@ -833,6 +885,80 @@ fn build_field_domain(field: &syn::Field) -> syn::Result<TokenStream2> {
             __tmp
         }
     })
+}
+
+fn record_generic_bounds(
+    fields: &Fields,
+    type_params: &std::collections::HashSet<Ident>,
+    needs_event_space: &mut std::collections::HashSet<Ident>,
+    needs_clone: &mut std::collections::HashSet<Ident>,
+) {
+    if type_params.is_empty() {
+        return;
+    }
+    let multi_field = fields.len() > 1;
+    for field in fields {
+        let has_domain = field.attrs.iter().any(|a| a.path().is_ident("domain"));
+        if !has_domain {
+            collect_type_params(&field.ty, type_params, needs_event_space);
+        }
+        if multi_field {
+            collect_type_params(&field.ty, type_params, needs_clone);
+        }
+    }
+}
+
+fn collect_type_params(
+    ty: &Type,
+    type_params: &std::collections::HashSet<Ident>,
+    out: &mut std::collections::HashSet<Ident>,
+) {
+    match ty {
+        Type::Path(type_path) => {
+            if type_path.qself.is_none()
+                && type_path.path.leading_colon.is_none()
+                && type_path.path.segments.len() == 1
+            {
+                if let Some(seg) = type_path.path.segments.first() {
+                    if matches!(seg.arguments, PathArguments::None)
+                        && type_params.contains(&seg.ident)
+                    {
+                        out.insert(seg.ident.clone());
+                    }
+                }
+            }
+            if let Some(qself) = &type_path.qself {
+                collect_type_params(&qself.ty, type_params, out);
+            }
+            for seg in &type_path.path.segments {
+                if let PathArguments::AngleBracketed(args) = &seg.arguments {
+                    for arg in &args.args {
+                        if let GenericArgument::Type(inner) = arg {
+                            collect_type_params(inner, type_params, out);
+                        }
+                    }
+                } else if let PathArguments::Parenthesized(args) = &seg.arguments {
+                    for input in &args.inputs {
+                        collect_type_params(input, type_params, out);
+                    }
+                    if let syn::ReturnType::Type(_, ret) = &args.output {
+                        collect_type_params(ret, type_params, out);
+                    }
+                }
+            }
+        }
+        Type::Reference(r) => collect_type_params(&r.elem, type_params, out),
+        Type::Tuple(t) => {
+            for elem in &t.elems {
+                collect_type_params(elem, type_params, out);
+            }
+        }
+        Type::Array(a) => collect_type_params(&a.elem, type_params, out),
+        Type::Slice(s) => collect_type_params(&s.elem, type_params, out),
+        Type::Paren(p) => collect_type_params(&p.elem, type_params, out),
+        Type::Group(g) => collect_type_params(&g.elem, type_params, out),
+        _ => {}
+    }
 }
 
 fn is_numeric_literal_expr(expr: &Expr) -> bool {

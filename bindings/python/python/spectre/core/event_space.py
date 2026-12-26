@@ -2,13 +2,18 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 import dataclasses
-from enum import Enum
+from enum import Enum, Flag
 import itertools
 import sys
 import types
 from typing import Any, Literal, Optional, Union, get_args, get_origin, get_type_hints
 
 _UNION_TYPE = getattr(types, "UnionType", None)
+_FIELD_INITVAR = getattr(dataclasses, "_FIELD_INITVAR", None)
+
+
+class _UnboundedTypeError(ValueError):
+    """Internal marker for a directly unbounded leaf type."""
 
 
 def _dedup_preserve_order(items: Iterable[Any]) -> list[Any]:
@@ -40,10 +45,18 @@ def _materialize_domain(name: str, values: Any) -> list[Any]:
     return materialized
 
 
+def _unwrap_initvar(annotation: Any) -> Any:
+    if isinstance(annotation, dataclasses.InitVar):
+        return annotation.type
+    if get_origin(annotation) is dataclasses.InitVar:
+        args = get_args(annotation)
+        return args[0] if args else Any
+    return annotation
+
+
 def _resolve_dataclass_hints(cls: type[Any]) -> dict[str, Any]:
-    globalns = vars(sys.modules.get(cls.__module__, types.ModuleType("__empty__")))
     try:
-        return get_type_hints(cls, globalns=globalns)
+        return get_type_hints(cls)
     except Exception:
         # Fallback for local dataclasses defined inside functions with
         # `from __future__ import annotations`.
@@ -56,27 +69,47 @@ def _resolve_dataclass_hints(cls: type[Any]) -> dict[str, Any]:
             "bytes": bytes,
             "None": None,
             "Any": Any,
+            "InitVar": dataclasses.InitVar,
             "Literal": Literal,
             "Optional": Optional,
             "Union": Union,
         }
-        merged_ns = {**builtins_ns, **globalns}
-        for field in dataclasses.fields(cls):
-            ann = field.type
-            if isinstance(ann, str):
-                try:
-                    hints[field.name] = eval(ann, merged_ns)  # noqa: S307
-                except Exception:
-                    hints[field.name] = ann
-            else:
-                hints[field.name] = ann
+        # Resolve each class in MRO using its own defining module's globals so
+        # inherited annotations resolve in their declaring module.
+        for base in reversed(cls.__mro__):
+            base_fields = getattr(base, "__dataclass_fields__", None)
+            if not base_fields:
+                continue
+            base_globals = vars(sys.modules.get(base.__module__, types.ModuleType("__empty__")))
+            merged_ns = {**builtins_ns, **base_globals}
+            for fname, field in base_fields.items():
+                ann = field.type
+                if isinstance(ann, str):
+                    try:
+                        hints[fname] = eval(ann, merged_ns)  # noqa: S307
+                    except Exception:
+                        hints[fname] = ann
+                else:
+                    hints[fname] = ann
         return hints
+
+
+def _dataclass_init_fields(cls: type[Any]) -> list[dataclasses.Field[Any]]:
+    all_fields = getattr(cls, "__dataclass_fields__", {})
+    result: list[dataclasses.Field[Any]] = []
+    for field in all_fields.values():
+        is_initvar = _FIELD_INITVAR is not None and getattr(field, "_field_type", None) is _FIELD_INITVAR
+        if field.init or is_initvar:
+            result.append(field)
+    return result
 
 
 def _enumerate_type(
     spec: Any,
     domains: dict[str, Any],
+    cached_domains: dict[str, list[Any]],
     used_domains: set[str],
+    active_dataclasses: frozenset[type[Any]],
     context: str,
 ) -> list[Any]:
     if spec is None or spec is type(None):
@@ -93,15 +126,31 @@ def _enumerate_type(
     if origin is Union or (_UNION_TYPE is not None and origin is _UNION_TYPE):
         out: list[Any] = []
         for member in get_args(spec):
-            out.extend(_enumerate_type(member, domains, used_domains, context))
+            out.extend(
+                _enumerate_type(
+                    member,
+                    domains,
+                    cached_domains,
+                    used_domains,
+                    active_dataclasses,
+                    context,
+                )
+            )
         return _dedup_preserve_order(out)
 
     if isinstance(spec, type) and issubclass(spec, Enum):
+        if issubclass(spec, Flag):
+            return _dedup_preserve_order(spec.__members__.values())
         return list(spec)
 
     if isinstance(spec, type) and dataclasses.is_dataclass(spec):
+        if spec in active_dataclasses:
+            raise _UnboundedTypeError(
+                f"recursive dataclass {spec.__name__!r} is not finite ({context})"
+            )
+        next_active = active_dataclasses | {spec}
         hints = _resolve_dataclass_hints(spec)
-        init_fields = [f for f in dataclasses.fields(spec) if f.init]
+        init_fields = _dataclass_init_fields(spec)
         if not init_fields:
             return [spec()]
 
@@ -110,14 +159,25 @@ def _enumerate_type(
         for field in init_fields:
             field_names.append(field.name)
             if field.name in domains:
+                if field.name not in cached_domains:
+                    cached_domains[field.name] = _materialize_domain(
+                        field.name, domains[field.name]
+                    )
                 used_domains.add(field.name)
-                field_domains.append(_materialize_domain(field.name, domains[field.name]))
+                field_domains.append(cached_domains[field.name])
             else:
-                field_type = hints.get(field.name, field.type)
+                field_type = _unwrap_initvar(hints.get(field.name, field.type))
                 field_ctx = f"{spec.__name__}.{field.name}"
                 try:
-                    values = _enumerate_type(field_type, domains, used_domains, field_ctx)
-                except ValueError as err:
+                    values = _enumerate_type(
+                        field_type,
+                        domains,
+                        cached_domains,
+                        used_domains,
+                        next_active,
+                        field_ctx,
+                    )
+                except _UnboundedTypeError as err:
                     raise ValueError(
                         f"cannot auto-enumerate unbounded field {field_ctx!r} "
                         f"(type {field_type!r}); pass `{field.name}=...` to event_space()"
@@ -132,32 +192,43 @@ def _enumerate_type(
     if isinstance(spec, Sequence) and not isinstance(spec, (str, bytes, bytearray)):
         out = []
         for member in spec:
-            out.extend(_enumerate_type(member, domains, used_domains, context))
+            out.extend(
+                _enumerate_type(
+                    member,
+                    domains,
+                    cached_domains,
+                    used_domains,
+                    active_dataclasses,
+                    context,
+                )
+            )
         return _dedup_preserve_order(out)
 
-    raise ValueError(
+    raise _UnboundedTypeError(
         f"cannot auto-enumerate unbounded or unsupported event type {spec!r} ({context})"
     )
 
 
-def event_space(spec: Any, **domains: Any) -> list[Any]:
+def event_space(spec: Any, /, **domains: Any) -> list[Any]:
     """Enumerate all concrete events for a finite type specification.
 
     Supports:
-    - ``Enum`` subclasses (all members in declaration order)
+    - ``Enum`` / ``Flag`` / ``IntFlag`` subclasses
     - ``bool`` (``[False, True]``)
     - ``Literal[...]``
     - ``Optional[T]`` / ``Union[...]`` / ``A | B``
-    - ``dataclass`` types (recursively enumerating finite fields and taking the
-      Cartesian product with any keyword domain overrides)
+    - ``dataclass`` types (including ``InitVar`` parameters and nested dataclasses)
+      taking the Cartesian product with any keyword domain overrides
     - sequences (``list`` / ``tuple``) of the above
 
     Raises ``ValueError`` loudly if any field has an unbounded type (such as
-    ``int`` or ``str``) without an explicit bounded domain override, if a domain
-    override is empty/non-iterable, or if an unknown domain keyword is passed.
+    ``int`` or ``str``) or recursive dataclass cycle without an explicit bounded
+    domain override, if a domain override is empty/non-iterable, or if an unknown
+    domain keyword is passed.
     """
+    cached_domains: dict[str, list[Any]] = {}
     used_domains: set[str] = set()
-    result = _enumerate_type(spec, domains, used_domains, "root")
+    result = _enumerate_type(spec, domains, cached_domains, used_domains, frozenset(), "root")
     unused = sorted(set(domains.keys()) - used_domains)
     if unused:
         raise ValueError(f"unknown domain override(s) for event_space(): {', '.join(unused)}")

@@ -229,3 +229,71 @@ fn plugs_directly_into_proof_with_finite_events_and_proof_new() {
     assert!(report_closure.exhaustive);
     assert_eq!(report_closure.states_explored, 8);
 }
+
+#[derive(Debug, PartialEq, Eq)]
+struct NonClonePayload(bool);
+
+impl EventSpace for NonClonePayload {
+    fn all_events() -> Vec<Self> {
+        vec![Self(false), Self(true)]
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, EventSpace)]
+enum GenericEdgeCases<T, U: From<&'static str> + PartialEq> {
+    SingleNonClone(T),
+    MultiWithDomain(#[domain("x", "y")] U, bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, EventSpace)]
+enum OverlapDomains {
+    Ranges(#[domain(1..=2, 2..=3)] u8),
+    MixedLits(#[domain(1, 1u8, 2)] u8),
+}
+
+fn empty_start() -> u32 {
+    5
+}
+fn empty_end() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, EventSpace)]
+struct EmptyRangeEvent {
+    #[domain(empty_start()..=empty_end())]
+    qty: u32,
+}
+
+#[test]
+fn generic_bounds_are_minimal_and_overlapping_domains_dedup() {
+    // `T = NonClonePayload` is not Clone, `U = String` is not EventSpace (bounded by #[domain]).
+    let evs = GenericEdgeCases::<NonClonePayload, String>::all_events();
+    assert_eq!(
+        evs,
+        vec![
+            GenericEdgeCases::SingleNonClone(NonClonePayload(false)),
+            GenericEdgeCases::SingleNonClone(NonClonePayload(true)),
+            GenericEdgeCases::MultiWithDomain("x".into(), false),
+            GenericEdgeCases::MultiWithDomain("x".into(), true),
+            GenericEdgeCases::MultiWithDomain("y".into(), false),
+            GenericEdgeCases::MultiWithDomain("y".into(), true),
+        ]
+    );
+
+    assert_eq!(
+        OverlapDomains::all_events(),
+        vec![
+            OverlapDomains::Ranges(1),
+            OverlapDomains::Ranges(2),
+            OverlapDomains::Ranges(3),
+            OverlapDomains::MixedLits(1),
+            OverlapDomains::MixedLits(2),
+        ]
+    );
+}
+
+#[test]
+#[should_panic(expected = "produced an empty domain")]
+fn empty_range_domain_panics_loudly() {
+    let _ = EmptyRangeEvent::all_events();
+}

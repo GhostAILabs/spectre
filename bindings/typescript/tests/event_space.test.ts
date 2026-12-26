@@ -52,6 +52,27 @@ describe("eventSpace", () => {
     );
     expect(() => eventSpace({ Submit: { type: ["x"] } })).toThrow(/conflicts with tag/i);
     expect(() => eventSpace({ Submit: {} }, { tag: "" })).toThrow(/non-empty string/i);
+    expect(() => eventSpace(new Map() as unknown as Record<string, never>)).toThrow(
+      /plain object/i
+    );
+    expect(() =>
+      eventSpace({ Submit: new Map([["qty", [1, 2]]]) as unknown as Record<string, number[]> })
+    ).toThrow(/plain object/i);
+    expect(() => eventSpace({ Submit: new Date() as unknown as Record<string, number[]> })).toThrow(
+      /plain object/i
+    );
+  });
+
+  test("defines __proto__ as an own enumerable data property without mutating prototype", () => {
+    const fields = Object.create(null);
+    fields["__proto__"] = ["a", { nested: 1 }];
+    const events = eventSpace({ Proto: fields });
+    expect(events).toHaveLength(2);
+    expect(Object.getPrototypeOf(events[0])).toBe(Object.prototype);
+    expect(Object.getPrototypeOf(events[1])).toBe(Object.prototype);
+    expect(Object.prototype.hasOwnProperty.call(events[0], "__proto__")).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(events[0], "__proto__")?.value).toBe("a");
+    expect(Object.getOwnPropertyDescriptor(events[1], "__proto__")?.value).toEqual({ nested: 1 });
   });
 
   test("integrates directly with Machine.verify()", () => {
