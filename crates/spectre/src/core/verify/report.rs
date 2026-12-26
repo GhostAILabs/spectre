@@ -66,13 +66,17 @@ fn unescape_rust_debug_str(inner: &str) -> Option<String> {
 
 pub(crate) fn format_debug_label(value: &impl fmt::Debug) -> String {
     let raw = format!("{value:?}");
-    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-        && let Some(unescaped) = unescape_rust_debug_str(inner)
+    if let Some(unescaped) = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .and_then(unescape_rust_debug_str)
     {
         return unescaped;
     }
-    if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
-        && let Some(unescaped) = unescape_rust_debug_str(inner)
+    if let Some(unescaped) = raw
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .and_then(unescape_rust_debug_str)
     {
         return unescaped;
     }
