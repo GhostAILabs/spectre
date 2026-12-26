@@ -604,7 +604,7 @@ fn verify_impl(
         || state_key.is_some();
 
     let assumption_names: Vec<String> = assume_rules.iter().map(|r| r.name.clone()).collect();
-    fn format_py_phase_label(py: Python<'_>, obj: &Bound<'_, PyAny>) -> String {
+    fn format_py_label(py: Python<'_>, obj: &Bound<'_, PyAny>) -> String {
         if let Ok(s) = obj.extract::<String>() {
             return s;
         }
@@ -620,9 +620,28 @@ fn verify_impl(
         if let Ok(tuple) = obj.cast::<pyo3::types::PyTuple>() {
             let parts: Vec<String> = tuple
                 .iter()
-                .map(|item| format_py_phase_label(py, &item))
+                .map(|item| format_py_label(py, &item))
                 .collect();
-            return format!("({})", parts.join(", "));
+            let formatted = parts
+                .iter()
+                .map(|part| format!("{part:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let suffix = if parts.len() == 1 { "," } else { "" };
+            return format!("({formatted}{suffix})");
+        }
+        if let Ok(dict) = obj.cast::<pyo3::types::PyDict>() {
+            let mut entries: Vec<(String, String)> = dict
+                .iter()
+                .map(|(k, v)| (format_py_label(py, &k), format_py_label(py, &v)))
+                .collect();
+            entries.sort();
+            let formatted = entries
+                .iter()
+                .map(|(k, v)| format!("{k:?}: {v:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!("{{{formatted}}}");
         }
         if let Ok(enum_mod) = py.import("enum")
             && let Ok(enum_cls) = enum_mod.getattr("Enum")
@@ -666,11 +685,15 @@ fn verify_impl(
             .unwrap_or_else(|_| "<phase>".to_owned())
     }
     let py_phase_label =
-        |val: InternedVal| -> String { format_py_phase_label(py, ctx.get_py(py, val).bind(py)) };
-    let static_events_count = events
-        .cast::<PyStaticEvents>()
-        .ok()
-        .map(|s| s.borrow().events.bind(py).len());
+        |val: InternedVal| -> String { format_py_label(py, ctx.get_py(py, val).bind(py)) };
+    let finite_events = events.cast::<PyStaticEvents>().ok().map(|s| {
+        s.borrow()
+            .events
+            .bind(py)
+            .iter()
+            .map(|ev| format_py_label(py, &ev))
+            .collect::<Vec<String>>()
+    });
     let mut scope_reachability: Vec<String> = can_always_reach_rules
         .iter()
         .map(|r| r.name.clone())
@@ -715,10 +738,11 @@ fn verify_impl(
     for r in &forbid_effect_in_interned {
         scope_phase_rules.push(format!("{}:{}", py_phase_label(r.phase), r.name));
     }
-    let scope_meta = crate::report::PyScopeMeta {
+    let mut scope_meta = crate::report::PyScopeMeta {
         max_states,
         max_depth: if max_states == 0 { None } else { max_depth },
-        static_events_count,
+        max_steps: None,
+        finite_events,
         invariants: inv_rules.iter().map(|r| r.name.clone()).collect(),
         reachability: scope_reachability,
         transitions: scope_transitions,
@@ -729,6 +753,7 @@ fn verify_impl(
     if let Some(f) = fuzz_opts
         && max_states == 0
     {
+        scope_meta.max_steps = Some(f.max_steps);
         let guard = ContextGuard::install(ctx)?;
         let rules = build_ruleset(
             assume_rules,
@@ -853,6 +878,7 @@ fn verify_impl(
             Ok(bfs_report) if bfs_report.exhaustive || fuzz_opts.is_none() => Ok(bfs_report),
             Ok(bfs_report) => {
                 let f = fuzz_opts.unwrap();
+                scope_meta.max_steps = Some(f.max_steps);
                 let fuzz_res = spectre_verify_from_seeds(
                     &seed_states,
                     &(),
@@ -911,6 +937,7 @@ fn verify_impl(
         ),
         Ok(bfs_report) => {
             let f = fuzz_opts.unwrap();
+            scope_meta.max_steps = Some(f.max_steps);
             let rules = build_ruleset(
                 assume_rules,
                 inv_rules,

@@ -174,8 +174,9 @@ fn scope_summary_fuzz_only_and_failed_report() {
     assert!(
         fuzz_report
             .scope_summary()
-            .contains("bounds: max_states=0 max_depth=none exhaustive=false")
+            .contains("bounds: max_states=0 max_steps=4 exhaustive=false")
     );
+    assert!(!fuzz_report.scope_summary().contains("max_depth="));
 
     let broken = Proof::new(
         init_ledger(),
@@ -204,8 +205,42 @@ assumptions: [single_writer]"
 }
 
 #[test]
+fn scope_summary_finite_events_and_zero_states_state_key() {
+    let finite_proof = Proof::with_finite_events(
+        init_ledger(),
+        [Ev::Start, Ev::Commit, Ev::Cancel, Ev::Noop],
+        make_rules_order_a(),
+    )
+    .state_key(|s| (s.phase, s.balance, s.version, s.active_tx));
+
+    let report = finite_proof.verify(10_000).assert_ok();
+    assert_eq!(
+        report.scope_summary(),
+        "\
+spectre proof-scope v1
+bounds: max_states=10000 max_depth=none exhaustive=true
+state_key: custom
+events: [Cancel, Commit, Noop, Start]
+invariants: [no_double_spend, non_negative_balance]
+reachability: [settled]
+transitions: [monotone_version]
+phase_rules: [idle:no_active_tx]
+assumptions: [single_writer]"
+    );
+
+    // With max_states == 0 (no fuzz), state_key must NEVER report custom.
+    let zero_report = finite_proof.verify(0usize).unwrap();
+    assert!(!zero_report.used_state_key);
+    assert!(
+        zero_report
+            .scope_summary()
+            .contains("bounds: max_states=0 max_depth=none exhaustive=false\nstate_key: identity")
+    );
+}
+
+#[test]
 fn scope_summary_edge_cases_fuzz_depth_state_key_reachability_and_escaping() {
-    // 1. Keyed fuzz-only with max_depth set must normalize max_depth=none and state_key=identity.
+    // 1. Keyed fuzz-only with max_depth set must report max_steps (not ignored max_depth) and state_key=identity.
     let keyed_fuzz = Proof::new(init_ledger(), all_events, make_rules_order_a())
         .state_key(|s| (s.phase, s.balance, s.version, s.active_tx))
         .verify(VerifyConfig::fuzz(5, 4, 7).with_max_depth(1))
@@ -214,8 +249,9 @@ fn scope_summary_edge_cases_fuzz_depth_state_key_reachability_and_escaping() {
     assert!(
         keyed_fuzz
             .scope_summary()
-            .contains("bounds: max_states=0 max_depth=none exhaustive=false\nstate_key: identity")
+            .contains("bounds: max_states=0 max_steps=4 exhaustive=false\nstate_key: identity")
     );
+    assert!(!keyed_fuzz.scope_summary().contains("max_depth="));
 
     // 2. Reachability failure ran exhaustive BFS, so scope_summary reports exhaustive=true.
     let unreachable = Proof::new(
@@ -232,12 +268,14 @@ fn scope_summary_edge_cases_fuzz_depth_state_key_reachability_and_escaping() {
             .contains("bounds: max_states=10000 max_depth=none exhaustive=true")
     );
 
-    // 3. Rule names containing commas or newlines are quoted/escaped so lists are unambiguous.
+    // 3. Rule names containing commas, quotes, backslashes, brackets, whitespace, or newlines are quoted/escaped.
     let tricky_a = Proof::new(
         init_ledger(),
         all_events,
         RuleSet::<LedgerMachine>::new()
             .invariant("a, b", |_| true)
+            .invariant(" padded ", |_| true)
+            .invariant("x[0]\\\"y", |_| true)
             .invariant("line1\nline2", |_| true),
     )
     .verify(10_000)
@@ -255,6 +293,6 @@ fn scope_summary_edge_cases_fuzz_depth_state_key_reachability_and_escaping() {
     assert!(
         tricky_a
             .scope_summary()
-            .contains(r#"invariants: ["a, b", "line1\nline2"]"#)
+            .contains(r#"invariants: [" padded ", "a, b", "line1\nline2", "x[0]\\\"y"]"#)
     );
 }

@@ -5,11 +5,11 @@ pub(crate) use crate::fmt_util::write_json_str;
 use crate::{HasPhase, Machine, MachinePhase};
 
 /// Internal event generation kind captured for [`VerifyReport::scope_summary`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(crate) enum EventScope {
     #[default]
     Dynamic,
-    Finite(usize),
+    Finite(Vec<String>),
 }
 
 /// Internal phase-scoped rule descriptor captured for [`VerifyReport::scope_summary`].
@@ -24,13 +24,43 @@ pub(crate) enum PhaseRuleScope<P> {
     ForbidEffectIn { phase: P, name: String },
 }
 
-fn format_phase_label(phase: &impl fmt::Debug) -> String {
-    let raw = format!("{phase:?}");
-    raw.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+pub(crate) fn format_debug_label(value: &impl fmt::Debug) -> String {
+    let raw = format!("{value:?}");
+    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        let mut ok = true;
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('\'') => out.push('\''),
+                    Some('0') => out.push('\0'),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        if ok {
+            return out;
+        }
+    }
+    raw.strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
         .map(str::to_owned)
         .unwrap_or(raw)
+}
+
+fn format_phase_label(phase: &impl fmt::Debug) -> String {
+    format_debug_label(phase)
 }
 
 impl<P: fmt::Debug> PhaseRuleScope<P> {
@@ -68,6 +98,7 @@ impl<P: fmt::Debug> PhaseRuleScope<P> {
 pub(crate) struct ProofScope<P> {
     pub(crate) max_states: usize,
     pub(crate) max_depth: Option<usize>,
+    pub(crate) max_steps: Option<usize>,
     pub(crate) used_state_key: bool,
     pub(crate) events: EventScope,
     pub(crate) invariants: Vec<String>,
@@ -81,6 +112,7 @@ impl<P> Default for ProofScope<P> {
         Self {
             max_states: 0,
             max_depth: None,
+            max_steps: None,
             used_state_key: false,
             events: EventScope::Dynamic,
             invariants: Vec::new(),
@@ -100,9 +132,10 @@ impl<P> Default for ProofScope<P> {
 pub fn render_scope_summary_v1(
     max_states: usize,
     max_depth: Option<usize>,
+    max_steps: Option<usize>,
     exhaustive: bool,
     used_state_key: bool,
-    static_events_count: Option<usize>,
+    finite_events: Option<&[String]>,
     invariants: &[String],
     reachability: &[String],
     transitions: &[String],
@@ -121,9 +154,10 @@ pub fn render_scope_summary_v1(
             }
             let needs_quote = item.is_empty()
                 || item.trim() != *item
-                || item
-                    .chars()
-                    .any(|c| matches!(c, ',' | '[' | ']' | '"' | '\\') || c.is_control());
+                || item.chars().any(|c| {
+                    matches!(c, ',' | '[' | ']' | '"' | '\\' | '\u{2028}' | '\u{2029}')
+                        || c.is_control()
+                });
             if needs_quote {
                 let _ = write!(out, "{item:?}");
             } else {
@@ -135,22 +169,42 @@ pub fn render_scope_summary_v1(
 
     let mut out = String::with_capacity(256);
     out.push_str("spectre proof-scope v1\nbounds: max_states=");
-    let _ = write!(out, "{max_states} max_depth=");
-    match max_depth {
-        Some(d) => {
-            let _ = write!(out, "{d}");
+    let _ = write!(out, "{max_states}");
+    match (max_states, max_steps) {
+        (0, Some(steps)) => {
+            let _ = write!(out, " max_steps={steps}");
         }
-        None => out.push_str("none"),
+        (_, Some(steps)) => {
+            out.push_str(" max_depth=");
+            match max_depth {
+                Some(d) => {
+                    let _ = write!(out, "{d}");
+                }
+                None => out.push_str("none"),
+            }
+            let _ = write!(out, " max_steps={steps}");
+        }
+        (_, None) => {
+            out.push_str(" max_depth=");
+            match max_depth {
+                Some(d) => {
+                    let _ = write!(out, "{d}");
+                }
+                None => out.push_str("none"),
+            }
+        }
     }
     let _ = write!(out, " exhaustive={exhaustive}");
     out.push_str("\nstate_key: ");
-    out.push_str(if used_state_key { "custom" } else { "identity" });
-    out.push_str("\nevents: ");
-    match static_events_count {
-        Some(n) => {
-            let _ = write!(out, "finite({n})");
-        }
-        None => out.push_str("dynamic"),
+    let effective_used_state_key = used_state_key && max_states > 0;
+    out.push_str(if effective_used_state_key {
+        "custom"
+    } else {
+        "identity"
+    });
+    match finite_events {
+        Some(events) => write_sorted_list(&mut out, "events", events),
+        None => out.push_str("\nevents: dynamic"),
     }
     write_sorted_list(&mut out, "invariants", invariants);
     write_sorted_list(&mut out, "reachability", reachability);
@@ -838,9 +892,9 @@ impl<M: Machine> VerifyReport<M> {
             .iter()
             .map(PhaseRuleScope::format_entry)
             .collect();
-        let static_events_count = match self.scope.events {
+        let finite_events = match &self.scope.events {
             EventScope::Dynamic => None,
-            EventScope::Finite(n) => Some(n),
+            EventScope::Finite(events) => Some(events.as_slice()),
         };
         let scope_exhaustive = self.exhaustive
             || self
@@ -850,9 +904,10 @@ impl<M: Machine> VerifyReport<M> {
         render_scope_summary_v1(
             self.scope.max_states,
             self.scope.max_depth,
+            self.scope.max_steps,
             scope_exhaustive,
             self.used_state_key || self.scope.used_state_key,
-            static_events_count,
+            finite_events,
             &self.scope.invariants,
             &self.scope.reachability,
             &self.scope.transitions,
@@ -870,11 +925,17 @@ impl<M: Machine> VerifyReport<M> {
         rules: &super::RuleSet<M>,
         max_states: usize,
         max_depth: Option<usize>,
-        static_events_count: Option<usize>,
+        max_steps: Option<usize>,
+        finite_events: Option<Vec<String>>,
     ) {
-        let mut scope = rules.extract_scope_parts(max_states, max_depth, self.used_state_key);
-        scope.events = match static_events_count {
-            Some(n) => EventScope::Finite(n),
+        let mut scope = rules.extract_scope_parts(
+            max_states,
+            max_depth,
+            max_steps,
+            self.used_state_key && max_states > 0,
+        );
+        scope.events = match finite_events {
+            Some(events) => EventScope::Finite(events),
             None => EventScope::Dynamic,
         };
         self.scope = scope;

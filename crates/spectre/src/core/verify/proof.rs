@@ -4,6 +4,7 @@ use core::hash::Hash;
 use crate::graph::{DEFAULT_MAX_STATES, PhaseGraph};
 use crate::{Machine, MachinePhase};
 
+use super::report::{EventScope, format_debug_label};
 use super::{RuleSet, VerifyConfig, VerifyResult, Violation, engine};
 
 /// Output of a checked trace replay via [`Proof::replay`] or [`Proof::replay_from`].
@@ -99,8 +100,22 @@ pub struct Proof<M: Machine, F, KF = ()> {
     init: M::State,
     ctx: M::Ctx,
     events: F,
+    finite_events: Option<Vec<String>>,
     rules: RuleSet<M>,
     state_key: KF,
+}
+
+fn attach_finite_events<M: Machine>(
+    mut result: VerifyResult<M>,
+    finite_events: &Option<Vec<String>>,
+) -> VerifyResult<M> {
+    if let Some(labels) = finite_events {
+        match &mut result {
+            Ok(report) => report.scope.events = EventScope::Finite(labels.clone()),
+            Err(violation) => violation.scope.events = EventScope::Finite(labels.clone()),
+        }
+    }
+    result
 }
 
 impl<M: Machine, F, KF> fmt::Debug for Proof<M, F, KF>
@@ -130,6 +145,60 @@ where
     }
 }
 
+impl<M> Proof<M, fn(&M::State) -> Vec<M::Event>>
+where
+    M: Machine<Ctx = ()>,
+{
+    /// Create a reusable verifier for a context-free (`Ctx = ()`) machine from a finite,
+    /// state-independent list of events.
+    ///
+    /// Unlike [`Proof::new`] (which accepts an arbitrary closure and reports `events: dynamic`
+    /// in [`VerifyReport::scope_summary`](super::VerifyReport::scope_summary)), this records the
+    /// exact event names in `scope_summary()`.
+    #[must_use]
+    pub fn with_finite_events(
+        init: M::State,
+        events: impl IntoIterator<Item = M::Event>,
+        rules: RuleSet<M>,
+    ) -> Proof<M, impl Fn(&M::State) -> Vec<M::Event>>
+    where
+        M::Event: Clone + fmt::Debug,
+    {
+        Proof::with_ctx_finite_events(init, (), events, rules)
+    }
+}
+
+impl<M> Proof<M, fn(&M::State) -> Vec<M::Event>>
+where
+    M: Machine,
+{
+    /// Create a reusable verifier with an explicit context `ctx` from a finite,
+    /// state-independent list of events.
+    ///
+    /// Records the exact event names in [`VerifyReport::scope_summary`](super::VerifyReport::scope_summary).
+    #[must_use]
+    pub fn with_ctx_finite_events(
+        init: M::State,
+        ctx: M::Ctx,
+        events: impl IntoIterator<Item = M::Event>,
+        rules: RuleSet<M>,
+    ) -> Proof<M, impl Fn(&M::State) -> Vec<M::Event>>
+    where
+        M::Event: Clone + fmt::Debug,
+    {
+        let events: Vec<M::Event> = events.into_iter().collect();
+        let labels: Vec<String> = events.iter().map(format_debug_label).collect();
+        Proof {
+            init,
+            ctx,
+            events: move |_: &M::State| events.clone(),
+            finite_events: Some(labels),
+            rules,
+            state_key: (),
+        }
+    }
+}
+
 impl<M, F> Proof<M, F>
 where
     M: Machine,
@@ -143,6 +212,7 @@ where
             init,
             ctx,
             events,
+            finite_events: None,
             rules,
             state_key: (),
         }
@@ -169,13 +239,14 @@ where
         MachinePhase<M>: Send + Sync,
         F: Sync,
     {
-        engine::verify_parallel(
+        let result = engine::verify_parallel(
             core::slice::from_ref(&self.init),
             &self.ctx,
             &self.rules,
             &self.events,
             config.into(),
-        )
+        );
+        attach_finite_events(result, &self.finite_events)
     }
 
     /// Verify this machine starting from one or more initial `seeds`.
@@ -187,7 +258,8 @@ where
     where
         M::State: Hash,
     {
-        engine::verify(seeds, &self.ctx, &self.rules, &self.events, config.into())
+        let result = engine::verify(seeds, &self.ctx, &self.rules, &self.events, config.into());
+        attach_finite_events(result, &self.finite_events)
     }
 
     /// Extract a [`PhaseGraph`] starting from this verifier's initial state using the default state cap.
@@ -260,6 +332,7 @@ where
             init: self.init,
             ctx: self.ctx,
             events: self.events,
+            finite_events: self.finite_events,
             rules: self.rules,
             state_key,
         }
@@ -297,14 +370,15 @@ where
         M::Event: PartialEq,
         M::Effect: PartialEq,
     {
-        engine::verify_with_key(
+        let result = engine::verify_with_key(
             seeds,
             &self.ctx,
             &self.rules,
             &self.events,
             config.into(),
             &self.state_key,
-        )
+        );
+        attach_finite_events(result, &self.finite_events)
     }
 
     /// Extract a [`PhaseGraph`] starting from this proof's initial state using the default

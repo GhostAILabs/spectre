@@ -319,7 +319,8 @@ pub(crate) fn parse_fuzz_option(fuzz: Option<Bound<'_, PyAny>>) -> PyResult<Opti
 pub(crate) struct PyScopeMeta {
     pub(crate) max_states: usize,
     pub(crate) max_depth: Option<usize>,
-    pub(crate) static_events_count: Option<usize>,
+    pub(crate) max_steps: Option<usize>,
+    pub(crate) finite_events: Option<Vec<String>>,
     pub(crate) invariants: Vec<String>,
     pub(crate) reachability: Vec<String>,
     pub(crate) transitions: Vec<String>,
@@ -525,9 +526,10 @@ pub(crate) fn finalize_verify_result(
             let scope_summary_text = spectre::verify::render_scope_summary_v1(
                 scope_meta.max_states,
                 scope_meta.max_depth,
+                scope_meta.max_steps,
                 report.exhaustive,
                 report.used_state_key,
-                scope_meta.static_events_count,
+                scope_meta.finite_events.as_deref(),
                 &scope_meta.invariants,
                 &scope_meta.reachability,
                 &scope_meta.transitions,
@@ -711,9 +713,10 @@ pub(crate) fn finalize_verify_result(
             let scope_summary_text = spectre::verify::render_scope_summary_v1(
                 scope_meta.max_states,
                 scope_meta.max_depth,
+                scope_meta.max_steps,
                 scope_exhaustive,
                 used_state_key,
-                scope_meta.static_events_count,
+                scope_meta.finite_events.as_deref(),
                 &scope_meta.invariants,
                 &scope_meta.reachability,
                 &scope_meta.transitions,

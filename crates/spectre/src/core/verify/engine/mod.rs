@@ -103,11 +103,7 @@ fn dispatch_verify_mode<M: Machine>(
             config.mode,
             Mode::Fuzz { .. } | Mode::Exhaustive { max_states: 0 }
         );
-    let scope = rules.extract_scope(config, effective_used_state_key);
-    let attach_err_scope = |mut v: Box<Violation<M>>| {
-        v.scope = scope.clone();
-        v
-    };
+    let mut scope = rules.extract_scope(config, effective_used_state_key);
     if seeds.is_empty() {
         // Nothing was explored: never claim an exhaustive proof (`assert_ok` rejects 0 states).
         let mut report = VerifyReport {
@@ -132,7 +128,9 @@ fn dispatch_verify_mode<M: Machine>(
             match run_bfs(bfs_cfg) {
                 Ok((report, _phases, diag)) => (report, diag),
                 Err((seed_idx, violation)) => {
-                    return Err(attach_err_scope(shrink(seed_idx, violation)));
+                    let mut v = shrink(seed_idx, violation);
+                    v.scope = scope;
+                    return Err(v);
                 }
             }
         }
@@ -149,7 +147,9 @@ fn dispatch_verify_mode<M: Machine>(
             match run_fuzz(fuzz_opts, FxHashSet::default()) {
                 Ok((report, _phases, diag)) => (report, diag),
                 Err((seed_idx, violation)) => {
-                    return Err(attach_err_scope(shrink(seed_idx, violation)));
+                    let mut v = shrink(seed_idx, violation);
+                    v.scope = scope;
+                    return Err(v);
                 }
             }
         }
@@ -167,13 +167,16 @@ fn dispatch_verify_mode<M: Machine>(
             let (bfs_report, bfs_phases, mut bfs_diag) = match run_bfs(bfs_cfg) {
                 Ok(res) => res,
                 Err((seed_idx, violation)) => {
-                    return Err(attach_err_scope(shrink(seed_idx, violation)));
+                    let mut v = shrink(seed_idx, violation);
+                    v.scope = scope;
+                    return Err(v);
                 }
             };
 
             if bfs_report.exhaustive {
                 (bfs_report, bfs_diag)
             } else {
+                scope.max_steps = Some(fuzz_max_steps);
                 let fuzz_opts = FuzzOptions {
                     iterations: fuzz_iterations,
                     max_steps: fuzz_max_steps,
@@ -190,7 +193,11 @@ fn dispatch_verify_mode<M: Machine>(
                 // is needed to reconcile per-phase `dead_events` lints here.
                 match bfs_report.merge_auto(fuzz, Vec::new) {
                     Ok(combined) => (combined, bfs_diag),
-                    Err(violation) => return Err(attach_err_scope(shrink(seed_idx, violation))),
+                    Err(violation) => {
+                        let mut v = shrink(seed_idx, violation);
+                        v.scope = scope;
+                        return Err(v);
+                    }
                 }
             }
         }

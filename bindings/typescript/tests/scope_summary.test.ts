@@ -66,14 +66,14 @@ function makeLedgerMachine(dynamicEvents: boolean, useStateKey: boolean) {
 }
 
 describe("VerifyReport.scopeSummary", () => {
-  it("matches spectre proof-scope v1 with finite(4) and custom state_key", () => {
+  it("matches spectre proof-scope v1 with sorted finite event names and custom state_key", () => {
     const report = makeLedgerMachine(false, true).verify(10_000).assertOk();
     expect(report.scopeSummary()).toBe(
       [
         "spectre proof-scope v1",
         "bounds: max_states=10000 max_depth=none exhaustive=true",
         "state_key: custom",
-        "events: finite(4)",
+        "events: [cancel, commit, noop, start]",
         "invariants: [no_double_spend, non_negative_balance]",
         "reachability: [settled]",
         "transitions: [monotone_version]",
@@ -109,7 +109,7 @@ describe("VerifyReport.scopeSummary", () => {
         "spectre proof-scope v1",
         "bounds: max_states=50 max_depth=4 exhaustive=false",
         "state_key: identity",
-        "events: finite(4)",
+        "events: [cancel, commit, noop, start]",
         "invariants: [never_settled, no_double_spend, non_negative_balance]",
         "reachability: [settled]",
         "transitions: [monotone_version]",
@@ -119,15 +119,51 @@ describe("VerifyReport.scopeSummary", () => {
     );
   });
 
-  it("normalizes fuzz-only maxDepth/stateKey and marks reachability failures exhaustive", () => {
+  it("reports fuzz max_steps, zero-state identity state_key, keyed fallback, escaping, and reachability", () => {
     const fuzzReport = makeLedgerMachine(false, true).verify({
       maxStates: 0,
       maxDepth: 1,
       fuzz: { iterations: 2, maxSteps: 8, seed: 1 },
     });
     expect(fuzzReport.scopeSummary()).toContain(
-      "bounds: max_states=0 max_depth=none exhaustive=false\nstate_key: identity"
+      "bounds: max_states=0 max_steps=8 exhaustive=false\nstate_key: identity"
     );
+    expect(fuzzReport.scopeSummary()).not.toContain("max_depth=");
+
+    // maxStates: 0 with fuzz: true also never reports state_key: custom.
+    const defaultFuzzZero = makeLedgerMachine(false, true).verify({ maxStates: 0, fuzz: true });
+    expect(defaultFuzzZero.scopeSummary()).toContain(
+      "bounds: max_states=0 max_steps=64 exhaustive=false\nstate_key: identity"
+    );
+
+    // Keyed BFS + fuzz fallback violation preserves state_key: custom and reports max_steps.
+    const fallbackM = new Machine<number, "inc", never, "ok" | "boom">({
+      init: 0,
+      phase: (s) => (s < 5 ? "ok" : "boom"),
+      events: ["inc"],
+      stateKey: (s) => s,
+      transition: (s) => [s + 1, []],
+    }).invariant("below_5", (s) => s < 5);
+    const fallbackFail = fallbackM.verify({
+      maxStates: 2,
+      fuzz: { iterations: 10, maxSteps: 10, seed: 1 },
+    });
+    expect(fallbackFail.ok).toBe(false);
+    expect(fallbackFail.scopeSummary()).toContain(
+      "bounds: max_states=2 max_depth=none max_steps=10 exhaustive=false\nstate_key: custom"
+    );
+
+    // Escaping for event names and rule names prevents ambiguity.
+    const escapedM = new Machine<number, string, never, "done">({
+      init: 0,
+      phase: () => "done",
+      terminal: () => true,
+      events: ["a, b", "line1\nline2"],
+      transition: () => null,
+    }).invariant("x, y", () => true);
+    const escapedSummary = escapedM.verify(10).scopeSummary();
+    expect(escapedSummary).toContain('events: ["a, b", "line1\\nline2"]');
+    expect(escapedSummary).toContain('invariants: ["x, y"]');
 
     const reachFail = makeLedgerMachine(false, false)
       .canAlwaysReach("impossible", (s) => s.balance > 999)

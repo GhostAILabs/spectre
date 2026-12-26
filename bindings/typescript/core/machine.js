@@ -1729,14 +1729,22 @@ class Machine {
 
     if (spec.events === undefined) {
       this._events = undefined;
-      this._staticEventsCount = undefined;
+      this._staticEvents = undefined;
     } else if (typeof spec.events === "function") {
       this._events = spec.events;
-      this._staticEventsCount = undefined;
+      this._staticEvents = undefined;
     } else if (Array.isArray(spec.events)) {
       const staticEvents = spec.events.slice();
       this._events = () => staticEvents;
-      this._staticEventsCount = staticEvents.length;
+      this._staticEvents = staticEvents.map((ev) => {
+        if (typeof ev === "string") return ev;
+        if (ev === null) return "null";
+        if (ev === undefined) return "undefined";
+        if (typeof ev === "number" || typeof ev === "boolean" || typeof ev === "bigint") {
+          return String(ev);
+        }
+        return canonicalize(ev);
+      });
     } else {
       throw new TypeError(
         "Machine: events must be a function (state) => Event[] or an array of events"
@@ -2217,7 +2225,7 @@ class Machine {
       stateKey: bridge.stateKeyFn,
       fuzzNetwork,
       classifyEvent,
-      staticEventsCount: this._staticEventsCount,
+      staticEvents: this._staticEvents,
     });
     return hydrateReport(raw, bridge, fuzz !== undefined);
   }

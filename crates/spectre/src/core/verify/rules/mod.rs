@@ -322,13 +322,13 @@ impl<M: Machine> RuleSet<M> {
         config: VerifyConfig,
         used_state_key: bool,
     ) -> ProofScope<MachinePhase<M>> {
-        let (max_states, max_depth) = match config.mode {
-            Mode::Exhaustive { max_states: 0 } => (0, None),
-            Mode::Exhaustive { max_states } => (max_states, config.max_depth),
-            Mode::Auto => (DEFAULT_AUTO_MAX_STATES, config.max_depth),
-            Mode::Fuzz { .. } => (0, None),
+        let (max_states, max_depth, max_steps) = match config.mode {
+            Mode::Exhaustive { max_states: 0 } => (0, None, None),
+            Mode::Exhaustive { max_states } => (max_states, config.max_depth, None),
+            Mode::Auto => (DEFAULT_AUTO_MAX_STATES, config.max_depth, None),
+            Mode::Fuzz { max_steps, .. } => (0, None, Some(max_steps)),
         };
-        self.extract_scope_parts(max_states, max_depth, used_state_key)
+        self.extract_scope_parts(max_states, max_depth, max_steps, used_state_key)
     }
 
     /// Extract proof-scope metadata from this rule set and explicit bounds.
@@ -336,6 +336,7 @@ impl<M: Machine> RuleSet<M> {
         &self,
         max_states: usize,
         max_depth: Option<usize>,
+        max_steps: Option<usize>,
         used_state_key: bool,
     ) -> ProofScope<MachinePhase<M>> {
         let invariants = self
@@ -363,7 +364,8 @@ impl<M: Machine> RuleSet<M> {
         ProofScope {
             max_states,
             max_depth,
-            used_state_key,
+            max_steps,
+            used_state_key: used_state_key && max_states > 0,
             events: super::report::EventScope::Dynamic,
             invariants,
             reachability,

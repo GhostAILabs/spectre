@@ -1240,7 +1240,8 @@ struct BindingScopeMeta<'a> {
     rules: &'a RuleSet<JsMachine>,
     max_states: usize,
     max_depth: Option<usize>,
-    static_events_count: Option<usize>,
+    max_steps: Option<usize>,
+    static_events: Option<Vec<String>>,
 }
 
 fn finalize_verify_result(
@@ -1264,7 +1265,8 @@ fn finalize_verify_result(
         scope_meta.rules,
         scope_meta.max_states,
         scope_meta.max_depth,
-        scope_meta.static_events_count,
+        scope_meta.max_steps,
+        scope_meta.static_events,
     );
     apply_post_lints(env, &mut report, require_phases, warn_dead_ends, lints)?;
 
@@ -1440,7 +1442,7 @@ pub struct JsVerifyOptions {
     pub state_key: Option<JsFunction>,
     pub fuzz_network: Option<JsFuzzNetwork>,
     pub classify_event: Option<JsFunction>,
-    pub static_events_count: Option<u32>,
+    pub static_events: Option<Vec<String>>,
 }
 
 #[napi(object)]
@@ -1892,7 +1894,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
 
     let max_states = opts.max_states.map(|v| v as usize);
     let max_depth = opts.max_depth.map(|v| v as usize);
-    let static_events_count = opts.static_events_count.map(|v| v as usize);
+    let static_events = opts.static_events;
     let fuzz_opts = opts.fuzz.map(|f| {
         (
             f.iterations
@@ -2036,9 +2038,11 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
         }
     };
 
+    let mut effective_max_steps = None;
     let result = match fuzz_opts {
         None => run_bfs(max_states.unwrap_or(DEFAULT_AUTO_MAX_STATES))?,
         Some((iterations, max_steps, rng_seed)) if max_states == Some(0) => {
+            effective_max_steps = Some(max_steps);
             spectre_verify_from_seeds(
                 &seeds,
                 &(),
@@ -2052,6 +2056,7 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
             match run_bfs(cap)? {
                 Ok(bfs_report) if bfs_report.exhaustive => Ok(bfs_report),
                 Ok(bfs_report) => {
+                    effective_max_steps = Some(max_steps);
                     let fuzz_res = spectre_verify_from_seeds(
                         &seeds,
                         &(),
@@ -2085,7 +2090,8 @@ pub fn verify_raw(env: Env, opts: JsVerifyOptions) -> Result<JsVerifyReport> {
             rules: &rules,
             max_states: effective_max_states,
             max_depth: effective_max_depth,
-            static_events_count,
+            max_steps: effective_max_steps,
+            static_events,
         },
     )
 }
