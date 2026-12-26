@@ -138,6 +138,11 @@ impl<R: Clone + Ord> LockOrderGraph<R> {
             for next in neighbors {
                 match colors.get(next) {
                     Some(Color::Visiting) => {
+                        // INVARIANT: A node is marked `Color::Visiting` immediately
+                        // before `stack.push(node.clone())` and only transitioned to
+                        // `Color::Visited` after the matching `stack.pop()`, so any
+                        // `Color::Visiting` node is guaranteed to be present in `stack`.
+                        #[allow(clippy::expect_used)]
                         let start = stack
                             .iter()
                             .position(|r| r == next)

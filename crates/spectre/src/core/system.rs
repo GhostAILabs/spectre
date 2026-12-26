@@ -794,7 +794,11 @@ where
                     return None;
                 }
                 let mut next = state.clone();
-                next.nodes.get_mut(to).expect("node verified present").state = next_node_state;
+                // INVARIANT: `state.nodes.get(to)?` succeeded above and `next` is an
+                // unmodified clone of `state`, so `to` is guaranteed present in `next.nodes`.
+                #[allow(clippy::expect_used)]
+                let target = next.nodes.get_mut(to).expect("node verified present");
+                target.state = next_node_state;
                 next.network.extend(routed);
                 if ctx.network.reorder {
                     canonicalize_network(&mut next.network);
@@ -828,10 +832,16 @@ where
                     }
                     let mut next = state.clone();
                     let delivered = next.network.remove(*idx);
-                    next.nodes
+                    // INVARIANT: `state.nodes.get(&env.to)?` succeeded above, `next` is a
+                    // clone of `state` with no node removals, and `delivered` is the same
+                    // envelope at `*idx` (`delivered.to == env.to`), so `delivered.to` is
+                    // guaranteed present in `next.nodes`.
+                    #[allow(clippy::expect_used)]
+                    let target = next
+                        .nodes
                         .get_mut(&delivered.to)
-                        .expect("destination node verified present")
-                        .state = next_node_state;
+                        .expect("destination node verified present");
+                    target.state = next_node_state;
                     next.network.extend(routed);
                     if ctx.network.reorder {
                         canonicalize_network(&mut next.network);
@@ -886,6 +896,9 @@ where
                     return None;
                 }
                 let mut next = state.clone();
+                // INVARIANT: `state.nodes.get(id)?` succeeded above and `next` is an
+                // unmodified clone of `state`, so `id` is guaranteed present in `next.nodes`.
+                #[allow(clippy::expect_used)]
                 let target = next.nodes.get_mut(id).expect("node verified present");
                 target.alive = false;
                 if let Some(on_crash) = &ctx.on_crash {
@@ -903,7 +916,11 @@ where
                     return None;
                 }
                 let mut next = state.clone();
-                next.nodes.get_mut(id).expect("node verified present").alive = true;
+                // INVARIANT: `state.nodes.get(id)?` succeeded above and `next` is an
+                // unmodified clone of `state`, so `id` is guaranteed present in `next.nodes`.
+                #[allow(clippy::expect_used)]
+                let target = next.nodes.get_mut(id).expect("node verified present");
+                target.alive = true;
                 Some((next, Vec::new()))
             }
             SystemEvent::Partition(a, b) => {

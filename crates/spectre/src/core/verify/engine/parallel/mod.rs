@@ -582,41 +582,32 @@ where
     (visited_shards, frontier_shards)
 }
 
-fn select_parallel_violation<M: Machine>(
+fn build_parallel_violation<M: Machine>(
     outputs: Vec<BfsWorkerOutput<M>>,
-    prefix_nodes: &[BfsNode<M::Event>],
-    prefix_states: usize,
-    prefix_transitions: usize,
-    mut phases: FxHashSet<MachinePhase<M>>,
+    first: (usize, usize, M::Event, RawViolation<M>),
+    mut prefix: PrefixBfsState<M>,
 ) -> (usize, Box<Violation<M>>) {
+    let (shard_id, node_idx, event, raw_violation) = first;
     let mut all_nodes: Vec<Vec<ShardedNode<M::Event>>> =
         outputs.iter().map(|_| Vec::new()).collect();
-    let mut first_violation: Option<(usize, usize, M::Event, RawViolation<M>)> = None;
-    let mut total_states = prefix_states;
-    let mut total_transitions = prefix_transitions;
+    let mut total_states = prefix.states_explored;
+    let mut total_transitions = prefix.transitions_explored;
 
-    for (shard_id, out) in outputs.into_iter().enumerate() {
+    for (id, out) in outputs.into_iter().enumerate() {
         total_states += out.states_explored;
         total_transitions += out.transitions_explored;
-        phases.extend(out.phases);
-        all_nodes[shard_id] = out.nodes;
-        if first_violation.is_none() {
-            if let Some((node_idx, event, violation)) = out.violation {
-                first_violation = Some((shard_id, node_idx, event, violation));
-            }
-        }
+        prefix.phases.extend(out.phases);
+        all_nodes[id] = out.nodes;
     }
 
-    let (shard_id, node_idx, event, raw_violation) =
-        first_violation.expect("violation checked above");
     let mut violation = raw_violation.into_violation();
     let seed_idx = all_nodes[shard_id][node_idx].seed_idx;
     violation.trace =
-        reconstruct_sharded_trace(prefix_nodes, &all_nodes, shard_id, node_idx, event);
+        reconstruct_sharded_trace(&prefix.nodes, &all_nodes, shard_id, node_idx, event);
     violation.seed_index = seed_idx;
     violation.states_explored = total_states;
     violation.transitions_explored = total_transitions;
-    violation.reached_phases = phases.into_iter().collect();
+    violation.reached_phases = prefix.phases.into_iter().collect();
     violation.phases_reached = violation.reached_phases.len();
     (seed_idx, violation)
 }
@@ -828,7 +819,7 @@ where
     shared.level_counts[handoff_depth & 1].store(handoff_frontier_count, Ordering::Relaxed);
 
     let shared_ref = &shared;
-    let outputs: Vec<BfsWorkerOutput<M>> = thread::scope(|scope| {
+    let mut outputs: Vec<BfsWorkerOutput<M>> = thread::scope(|scope| {
         let handles: Vec<_> = visited_shards
             .into_iter()
             .zip(frontier_shards)
@@ -842,7 +833,10 @@ where
 
         handles
             .into_iter()
-            .map(|handle| handle.join().expect("parallel BFS worker panicked"))
+            .map(|handle| match handle.join() {
+                Ok(out) => out,
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
             .collect()
     });
 
@@ -854,14 +848,14 @@ where
         std::panic::resume_unwind(payload);
     }
 
-    if outputs.iter().any(|out| out.violation.is_some()) {
-        return Err(select_parallel_violation(
-            outputs,
-            &prefix.nodes,
-            prefix.states_explored,
-            prefix.transitions_explored,
-            prefix.phases,
-        ));
+    if let Some(first_shard) = outputs.iter().position(|out| out.violation.is_some()) {
+        if let Some((node_idx, event, raw_violation)) = outputs[first_shard].violation.take() {
+            return Err(build_parallel_violation(
+                outputs,
+                (first_shard, node_idx, event, raw_violation),
+                prefix,
+            ));
+        }
     }
 
     let is_exhaustive = shared.exhaustive.load(Ordering::Relaxed);

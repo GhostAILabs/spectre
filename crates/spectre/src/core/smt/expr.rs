@@ -688,7 +688,12 @@ fn run_clone_tasks(
 }
 
 /// Pop an operand pushed by an earlier `Eval*` task.
+#[allow(clippy::expect_used)]
 fn pop<T>(vals: &mut Vec<T>) -> T {
+    // SAFETY / INVARIANT: Every `Build*` task is pushed immediately before its
+    // exact operand `Eval*` tasks in `run_clone_tasks` (and each `Clone::clone`
+    // seeds one root `Eval*` task), so LIFO execution guarantees the required
+    // value is present on `vals`.
     vals.pop().expect("clone stack underflow")
 }
 
@@ -701,7 +706,7 @@ impl Clone for IntExpr {
             &mut int_vals,
             &mut bool_vals,
         );
-        int_vals.pop().expect("clone produced no value")
+        pop(&mut int_vals)
     }
 }
 
@@ -714,7 +719,7 @@ impl Clone for BoolExpr {
             &mut int_vals,
             &mut bool_vals,
         );
-        bool_vals.pop().expect("clone produced no value")
+        pop(&mut bool_vals)
     }
 }
 

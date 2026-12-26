@@ -197,7 +197,10 @@ where
 
         handles
             .into_iter()
-            .map(|handle| handle.join().expect("parallel fuzz worker panicked"))
+            .map(|handle| match handle.join() {
+                Ok(out) => out,
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
             .collect()
     });
 
