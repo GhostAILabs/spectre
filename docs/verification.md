@@ -14,6 +14,14 @@ Proof::new(INIT, events, rules).verify(10_000).assert_ok();
 
 Use `Proof::with_ctx(init, ctx, events, rules)` for non-unit context. In Python and TypeScript, chain rules on `Machine` and call `machine.verify(10_000)`. Include valid recovery states with `verify_from_seeds` in Rust or `seeds` in the bindings.
 
+## Generating events
+
+Prefer bounded event-space generators over hand-written event lists so adding a variant or field cannot silently drop cases from a proof. All three fail closed on unbounded fields or empty domains:
+
+- **Rust**: derive `#[derive(EventSpace)]` (annotating unbounded fields such as `u32` or `String` with `#[domain(1..=3)]` or `#[domain("a", "b")]`) and pass `OrderEvent::all_events()` to `Proof::with_finite_events`.
+- **TypeScript**: `eventSpace({ Submit: { qty: [1, 2, 3], express: [true, false] }, Cancel: {} })` (pass `{ tag: "kind" }` to customize the discriminator key).
+- **Python**: `event_space(Union[Submit, Cancel], qty=range(1, 4))` (supports `Enum`/`Flag`, `bool`, `Literal`, `Optional`/`Union`, and `dataclass` types).
+
 ## Rule callbacks
 
 Each primitive takes a name and a callback. Rust and Python use the names below; TypeScript uses camelCase. Rust safety callbacks can return `bool` or `Result<(), E>` where `E: Into<String>` supplies a failure message.
