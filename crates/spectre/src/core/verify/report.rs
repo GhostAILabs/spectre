@@ -24,39 +24,59 @@ pub(crate) enum PhaseRuleScope<P> {
     ForbidEffectIn { phase: P, name: String },
 }
 
-pub(crate) fn format_debug_label(value: &impl fmt::Debug) -> String {
-    let raw = format!("{value:?}");
-    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        let mut ok = true;
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('r') => out.push('\r'),
-                    Some('t') => out.push('\t'),
-                    Some('\\') => out.push('\\'),
-                    Some('"') => out.push('"'),
-                    Some('\'') => out.push('\''),
-                    Some('0') => out.push('\0'),
-                    _ => {
-                        ok = false;
-                        break;
+fn unescape_rust_debug_str(inner: &str) -> Option<String> {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                '\'' => out.push('\''),
+                '0' => out.push('\0'),
+                'u' => {
+                    if chars.next()? != '{' {
+                        return None;
                     }
+                    let mut hex = String::with_capacity(6);
+                    loop {
+                        match chars.next()? {
+                            '}' => break,
+                            h if h.is_ascii_hexdigit() && hex.len() < 6 => hex.push(h),
+                            _ => return None,
+                        }
+                    }
+                    if hex.is_empty() {
+                        return None;
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
                 }
-            } else {
-                out.push(c);
+                _ => return None,
             }
-        }
-        if ok {
-            return out;
+        } else {
+            out.push(c);
         }
     }
-    raw.strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-        .map(str::to_owned)
-        .unwrap_or(raw)
+    Some(out)
+}
+
+pub(crate) fn format_debug_label(value: &impl fmt::Debug) -> String {
+    let raw = format!("{value:?}");
+    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        && let Some(unescaped) = unescape_rust_debug_str(inner)
+    {
+        return unescaped;
+    }
+    if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+        && let Some(unescaped) = unescape_rust_debug_str(inner)
+    {
+        return unescaped;
+    }
+    raw
 }
 
 fn format_phase_label(phase: &impl fmt::Debug) -> String {
@@ -87,7 +107,7 @@ impl<P: fmt::Debug> PhaseRuleScope<P> {
                 format!("{}:no_effects_in", format_phase_label(phase))
             }
             Self::ForbidEffectIn { phase, name } => {
-                format!("{}:{name}", format_phase_label(phase))
+                format!("forbid_effect({}):{name}", format_phase_label(phase))
             }
         }
     }

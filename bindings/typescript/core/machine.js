@@ -1701,6 +1701,33 @@ class Actor {
   }
 }
 
+function formatEventScopeLabel(ev) {
+  if (typeof ev === "string") return ev;
+  if (ev === null) return "#null";
+  if (ev === undefined) return "#undefined";
+  if (typeof ev === "boolean") return `#bool(${ev ? "true" : "false"})`;
+  if (typeof ev === "number") {
+    return `#num(${Object.is(ev, -0) ? "-0" : String(ev)})`;
+  }
+  if (typeof ev === "bigint") return `#bigint(${ev.toString()})`;
+  if (typeof ev === "symbol") {
+    return `#symbol(${ev.description === undefined ? "" : JSON.stringify(ev.description)})`;
+  }
+  if (typeof ev === "function") {
+    return `#fn(${ev.name || "anonymous"})`;
+  }
+  try {
+    return canonicalize(ev);
+  } catch (err) {
+    if (!(err instanceof TypeError)) throw err;
+    const ctorName =
+      ev && typeof ev === "object" && ev.constructor && ev.constructor.name
+        ? ev.constructor.name
+        : "Object";
+    return `#object(${ctorName})`;
+  }
+}
+
 class Machine {
   constructor(spec) {
     if (!spec || typeof spec !== "object") {
@@ -1736,15 +1763,7 @@ class Machine {
     } else if (Array.isArray(spec.events)) {
       const staticEvents = spec.events.slice();
       this._events = () => staticEvents;
-      this._staticEvents = staticEvents.map((ev) => {
-        if (typeof ev === "string") return ev;
-        if (ev === null) return "null";
-        if (ev === undefined) return "undefined";
-        if (typeof ev === "number" || typeof ev === "boolean" || typeof ev === "bigint") {
-          return String(ev);
-        }
-        return canonicalize(ev);
-      });
+      this._staticEvents = staticEvents;
     } else {
       throw new TypeError(
         "Machine: events must be a function (state) => Event[] or an array of events"
@@ -2225,7 +2244,10 @@ class Machine {
       stateKey: bridge.stateKeyFn,
       fuzzNetwork,
       classifyEvent,
-      staticEvents: this._staticEvents,
+      staticEvents:
+        this._staticEvents !== undefined
+          ? this._staticEvents.map(formatEventScopeLabel)
+          : undefined,
     });
     return hydrateReport(raw, bridge, fuzz !== undefined);
   }

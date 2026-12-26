@@ -174,4 +174,45 @@ describe("VerifyReport.scopeSummary", () => {
       "bounds: max_states=10000 max_depth=none exhaustive=true"
     );
   });
+
+  it("constructs Machine with non-canonicalizable static events (class, symbol, fn, cyclic) without throwing", () => {
+    class CustomEvent {
+      readonly tag = "custom";
+    }
+    const sym = Symbol("s");
+    const fn = () => {};
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+
+    const m = new Machine<number, unknown, never, "done">({
+      init: 0,
+      phase: () => "done",
+      terminal: () => true,
+      events: [new CustomEvent(), sym, fn, cyclic],
+      transition: (s, ev) => (ev instanceof CustomEvent ? [s + 1, []] : null),
+    });
+
+    const actor = m.actor();
+    expect(actor.step(new CustomEvent()).accepted).toBe(true);
+    expect(actor.state).toBe(1);
+
+    // Distinct primitive event types ("1", 1, 1n) produce distinct scope summaries.
+    const makePrim = (ev: unknown) =>
+      new Machine<number, unknown, never, "done">({
+        init: 0,
+        phase: () => "done",
+        terminal: () => true,
+        events: [ev],
+        transition: () => null,
+      })
+        .verify(10)
+        .scopeSummary();
+
+    const sStr = makePrim("1");
+    const sNum = makePrim(1);
+    const sBig = makePrim(1n);
+    expect(sStr).not.toBe(sNum);
+    expect(sStr).not.toBe(sBig);
+    expect(sNum).not.toBe(sBig);
+  });
 });

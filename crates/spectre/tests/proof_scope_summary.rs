@@ -295,4 +295,49 @@ fn scope_summary_edge_cases_fuzz_depth_state_key_reachability_and_escaping() {
             .scope_summary()
             .contains(r#"invariants: [" padded ", "a, b", "line1\nline2", "x[0]\\\"y"]"#)
     );
+
+    // 4. Rust Debug \u{...} escapes in string/char event & phase labels unescape cleanly.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct UnicodeState(&'static str);
+    impl HasPhase for UnicodeState {
+        type Phase = &'static str;
+        fn phase(&self) -> &'static str {
+            self.0
+        }
+        fn is_terminal(&self) -> bool {
+            true
+        }
+    }
+    struct UnicodeMachine;
+    impl Machine for UnicodeMachine {
+        type State = UnicodeState;
+        type Event = &'static str;
+        type Effect = &'static str;
+        type Ctx = ();
+        fn transition(
+            _: &UnicodeState,
+            _: &&'static str,
+            _: &(),
+        ) -> Option<(UnicodeState, Vec<&'static str>)> {
+            None
+        }
+    }
+    let uni_report = Proof::with_finite_events(
+        UnicodeState("café"),
+        ["café", "\u{1b}", "\u{2028}"],
+        RuleSet::<UnicodeMachine>::new()
+            .in_phase("café", "check", |_| true)
+            .forbid_effect_in("café", "check", |_| false),
+    )
+    .verify(10)
+    .assert_ok();
+    let uni_summary = uni_report.scope_summary();
+    assert!(
+        uni_summary.contains(r#"events: ["\u{1b}", café, "\u{2028}"]"#),
+        "unexpected unicode events summary:\n{uni_summary}"
+    );
+    assert!(
+        uni_summary.contains("phase_rules: [café:check, forbid_effect(café):check]"),
+        "unexpected phase_rules summary:\n{uni_summary}"
+    );
 }

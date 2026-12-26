@@ -604,44 +604,102 @@ fn verify_impl(
         || state_key.is_some();
 
     let assumption_names: Vec<String> = assume_rules.iter().map(|r| r.name.clone()).collect();
-    fn format_py_label(py: Python<'_>, obj: &Bound<'_, PyAny>) -> String {
+    const MAX_PY_LABEL_DEPTH: usize = 32;
+    fn write_py_label_into(
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        out: &mut String,
+        seen: &mut std::collections::HashSet<usize>,
+        depth: usize,
+        quote_strings: bool,
+    ) {
+        use std::fmt::Write as _;
         if let Ok(s) = obj.extract::<String>() {
-            return s;
+            if quote_strings {
+                let _ = write!(out, "{s:?}");
+            } else {
+                out.push_str(&s);
+            }
+            return;
         }
         if obj.is_none() {
-            return "None".to_owned();
+            out.push_str("None");
+            return;
         }
         if let Ok(b) = obj.extract::<bool>() {
-            return if b { "True" } else { "False" }.to_owned();
+            out.push_str(if b { "True" } else { "False" });
+            return;
         }
         if let Ok(i) = obj.extract::<i128>() {
-            return i.to_string();
+            let _ = write!(out, "{i}");
+            return;
         }
+        if depth >= MAX_PY_LABEL_DEPTH {
+            out.push_str("<max_depth>");
+            return;
+        }
+        let ptr = obj.as_ptr() as usize;
         if let Ok(tuple) = obj.cast::<pyo3::types::PyTuple>() {
-            let parts: Vec<String> = tuple
-                .iter()
-                .map(|item| format_py_label(py, &item))
-                .collect();
-            let formatted = parts
-                .iter()
-                .map(|part| format!("{part:?}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let suffix = if parts.len() == 1 { "," } else { "" };
-            return format!("({formatted}{suffix})");
+            if !seen.insert(ptr) {
+                out.push_str("<cycle>");
+                return;
+            }
+            out.push('(');
+            for (idx, item) in tuple.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                write_py_label_into(py, &item, out, seen, depth + 1, true);
+            }
+            if tuple.len() == 1 {
+                out.push(',');
+            }
+            out.push(')');
+            seen.remove(&ptr);
+            return;
+        }
+        if let Ok(list) = obj.cast::<pyo3::types::PyList>() {
+            if !seen.insert(ptr) {
+                out.push_str("<cycle>");
+                return;
+            }
+            out.push('[');
+            for (idx, item) in list.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                write_py_label_into(py, &item, out, seen, depth + 1, true);
+            }
+            out.push(']');
+            seen.remove(&ptr);
+            return;
         }
         if let Ok(dict) = obj.cast::<pyo3::types::PyDict>() {
-            let mut entries: Vec<(String, String)> = dict
-                .iter()
-                .map(|(k, v)| (format_py_label(py, &k), format_py_label(py, &v)))
-                .collect();
+            if !seen.insert(ptr) {
+                out.push_str("<cycle>");
+                return;
+            }
+            let mut entries: Vec<(String, String)> = Vec::with_capacity(dict.len());
+            for (k, v) in dict.iter() {
+                let mut k_buf = String::new();
+                write_py_label_into(py, &k, &mut k_buf, seen, depth + 1, true);
+                let mut v_buf = String::new();
+                write_py_label_into(py, &v, &mut v_buf, seen, depth + 1, true);
+                entries.push((k_buf, v_buf));
+            }
             entries.sort();
-            let formatted = entries
-                .iter()
-                .map(|(k, v)| format!("{k:?}: {v:?}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return format!("{{{formatted}}}");
+            out.push('{');
+            for (idx, (k, v)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(k);
+                out.push_str(": ");
+                out.push_str(v);
+            }
+            out.push('}');
+            seen.remove(&ptr);
+            return;
         }
         if let Ok(enum_mod) = py.import("enum")
             && let Ok(enum_cls) = enum_mod.getattr("Enum")
@@ -653,11 +711,12 @@ fn verify_impl(
                 .qualname()
                 .and_then(|q| q.extract::<String>())
                 .unwrap_or_default();
-            return if type_name.is_empty() {
-                name
+            if type_name.is_empty() {
+                out.push_str(&name);
             } else {
-                format!("{type_name}.{name}")
-            };
+                let _ = write!(out, "{type_name}.{name}");
+            }
+            return;
         }
         let uses_default_repr = py
             .import("builtins")
@@ -672,17 +731,26 @@ fn verify_impl(
             && let Ok(r) = obj.repr()
             && let Ok(raw) = r.extract::<String>()
         {
-            return raw
+            let stripped = raw
                 .strip_prefix('\'')
                 .and_then(|s| s.strip_suffix('\''))
                 .or_else(|| raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
-                .map(str::to_owned)
-                .unwrap_or(raw);
+                .unwrap_or(&raw);
+            out.push_str(stripped);
+            return;
         }
-        obj.get_type()
+        let fallback = obj
+            .get_type()
             .qualname()
             .and_then(|q| q.extract::<String>())
-            .unwrap_or_else(|_| "<phase>".to_owned())
+            .unwrap_or_else(|_| "<phase>".to_owned());
+        out.push_str(&fallback);
+    }
+    fn format_py_label(py: Python<'_>, obj: &Bound<'_, PyAny>) -> String {
+        let mut out = String::new();
+        let mut seen = std::collections::HashSet::new();
+        write_py_label_into(py, obj, &mut out, &mut seen, 0, false);
+        out
     }
     let py_phase_label =
         |val: InternedVal| -> String { format_py_label(py, ctx.get_py(py, val).bind(py)) };
@@ -736,7 +804,11 @@ fn verify_impl(
         scope_phase_rules.push(format!("{}:no_effects_in", py_phase_label(phase_val)));
     }
     for r in &forbid_effect_in_interned {
-        scope_phase_rules.push(format!("{}:{}", py_phase_label(r.phase), r.name));
+        scope_phase_rules.push(format!(
+            "forbid_effect({}):{}",
+            py_phase_label(r.phase),
+            r.name
+        ));
     }
     let mut scope_meta = crate::report::PyScopeMeta {
         max_states,

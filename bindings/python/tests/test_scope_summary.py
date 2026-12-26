@@ -195,6 +195,52 @@ class TestScopeSummary(unittest.TestCase):
         self.assertIn("DefaultReprPhase:at_start", summary)
         self.assertIn("RaisingReprPhase:at_end", summary)
 
+        # 5. Cyclic dict events and deeply nested containers never overflow stack or blow up memory.
+        cyclic = {}
+        cyclic["self"] = cyclic
+        cyclic_m = spectre.Machine(
+            init=0,
+            phase=lambda _s: "done",
+            terminal=lambda _s: True,
+            events=[cyclic],
+            transition=lambda _s, _e: None,
+        )
+        cyclic_summary = cyclic_m.verify(0).scope_summary()
+        self.assertIn("<cycle>", cyclic_summary)
+
+        nested = "leaf"
+        for _ in range(36):
+            nested = (nested,)
+        nested_m = spectre.Machine(
+            init=0,
+            phase=lambda _s: "done",
+            terminal=lambda _s: True,
+            events=[nested],
+            transition=lambda _s, _e: None,
+        )
+        nested_summary = nested_m.verify(0).scope_summary()
+        self.assertIn("<max_depth>", nested_summary)
+
+        # 6. Tuple element type distinctions: (None,) != ("None",).
+        m_none = spectre.Machine(
+            init=0,
+            phase=lambda _s: "done",
+            terminal=lambda _s: True,
+            events=[(None,)],
+            transition=lambda _s, _e: None,
+        )
+        m_none_str = spectre.Machine(
+            init=0,
+            phase=lambda _s: "done",
+            terminal=lambda _s: True,
+            events=[("None",)],
+            transition=lambda _s, _e: None,
+        )
+        self.assertNotEqual(
+            m_none.verify(10).scope_summary(),
+            m_none_str.verify(10).scope_summary(),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
