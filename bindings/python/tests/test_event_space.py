@@ -506,9 +506,31 @@ class TestEventSpace(unittest.TestCase):
         class TaggedArray(array.array):
             pass
 
-        td_evs = event_space(Q, val=[TaggedDeque([1], "a"), TaggedDeque([2], "a")])
-        self.assertEqual(len(td_evs), 2)
-        self.assertEqual([list(e.val) for e in td_evs], [[1], [2]])
+        td_evs = event_space(
+            Q, val=[TaggedDeque([1], "a"), TaggedDeque([2], "a"), TaggedDeque([1], "b")]
+        )
+        self.assertEqual(len(td_evs), 3)
+        self.assertEqual(
+            [(list(e.val), e.val.tag) for e in td_evs],
+            [([1], "a"), ([2], "a"), ([1], "b")],
+        )
+
+        # Set subclass overriding __iter__ still hashes true underlying membership
+        class SilentSet(set):
+            def __iter__(self):
+                return iter(())
+
+        self.assertEqual(len(event_space(Q, val=[SilentSet([1]), SilentSet([2])])), 2)
+
+        # C-backed dataclass with compare=False preserves distinct instances
+        @dataclass
+        class ErrEvent(ValueError):
+            code: int
+            detail: str = field(compare=False)
+
+        err_evs = event_space(Q, val=[ErrEvent(1, "a"), ErrEvent(1, "b")])
+        self.assertEqual(len(err_evs), 2)
+        self.assertEqual([e.val.detail for e in err_evs], ["a", "b"])
 
         ta1 = TaggedArray("i", [1])
         ta1.tag = "a"  # type: ignore[attr-defined]

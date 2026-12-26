@@ -69,16 +69,25 @@ def _has_opaque_c_state(cls: type[Any], allowed_base: type[Any] = object) -> boo
         if parent is None:
             continue
         slots = base.__dict__.get("__slots__")
-        if slots is None:
-            extra_ptrs = (
-                (1 if parent.__dictoffset__ == 0 and base.__dictoffset__ > 0 else 0)
-                + (1 if parent.__weakrefoffset__ == 0 and base.__weakrefoffset__ > 0 else 0)
-            )
-        else:
-            extra_ptrs = 1 if isinstance(slots, str) else len(tuple(slots))
+        slot_ptrs = 0 if slots is None else (1 if isinstance(slots, str) else len(tuple(slots)))
+        extra_ptrs = (
+            slot_ptrs
+            + (1 if parent.__dictoffset__ == 0 and base.__dictoffset__ > 0 else 0)
+            + (1 if parent.__weakrefoffset__ == 0 and base.__weakrefoffset__ > 0 else 0)
+        )
         if base.__basicsize__ > parent.__basicsize__ + extra_ptrs * _PTR_SIZE:
             return True
     return False
+
+
+def _identity_digest(
+    item: Any,
+    type_id: bytes,
+    obj_id: int,
+    keepalive: list[Any],
+) -> bytes:
+    keepalive.append(item)
+    return _hash_bytes(b"identity", type_id, obj_id.to_bytes(8, "little"))
 
 
 def _opaque_digest(
@@ -89,6 +98,14 @@ def _opaque_digest(
     opaque_ids: dict[tuple[type[Any], Any], int],
     keepalive: list[Any],
 ) -> bytes:
+    # Only deduplicate via Python equality when the object has no Python-level
+    # __dict__ or __slots__ (e.g. immutable stdlib value types like Decimal, UUID).
+    # C-backed subclasses with attributes/slots/dataclass fields are kept distinct
+    # by identity so subclass state is never silently dropped by base __eq__.
+    item_dict = getattr(item, "__dict__", None)
+    slot_names = _iter_slots(item_type) if item_type.__module__ != "builtins" else ()
+    if (isinstance(item_dict, dict) and item_dict) or slot_names or dataclasses.is_dataclass(item):
+        return _identity_digest(item, type_id, obj_id, keepalive)
     try:
         opaque_key = (item_type, item)
         oid = opaque_ids.get(opaque_key)
@@ -97,8 +114,7 @@ def _opaque_digest(
             opaque_ids[opaque_key] = oid
         return _hash_bytes(b"opaque", type_id, oid.to_bytes(8, "little"))
     except TypeError:
-        keepalive.append(item)
-        return _hash_bytes(b"unhashable", type_id, obj_id.to_bytes(8, "little"))
+        return _identity_digest(item, type_id, obj_id, keepalive)
 
 
 def _finish_builtin_digest(
@@ -116,7 +132,7 @@ def _finish_builtin_digest(
     if item_type is builtin_base:
         return base
     if _has_opaque_c_state(item_type, builtin_base):
-        return _opaque_digest(item, item_type, type_id, obj_id, opaque_ids, keepalive)
+        return _identity_digest(item, type_id, obj_id, keepalive)
     return _hash_bytes(
         b"sub",
         base,
@@ -296,8 +312,11 @@ def _structural_digest(
                 base, item, item_type, dict, type_id, obj_id, memo, active, opaque_ids, keepalive
             )
         elif isinstance(item, (set, frozenset)):
+            raw_iter = (
+                frozenset.__iter__(item) if isinstance(item, frozenset) else set.__iter__(item)
+            )
             elem_digests = sorted(
-                _structural_digest(x, memo, active, opaque_ids, keepalive) for x in item
+                _structural_digest(x, memo, active, opaque_ids, keepalive) for x in raw_iter
             )
             base = _hash_bytes(b"set", type_id, *elem_digests)
             builtin_set_base = frozenset if isinstance(item, frozenset) else set
