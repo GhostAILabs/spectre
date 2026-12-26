@@ -153,6 +153,7 @@ pub use util::verify::graph;
 /// Not public API: exempt from semver and may change in any release.
 #[doc(hidden)]
 pub mod __private {
+    pub use crate::core::event_space::{DomainPushFallback, DomainPushUnique, DomainVec};
     pub use crate::core::sampling::select_weighted_event;
     #[cfg(feature = "smt")]
     pub use crate::core::smt::internal::{RawSmtProof, SymBool, SymInt};

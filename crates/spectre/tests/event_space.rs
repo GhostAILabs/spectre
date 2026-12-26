@@ -240,9 +240,18 @@ impl EventSpace for NonClonePayload {
 }
 
 #[derive(Debug, PartialEq, Eq, EventSpace)]
-enum GenericEdgeCases<T, U: From<&'static str> + PartialEq> {
+enum GenericEdgeCases<T, U: From<&'static str>> {
     SingleNonClone(T),
     MultiWithDomain(#[domain("x", "y")] U, bool),
+}
+
+#[derive(Debug, Clone)]
+struct NonPartialEq(u8);
+
+#[derive(Debug, Clone, EventSpace)]
+struct NonPartialEqDomainEvent {
+    #[domain(NonPartialEq(1), NonPartialEq(2))]
+    val: NonPartialEq,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, EventSpace)]
@@ -290,6 +299,11 @@ fn generic_bounds_are_minimal_and_overlapping_domains_dedup() {
             OverlapDomains::MixedLits(2),
         ]
     );
+
+    let non_eq = NonPartialEqDomainEvent::all_events();
+    assert_eq!(non_eq.len(), 2);
+    assert_eq!(non_eq[0].val.0, 1);
+    assert_eq!(non_eq[1].val.0, 2);
 }
 
 #[test]

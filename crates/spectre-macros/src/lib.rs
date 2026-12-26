@@ -829,12 +829,13 @@ fn build_field_domain(field: &syn::Field) -> syn::Result<TokenStream2> {
                 if multi_item {
                     stmts.push(quote! {
                         {
+                            #[allow(unused_imports)]
+                            use ::spectre::__private::{DomainPushFallback as _, DomainPushUnique as _};
                             let mut __range_any = false;
+                            let mut __dom_push = ::spectre::__private::DomainVec(&mut __tmp);
                             for __item in #range {
                                 __range_any = true;
-                                if !__tmp.contains(&__item) {
-                                    __tmp.push(__item);
-                                }
+                                (&mut __dom_push).push_domain(__item);
                             }
                             assert!(
                                 __range_any,
@@ -863,10 +864,11 @@ fn build_field_domain(field: &syn::Field) -> syn::Result<TokenStream2> {
                 if multi_item {
                     stmts.push(quote! {
                         {
+                            #[allow(unused_imports)]
+                            use ::spectre::__private::{DomainPushFallback as _, DomainPushUnique as _};
                             let __item: #field_ty = #item_expr;
-                            if !__tmp.contains(&__item) {
-                                __tmp.push(__item);
-                            }
+                            let mut __dom_push = ::spectre::__private::DomainVec(&mut __tmp);
+                            (&mut __dom_push).push_domain(__item);
                         }
                     });
                 } else {

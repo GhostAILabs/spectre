@@ -75,6 +75,42 @@ impl<T: EventSpace> EventSpace for Option<T> {
     }
 }
 
+/// Internal helper for `#[derive(EventSpace)]` that deduplicates `#[domain(...)]`
+/// values in first-occurrence order whenever `T: PartialEq`, and falls back to
+/// plain insertion when `T` does not implement `PartialEq`.
+#[doc(hidden)]
+pub struct DomainVec<'a, T>(pub &'a mut Vec<T>);
+
+/// Autoref-specialization primary trait for `DomainVec` when `T: PartialEq`.
+#[doc(hidden)]
+pub trait DomainPushUnique<T> {
+    /// Pushes `value` if not already present.
+    fn push_domain(&mut self, value: T);
+}
+
+impl<T: PartialEq> DomainPushUnique<T> for DomainVec<'_, T> {
+    #[inline]
+    fn push_domain(&mut self, value: T) {
+        if !self.0.contains(&value) {
+            self.0.push(value);
+        }
+    }
+}
+
+/// Autoref-specialization fallback trait for `DomainVec` when `T` is not `PartialEq`.
+#[doc(hidden)]
+pub trait DomainPushFallback<T> {
+    /// Pushes `value` directly without requiring `PartialEq`.
+    fn push_domain(&mut self, value: T);
+}
+
+impl<T> DomainPushFallback<T> for &mut DomainVec<'_, T> {
+    #[inline]
+    fn push_domain(&mut self, value: T) {
+        self.0.push(value);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::EventSpace;
