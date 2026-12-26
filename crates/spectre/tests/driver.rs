@@ -156,12 +156,12 @@ fn standalone_actor_step_advances_state_and_reports_outcome() {
 
     let outcome = actor.step(&JobEvent::Step(1));
     assert!(outcome.accepted);
-    assert_eq!(outcome.effects, vec![JobEffect::EmitFollowUp(1)]);
+    assert_eq!(outcome.effects.into_vec(), vec![JobEffect::EmitFollowUp(1)]);
     assert_eq!(actor.state().count, 2);
 
     let outcome = actor.step(&JobEvent::Step(1));
     assert!(outcome.accepted);
-    assert_eq!(outcome.effects, vec![JobEffect::NotifyDone(3)]);
+    assert_eq!(outcome.effects.into_vec(), vec![JobEffect::NotifyDone(3)]);
     assert!(actor.is_terminal());
     assert_eq!(actor.phase(), JobPhase::Done);
 
@@ -178,6 +178,187 @@ fn standalone_actor_step_advances_state_and_reports_outcome() {
             done: true
         }
     );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "unhandled effect")]
+fn dropping_unhandled_pending_effects_panics_in_debug() {
+    let mut actor = Actor::<JobMachine>::standalone(
+        JobState {
+            count: 0,
+            done: false,
+        },
+        5,
+    );
+    let _ = actor.step(&JobEvent::Step(1)).accepted;
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "unhandled effect")]
+fn inspecting_pending_effects_without_consuming_still_panics_in_debug() {
+    let mut actor = Actor::<JobMachine>::standalone(
+        JobState {
+            count: 0,
+            done: false,
+        },
+        5,
+    );
+    let outcome = actor.step(&JobEvent::Step(1));
+    assert!(outcome.accepted);
+    assert!(!outcome.effects.is_empty());
+    assert_eq!(outcome.effects.len(), 1);
+    assert_eq!(outcome.effects.as_slice(), &[JobEffect::EmitFollowUp(1)]);
+    // Dropped without consuming or ignoring -> must panic.
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "unhandled effect")]
+fn dropping_unhandled_cloned_pending_effects_panics_in_debug() {
+    let mut actor = Actor::<JobMachine>::standalone(
+        JobState {
+            count: 0,
+            done: false,
+        },
+        5,
+    );
+    let outcome = actor.step(&JobEvent::Step(1));
+    let cloned = outcome.clone();
+    assert_eq!(outcome, cloned);
+    outcome.effects.ignore();
+    // `cloned` still holds unhandled effects -> must panic on drop.
+    drop(cloned);
+}
+
+#[test]
+fn pending_effects_empty_and_consumption_methods_never_panic() {
+    let mut actor = Actor::<JobMachine>::standalone(
+        JobState {
+            count: 0,
+            done: false,
+        },
+        20,
+    );
+
+    // Accepted transition with empty effects never panics when dropped directly.
+    assert!(actor.step(&JobEvent::Tick).accepted);
+
+    // `into_vec`
+    let out = actor.step(&JobEvent::Step(1));
+    assert_eq!(out.effects.len(), 1);
+    assert_eq!(out.effects.as_slice(), &[JobEffect::EmitFollowUp(1)]);
+    assert_eq!(out.effects.into_vec(), vec![JobEffect::EmitFollowUp(1)]);
+
+    // `into_iter`
+    let mut iter_seen = Vec::new();
+    for fx in actor.step(&JobEvent::Step(1)).effects {
+        iter_seen.push(fx);
+    }
+    assert_eq!(iter_seen, vec![JobEffect::EmitFollowUp(1)]);
+
+    // `handle_each`
+    let mut handled_seen = Vec::new();
+    actor
+        .step(&JobEvent::Step(1))
+        .effects
+        .handle_each(|fx| handled_seen.push(fx));
+    assert_eq!(handled_seen, vec![JobEffect::EmitFollowUp(1)]);
+
+    // `drain` + `clone` after drain
+    let mut drained_out = actor.step(&JobEvent::Step(1));
+    let drained: Vec<_> = drained_out.effects.drain().collect();
+    assert_eq!(drained, vec![JobEffect::EmitFollowUp(1)]);
+    assert!(drained_out.effects.is_empty());
+    let cloned_empty = drained_out.clone();
+    assert!(cloned_empty.effects.is_empty());
+
+    // `ignore` & `StepOutcome::ignore_effects` & `StepOutcome::into_effects`
+    let ignored = actor.step(&JobEvent::Step(1));
+    assert!(ignored.accepted);
+    ignored.effects.ignore();
+
+    assert!(actor.step(&JobEvent::Step(1)).ignore_effects());
+    assert_eq!(
+        actor.step(&JobEvent::Step(1)).into_effects(),
+        vec![JobEffect::EmitFollowUp(1)]
+    );
+
+    // `Clone` + `PartialEq` + `Debug` when both original and clone are handled.
+    let o1 = actor.step(&JobEvent::Step(1));
+    let o2 = o1.clone();
+    assert_eq!(o1, o2);
+    assert!(format!("{:?}", o1.effects).contains("EmitFollowUp"));
+    o1.effects.ignore();
+    o2.effects.ignore();
+
+    // Unwinding during an unrelated panic must not double-panic in `PendingEffects::drop`.
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _unhandled = actor.step(&JobEvent::Step(1));
+        panic!("original panic");
+    }));
+    let err = unwind.expect_err("inner panic should unwind cleanly");
+    assert_eq!(err.downcast_ref::<&str>(), Some(&"original panic"));
+
+    // Rejected transition (empty effects) never panics when dropped directly.
+    let mut terminal_actor = Actor::<JobMachine>::standalone(
+        JobState {
+            count: 3,
+            done: true,
+        },
+        3,
+    );
+    assert!(!terminal_actor.step(&JobEvent::Tick).accepted);
+}
+
+#[test]
+fn actor_step_with_handles_effects_inline_for_standalone_and_driven_actors() {
+    // 1. Standalone actor
+    let mut actor = Actor::<JobMachine>::standalone(
+        JobState {
+            count: 0,
+            done: false,
+        },
+        3,
+    );
+    let mut seen = Vec::new();
+
+    // Accepted with no effects
+    assert!(actor.step_with(JobEvent::Tick, |fx| seen.push(fx)));
+    assert_eq!(actor.state().count, 1);
+    assert!(seen.is_empty());
+
+    // Accepted with effect
+    assert!(actor.step_with(JobEvent::Step(1), |fx| seen.push(fx)));
+    assert_eq!(actor.state().count, 2);
+    assert_eq!(seen, vec![JobEffect::EmitFollowUp(1)]);
+
+    // Accepted reaching terminal with effect
+    assert!(actor.step_with(JobEvent::Step(1), |fx| seen.push(fx)));
+    assert!(actor.is_terminal());
+    assert_eq!(
+        seen,
+        vec![JobEffect::EmitFollowUp(1), JobEffect::NotifyDone(3)]
+    );
+
+    // Rejected transition does not mutate state or invoke callback
+    assert!(!actor.step_with(JobEvent::Tick, |fx| seen.push(fx)));
+    assert_eq!(seen.len(), 2);
+
+    // 2. Driver-backed actor (`Actor<M, D>`) also supports `step_with`
+    let mut driven = Actor::<JobMachine, _>::new(
+        JobState {
+            count: 0,
+            done: false,
+        },
+        2,
+        ScriptedDriver::new([]),
+    );
+    let mut driven_seen = Vec::new();
+    assert!(driven.step_with(JobEvent::Step(2), |fx| driven_seen.push(fx)));
+    assert!(driven.is_terminal());
+    assert_eq!(driven_seen, vec![JobEffect::NotifyDone(2)]);
 }
 
 #[test]

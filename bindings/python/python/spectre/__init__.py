@@ -177,6 +177,14 @@ class AsyncioDriver:
         self._state = next_state
         return StepOutcome(True, next_state, effects_list)
 
+    def step_with(self, event: Any, on_effect: Callable[[Any], Any]) -> bool:
+        if not callable(on_effect):
+            raise TypeError("AsyncioDriver.step_with: on_effect must be callable")
+        outcome = self.step(event)
+        for effect in outcome.effects:
+            on_effect(effect)
+        return outcome.accepted
+
     def on_tick(
         self,
         interval_seconds: float,
@@ -438,6 +446,14 @@ class Actor:
         self._state = next_state
         self._record_trace(event)
         return StepOutcome(True, next_state, effects_list)
+
+    def step_with(self, event: Any, on_effect: Callable[[Any], Any]) -> bool:
+        if not callable(on_effect):
+            raise TypeError("Actor.step_with: on_effect must be callable")
+        outcome = self.step(event)
+        for effect in outcome.effects:
+            on_effect(effect)
+        return outcome.accepted
 
     def preview(self, event: Any) -> Preview:
         if self._core is not None:

@@ -158,7 +158,7 @@ fn actor_standalone_step_and_driver_into_future() {
     let out = a1.step(&Event::Retry);
     assert!(out.accepted);
     assert_eq!(*a1.state(), Job::Running(1));
-    assert_eq!(out.effects, vec![DriverEffect::NextRetry]);
+    assert_eq!(out.effects.into_vec(), vec![DriverEffect::NextRetry]);
     let done = a1.step(&Event::Finish);
     assert!(done.accepted);
     assert!(done.effects.is_empty());
