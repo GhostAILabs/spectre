@@ -103,4 +103,52 @@ mod tests {
             "expected max bucket load <= 16 for shifted keys, got {max_load}"
         );
     }
+
+    #[test]
+    fn write_methods_and_xor_mixing_are_distinct() {
+        let hash_bytes = |b: &[u8]| {
+            let mut h = FxHasher::default();
+            h.write(b);
+            h.finish()
+        };
+        assert_ne!(
+            hash_bytes(b"abcdefghijklmno"),
+            hash_bytes(b"abcdefghijklmnp")
+        );
+        assert_ne!(hash_bytes(b"abcd"), hash_bytes(b"abce"));
+        assert_ne!(hash_bytes(b"ab"), hash_bytes(b"ac"));
+        assert_ne!(hash_bytes(b"a"), hash_bytes(b"b"));
+
+        let mut hu8_a = FxHasher::default();
+        hu8_a.write_u8(1);
+        let mut hu8_b = FxHasher::default();
+        hu8_b.write_u8(2);
+        assert_ne!(hu8_a.finish(), hu8_b.finish());
+
+        let mut hu16_a = FxHasher::default();
+        hu16_a.write_u16(0x0102);
+        let mut hu16_b = FxHasher::default();
+        hu16_b.write_u16(0x0103);
+        assert_ne!(hu16_a.finish(), hu16_b.finish());
+
+        let mut hu32_a = FxHasher::default();
+        hu32_a.write_u32(0x1234_5678);
+        let mut hu32_b = FxHasher::default();
+        hu32_b.write_u32(0x1234_5679);
+        assert_ne!(hu32_a.finish(), hu32_b.finish());
+
+        let mut husize_a = FxHasher::default();
+        husize_a.write_usize(10);
+        let mut husize_b = FxHasher::default();
+        husize_b.write_usize(11);
+        assert_ne!(husize_a.finish(), husize_b.finish());
+
+        // Repeated all-ones words must still mix rather than saturating.
+        let mut h_two_max = FxHasher::default();
+        h_two_max.write_u64(u64::MAX);
+        h_two_max.write_u64(u64::MAX);
+        let mut h_one_max = FxHasher::default();
+        h_one_max.write_u64(u64::MAX);
+        assert_ne!(h_two_max.finish(), h_one_max.finish());
+    }
 }

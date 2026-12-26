@@ -286,3 +286,28 @@ where
     };
     Ok((report, acc.phases, diag))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{SplitMix64, iteration_seed};
+
+    #[test]
+    fn splitmix64_and_iteration_seed_match_reference() {
+        let mut rng = SplitMix64::new(0);
+        let first = rng.next_u64();
+        let second = rng.next_u64();
+        assert_eq!(first, 0xe220_a839_7b1d_cdaf);
+        assert_eq!(second, 0x6e78_9e6a_a1b9_65f4);
+        assert_eq!(iteration_seed(0, 1), first);
+        assert_eq!(iteration_seed(0, 2), second);
+
+        let mut rng_idx = SplitMix64::new(42);
+        let mut seen = [false; 7];
+        for _ in 0..64 {
+            let idx = rng_idx.gen_index(7);
+            assert!(idx < 7);
+            seen[idx] = true;
+        }
+        assert!(seen.iter().all(|&v| v), "gen_index should cover 0..7");
+    }
+}
