@@ -37,6 +37,8 @@ registerSmtTypes({ SmtValue, SmtEnumClass, SmtBoolClass, SmtIntField });
 const { createSystemModule } = require("./core/system.js");
 const { Network, System } = createSystemModule({ Machine, canonicalize });
 
+const { eventSpace } = require("./core/event_space.js");
+
 const { createNetworkPresets } = require("./util/network.js");
 const util = createNetworkPresets({ Network });
 
@@ -53,6 +55,7 @@ module.exports = {
   Actor,
   Network,
   System,
+  eventSpace,
   util,
   checkLockOrder,
   SmtProof,
