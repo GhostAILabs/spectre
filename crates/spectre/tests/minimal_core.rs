@@ -20,7 +20,7 @@ fn standalone_actor_commits_accepted_steps_and_ignores_rejected_ones() {
     let mut actor = Actor::<Count>::standalone(N(0), ());
     let accepted = actor.step(&2);
     assert!(accepted.accepted);
-    assert_eq!(accepted.effects, vec![2]);
+    assert_eq!(accepted.effects.into_vec(), vec![2]);
     assert!(!actor.is_terminal());
 
     let rejected = actor.step(&2);
@@ -28,7 +28,9 @@ fn standalone_actor_commits_accepted_steps_and_ignores_rejected_ones() {
     assert!(rejected.effects.is_empty());
     assert_eq!(actor.state(), &N(2), "rejected step must not change state");
 
-    assert!(actor.step(&1).accepted);
+    let final_step = actor.step(&1);
+    assert!(final_step.accepted);
+    assert_eq!(final_step.effects.into_vec(), vec![3]);
     assert!(actor.is_terminal());
     assert_eq!(actor.into_state(), N(3));
 }

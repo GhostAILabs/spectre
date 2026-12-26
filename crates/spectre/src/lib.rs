@@ -57,7 +57,7 @@
 //! let outcome = actor.step(&Event::Unlock);
 //! assert!(outcome.accepted);
 //! assert_eq!(actor.state(), &Door::Open);
-//! assert_eq!(outcome.effects, vec!["beep"]);
+//! assert_eq!(outcome.effects.into_vec(), vec!["beep"]);
 //! ```
 
 //!
@@ -90,7 +90,7 @@ pub mod util;
 pub mod driver;
 pub use core::system;
 
-pub use core::driver::{Actor, Driver, DriverError, StepOutcome};
+pub use core::driver::{Actor, Driver, DriverError, PendingEffects, StepOutcome};
 pub use core::machine::{HasPhase, Machine, MachinePhase};
 pub use core::system::{
     Envelope, Network, NodeState, System, SystemContext, SystemEvent, SystemState,
@@ -99,7 +99,7 @@ pub use core::system::{
 /// Common imports for defining, composing, and verifying Spectre state machines.
 pub mod prelude {
     pub use crate::System;
-    pub use crate::core::driver::{Actor, Driver, DriverError, StepOutcome};
+    pub use crate::core::driver::{Actor, Driver, DriverError, PendingEffects, StepOutcome};
     pub use crate::core::machine::{HasPhase, Machine, MachinePhase};
     pub use crate::core::system::{
         Envelope, Network, NodeState, SystemContext, SystemEvent, SystemState,
@@ -222,10 +222,10 @@ pub mod __private {
 /// let mut actor = Actor::<JobMachine>::standalone(JobPhase::Pending, ());
 /// let s1 = actor.step(&JobEvent::Start);
 /// assert!(s1.accepted);
-/// assert_eq!(s1.effects, vec!["started"]);
+/// assert_eq!(s1.effects.into_vec(), vec!["started"]);
 /// let s2 = actor.step(&JobEvent::Finish);
 /// assert!(s2.accepted);
-/// assert_eq!(s2.effects, vec!["done"]);
+/// assert_eq!(s2.effects.into_vec(), vec!["done"]);
 /// let s3 = actor.step(&JobEvent::Start);
 /// assert!(!s3.accepted);
 /// assert!(s3.effects.is_empty());
@@ -399,11 +399,11 @@ mod phase_transitions_tests {
         let mut actor = Actor::<OrderMachine>::standalone(OrderPhase::Draft, ());
         let r1 = actor.step(&OrderEvent::Activate);
         assert!(r1.accepted);
-        assert_eq!(r1.effects, vec!["activated"]);
+        assert_eq!(r1.effects.into_vec(), vec!["activated"]);
         assert_eq!(actor.state(), &OrderPhase::Active);
         let r2 = actor.step(&OrderEvent::Complete);
         assert!(r2.accepted);
-        assert_eq!(r2.effects, vec!["completed"]);
+        assert_eq!(r2.effects.into_vec(), vec!["completed"]);
         assert_eq!(actor.state(), &OrderPhase::Completed);
         // Terminal phase stays immutable and emits no effects (rejected).
         let r3 = actor.step(&OrderEvent::Cancel);
@@ -415,7 +415,7 @@ mod phase_transitions_tests {
         let mut cancelled = Actor::<OrderMachine>::standalone(OrderPhase::Draft, ());
         let c1 = cancelled.step(&OrderEvent::Cancel);
         assert!(c1.accepted);
-        assert_eq!(c1.effects, vec!["cancelled"]);
+        assert_eq!(c1.effects.into_vec(), vec!["cancelled"]);
         let c2 = cancelled.step(&OrderEvent::Activate);
         assert!(!c2.accepted);
         assert!(c2.effects.is_empty());
@@ -427,11 +427,11 @@ mod phase_transitions_tests {
         let mut actor = Actor::<ToggleMachine>::standalone(TogglePhase::Off, 7);
         let t1 = actor.step(&());
         assert!(t1.accepted);
-        assert_eq!(t1.effects, vec![1]);
+        assert_eq!(t1.effects.into_vec(), vec![1]);
         assert_eq!(actor.state(), &TogglePhase::On);
         let t2 = actor.step(&());
         assert!(t2.accepted);
-        assert_eq!(t2.effects, vec![7]);
+        assert_eq!(t2.effects.into_vec(), vec![7]);
         assert_eq!(actor.state(), &TogglePhase::Off);
     }
 }

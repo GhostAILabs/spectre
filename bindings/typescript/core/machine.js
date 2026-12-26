@@ -1552,6 +1552,17 @@ class Actor {
     return { accepted, state: next, effects };
   }
 
+  stepWith(event, onEffect) {
+    if (typeof onEffect !== "function") {
+      throw new TypeError("Actor.stepWith: onEffect must be a function");
+    }
+    const { accepted, effects } = this.step(event);
+    for (let i = 0; i < effects.length; i++) {
+      onEffect(effects[i]);
+    }
+    return accepted;
+  }
+
   preview(event) {
     const { accepted, next, effects } = this._evaluate(event);
     return {

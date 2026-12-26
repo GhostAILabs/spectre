@@ -395,7 +395,7 @@ fn main() {
             "{ev:?} -> phase={:?} store={:?} effects={:?}",
             actor.state().phase(),
             actor.state().store,
-            out.effects
+            out.effects.into_vec()
         );
     }
 }

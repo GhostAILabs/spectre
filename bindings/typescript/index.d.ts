@@ -353,6 +353,7 @@ export class Actor<
   readonly pendingEffects: Fx[];
   readonly pendingEvents: E[];
   step(event: E): StepOutcome<S, Fx>;
+  stepWith(event: E, onEffect: (effect: Fx) => void): boolean;
   preview(event: E): PreviewOutcome<S, Fx, E>;
   commit(preview: PreviewOutcome<S, Fx, E>): void;
   rollback(prevState: S): void;

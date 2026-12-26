@@ -405,8 +405,7 @@ fn main() {
         let out = actor.step(&ev);
         for fx in out.effects {
             if matches!(fx, Fx::Charge(_)) {
-                let auth = actor.step(&AuthOk);
-                assert!(auth.accepted);
+                assert!(actor.step(&AuthOk).ignore_effects());
             }
         }
         println!("{ev:?} -> {:?}", actor.state());

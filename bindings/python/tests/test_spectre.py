@@ -1048,6 +1048,53 @@ class TestAsyncioDriver(unittest.IsolatedAsyncioTestCase):
             {"count": 5, "target": 5, "done": True},
         )
 
+    def test_step_with_handles_effects_in_order_skips_rejected_and_validates_callable(self):
+        def transition(state: dict, ev: str):
+            if state["closed"] or ev == "ignored":
+                return None
+            nxt = dict(state)
+            if ev == "noop":
+                nxt["n"] += 1
+                return nxt, []
+            if ev == "burst":
+                nxt["n"] += 1
+                return nxt, ["first", "second", "third"]
+            if ev == "close":
+                nxt["closed"] = True
+                return nxt, ["closing"]
+            return None
+
+        driver = spectre.AsyncioDriver({"n": 0, "closed": False}, transition)
+        seen: list[str] = []
+
+        # Accepted with no effects
+        self.assertTrue(driver.step_with("noop", seen.append))
+        self.assertEqual(driver.state, {"n": 1, "closed": False})
+        self.assertEqual(seen, [])
+
+        # Accepted with multiple effects: invoked in emission order
+        self.assertTrue(driver.step_with("burst", seen.append))
+        self.assertEqual(driver.state, {"n": 2, "closed": False})
+        self.assertEqual(seen, ["first", "second", "third"])
+
+        # Rejected transition: returns False, state unchanged, callback not invoked
+        self.assertFalse(driver.step_with("ignored", seen.append))
+        self.assertEqual(driver.state, {"n": 2, "closed": False})
+        self.assertEqual(seen, ["first", "second", "third"])
+
+        # Non-callable on_effect raises TypeError without mutating state
+        for bad in (None, 42, "not-callable", {}):
+            with self.assertRaises(TypeError):
+                driver.step_with("close", bad)  # type: ignore[arg-type]
+        self.assertEqual(driver.state, {"n": 2, "closed": False})
+
+        # Driver still works after TypeError and rejects once closed
+        self.assertTrue(driver.step_with("close", seen.append))
+        self.assertEqual(driver.state, {"n": 2, "closed": True})
+        self.assertEqual(seen, ["first", "second", "third", "closing"])
+        self.assertFalse(driver.step_with("burst", seen.append))
+        self.assertEqual(seen, ["first", "second", "third", "closing"])
+
 
 class TestTransitionNoneRejection(unittest.TestCase):
     def test_transition_returning_none_works_in_verify_runner_and_checks_post(self):
@@ -1094,6 +1141,59 @@ class TestTransitionNoneRejection(unittest.TestCase):
         self.assertEqual(rep_fail.violation.rule, "must_handle_ignored")
         with self.assertRaises(AssertionError):
             strict.actor(check_rules=True).step("ignored")
+
+    def test_actor_step_with_handles_effects_in_order_skips_rejected_and_validates_callable(
+        self,
+    ) -> None:
+        def transition(state: tuple[str, int], ev: str):
+            phase, n = state
+            if phase == "closed" or ev == "ignored":
+                return None
+            if ev == "noop":
+                return (("open", n + 1), [])
+            if ev == "burst":
+                return (("open", n + 1), ["first", "second", "third"])
+            if ev == "close":
+                return (("closed", n), ["closing"])
+            return None
+
+        model = spectre.Machine(
+            init=("open", 0),
+            transition=transition,
+            events=lambda _s: ["noop", "burst", "close", "ignored"],
+            phase=lambda s: s[0],
+            terminal=lambda s: s[0] == "closed",
+        )
+        actor = model.actor()
+        seen: list[str] = []
+
+        # Accepted with no effects
+        self.assertTrue(actor.step_with("noop", seen.append))
+        self.assertEqual(actor.state, ("open", 1))
+        self.assertEqual(seen, [])
+
+        # Accepted with multiple effects: invoked in emission order
+        self.assertTrue(actor.step_with("burst", seen.append))
+        self.assertEqual(actor.state, ("open", 2))
+        self.assertEqual(seen, ["first", "second", "third"])
+
+        # Rejected transition: returns False, state unchanged, callback not invoked
+        self.assertFalse(actor.step_with("ignored", seen.append))
+        self.assertEqual(actor.state, ("open", 2))
+        self.assertEqual(seen, ["first", "second", "third"])
+
+        # Non-callable on_effect raises TypeError without mutating state
+        for bad in (None, 42, "not-callable", {}):
+            with self.assertRaises(TypeError):
+                actor.step_with("close", bad)  # type: ignore[arg-type]
+        self.assertEqual(actor.state, ("open", 2))
+
+        # Actor still works after TypeError and rejects once closed
+        self.assertTrue(actor.step_with("close", seen.append))
+        self.assertEqual(actor.state, ("closed", 2))
+        self.assertEqual(seen, ["first", "second", "third", "closing"])
+        self.assertFalse(actor.step_with("burst", seen.append))
+        self.assertEqual(seen, ["first", "second", "third", "closing"])
 
     def test_empty_exploration_lint_without_state_key(self) -> None:
         empty_model = spectre.Machine(
