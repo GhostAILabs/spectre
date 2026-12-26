@@ -148,4 +148,100 @@ describe("eventSpace", () => {
     // Draft + 6 Placed + Cancelled = 8 states
     expect(report.statesExplored).toBe(8);
   });
+
+  test("catches seeded bug missed by incomplete hand-written list and fails closed on empty/unbounded domains", () => {
+    type CheckoutState =
+      | { phase: "Idle" }
+      | { phase: "Charged"; total: number }
+      | { phase: "Done" };
+
+    type CheckoutEvent =
+      | {
+          type: "Apply";
+          tier: "Standard" | "Vip";
+          coupon: "None" | "HalfOff" | "FreeShip";
+          express: boolean;
+        }
+      | { type: "Finish" };
+
+    const makeMachine = (events: readonly CheckoutEvent[]) =>
+      new Machine({
+        init: { phase: "Idle" } as CheckoutState,
+        events,
+        phase: "phase",
+        terminal: (s) => s.phase === "Done",
+        transition(state, ev) {
+          if (state.phase === "Idle" && ev.type === "Apply") {
+            // Seeded double-discount bug: only reachable for (Vip, HalfOff, express = true).
+            let total = 100;
+            if (ev.tier === "Vip" && ev.coupon === "HalfOff" && ev.express) {
+              total = -10;
+            } else if (ev.coupon === "HalfOff") {
+              total = 50;
+            } else if (ev.express) {
+              total = 120;
+            }
+            return [{ phase: "Charged", total }, []];
+          }
+          if (state.phase !== "Done" && ev.type === "Finish") {
+            return [{ phase: "Done" }, []];
+          }
+          return null;
+        },
+      }).invariant("non_negative_total", (s) =>
+        s.phase === "Charged" ? s.total >= 0 : true
+      );
+
+    // Hand-written incomplete event list omits (Vip, HalfOff, express: true) and misses the bug.
+    const incompleteEvents: CheckoutEvent[] = [
+      { type: "Apply", tier: "Standard", coupon: "None", express: false },
+      { type: "Apply", tier: "Standard", coupon: "HalfOff", express: true },
+      { type: "Apply", tier: "Vip", coupon: "HalfOff", express: false },
+      { type: "Apply", tier: "Vip", coupon: "FreeShip", express: true },
+      { type: "Finish" },
+    ];
+    const missedReport = makeMachine(incompleteEvents).verify(100);
+    expect(missedReport.ok).toBe(true);
+    expect(missedReport.exhaustive).toBe(true);
+
+    // eventSpace enumerates the full Cartesian product (2 * 3 * 2 + 1 = 13) and catches the bug.
+    const fullEvents = eventSpace({
+      Apply: {
+        tier: ["Standard", "Vip"] as const,
+        coupon: ["None", "HalfOff", "FreeShip"] as const,
+        express: [true, false],
+      },
+      Finish: {},
+    });
+    expect(fullEvents).toHaveLength(13);
+
+    const caughtReport = makeMachine(fullEvents).verify(100);
+    expect(caughtReport.ok).toBe(false);
+    expect(caughtReport.violation?.kind).toBe("invariant");
+    expect(caughtReport.violation?.rule).toBe("non_negative_total");
+    expect(caughtReport.violation?.trace).toHaveLength(1);
+    expect(caughtReport.violation?.trace[0]).toEqual({
+      type: "Apply",
+      tier: "Vip",
+      coupon: "HalfOff",
+      express: true,
+    });
+    expect(() => caughtReport.assertOk()).toThrow();
+
+    // Fail-closed: empty or unbounded/non-array domains throw rather than silently omitting events.
+    expect(() =>
+      eventSpace({
+        Apply: { tier: [], coupon: ["None"], express: [true, false] },
+      })
+    ).toThrow(/must not be empty/i);
+    expect(() =>
+      eventSpace({
+        Apply: {
+          tier: String as unknown as string[],
+          coupon: ["None"],
+          express: [true, false],
+        },
+      })
+    ).toThrow(/must be an Array/i);
+  });
 });

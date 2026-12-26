@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use spectre::verify::{Proof, RuleSet, VerifyResultExt};
+use spectre::verify::{Proof, RuleSet, VerifyResultExt, ViolationKind};
 use spectre::{EventSpace, Machine, Phase};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EventSpace)]
@@ -344,4 +344,209 @@ fn zero_event_named_field_panics_loudly() {
 #[should_panic(expected = "produced an empty domain")]
 fn option_of_zero_event_type_panics_loudly() {
     let _ = <Option<ZeroDomain> as EventSpace>::all_events();
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, EventSpace)]
+struct MultiItemEmptyRangeEvent {
+    #[domain(1..=2, empty_start()..=empty_end())]
+    qty: u32,
+}
+
+#[test]
+#[should_panic(expected = "produced an empty domain")]
+fn multi_item_empty_range_domain_panics_loudly() {
+    let _ = MultiItemEmptyRangeEvent::all_events();
+}
+
+#[derive(Debug, PartialEq, Eq, EventSpace)]
+struct DomainOnlyMultiGeneric<U: From<&'static str>> {
+    #[domain("a", "b")]
+    val: U,
+    flag: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, EventSpace)]
+enum EmptyFieldVariants {
+    Braced {},
+    Tuple(),
+}
+
+macro_rules! define_grouped_neg_event {
+    ($v:expr) => {
+        #[derive(Debug, Clone, PartialEq, Eq, EventSpace)]
+        struct GroupedNegEvent {
+            #[domain($v, (-2), 0)]
+            delta: i16,
+        }
+    };
+}
+define_grouped_neg_event!(-1);
+
+#[test]
+fn domain_only_clone_bound_empty_variants_and_negative_literals() {
+    assert_eq!(
+        DomainOnlyMultiGeneric::<String>::all_events(),
+        vec![
+            DomainOnlyMultiGeneric {
+                val: "a".into(),
+                flag: false,
+            },
+            DomainOnlyMultiGeneric {
+                val: "a".into(),
+                flag: true,
+            },
+            DomainOnlyMultiGeneric {
+                val: "b".into(),
+                flag: false,
+            },
+            DomainOnlyMultiGeneric {
+                val: "b".into(),
+                flag: true,
+            },
+        ]
+    );
+
+    assert_eq!(
+        EmptyFieldVariants::all_events(),
+        vec![EmptyFieldVariants::Braced {}, EmptyFieldVariants::Tuple()]
+    );
+
+    assert_eq!(
+        GroupedNegEvent::all_events(),
+        vec![
+            GroupedNegEvent { delta: -1 },
+            GroupedNegEvent { delta: -2 },
+            GroupedNegEvent { delta: 0 },
+        ]
+    );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EventSpace)]
+enum CheckoutTier {
+    Standard,
+    Vip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EventSpace)]
+enum CheckoutCoupon {
+    None,
+    HalfOff,
+    FreeShip,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, EventSpace)]
+enum CheckoutEvent {
+    Apply {
+        tier: CheckoutTier,
+        coupon: CheckoutCoupon,
+        express: bool,
+    },
+    Finish,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Phase)]
+enum CheckoutState {
+    Idle,
+    Charged {
+        total: i32,
+    },
+    #[terminal]
+    Done,
+}
+
+struct SeededBugCheckoutMachine;
+
+impl Machine for SeededBugCheckoutMachine {
+    type State = CheckoutState;
+    type Event = CheckoutEvent;
+    type Effect = ();
+    type Ctx = ();
+
+    fn transition(
+        state: &Self::State,
+        event: &Self::Event,
+        _ctx: &(),
+    ) -> Option<(Self::State, Vec<Self::Effect>)> {
+        match (state, event) {
+            (
+                CheckoutState::Idle,
+                CheckoutEvent::Apply {
+                    tier,
+                    coupon,
+                    express,
+                },
+            ) => {
+                // Seeded double-discount bug: only reachable for (Vip, HalfOff, express = true).
+                let total = match (tier, coupon, express) {
+                    (CheckoutTier::Vip, CheckoutCoupon::HalfOff, true) => -10,
+                    (_, CheckoutCoupon::HalfOff, _) => 50,
+                    (_, _, true) => 120,
+                    _ => 100,
+                };
+                Some((CheckoutState::Charged { total }, vec![]))
+            }
+            (CheckoutState::Idle | CheckoutState::Charged { .. }, CheckoutEvent::Finish) => {
+                Some((CheckoutState::Done, vec![]))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn event_space_catches_seeded_bug_missed_by_incomplete_hand_written_list() {
+    let make_rules = || {
+        RuleSet::<SeededBugCheckoutMachine>::new().invariant("non_negative_total", |s| match s {
+            CheckoutState::Charged { total } => *total >= 0,
+            _ => true,
+        })
+    };
+
+    // Hand-written incomplete event list omits (Vip, HalfOff, express: true) and misses the bug.
+    let incomplete_events = vec![
+        CheckoutEvent::Apply {
+            tier: CheckoutTier::Standard,
+            coupon: CheckoutCoupon::None,
+            express: false,
+        },
+        CheckoutEvent::Apply {
+            tier: CheckoutTier::Standard,
+            coupon: CheckoutCoupon::HalfOff,
+            express: true,
+        },
+        CheckoutEvent::Apply {
+            tier: CheckoutTier::Vip,
+            coupon: CheckoutCoupon::HalfOff,
+            express: false,
+        },
+        CheckoutEvent::Apply {
+            tier: CheckoutTier::Vip,
+            coupon: CheckoutCoupon::FreeShip,
+            express: true,
+        },
+        CheckoutEvent::Finish,
+    ];
+
+    let missed = Proof::with_finite_events(CheckoutState::Idle, incomplete_events, make_rules())
+        .verify(100)
+        .assert_ok();
+    assert!(missed.exhaustive);
+
+    // EventSpace enumerates the full Cartesian product (2 * 3 * 2 + 1 = 13) and catches the bug.
+    let full_events = CheckoutEvent::all_events();
+    assert_eq!(full_events.len(), 13);
+    let failure = Proof::with_finite_events(CheckoutState::Idle, full_events, make_rules())
+        .verify(100)
+        .expect_err("EventSpace must catch seeded double-discount bug");
+    assert_eq!(failure.kind, ViolationKind::Invariant);
+    assert_eq!(failure.rule, "non_negative_total");
+    assert_eq!(failure.trace.len(), 1);
+    assert_eq!(
+        failure.trace[0],
+        CheckoutEvent::Apply {
+            tier: CheckoutTier::Vip,
+            coupon: CheckoutCoupon::HalfOff,
+            express: true,
+        }
+    );
 }

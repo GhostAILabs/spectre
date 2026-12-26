@@ -88,14 +88,14 @@ These commands install the latest published alpha, `0.0.1-alpha.4`. To build fro
 | --- | --- |
 | `Machine` | Defines how events change state and which effects to request. |
 | `Driver` | Supplies events and performs I/O. |
-| `Actor` | Runs the machine one event at a time or asynchronously with a driver. |
+| `Actor` | Runs the machine one event at a time (`step_with` / `stepWith` for inline effect handling; Rust `StepOutcome::effects` adds a debug-only `PendingEffects` drop guard) or asynchronously with a driver. |
 
 ### Test your service
 
 | Primitive | Responsibility |
 | --- | --- |
 | `RuleSet` | Defines what must always hold, what must never happen, and which states must remain reachable. |
-| `Proof` | Explores possible event sequences and reports counterexamples. |
+| `Proof` | Explores possible event sequences (generated via `#[derive(EventSpace)]` / `eventSpace` / `event_space` or a custom generator) and reports counterexamples. |
 | `SmtProof` | Proves properties of the same machine without enumerating every state. |
 
 ### Test multiple services together
