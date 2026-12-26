@@ -235,6 +235,26 @@ class TestScopeSummary(unittest.TestCase):
         dag_summary = dag_m.verify(0).scope_summary()
         self.assertIn("...", dag_summary)
 
+        # 5c. Oversized dicts built in different insertion orders produce byte-identical scope_summary().
+        big_dict_a = {f"k{i:03d}": "x" * 64 for i in range(200)}
+        big_dict_b = {f"k{i:03d}": "x" * 64 for i in reversed(range(200))}
+        summary_dict_a = spectre.Machine(
+            init=0,
+            phase=lambda _s: "done",
+            terminal=lambda _s: True,
+            events=[big_dict_a],
+            transition=lambda _s, _e: None,
+        ).verify(0).scope_summary()
+        summary_dict_b = spectre.Machine(
+            init=0,
+            phase=lambda _s: "done",
+            terminal=lambda _s: True,
+            events=[big_dict_b],
+            transition=lambda _s, _e: None,
+        ).verify(0).scope_summary()
+        self.assertEqual(summary_dict_a, summary_dict_b)
+        self.assertIn("{<dict len=200>}", summary_dict_a)
+
         # 6. Tuple element type distinctions: (None,) != ("None",).
         m_none = spectre.Machine(
             init=0,

@@ -747,28 +747,29 @@ fn verify_impl(
                 let mut k_buf = String::new();
                 write_py_label_into(py, &k, &mut k_buf, seen, depth + 1, true, budget);
                 if budget.truncated {
-                    if !k_buf.is_empty() {
-                        entries.push((k_buf, String::new()));
-                    }
                     break;
                 }
                 let mut v_buf = String::new();
                 write_py_label_into(py, &v, &mut v_buf, seen, depth + 1, true, budget);
+                if budget.truncated {
+                    break;
+                }
                 entries.push((k_buf, v_buf));
             }
-            entries.sort();
-            out.push('{');
-            for (idx, (k, v)) in entries.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(k);
-                if !v.is_empty() || !budget.truncated {
+            if budget.truncated {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{{<dict len={}>}}", dict.len());
+            } else {
+                entries.sort();
+                out.push('{');
+                for (idx, (k, v)) in entries.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(k);
                     out.push_str(": ");
                     out.push_str(v);
                 }
-            }
-            if !budget.truncated {
                 out.push('}');
             }
             seen.remove(&ptr);
