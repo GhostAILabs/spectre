@@ -69,7 +69,13 @@ def _has_opaque_c_state(cls: type[Any], allowed_base: type[Any] = object) -> boo
         if parent is None:
             continue
         slots = base.__dict__.get("__slots__")
-        slot_ptrs = 0 if slots is None else (1 if isinstance(slots, str) else len(tuple(slots)))
+        if slots is None:
+            slot_names: tuple[str, ...] = ()
+        elif isinstance(slots, str):
+            slot_names = (slots,)
+        else:
+            slot_names = tuple(slots)
+        slot_ptrs = sum(1 for name in slot_names if name not in ("__dict__", "__weakref__"))
         extra_ptrs = (
             slot_ptrs
             + (1 if parent.__dictoffset__ == 0 and base.__dictoffset__ > 0 else 0)
