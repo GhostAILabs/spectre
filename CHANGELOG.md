@@ -6,6 +6,10 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ### Added
 
+- **Bounded event-space generators (`EventSpace` / `eventSpace` / `event_space`)** (#53): fail-closed, deterministic finite event-space enumeration across all three languages so proofs do not silently omit event variants or field combinations:
+  - Rust: `spectre::EventSpace` trait (with built-in impls for `()`, `bool`, and `Option<T>`) and `#[derive(EventSpace)]` (with `derive` feature) using `#[domain(...)]` on unbounded fields (`u32`, `String`, etc.); fails at compile time when an unbounded field has no `#[domain(...)]` and panics on empty runtime range domains.
+  - TypeScript: `eventSpace(spec, options?)` expanding tagged-union field domains into deterministic Cartesian-product event arrays; throws on empty or non-array domains.
+  - Python: `event_space(spec, **domains)` enumerating `Enum`/`Flag`, `bool`, `Literal`, `Optional`/`Union`, and `dataclass` event specs; raises `ValueError` on unbounded fields without explicit domain overrides or empty domains.
 - **`Actor::step_with` / `Actor.stepWith` / `AsyncioDriver.step_with`**: add synchronous effect-handling step helpers across Rust (`Actor::step_with(&event, on_effect) -> bool`), TypeScript (`Actor.stepWith(event, onEffect): boolean`), and Python (`Actor.step_with(event, on_effect) -> bool` and `AsyncioDriver.step_with(event, on_effect) -> bool`) that invoke the callback for every emitted effect in order and return whether the transition was accepted.
 - **Diffable proof-scope summary (`spectre proof-scope v1`)**: added `VerifyReport::scope_summary()` (Rust/Python) and `VerifyReport.scopeSummary()` (TypeScript) to render a deterministic, sorted, line-oriented plain-text summary of verification bounds, `state_key` mode, event generation kind, registered rules, and assumptions for snapshot testing and PR review diffs.
 - **Cross-language seeded-bug test suite (`conformance/seeded_bugs.json`)**:
@@ -17,7 +21,8 @@ Spectre follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
 
 ### Changed
 
-- **`PendingEffects<E>` drop guard on `StepOutcome::effects`** (breaking, Rust): `StepOutcome::effects` is now `PendingEffects<M::Effect>` instead of `Vec<M::Effect>`. Dropping a non-empty `PendingEffects` without consuming it (`into_vec()`, `drain()`, `handle_each(...)`, `IntoIterator`) or explicitly ignoring it (`.ignore()` / `StepOutcome::ignore_effects()`) panics in debug builds (`#[cfg(debug_assertions)]`).
+- **`PendingEffects<E>` drop guard on `StepOutcome::effects`** (**Breaking**, Rust): `StepOutcome::effects` is now `PendingEffects<M::Effect>` instead of `Vec<M::Effect>`. Dropping a non-empty `PendingEffects` without consuming it (`into_vec()`, `drain()`, `handle_each(...)`, `IntoIterator`) or explicitly ignoring it (`.ignore()` / `StepOutcome::ignore_effects()`) panics. The drop panic is **debug-only (`#[cfg(debug_assertions)]`) and Rust-only** — release Rust builds and the TypeScript/Python bindings do not panic on dropped effects; use `Actor::step_with` (Rust), `Actor.stepWith` (TypeScript), or `Actor.step_with` / `AsyncioDriver.step_with` (Python) for inline effect handling across all three languages.
+- **`#[must_use]` on `StepOutcome`** (#44, Rust): `StepOutcome` is now `#[must_use]`, so discarding the return value of `Actor::step` emits a compiler warning instead of silently ignoring rejected transitions or emitted effects.
 
 ## [0.0.1-alpha.4] - 2026-12-25
 

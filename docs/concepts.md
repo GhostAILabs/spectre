@@ -16,6 +16,8 @@ The verifier replaces the driver with an event generator. It can try both a late
 
 **Acceptance is more than a state change.** Returning `None` (Rust or Python) or `null` (TypeScript) rejects an input: unchanged state, no effects. An accepted read can keep the same state and emit a response. Even a step with no observable change can be accepted. Inspect `step`'s `accepted` field rather than comparing states.
 
+For standalone synchronous stepping, prefer `actor.step_with(&event, |fx| ...)` (Rust), `actor.stepWith(event, (fx) => ...)` (TypeScript), or `actor.step_with(event, handle)` / `driver.step_with(event, handle)` (Python) so every emitted effect is handled in order. When calling `Actor::step` directly in Rust, `StepOutcome` is `#[must_use]` and its `effects` field is a `PendingEffects<M::Effect>` drop guard that panics if dropped non-empty without consuming (`into_vec()`, `drain()`, `handle_each(...)`, `IntoIterator`) or explicitly ignoring (`.ignore()` / `StepOutcome::ignore_effects()`). This drop guard is **debug-only (`#[cfg(debug_assertions)]`) and Rust-only** — release Rust builds and TypeScript/Python bindings do not panic on dropped effects.
+
 ## Where to put a guarantee
 
 | Layer | What it provides | Example |
