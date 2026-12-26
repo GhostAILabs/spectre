@@ -421,6 +421,67 @@ class TestEventSpace(unittest.TestCase):
             [([1], [2]), ([1], [3])],
         )
 
+        # 14. Huge integers exceeding Python's decimal-conversion limit (4300 digits)
+        huge_pos = 1 << 20000
+        huge_neg = -huge_pos
+        huge_evs = event_space(Q, val=[huge_pos, huge_neg, huge_pos])
+        self.assertEqual(len(huge_evs), 2)
+        self.assertEqual([e.val for e in huge_evs], [huge_pos, huge_neg])
+
+        # 15. Builtin subclasses overriding __int__/__float__/__complex__/__str__/__bytes__
+        class OverridingInt(int):
+            def __int__(self) -> int:
+                return 0
+
+        class OverridingFloat(float):
+            def __float__(self) -> float:
+                return 0.0
+
+        class OverridingComplex(complex):
+            def __complex__(self) -> complex:
+                return 0j
+
+            @property
+            def real(self) -> float:
+                return 0.0
+
+            @property
+            def imag(self) -> float:
+                return 0.0
+
+        class OverridingStr(str):
+            def __str__(self) -> str:
+                return ""
+
+        class OverridingBytes(bytes):
+            def __bytes__(self) -> bytes:
+                return b""
+
+        self.assertEqual(len(event_space(Q, val=[OverridingInt(1), OverridingInt(2)])), 2)
+        self.assertEqual(len(event_space(Q, val=[OverridingFloat(1.0), OverridingFloat(2.0)])), 2)
+        self.assertEqual(
+            len(event_space(Q, val=[OverridingComplex(1 + 2j), OverridingComplex(1 + 3j)])), 2
+        )
+        self.assertEqual(len(event_space(Q, val=[OverridingStr("a"), OverridingStr("b")])), 2)
+        self.assertEqual(len(event_space(Q, val=[OverridingBytes(b"a"), OverridingBytes(b"b")])), 2)
+
+        # 16. Exception instances with distinct args and identical __dict__
+        e1 = ValueError("first")
+        e2 = ValueError("second")
+        e1.tag = "same"  # type: ignore[attr-defined]
+        e2.tag = "same"  # type: ignore[attr-defined]
+        exc_evs = event_space(Q, val=[e1, e2])
+        self.assertEqual(len(exc_evs), 2)
+        self.assertEqual([e.val.args for e in exc_evs], [("first",), ("second",)])
+
+        # 17. Deeply nested container exceeding recursion limit does not crash
+        deep: list = [1]
+        for _ in range(2000):
+            deep = [deep]
+        deep_evs = event_space(Q, val=[deep])
+        self.assertEqual(len(deep_evs), 1)
+        self.assertIs(deep_evs[0].val, deep)
+
     def test_flag_and_intflag_enumerate_all_power_set_combinations(self) -> None:
         class Perm3(Flag):
             R = 1

@@ -132,7 +132,14 @@ def _structural_digest(
     active[obj_id] = len(active)
     try:
         if isinstance(item, int):
-            base = _hash_bytes(b"int", type_id, str(int(item)).encode("ascii"))
+            ival = int.__int__(item)
+            magnitude = abs(ival)
+            base = _hash_bytes(
+                b"int",
+                type_id,
+                b"-" if ival < 0 else b"+",
+                magnitude.to_bytes((magnitude.bit_length() + 7) // 8, "big"),
+            )
             digest = (
                 base
                 if item_type is int
@@ -141,7 +148,7 @@ def _structural_digest(
                 )
             )
         elif isinstance(item, float):
-            fval = float(item)
+            fval = float.__float__(item)
             if math.isnan(fval):
                 base = _hash_bytes(b"float_nan", type_id)
             else:
@@ -155,12 +162,13 @@ def _structural_digest(
                 )
             )
         elif isinstance(item, complex):
-            cval = complex(item)
+            real = complex.real.__get__(item)
+            imag = complex.imag.__get__(item)
             base = _hash_bytes(
                 b"complex",
                 type_id,
-                _structural_digest(cval.real, memo, active, opaque_ids),
-                _structural_digest(cval.imag, memo, active, opaque_ids),
+                _structural_digest(real, memo, active, opaque_ids),
+                _structural_digest(imag, memo, active, opaque_ids),
             )
             digest = (
                 base
@@ -170,7 +178,7 @@ def _structural_digest(
                 )
             )
         elif isinstance(item, str):
-            base = _hash_bytes(b"str", type_id, str(item).encode("utf-8", "surrogatepass"))
+            base = _hash_bytes(b"str", type_id, str.__str__(item).encode("utf-8", "surrogatepass"))
             digest = (
                 base
                 if item_type is str
@@ -179,7 +187,7 @@ def _structural_digest(
                 )
             )
         elif isinstance(item, bytes):
-            base = _hash_bytes(b"bytes", type_id, bytes(item))
+            base = _hash_bytes(b"bytes", type_id, memoryview(item).tobytes())
             digest = (
                 base
                 if item_type is bytes
@@ -188,7 +196,7 @@ def _structural_digest(
                 )
             )
         elif isinstance(item, bytearray):
-            base = _hash_bytes(b"bytearray", type_id, bytes(item))
+            base = _hash_bytes(b"bytearray", type_id, memoryview(item).tobytes())
             digest = (
                 base
                 if item_type is bytearray
@@ -260,6 +268,15 @@ def _structural_digest(
             ]
             extra = _extra_state_digest(item, item_type, field_names, memo, active, opaque_ids)
             digest = _hash_bytes(b"dataclass", type_id, *field_parts, extra)
+        elif isinstance(item, BaseException):
+            exc_args = BaseException.args.__get__(item)
+            extra = _extra_state_digest(item, item_type, set(), memo, active, opaque_ids)
+            digest = _hash_bytes(
+                b"exception",
+                type_id,
+                _structural_digest(exc_args, memo, active, opaque_ids),
+                extra,
+            )
         else:
             item_dict = getattr(item, "__dict__", None)
             slot_names = _iter_slots(item_type) if item_type.__module__ != "builtins" else ()
@@ -290,7 +307,16 @@ def _dedup_preserve_order(items: Iterable[Any]) -> list[Any]:
     memo: dict[int, tuple[Any, bytes]] = {}
     opaque_ids: dict[tuple[type[Any], Any], int] = {}
     for item in items:
-        key = _structural_digest(item, memo, {}, opaque_ids)
+        try:
+            key = _structural_digest(item, memo, {}, opaque_ids)
+        except RecursionError:
+            obj_id = id(item)
+            key = _hash_bytes(
+                b"deep",
+                id(type(item)).to_bytes(8, "little"),
+                obj_id.to_bytes(8, "little"),
+            )
+            memo[obj_id] = (item, key)
         if key in seen:
             continue
         seen.add(key)
