@@ -605,6 +605,50 @@ fn verify_impl(
 
     let assumption_names: Vec<String> = assume_rules.iter().map(|r| r.name.clone()).collect();
     const MAX_PY_LABEL_DEPTH: usize = 32;
+    const MAX_PY_LABEL_BYTES: usize = 1024;
+    const MAX_PY_LABEL_NODES: usize = 128;
+    struct PyLabelBudget {
+        nodes_left: usize,
+        bytes_left: usize,
+        truncated: bool,
+    }
+    impl PyLabelBudget {
+        fn new() -> Self {
+            Self {
+                nodes_left: MAX_PY_LABEL_NODES,
+                bytes_left: MAX_PY_LABEL_BYTES,
+                truncated: false,
+            }
+        }
+        fn consume_node(&mut self) -> bool {
+            if self.truncated {
+                return false;
+            }
+            if self.nodes_left == 0 || self.bytes_left == 0 {
+                self.truncated = true;
+                return false;
+            }
+            self.nodes_left -= 1;
+            true
+        }
+        fn push_str(&mut self, out: &mut String, s: &str) {
+            if self.truncated {
+                return;
+            }
+            if s.len() <= self.bytes_left {
+                out.push_str(s);
+                self.bytes_left -= s.len();
+            } else {
+                let mut cut = self.bytes_left.min(s.len());
+                while cut > 0 && !s.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                out.push_str(&s[..cut]);
+                self.bytes_left = 0;
+                self.truncated = true;
+            }
+        }
+    }
     fn write_py_label_into(
         py: Python<'_>,
         obj: &Bound<'_, PyAny>,
@@ -612,79 +656,104 @@ fn verify_impl(
         seen: &mut std::collections::HashSet<usize>,
         depth: usize,
         quote_strings: bool,
+        budget: &mut PyLabelBudget,
     ) {
-        use std::fmt::Write as _;
+        if !budget.consume_node() {
+            return;
+        }
         if let Ok(s) = obj.extract::<String>() {
             if quote_strings {
-                let _ = write!(out, "{s:?}");
+                let quoted = format!("{s:?}");
+                budget.push_str(out, &quoted);
             } else {
-                out.push_str(&s);
+                budget.push_str(out, &s);
             }
             return;
         }
         if obj.is_none() {
-            out.push_str("None");
+            budget.push_str(out, "None");
             return;
         }
         if let Ok(b) = obj.extract::<bool>() {
-            out.push_str(if b { "True" } else { "False" });
+            budget.push_str(out, if b { "True" } else { "False" });
             return;
         }
         if let Ok(i) = obj.extract::<i128>() {
-            let _ = write!(out, "{i}");
+            let formatted = i.to_string();
+            budget.push_str(out, &formatted);
             return;
         }
         if depth >= MAX_PY_LABEL_DEPTH {
-            out.push_str("<max_depth>");
+            budget.push_str(out, "<max_depth>");
             return;
         }
         let ptr = obj.as_ptr() as usize;
         if let Ok(tuple) = obj.cast::<pyo3::types::PyTuple>() {
             if !seen.insert(ptr) {
-                out.push_str("<cycle>");
+                budget.push_str(out, "<cycle>");
                 return;
             }
-            out.push('(');
+            budget.push_str(out, "(");
             for (idx, item) in tuple.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
+                if budget.truncated {
+                    break;
                 }
-                write_py_label_into(py, &item, out, seen, depth + 1, true);
+                if idx > 0 {
+                    budget.push_str(out, ", ");
+                }
+                write_py_label_into(py, &item, out, seen, depth + 1, true, budget);
             }
-            if tuple.len() == 1 {
-                out.push(',');
+            if !budget.truncated {
+                if tuple.len() == 1 {
+                    budget.push_str(out, ",");
+                }
+                budget.push_str(out, ")");
             }
-            out.push(')');
             seen.remove(&ptr);
             return;
         }
         if let Ok(list) = obj.cast::<pyo3::types::PyList>() {
             if !seen.insert(ptr) {
-                out.push_str("<cycle>");
+                budget.push_str(out, "<cycle>");
                 return;
             }
-            out.push('[');
+            budget.push_str(out, "[");
             for (idx, item) in list.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
+                if budget.truncated {
+                    break;
                 }
-                write_py_label_into(py, &item, out, seen, depth + 1, true);
+                if idx > 0 {
+                    budget.push_str(out, ", ");
+                }
+                write_py_label_into(py, &item, out, seen, depth + 1, true, budget);
             }
-            out.push(']');
+            if !budget.truncated {
+                budget.push_str(out, "]");
+            }
             seen.remove(&ptr);
             return;
         }
         if let Ok(dict) = obj.cast::<pyo3::types::PyDict>() {
             if !seen.insert(ptr) {
-                out.push_str("<cycle>");
+                budget.push_str(out, "<cycle>");
                 return;
             }
-            let mut entries: Vec<(String, String)> = Vec::with_capacity(dict.len());
+            let mut entries: Vec<(String, String)> =
+                Vec::with_capacity(dict.len().min(MAX_PY_LABEL_NODES));
             for (k, v) in dict.iter() {
+                if budget.truncated {
+                    break;
+                }
                 let mut k_buf = String::new();
-                write_py_label_into(py, &k, &mut k_buf, seen, depth + 1, true);
+                write_py_label_into(py, &k, &mut k_buf, seen, depth + 1, true, budget);
+                if budget.truncated {
+                    if !k_buf.is_empty() {
+                        entries.push((k_buf, String::new()));
+                    }
+                    break;
+                }
                 let mut v_buf = String::new();
-                write_py_label_into(py, &v, &mut v_buf, seen, depth + 1, true);
+                write_py_label_into(py, &v, &mut v_buf, seen, depth + 1, true, budget);
                 entries.push((k_buf, v_buf));
             }
             entries.sort();
@@ -694,10 +763,14 @@ fn verify_impl(
                     out.push_str(", ");
                 }
                 out.push_str(k);
-                out.push_str(": ");
-                out.push_str(v);
+                if !v.is_empty() || !budget.truncated {
+                    out.push_str(": ");
+                    out.push_str(v);
+                }
             }
-            out.push('}');
+            if !budget.truncated {
+                out.push('}');
+            }
             seen.remove(&ptr);
             return;
         }
@@ -712,9 +785,10 @@ fn verify_impl(
                 .and_then(|q| q.extract::<String>())
                 .unwrap_or_default();
             if type_name.is_empty() {
-                out.push_str(&name);
+                budget.push_str(out, &name);
             } else {
-                let _ = write!(out, "{type_name}.{name}");
+                let formatted = format!("{type_name}.{name}");
+                budget.push_str(out, &formatted);
             }
             return;
         }
@@ -736,7 +810,7 @@ fn verify_impl(
                 .and_then(|s| s.strip_suffix('\''))
                 .or_else(|| raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
                 .unwrap_or(&raw);
-            out.push_str(stripped);
+            budget.push_str(out, stripped);
             return;
         }
         let fallback = obj
@@ -744,12 +818,16 @@ fn verify_impl(
             .qualname()
             .and_then(|q| q.extract::<String>())
             .unwrap_or_else(|_| "<phase>".to_owned());
-        out.push_str(&fallback);
+        budget.push_str(out, &fallback);
     }
     fn format_py_label(py: Python<'_>, obj: &Bound<'_, PyAny>) -> String {
         let mut out = String::new();
         let mut seen = std::collections::HashSet::new();
-        write_py_label_into(py, obj, &mut out, &mut seen, 0, false);
+        let mut budget = PyLabelBudget::new();
+        write_py_label_into(py, obj, &mut out, &mut seen, 0, false, &mut budget);
+        if budget.truncated {
+            out.push_str("...");
+        }
         out
     }
     let py_phase_label =

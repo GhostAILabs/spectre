@@ -221,6 +221,20 @@ class TestScopeSummary(unittest.TestCase):
         nested_summary = nested_m.verify(0).scope_summary()
         self.assertIn("<max_depth>", nested_summary)
 
+        # 5b. DAG-shaped shared acyclic sublists (2^30 logical nodes) finish instantaneously within budget.
+        dag = ["leaf"]
+        for _ in range(30):
+            dag = [dag, dag]
+        dag_m = spectre.Machine(
+            init=0,
+            phase=lambda _s: "done",
+            terminal=lambda _s: True,
+            events=[dag],
+            transition=lambda _s, _e: None,
+        )
+        dag_summary = dag_m.verify(0).scope_summary()
+        self.assertIn("...", dag_summary)
+
         # 6. Tuple element type distinctions: (None,) != ("None",).
         m_none = spectre.Machine(
             init=0,

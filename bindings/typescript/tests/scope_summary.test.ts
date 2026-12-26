@@ -215,4 +215,18 @@ describe("VerifyReport.scopeSummary", () => {
     expect(sStr).not.toBe(sBig);
     expect(sNum).not.toBe(sBig);
   });
+
+  it("handles sparse static event arrays without throwing during verify", () => {
+    const evs: string[] = [];
+    evs[1] = "go";
+    const m = new Machine<number, string | undefined, never, "done">({
+      init: 0,
+      phase: () => "done",
+      terminal: () => true,
+      events: evs,
+      transition: (s, ev) => (ev === "go" && s === 0 ? [1, []] : null),
+    });
+    const report = m.verify(10).assertOk();
+    expect(report.scopeSummary()).toContain("events: [#undefined, go]");
+  });
 });

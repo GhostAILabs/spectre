@@ -2246,7 +2246,7 @@ class Machine {
       classifyEvent,
       staticEvents:
         this._staticEvents !== undefined
-          ? this._staticEvents.map(formatEventScopeLabel)
+          ? Array.from(this._staticEvents, formatEventScopeLabel)
           : undefined,
     });
     return hydrateReport(raw, bridge, fuzz !== undefined);
