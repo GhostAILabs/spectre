@@ -1,7 +1,10 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{format_ident, quote};
-use syn::{Data, DeriveInput, Fields, Ident, Meta, parse_macro_input};
+use quote::{ToTokens, format_ident, quote};
+use syn::{
+    Data, DeriveInput, Expr, ExprLit, Fields, Ident, Lit, Meta, Token, UnOp, parse_macro_input,
+    punctuated::Punctuated,
+};
 
 /// Derives a companion fieldless phase enum and implements `spectre::HasPhase`.
 ///
@@ -510,11 +513,348 @@ fn expand_derive_machine(input: DeriveInput) -> syn::Result<TokenStream2> {
     })
 }
 
+/// Derives [`spectre::EventSpace`] for an `enum` or `struct` by enumerating the
+/// deterministic Cartesian product of all variants and fields.
+///
+/// Fields without `#[domain(...)]` delegate to `<FieldType as spectre::EventSpace>::all_events()`.
+/// Unbounded types such as `u32` or `String` do not implement `EventSpace` and therefore fail to
+/// compile unless annotated with an explicit `#[domain(...)]`.
+///
+/// # Attributes
+///
+/// - `#[domain(1..=3)]` or `#[domain(0..4)]` — bounded range of values for a field.
+/// - `#[domain(1, 2, 5)]`, `#[domain("a", "b")]`, or `#[domain(Priority::High, Priority::Low)]` —
+///   explicit list of values for a field (string literals convert into `String` via `Into`).
+///
+/// # Example
+///
+/// ```
+/// use spectre::EventSpace as _;
+/// use spectre_macros::EventSpace;
+///
+/// #[derive(Debug, Clone, PartialEq, Eq, EventSpace)]
+/// enum OrderEvent {
+///     Submit {
+///         #[domain(1..=2)]
+///         qty: u32,
+///         express: bool,
+///     },
+///     Cancel,
+/// }
+///
+/// assert_eq!(OrderEvent::all_events().len(), 5);
+/// ```
+#[proc_macro_derive(EventSpace, attributes(domain))]
+pub fn derive_event_space(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match expand_derive_event_space(input) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+fn expand_derive_event_space(input: DeriveInput) -> syn::Result<TokenStream2> {
+    for attr in &input.attrs {
+        if attr.path().is_ident("domain") {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "`#[domain(...)]` is only valid on struct or enum variant fields",
+            ));
+        }
+    }
+
+    let mut needs_clone_bound = false;
+
+    let body = match &input.data {
+        Data::Union(data) => {
+            return Err(syn::Error::new_spanned(
+                data.union_token,
+                "#[derive(EventSpace)] cannot be derived for unions",
+            ));
+        }
+        Data::Struct(data_struct) => {
+            if data_struct.fields.len() > 1 {
+                needs_clone_bound = true;
+            }
+            expand_event_fields(&data_struct.fields, quote! { Self })?
+        }
+        Data::Enum(data_enum) => {
+            let mut blocks = Vec::with_capacity(data_enum.variants.len());
+            for variant in &data_enum.variants {
+                for attr in &variant.attrs {
+                    if attr.path().is_ident("domain") {
+                        return Err(syn::Error::new_spanned(
+                            attr,
+                            "`#[domain(...)]` is only valid on struct or enum variant fields",
+                        ));
+                    }
+                }
+                if variant.fields.len() > 1 {
+                    needs_clone_bound = true;
+                }
+                let var_ident = &variant.ident;
+                let block = expand_event_fields(&variant.fields, quote! { Self::#var_ident })?;
+                blocks.push(block);
+            }
+            quote! { #(#blocks)* }
+        }
+    };
+
+    let ident = &input.ident;
+    let mut generics = input.generics.clone();
+    let type_params: Vec<Ident> = generics.type_params().map(|tp| tp.ident.clone()).collect();
+    if !type_params.is_empty() {
+        let where_clause = generics.make_where_clause();
+        for tp in type_params {
+            if needs_clone_bound {
+                where_clause
+                    .predicates
+                    .push(syn::parse_quote!(#tp: ::spectre::EventSpace + ::core::clone::Clone));
+            } else {
+                where_clause
+                    .predicates
+                    .push(syn::parse_quote!(#tp: ::spectre::EventSpace));
+            }
+        }
+    }
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+
+    Ok(quote! {
+        impl #impl_generics ::spectre::EventSpace for #ident #ty_generics #where_clause {
+            #[allow(clippy::clone_on_copy, unused_mut)]
+            fn all_events() -> ::std::vec::Vec<Self> {
+                let mut __out = ::std::vec::Vec::new();
+                #body
+                __out
+            }
+        }
+    })
+}
+
+fn expand_event_fields(fields: &Fields, constructor: TokenStream2) -> syn::Result<TokenStream2> {
+    match fields {
+        Fields::Unit => Ok(quote! {
+            __out.push(#constructor);
+        }),
+        Fields::Named(named) if named.named.is_empty() => Ok(quote! {
+            __out.push(#constructor {});
+        }),
+        Fields::Unnamed(unnamed) if unnamed.unnamed.is_empty() => Ok(quote! {
+            __out.push(#constructor());
+        }),
+        Fields::Named(named) => {
+            let field_list: Vec<_> = named.named.iter().collect();
+            let count = field_list.len();
+            let mut dom_bindings = Vec::with_capacity(count);
+            let mut dom_idents = Vec::with_capacity(count);
+            let mut val_idents = Vec::with_capacity(count);
+            let mut field_inits = Vec::with_capacity(count);
+
+            for (idx, field) in field_list.iter().enumerate() {
+                let field_ident = field.ident.as_ref().ok_or_else(|| {
+                    syn::Error::new_spanned(field, "expected named field identifier")
+                })?;
+                let dom_ident = format_ident!("__dom_{idx}");
+                let val_ident = format_ident!("__val_{idx}");
+                let dom_init = build_field_domain(field)?;
+                let field_ty = &field.ty;
+                dom_bindings.push(quote! {
+                    let #dom_ident: ::std::vec::Vec<#field_ty> = #dom_init;
+                });
+                if count == 1 {
+                    field_inits.push(quote! { #field_ident: #val_ident });
+                } else {
+                    field_inits
+                        .push(quote! { #field_ident: ::core::clone::Clone::clone(#val_ident) });
+                }
+                dom_idents.push(dom_ident);
+                val_idents.push(val_ident);
+            }
+
+            let mut loop_body = quote! {
+                __out.push(#constructor { #(#field_inits),* });
+            };
+            for idx in (0..count).rev() {
+                let dom_ident = &dom_idents[idx];
+                let val_ident = &val_idents[idx];
+                loop_body = if count == 1 {
+                    quote! {
+                        for #val_ident in #dom_ident {
+                            #loop_body
+                        }
+                    }
+                } else {
+                    quote! {
+                        for #val_ident in &#dom_ident {
+                            #loop_body
+                        }
+                    }
+                };
+            }
+
+            Ok(quote! {
+                {
+                    #(#dom_bindings)*
+                    #loop_body
+                }
+            })
+        }
+        Fields::Unnamed(unnamed) => {
+            let field_list: Vec<_> = unnamed.unnamed.iter().collect();
+            let count = field_list.len();
+            let mut dom_bindings = Vec::with_capacity(count);
+            let mut dom_idents = Vec::with_capacity(count);
+            let mut val_idents = Vec::with_capacity(count);
+            let mut field_args = Vec::with_capacity(count);
+
+            for (idx, field) in field_list.iter().enumerate() {
+                let dom_ident = format_ident!("__dom_{idx}");
+                let val_ident = format_ident!("__val_{idx}");
+                let dom_init = build_field_domain(field)?;
+                let field_ty = &field.ty;
+                dom_bindings.push(quote! {
+                    let #dom_ident: ::std::vec::Vec<#field_ty> = #dom_init;
+                });
+                if count == 1 {
+                    field_args.push(quote! { #val_ident });
+                } else {
+                    field_args.push(quote! { ::core::clone::Clone::clone(#val_ident) });
+                }
+                dom_idents.push(dom_ident);
+                val_idents.push(val_ident);
+            }
+
+            let mut loop_body = quote! {
+                __out.push(#constructor(#(#field_args),*));
+            };
+            for idx in (0..count).rev() {
+                let dom_ident = &dom_idents[idx];
+                let val_ident = &val_idents[idx];
+                loop_body = if count == 1 {
+                    quote! {
+                        for #val_ident in #dom_ident {
+                            #loop_body
+                        }
+                    }
+                } else {
+                    quote! {
+                        for #val_ident in &#dom_ident {
+                            #loop_body
+                        }
+                    }
+                };
+            }
+
+            Ok(quote! {
+                {
+                    #(#dom_bindings)*
+                    #loop_body
+                }
+            })
+        }
+    }
+}
+
+fn build_field_domain(field: &syn::Field) -> syn::Result<TokenStream2> {
+    let mut domain_attr: Option<&syn::Attribute> = None;
+    for attr in &field.attrs {
+        if attr.path().is_ident("domain") {
+            if domain_attr.is_some() {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "duplicate `#[domain(...)]` attribute on field",
+                ));
+            }
+            domain_attr = Some(attr);
+        }
+    }
+
+    let field_ty = &field.ty;
+    let Some(attr) = domain_attr else {
+        return Ok(quote! { <#field_ty as ::spectre::EventSpace>::all_events() });
+    };
+
+    let list = match &attr.meta {
+        Meta::List(list) => list,
+        _ => {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "`#[domain(...)]` requires a bounded range (e.g. `1..=3`) or comma-separated list of values",
+            ));
+        }
+    };
+
+    let exprs: Punctuated<Expr, Token![,]> = list.parse_args_with(Punctuated::parse_terminated)?;
+    if exprs.is_empty() {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "`#[domain(...)]` must specify at least one value or a bounded range",
+        ));
+    }
+
+    let mut stmts = Vec::with_capacity(exprs.len());
+    let mut seen_tokens = std::collections::HashSet::new();
+
+    for expr in exprs {
+        match expr {
+            Expr::Range(range) => {
+                if range.start.is_none() || range.end.is_none() {
+                    return Err(syn::Error::new_spanned(
+                        range,
+                        "`#[domain(...)]` range must be bounded on both ends (e.g. `1..=3` or `0..4`)",
+                    ));
+                }
+                stmts.push(quote! {
+                    __tmp.extend(#range);
+                });
+            }
+            other => {
+                let key = other.to_token_stream().to_string();
+                if !seen_tokens.insert(key) {
+                    continue;
+                }
+                if is_numeric_literal_expr(&other) {
+                    stmts.push(quote! {
+                        __tmp.push(#other);
+                    });
+                } else {
+                    stmts.push(quote! {
+                        __tmp.push(::core::convert::Into::<#field_ty>::into(#other));
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(quote! {
+        {
+            let mut __tmp: ::std::vec::Vec<#field_ty> = ::std::vec::Vec::new();
+            #(#stmts)*
+            __tmp
+        }
+    })
+}
+
+fn is_numeric_literal_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(ExprLit {
+            lit: Lit::Int(_) | Lit::Float(_),
+            ..
+        }) => true,
+        Expr::Unary(unary) if matches!(unary.op, UnOp::Neg(_)) => {
+            is_numeric_literal_expr(&unary.expr)
+        }
+        Expr::Paren(paren) => is_numeric_literal_expr(&paren.expr),
+        Expr::Group(group) => is_numeric_literal_expr(&group.expr),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use quote::quote;
 
-    use super::{expand_derive_machine, expand_derive_phase};
+    use super::{expand_derive_event_space, expand_derive_machine, expand_derive_phase};
 
     fn expand_err(tokens: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(tokens).expect("valid rust item");
@@ -626,5 +966,73 @@ mod tests {
             }
         });
         assert!(err.contains("only valid on the enum"), "{err}");
+    }
+
+    fn expand_event_space_err(tokens: proc_macro2::TokenStream) -> String {
+        let input: syn::DeriveInput = syn::parse2(tokens).expect("valid rust item");
+        expand_derive_event_space(input)
+            .expect_err("expected derive(EventSpace) error")
+            .to_string()
+    }
+
+    #[test]
+    fn event_space_rejects_invalid_inputs_and_attrs() {
+        assert!(
+            expand_event_space_err(quote! { union U { a: u32, b: f32 } })
+                .contains("cannot be derived for unions")
+        );
+        assert!(
+            expand_event_space_err(quote! {
+                #[domain(1..=2)]
+                struct BadTop { x: u32 }
+            })
+            .contains("only valid on struct or enum variant fields")
+        );
+        assert!(
+            expand_event_space_err(quote! {
+                enum BadVariantAttr {
+                    #[domain(1..=2)]
+                    A(u32),
+                }
+            })
+            .contains("only valid on struct or enum variant fields")
+        );
+        assert!(
+            expand_event_space_err(quote! {
+                struct DupAttr {
+                    #[domain(1..=2)]
+                    #[domain(3..=4)]
+                    x: u32,
+                }
+            })
+            .contains("duplicate `#[domain(...)]`")
+        );
+        assert!(
+            expand_event_space_err(quote! {
+                struct EmptyDomain {
+                    #[domain()]
+                    x: u32,
+                }
+            })
+            .contains("at least one value")
+        );
+        assert!(
+            expand_event_space_err(quote! {
+                struct HalfOpen {
+                    #[domain(1..)]
+                    x: u32,
+                }
+            })
+            .contains("bounded on both ends")
+        );
+        assert!(
+            expand_event_space_err(quote! {
+                struct HalfOpenStart {
+                    #[domain(..=5)]
+                    x: u32,
+                }
+            })
+            .contains("bounded on both ends")
+        );
     }
 }

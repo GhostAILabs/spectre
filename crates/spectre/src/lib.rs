@@ -91,6 +91,7 @@ pub mod driver;
 pub use core::system;
 
 pub use core::driver::{Actor, Driver, DriverError, StepOutcome};
+pub use core::event_space::EventSpace;
 pub use core::machine::{HasPhase, Machine, MachinePhase};
 pub use core::system::{
     Envelope, Network, NodeState, System, SystemContext, SystemEvent, SystemState,
@@ -100,6 +101,7 @@ pub use core::system::{
 pub mod prelude {
     pub use crate::System;
     pub use crate::core::driver::{Actor, Driver, DriverError, StepOutcome};
+    pub use crate::core::event_space::EventSpace;
     pub use crate::core::machine::{HasPhase, Machine, MachinePhase};
     pub use crate::core::system::{
         Envelope, Network, NodeState, SystemContext, SystemEvent, SystemState,
@@ -107,7 +109,7 @@ pub mod prelude {
 
     #[cfg(feature = "derive")]
     #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
-    pub use spectre_macros::{Machine, Phase};
+    pub use spectre_macros::{EventSpace, Machine, Phase};
 
     #[cfg(feature = "verify")]
     #[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
@@ -116,7 +118,7 @@ pub mod prelude {
 
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
-pub use spectre_macros::{Machine, Phase};
+pub use spectre_macros::{EventSpace, Machine, Phase};
 
 #[cfg(any(feature = "verify", feature = "smt"))]
 pub(crate) mod fmt_util;

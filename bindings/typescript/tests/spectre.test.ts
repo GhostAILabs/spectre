@@ -122,6 +122,7 @@ describe("spectre-fsm", () => {
       "System",
       "Z3",
       "checkLockOrder",
+      "eventSpace",
       "smt",
       "util",
     ]);
@@ -1314,7 +1315,7 @@ describe("spectre-fsm", () => {
     try {
       fs.copyFileSync(path.join(__dirname, "..", "index.js"), path.join(tmpDir, "index.js"));
       fs.mkdirSync(path.join(tmpDir, "core"));
-      for (const f of ["machine.js", "system.js", "smt.js"]) {
+      for (const f of ["machine.js", "system.js", "smt.js", "event_space.js"]) {
         fs.copyFileSync(path.join(__dirname, "..", "core", f), path.join(tmpDir, "core", f));
       }
       fs.mkdirSync(path.join(tmpDir, "util"));
