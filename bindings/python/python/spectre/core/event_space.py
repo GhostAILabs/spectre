@@ -10,6 +10,7 @@ from typing import Any, Literal, Optional, Union, get_args, get_origin, get_type
 
 _UNION_TYPE = getattr(types, "UnionType", None)
 _FIELD_INITVAR = getattr(dataclasses, "_FIELD_INITVAR", None)
+_FIELD_CLASSVAR = getattr(dataclasses, "_FIELD_CLASSVAR", None)
 
 
 class _UnboundedTypeError(ValueError):
@@ -98,7 +99,10 @@ def _dataclass_init_fields(cls: type[Any]) -> list[dataclasses.Field[Any]]:
     all_fields = getattr(cls, "__dataclass_fields__", {})
     result: list[dataclasses.Field[Any]] = []
     for field in all_fields.values():
-        is_initvar = _FIELD_INITVAR is not None and getattr(field, "_field_type", None) is _FIELD_INITVAR
+        field_type = getattr(field, "_field_type", None)
+        if _FIELD_CLASSVAR is not None and field_type is _FIELD_CLASSVAR:
+            continue
+        is_initvar = _FIELD_INITVAR is not None and field_type is _FIELD_INITVAR
         if field.init or is_initvar:
             result.append(field)
     return result

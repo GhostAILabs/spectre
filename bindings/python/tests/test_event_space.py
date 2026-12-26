@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import InitVar, dataclass, field
 from enum import Enum, Flag
 import sys
-from typing import Literal, Optional, Union
+from typing import ClassVar, Literal, Optional, Union
 import unittest
 
 from spectre import Machine, event_space
@@ -186,6 +186,14 @@ class TestEventSpace(unittest.TestCase):
 
         iv_evs = event_space(WithInitVar)
         self.assertEqual([e.doubled for e in iv_evs], [0, 2])
+
+        # 3b. ClassVar fields are ignored (not treated as constructor params)
+        @dataclass(frozen=True)
+        class WithClassVar:
+            kind: ClassVar[str] = "fixed"
+            ok: bool = False
+
+        self.assertEqual(event_space(WithClassVar), [WithClassVar(False), WithClassVar(True)])
 
         # 4. Flag / IntFlag includes declared zero and combined members
         class Perm(Flag):
