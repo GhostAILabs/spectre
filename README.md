@@ -105,6 +105,8 @@ These commands install the latest published alpha, `0.0.1-alpha.4`. To build fro
 | `System` | Composes multiple machines into a single testable system. |
 | `Network` | Simulates message delivery, loss, duplication, reordering, crashes, and partitions. |
 
+> **Experimental (`interop`):** Cross-language worker RPC ([`spectre-worker/v1`](https://github.com/GhostAILabs/spectre/blob/main/docs/interop.md), `Worker`, `Remote`, and TypeScript/Python `serve`) lets you verify Rust systems alongside live TypeScript, Python, or external machines. The `interop` feature is **experimental and outside Spectre's public API stability promise**, and `Remote` is strictly for offline verification (`Proof` / `System`), not production `Actor`s.
+
 [Verification guarantees](https://github.com/GhostAILabs/spectre/blob/main/docs/concepts.md#what-a-passing-check-guarantees) · [Rule reference](https://github.com/GhostAILabs/spectre/blob/main/docs/verification.md#rule-callbacks) · [Tutorials](https://github.com/GhostAILabs/spectre/blob/main/docs/tutorials.md)
 
 ## More Examples
