@@ -212,10 +212,110 @@ class TestEventSpace(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "recursive dataclass|unbounded"):
             event_space(RecursiveNode)
 
+    def test_catches_seeded_bug_missed_by_incomplete_hand_written_list_and_fails_closed(self) -> None:
+        def make_machine(events):
+            def transition(state, ev):
+                phase = state[0]
+                if phase == "Idle" and isinstance(ev, CheckoutApply):
+                    # Seeded double-discount bug: only reachable for (VIP, HALF_OFF, True).
+                    if (
+                        ev.tier == CheckoutTier.VIP
+                        and ev.coupon == CheckoutCoupon.HALF_OFF
+                        and ev.express
+                    ):
+                        total = -10
+                    elif ev.coupon == CheckoutCoupon.HALF_OFF:
+                        total = 50
+                    elif ev.express:
+                        total = 120
+                    else:
+                        total = 100
+                    return (("Charged", total), [])
+                if phase != "Done" and isinstance(ev, CheckoutFinish):
+                    return (("Done", 0), [])
+                return None
+
+            return Machine(
+                init=("Idle", 0),
+                events=events,
+                phase=lambda s: s[0],
+                terminal=lambda s: s[0] == "Done",
+                transition=transition,
+            ).invariant(
+                "non_negative_total",
+                lambda s: s[1] >= 0 if s[0] == "Charged" else True,
+            )
+
+        # Hand-written incomplete event list omits (VIP, HALF_OFF, True) and misses the bug.
+        incomplete_events = [
+            CheckoutApply(CheckoutTier.STANDARD, CheckoutCoupon.NONE, False),
+            CheckoutApply(CheckoutTier.STANDARD, CheckoutCoupon.HALF_OFF, True),
+            CheckoutApply(CheckoutTier.VIP, CheckoutCoupon.HALF_OFF, False),
+            CheckoutApply(CheckoutTier.VIP, CheckoutCoupon.FREE_SHIP, True),
+            CheckoutFinish(),
+        ]
+        missed = make_machine(incomplete_events).verify(100)
+        self.assertTrue(missed.ok)
+        self.assertTrue(missed.exhaustive)
+
+        # event_space enumerates the full Cartesian product (2 * 3 * 2 + 1 = 13) and catches the bug.
+        full_events = event_space([CheckoutApply, CheckoutFinish])
+        self.assertEqual(len(full_events), 13)
+
+        caught = make_machine(full_events).verify(100)
+        self.assertFalse(caught.ok)
+        assert caught.violation is not None
+        self.assertEqual(caught.violation.kind, "invariant")
+        self.assertEqual(caught.violation.rule, "non_negative_total")
+        self.assertEqual(len(caught.violation.trace), 1)
+        self.assertEqual(
+            caught.violation.trace[0],
+            CheckoutApply(CheckoutTier.VIP, CheckoutCoupon.HALF_OFF, True),
+        )
+        with self.assertRaises(Exception):
+            caught.assert_ok()
+
+        # Fail-closed: unbounded payload field or empty domain raises ValueError.
+        with self.assertRaisesRegex(ValueError, "qty"):
+            event_space([CheckoutApplyUnbounded, CheckoutFinish])
+        with self.assertRaisesRegex(ValueError, "empty"):
+            event_space([CheckoutApplyUnbounded, CheckoutFinish], qty=[])
+        with self.assertRaisesRegex(ValueError, "empty"):
+            event_space([CheckoutApplyUnbounded, CheckoutFinish], qty=range(3, 1))
+
 
 @dataclass(frozen=True)
 class RecursiveNode:
     next: Optional[RecursiveNode]
+
+
+class CheckoutTier(Enum):
+    STANDARD = "standard"
+    VIP = "vip"
+
+
+class CheckoutCoupon(Enum):
+    NONE = "none"
+    HALF_OFF = "half_off"
+    FREE_SHIP = "free_ship"
+
+
+@dataclass(frozen=True)
+class CheckoutApply:
+    tier: CheckoutTier
+    coupon: CheckoutCoupon
+    express: bool
+
+
+@dataclass(frozen=True)
+class CheckoutFinish:
+    pass
+
+
+@dataclass(frozen=True)
+class CheckoutApplyUnbounded:
+    tier: CheckoutTier
+    qty: int
 
 
 if __name__ == "__main__":

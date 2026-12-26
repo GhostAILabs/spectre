@@ -1163,4 +1163,79 @@ mod tests {
             .contains("bounded on both ends")
         );
     }
+
+    #[test]
+    fn event_space_collect_type_params_and_numeric_literal_edge_cases() {
+        use std::collections::HashSet;
+
+        use super::{collect_type_params, is_numeric_literal_expr};
+
+        let type_params: HashSet<syn::Ident> = ["T", "U"]
+            .into_iter()
+            .map(|s| syn::Ident::new(s, proc_macro2::Span::call_site()))
+            .collect();
+
+        // Compound type forms containing `T`: Reference, Tuple, Array, Slice, Paren, Group.
+        for ty_tokens in [
+            quote! { &'static T },
+            quote! { (T, bool) },
+            quote! { [T; 2] },
+            quote! { [T] },
+            quote! { (T) },
+            quote! { ::std::option::Option<T> },
+        ] {
+            let desc = ty_tokens.to_string();
+            let ty: syn::Type = syn::parse2(ty_tokens).expect("valid type");
+            let mut out = HashSet::new();
+            collect_type_params(&ty, &type_params, &mut out);
+            assert!(
+                out.contains(&syn::Ident::new("T", proc_macro2::Span::call_site())),
+                "expected T in {desc}"
+            );
+            assert_eq!(out.len(), 1);
+        }
+
+        // Type::Group wrapping `T`.
+        let group_ty = syn::Type::Group(syn::TypeGroup {
+            group_token: syn::token::Group::default(),
+            elem: Box::new(syn::parse_quote!(T)),
+        });
+        let mut group_out = HashSet::new();
+        collect_type_params(&group_ty, &type_params, &mut group_out);
+        assert!(group_out.contains(&syn::Ident::new("T", proc_macro2::Span::call_site())));
+
+        // Qualified associated type `<U as Helper>::T` must collect `U` from qself, NOT `T` from
+        // the associated item segment; leading-colon `::T` must NOT be treated as a type param.
+        let qself_ty: syn::Type = syn::parse_quote!(<U as Helper>::T);
+        let mut qself_out = HashSet::new();
+        collect_type_params(&qself_ty, &type_params, &mut qself_out);
+        assert!(qself_out.contains(&syn::Ident::new("U", proc_macro2::Span::call_site())));
+        assert!(!qself_out.contains(&syn::Ident::new("T", proc_macro2::Span::call_site())));
+
+        let leading_colon_ty: syn::Type = syn::parse_quote!(::T);
+        let mut lc_out = HashSet::new();
+        collect_type_params(&leading_colon_ty, &type_params, &mut lc_out);
+        assert!(lc_out.is_empty());
+
+        // Single-segment generic path `T<bool>` has angle-bracketed args, not a bare type param.
+        let parameterized_ty: syn::Type = syn::parse_quote!(T<bool>);
+        let mut param_out = HashSet::new();
+        collect_type_params(&parameterized_ty, &type_params, &mut param_out);
+        assert!(param_out.is_empty());
+
+        // Numeric literal detection: int, float, unary neg, paren, group -> true; non-neg unary
+        // (`!0`) and non-numeric literals -> false.
+        assert!(is_numeric_literal_expr(&syn::parse_quote!(42)));
+        assert!(is_numeric_literal_expr(&syn::parse_quote!(1.5)));
+        assert!(is_numeric_literal_expr(&syn::parse_quote!(-7)));
+        assert!(is_numeric_literal_expr(&syn::parse_quote!((-7))));
+        assert!(!is_numeric_literal_expr(&syn::parse_quote!(!0)));
+        assert!(!is_numeric_literal_expr(&syn::parse_quote!("abc")));
+        let group_expr = syn::Expr::Group(syn::ExprGroup {
+            attrs: Vec::new(),
+            group_token: syn::token::Group::default(),
+            expr: Box::new(syn::parse_quote!(-3)),
+        });
+        assert!(is_numeric_literal_expr(&group_expr));
+    }
 }
